@@ -1,0 +1,2836 @@
+/// Authentic Vanilla Minecraft 1.21.1 data-driven `LayerDefinition` / `ModelPart` / `PartPose` / `CubeDef`
+/// entity renderer derived 1:1 from Mojang's `net/minecraft/client/model/*` and `net/minecraft/client/renderer/entity/*`
+/// classes, sampling real `1.21.1/client.jar` entity skin sheets and `ItemModelGenerator` 3D held items.
+namespace voxel_client
+
+// Exact Vanilla 1.21.1 (protocol 767) `minecraft:entity_type` protocol IDs.
+pub const ENTITY_TYPE_CHICKEN: i32 = 19
+pub const ENTITY_TYPE_COW: i32 = 22
+pub const ENTITY_TYPE_CREEPER: i32 = 23
+pub const ENTITY_TYPE_END_CRYSTAL: i32 = 30
+pub const ENTITY_TYPE_ENDER_DRAGON: i32 = 31
+pub const ENTITY_TYPE_ENDERMAN: i32 = 33
+pub const ENTITY_TYPE_HORSE: i32 = 53
+pub const ENTITY_TYPE_IRON_GOLEM: i32 = 57
+pub const ENTITY_TYPE_ITEM: i32 = 58
+pub const ENTITY_TYPE_PIG: i32 = 77
+pub const ENTITY_TYPE_SHEEP: i32 = 87
+pub const ENTITY_TYPE_SKELETON: i32 = 91
+pub const ENTITY_TYPE_TNT: i32 = 106
+pub const ENTITY_TYPE_VILLAGER: i32 = 113
+pub const ENTITY_TYPE_ZOMBIE: i32 = 124
+pub const ENTITY_TYPE_PLAYER: i32 = 128
+
+// Villager profession overlay IDs matching all 15 Vanilla `VillagerProfession` registry entries.
+// @derived net/minecraft/world/entity/npc/VillagerProfession
+pub const VILLAGER_PROF_NONE: u8 = 0u8
+pub const VILLAGER_PROF_FARMER: u8 = 1u8
+pub const VILLAGER_PROF_LIBRARIAN: u8 = 2u8
+pub const VILLAGER_PROF_WEAPONSMITH: u8 = 3u8
+pub const VILLAGER_PROF_ARMORER: u8 = 4u8
+pub const VILLAGER_PROF_TOOLSMITH: u8 = 5u8
+pub const VILLAGER_PROF_BUTCHER: u8 = 6u8
+pub const VILLAGER_PROF_CARTOGRAPHER: u8 = 7u8
+pub const VILLAGER_PROF_CLERIC: u8 = 8u8
+pub const VILLAGER_PROF_FISHERMAN: u8 = 9u8
+pub const VILLAGER_PROF_FLETCHER: u8 = 10u8
+pub const VILLAGER_PROF_LEATHERWORKER: u8 = 11u8
+pub const VILLAGER_PROF_MASON: u8 = 12u8
+pub const VILLAGER_PROF_NITWIT: u8 = 13u8
+pub const VILLAGER_PROF_SHEPHERD: u8 = 14u8
+
+// Part animation roles matching Mojang `HumanoidModel` / `QuadrupedModel` / `HierarchicalModel` part names.
+priv const PART_ROLE_STATIC: u8 = 0u8
+priv const PART_ROLE_HEAD: u8 = 1u8
+priv const PART_ROLE_BODY: u8 = 2u8
+priv const PART_ROLE_RIGHT_ARM: u8 = 3u8
+priv const PART_ROLE_LEFT_ARM: u8 = 4u8
+priv const PART_ROLE_RIGHT_LEG: u8 = 5u8
+priv const PART_ROLE_LEFT_LEG: u8 = 6u8
+priv const PART_ROLE_RIGHT_HIND_LEG: u8 = 7u8
+priv const PART_ROLE_LEFT_HIND_LEG: u8 = 8u8
+priv const PART_ROLE_RIGHT_FRONT_LEG: u8 = 9u8
+priv const PART_ROLE_LEFT_FRONT_LEG: u8 = 10u8
+priv const PART_ROLE_TAIL: u8 = 11u8
+
+/// Maps a Vanilla 1.21.1 `minecraft:villager_profession` protocol ID to our profession overlay enum.
+/// @derived net/minecraft/world/entity/npc/VillagerProfession
+pub fn protocol_villager_prof_to_overlay(proto_id: i32) -> u8 {
+    if proto_id == 1 { return VILLAGER_PROF_ARMORER }
+    if proto_id == 2 { return VILLAGER_PROF_BUTCHER }
+    if proto_id == 3 { return VILLAGER_PROF_CARTOGRAPHER }
+    if proto_id == 4 { return VILLAGER_PROF_CLERIC }
+    if proto_id == 5 { return VILLAGER_PROF_FARMER }
+    if proto_id == 6 { return VILLAGER_PROF_FISHERMAN }
+    if proto_id == 7 { return VILLAGER_PROF_FLETCHER }
+    if proto_id == 8 { return VILLAGER_PROF_LEATHERWORKER }
+    if proto_id == 9 { return VILLAGER_PROF_LIBRARIAN }
+    if proto_id == 10 { return VILLAGER_PROF_MASON }
+    if proto_id == 11 { return VILLAGER_PROF_NITWIT }
+    if proto_id == 12 { return VILLAGER_PROF_SHEPHERD }
+    if proto_id == 13 { return VILLAGER_PROF_TOOLSMITH }
+    if proto_id == 14 { return VILLAGER_PROF_WEAPONSMITH }
+    VILLAGER_PROF_NONE
+}
+
+/// Packs `VillagerData`'s type and level. The type is stored so plains (registry id 2) is zero.
+/// @derived net/minecraft/world/entity/npc/VillagerType & VillagerData
+pub fn villager_look_code(type_id: i32, level: i32) -> u8 {
+    let kind: u8 = if type_id == 0 { 1u8 } else if type_id == 1 { 2u8 } else if type_id == 3 { 3u8 }
+        else if type_id == 4 { 4u8 } else if type_id == 5 { 5u8 } else if type_id == 6 { 6u8 } else { 0u8 }
+    let lv: u8 = if level >= 5 { 5u8 } else if level == 4 { 4u8 } else if level == 3 { 3u8 } else if level == 2 { 2u8 } else { 1u8 }
+    kind | (lv << 4u8)
+}
+
+fn villager_type_sheet_origin(kind: u8) -> (u32, u32) {
+    if kind == 1u8 { (ENTITY_SHEET_VILLAGER_DESERT_X, ENTITY_SHEET_VILLAGER_DESERT_Y) }
+    else if kind == 2u8 { (ENTITY_SHEET_VILLAGER_JUNGLE_X, ENTITY_SHEET_VILLAGER_JUNGLE_Y) }
+    else if kind == 3u8 { (ENTITY_SHEET_VILLAGER_SAVANNA_X, ENTITY_SHEET_VILLAGER_SAVANNA_Y) }
+    else if kind == 4u8 { (ENTITY_SHEET_VILLAGER_SNOW_X, ENTITY_SHEET_VILLAGER_SNOW_Y) }
+    else if kind == 5u8 { (ENTITY_SHEET_VILLAGER_SWAMP_X, ENTITY_SHEET_VILLAGER_SWAMP_Y) }
+    else if kind == 6u8 { (ENTITY_SHEET_VILLAGER_TAIGA_X, ENTITY_SHEET_VILLAGER_TAIGA_Y) }
+    else { (ENTITY_SHEET_VILLAGER_PLAINS_X, ENTITY_SHEET_VILLAGER_PLAINS_Y) }
+}
+
+fn villager_badge_sheet_origin(level: u8) -> (u32, u32) {
+    if level <= 1u8 { (ENTITY_SHEET_VILLAGER_STONE_BADGE_X, ENTITY_SHEET_VILLAGER_STONE_BADGE_Y) }
+    else if level == 2u8 { (ENTITY_SHEET_VILLAGER_IRON_BADGE_X, ENTITY_SHEET_VILLAGER_IRON_BADGE_Y) }
+    else if level == 3u8 { (ENTITY_SHEET_VILLAGER_GOLD_BADGE_X, ENTITY_SHEET_VILLAGER_GOLD_BADGE_Y) }
+    else if level == 4u8 { (ENTITY_SHEET_VILLAGER_EMERALD_BADGE_X, ENTITY_SHEET_VILLAGER_EMERALD_BADGE_Y) }
+    else { (ENTITY_SHEET_VILLAGER_DIAMOND_BADGE_X, ENTITY_SHEET_VILLAGER_DIAMOND_BADGE_Y) }
+}
+
+/// Maps a Vanilla NBT villager profession string (`"minecraft:farmer"`, etc.) to our profession overlay enum.
+pub fn villager_prof_str_to_overlay(raw: str) -> u8 {
+    let p = if raw.starts_with("minecraft:") { raw[10u64..raw.len()].clone() } else { raw.clone() }
+    if p == "armorer" || p == "blacksmith" { return VILLAGER_PROF_ARMORER }
+    if p == "butcher" { return VILLAGER_PROF_BUTCHER }
+    if p == "cartographer" { return VILLAGER_PROF_CARTOGRAPHER }
+    if p == "cleric" { return VILLAGER_PROF_CLERIC }
+    if p == "farmer" { return VILLAGER_PROF_FARMER }
+    if p == "fisherman" { return VILLAGER_PROF_FISHERMAN }
+    if p == "fletcher" { return VILLAGER_PROF_FLETCHER }
+    if p == "leatherworker" { return VILLAGER_PROF_LEATHERWORKER }
+    if p == "librarian" { return VILLAGER_PROF_LIBRARIAN }
+    if p == "mason" { return VILLAGER_PROF_MASON }
+    if p == "nitwit" { return VILLAGER_PROF_NITWIT }
+    if p == "shepherd" { return VILLAGER_PROF_SHEPHERD }
+    if p == "toolsmith" { return VILLAGER_PROF_TOOLSMITH }
+    if p == "weaponsmith" { return VILLAGER_PROF_WEAPONSMITH }
+    VILLAGER_PROF_NONE
+}
+
+fn villager_prof_sheet_origin(prof: u8) -> Option<(u32, u32)> {
+    if prof == VILLAGER_PROF_FARMER { return .Some((ENTITY_SHEET_PROF_FARMER_X, ENTITY_SHEET_PROF_FARMER_Y)) }
+    if prof == VILLAGER_PROF_LIBRARIAN { return .Some((ENTITY_SHEET_PROF_LIBRARIAN_X, ENTITY_SHEET_PROF_LIBRARIAN_Y)) }
+    if prof == VILLAGER_PROF_WEAPONSMITH { return .Some((ENTITY_SHEET_PROF_WEAPONSMITH_X, ENTITY_SHEET_PROF_WEAPONSMITH_Y)) }
+    if prof == VILLAGER_PROF_ARMORER { return .Some((ENTITY_SHEET_PROF_ARMORER_X, ENTITY_SHEET_PROF_ARMORER_Y)) }
+    if prof == VILLAGER_PROF_TOOLSMITH { return .Some((ENTITY_SHEET_PROF_TOOLSMITH_X, ENTITY_SHEET_PROF_TOOLSMITH_Y)) }
+    if prof == VILLAGER_PROF_BUTCHER { return .Some((ENTITY_SHEET_PROF_BUTCHER_X, ENTITY_SHEET_PROF_BUTCHER_Y)) }
+    if prof == VILLAGER_PROF_CARTOGRAPHER { return .Some((ENTITY_SHEET_PROF_CARTOGRAPHER_X, ENTITY_SHEET_PROF_CARTOGRAPHER_Y)) }
+    if prof == VILLAGER_PROF_CLERIC { return .Some((ENTITY_SHEET_PROF_CLERIC_X, ENTITY_SHEET_PROF_CLERIC_Y)) }
+    if prof == VILLAGER_PROF_FISHERMAN { return .Some((ENTITY_SHEET_PROF_FISHERMAN_X, ENTITY_SHEET_PROF_FISHERMAN_Y)) }
+    if prof == VILLAGER_PROF_FLETCHER { return .Some((ENTITY_SHEET_PROF_FLETCHER_X, ENTITY_SHEET_PROF_FLETCHER_Y)) }
+    if prof == VILLAGER_PROF_LEATHERWORKER { return .Some((ENTITY_SHEET_PROF_LEATHERWORKER_X, ENTITY_SHEET_PROF_LEATHERWORKER_Y)) }
+    if prof == VILLAGER_PROF_MASON { return .Some((ENTITY_SHEET_PROF_MASON_X, ENTITY_SHEET_PROF_MASON_Y)) }
+    if prof == VILLAGER_PROF_NITWIT { return .Some((ENTITY_SHEET_PROF_NITWIT_X, ENTITY_SHEET_PROF_NITWIT_Y)) }
+    if prof == VILLAGER_PROF_SHEPHERD { return .Some((ENTITY_SHEET_PROF_SHEPHERD_X, ENTITY_SHEET_PROF_SHEPHERD_Y)) }
+    .None
+}
+
+/// Maps a Vanilla NBT entity ID (`"minecraft:villager"`, etc.) to its protocol 767 entity type ID.
+pub fn entity_id_str_to_type(raw_id: str) -> Option<i32> {
+    let id = if raw_id.starts_with("minecraft:") {
+        raw_id[10u64..raw_id.len()].clone()
+    } else {
+        raw_id.clone()
+    }
+    if id == "chicken" { return .Some(ENTITY_TYPE_CHICKEN) }
+    if id == "cow" || id == "mooshroom" { return .Some(ENTITY_TYPE_COW) }
+    if id == "end_crystal" { return .Some(ENTITY_TYPE_END_CRYSTAL) }
+    if id == "ender_dragon" { return .Some(ENTITY_TYPE_ENDER_DRAGON) }
+    if id == "enderman" { return .Some(ENTITY_TYPE_ENDERMAN) }
+    if id == "horse" || id == "donkey" || id == "mule" { return .Some(ENTITY_TYPE_HORSE) }
+    if id == "iron_golem" { return .Some(ENTITY_TYPE_IRON_GOLEM) }
+    if id == "item" { return .Some(ENTITY_TYPE_ITEM) }
+    if id == "pig" { return .Some(ENTITY_TYPE_PIG) }
+    if id == "sheep" { return .Some(ENTITY_TYPE_SHEEP) }
+    if id == "villager" || id == "wandering_trader" { return .Some(ENTITY_TYPE_VILLAGER) }
+    if id == "zombie" || id == "husk" || id == "drowned" { return .Some(ENTITY_TYPE_ZOMBIE) }
+    if id == "skeleton" || id == "stray" || id == "bogged" { return .Some(ENTITY_TYPE_SKELETON) }
+    if id == "creeper" { return .Some(ENTITY_TYPE_CREEPER) }
+    if id == "player" { return .Some(ENTITY_TYPE_PLAYER) }
+    .None
+}
+
+/// Returns `true` if `entity_type` has an authentic Mojang `LayerDefinition` mob, boss, crystal, player, or 3D dropped item model.
+pub fn is_supported_mob_type(entity_type: i32) -> bool {
+    entity_type == ENTITY_TYPE_CHICKEN
+        || entity_type == ENTITY_TYPE_ITEM_FRAME
+        || entity_type == ENTITY_TYPE_GLOW_ITEM_FRAME
+        || entity_type == ENTITY_TYPE_COW
+        || entity_type == ENTITY_TYPE_MOOSHROOM
+        || entity_type == ENTITY_TYPE_END_CRYSTAL
+        || entity_type == ENTITY_TYPE_ENDER_DRAGON
+        || entity_type == ENTITY_TYPE_ENDERMAN
+        || entity_type == ENTITY_TYPE_HORSE
+        || entity_type == ENTITY_TYPE_IRON_GOLEM
+        || entity_type == ENTITY_TYPE_ITEM
+        || entity_type == ENTITY_TYPE_PIG
+        || entity_type == ENTITY_TYPE_SHEEP
+        || entity_type == ENTITY_TYPE_VILLAGER
+        || entity_type == ENTITY_TYPE_ZOMBIE
+        || entity_type == ENTITY_TYPE_SKELETON
+        || entity_type == ENTITY_TYPE_CREEPER
+        || entity_type == ENTITY_TYPE_TNT
+        || entity_type == ENTITY_TYPE_PLAYER
+}
+
+// -----------------------------------------------------------------------------
+// Exact Mojang 1.21.1 `ModelPart` / `CubeListBuilder` / `PartPose` / `LayerDefinition` engine
+// -----------------------------------------------------------------------------
+
+/// Exact Mojang `net.minecraft.client.model.geom.builders.CubeDefinition` record (in model pixels, +Y down, -Z front).
+/// @derived net/minecraft/client/model/geom/ModelPart$Cube
+@derive(Copy, Eq)
+pub struct CubeDef {
+    pub tex_u: f32
+    pub tex_v: f32
+    pub ox: f32
+    pub oy: f32
+    pub oz: f32
+    pub dx: f32
+    pub dy: f32
+    pub dz: f32
+    pub inflate: f32
+    pub mirror: bool
+}
+
+/// Exact Mojang `net.minecraft.client.model.geom.PartPose` (pivot offset in model pixels + ZYX Euler radians).
+/// @derived net/minecraft/client/model/geom/PartPose
+@derive(Copy, Eq)
+pub struct PartPose {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub x_rot: f32
+    pub y_rot: f32
+    pub z_rot: f32
+}
+
+pub fn PartPose.zero() -> PartPose {
+    PartPose { x: 0.0f32, y: 0.0f32, z: 0.0f32, x_rot: 0.0f32, y_rot: 0.0f32, z_rot: 0.0f32 }
+}
+
+pub fn PartPose.offset(x: f32, y: f32, z: f32) -> PartPose {
+    PartPose { x, y, z, x_rot: 0.0f32, y_rot: 0.0f32, z_rot: 0.0f32 }
+}
+
+pub fn PartPose.offset_rot(x: f32, y: f32, z: f32, x_rot: f32, y_rot: f32, z_rot: f32) -> PartPose {
+    PartPose { x, y, z, x_rot, y_rot, z_rot }
+}
+
+/// One node in a Mojang `LayerDefinition` part hierarchy (`PartDefinition`).
+/// @derived net/minecraft/client/model/geom/builders/PartDefinition
+pub struct PartDefinition {
+    pub role: u8
+    pub parent: i32 // -1 = root
+    pub pose: PartPose
+    pub cubes: Vec<CubeDef>
+}
+
+/// Complete Mojang `LayerDefinition` (`MeshDefinition` root parts + UV scale factor).
+/// @derived net/minecraft/client/model/geom/builders/LayerDefinition
+pub struct LayerDefinition {
+    pub parts: Vec<PartDefinition>
+    pub uv_scale: f32
+}
+
+/// Emits one textured entity polygon matching `ModelPart.Polygon` (`verts[0..3]` mapped to `(ub,va), (ua,va), (ua,vb), (ub,vb)`).
+/// @derived net/minecraft/client/model/geom/ModelPart$Polygon
+priv fn push_model_part_polygon(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    p0: (f32, f32, f32),
+    p1: (f32, f32, f32),
+    p2: (f32, f32, f32),
+    p3: (f32, f32, f32),
+    sheet_x: u32,
+    sheet_y: u32,
+    ua_px: f32, va_px: f32, ub_px: f32, vb_px: f32,
+    mirror: bool,
+    double_sided: bool,
+    shade: f32,
+    sky8: u8,
+    blk8: u8,
+    emissive: bool,
+) -> u64 {
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+    let ua = (sheet_x.to_f32() + ua_px) / aw
+    let va = (sheet_y.to_f32() + va_px) / ah
+    let ub = (sheet_x.to_f32() + ub_px) / aw
+    let vb = (sheet_y.to_f32() + vb_px) / ah
+
+    let base: u32 = verts.len().to_u32()
+    let col = pack_vertex_color(255u8, 255u8, 255u8, shade)
+    let base_meta = pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, if emissive { 255u8 } else { sky8 }, if emissive { 255u8 } else { blk8 })
+    let meta = if emissive { base_meta | 128u32 } else { base_meta }
+    if mirror {
+        verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: ub, v: vb, tile_id: 0u32, packed_color: col, packed_meta: meta })
+        verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: ua, v: vb, tile_id: 0u32, packed_color: col, packed_meta: meta })
+        verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: ua, v: va, tile_id: 0u32, packed_color: col, packed_meta: meta })
+        verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: ub, v: va, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    } else {
+        verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: ub, v: va, tile_id: 0u32, packed_color: col, packed_meta: meta })
+        verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: ua, v: va, tile_id: 0u32, packed_color: col, packed_meta: meta })
+        verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: ua, v: vb, tile_id: 0u32, packed_color: col, packed_meta: meta })
+        verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: ub, v: vb, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    }
+    inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+    inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+    if double_sided {
+        inds.push(base); inds.push(base + 2u32); inds.push(base + 1u32)
+        inds.push(base); inds.push(base + 3u32); inds.push(base + 2u32)
+        return 2u64
+    }
+    1u64
+}
+
+/// `minecraft_mix_light` for one cube face; a mirrored cube winds the other way round, and emissive
+/// layers (`RenderType.eyes`) take no diffuse light.
+/// @derived assets/minecraft/shaders/include/light.glsl
+priv fn model_face_light(a: (f32, f32, f32), b: (f32, f32, f32), c: (f32, f32, f32), mirror: bool, emissive: bool) -> f32 {
+    if emissive { return 1.0f32 }
+    if mirror { vanilla_entity_mix_light_f32(c, b, a) } else { vanilla_entity_mix_light_f32(a, b, c) }
+}
+
+/// Compiles one Mojang `ModelPart.Cube` into GPU quads with exact Vanilla UV net, mirror handling,
+/// and `dy == 0` double-sided wing membrane support (`RenderType.entityCutoutNoCull`).
+/// @derived net/minecraft/client/model/geom/ModelPart$Cube.compile
+pub fn compile_model_part_cube(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    pose: Pose4,
+    c: CubeDef,
+    uv_scale: f32,
+    sheet_x: u32,
+    sheet_y: u32,
+    sky8: u8,
+    blk8: u8,
+    emissive: bool,
+) -> u64 {
+    let inv16: f32 = 1.0f32 / 16.0f32
+    let min_x = (c.ox - c.inflate) * inv16
+    let min_y = (c.oy - c.inflate) * inv16
+    let min_z = (c.oz - c.inflate) * inv16
+    let max_x = (c.ox + c.dx + c.inflate) * inv16
+    let max_y = (c.oy + c.dy + c.inflate) * inv16
+    let max_z = (c.oz + c.dz + c.inflate) * inv16
+    let x0 = if c.mirror { max_x } else { min_x }
+    let x1 = if c.mirror { min_x } else { max_x }
+
+    let v19 = pose.transform_pt(x0, min_y, min_z)
+    let v20 = pose.transform_pt(x1, min_y, min_z)
+    let v21 = pose.transform_pt(x1, max_y, min_z)
+    let v22 = pose.transform_pt(x0, max_y, min_z)
+    let v23 = pose.transform_pt(x0, min_y, max_z)
+    let v24 = pose.transform_pt(x1, min_y, max_z)
+    let v25 = pose.transform_pt(x1, max_y, max_z)
+    let v26 = pose.transform_pt(x0, max_y, max_z)
+
+    let u0 = c.tex_u * uv_scale
+    let u1 = (c.tex_u + c.dz) * uv_scale
+    let u2 = (c.tex_u + c.dz + c.dx) * uv_scale
+    let u3 = (c.tex_u + c.dz + c.dx + c.dx) * uv_scale
+    let u4 = (c.tex_u + c.dz + c.dx + c.dz) * uv_scale
+    let u5 = (c.tex_u + c.dz + c.dx + c.dz + c.dx) * uv_scale
+    let v0 = c.tex_v * uv_scale
+    let v1 = (c.tex_v + c.dz) * uv_scale
+    let v2 = (c.tex_v + c.dz + c.dy) * uv_scale
+
+    // Flat zero-thickness plane (e.g. EnderDragon wing skin `56x0x56`): emit double-sided membrane only.
+    if c.dy <= 0.001f32 && c.inflate <= 0.001f32 {
+        return push_model_part_polygon(
+            mut verts, mut inds, v24, v23, v19, v20,
+            sheet_x, sheet_y, u1, v0, u2, v1,
+            c.mirror, true, model_face_light(v24, v23, v19, c.mirror, emissive), sky8, blk8, emissive,
+        )
+    }
+
+    let q: u64 = 0u64
+    // Model DOWN = World Top (+Y)
+    q += push_model_part_polygon(mut verts, mut inds, v24, v23, v19, v20, sheet_x, sheet_y, u1, v0, u2, v1, c.mirror, false, model_face_light(v24, v23, v19, c.mirror, emissive), sky8, blk8, emissive)
+    // Model UP = World Bottom (-Y)
+    q += push_model_part_polygon(mut verts, mut inds, v21, v22, v26, v25, sheet_x, sheet_y, u2, v1, u3, v0, c.mirror, false, model_face_light(v21, v22, v26, c.mirror, emissive), sky8, blk8, emissive)
+    // Model WEST = World Right
+    q += push_model_part_polygon(mut verts, mut inds, v19, v23, v26, v22, sheet_x, sheet_y, u0, v1, u1, v2, c.mirror, false, model_face_light(v19, v23, v26, c.mirror, emissive), sky8, blk8, emissive)
+    // Model NORTH = World Front
+    q += push_model_part_polygon(mut verts, mut inds, v20, v19, v22, v21, sheet_x, sheet_y, u1, v1, u2, v2, c.mirror, false, model_face_light(v20, v19, v22, c.mirror, emissive), sky8, blk8, emissive)
+    // Model EAST = World Left
+    q += push_model_part_polygon(mut verts, mut inds, v24, v20, v21, v25, sheet_x, sheet_y, u2, v1, u4, v2, c.mirror, false, model_face_light(v24, v20, v21, c.mirror, emissive), sky8, blk8, emissive)
+    // Model SOUTH = World Back
+    q += push_model_part_polygon(mut verts, mut inds, v23, v24, v25, v26, sheet_x, sheet_y, u4, v1, u5, v2, c.mirror, false, model_face_light(v23, v24, v25, c.mirror, emissive), sky8, blk8, emissive)
+    q
+}
+
+/// The one face a `ModelPart.Cube` of no depth draws when only its north side is kept.
+/// @derived net/minecraft/client/model/geom/ModelPart$Cube.compile
+pub fn emit_model_north_face(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, tex_u: f32, tex_v: f32, dx: f32, dy: f32, sheet_x: u32, sheet_y: u32, sky8: u8, blk8: u8) -> u64 {
+    let v19 = pose.transform_pt(0.0f32, 0.0f32, 0.0f32)
+    let v20 = pose.transform_pt(dx / 16.0f32, 0.0f32, 0.0f32)
+    let v21 = pose.transform_pt(dx / 16.0f32, dy / 16.0f32, 0.0f32)
+    let v22 = pose.transform_pt(0.0f32, dy / 16.0f32, 0.0f32)
+    push_model_part_polygon(mut verts, mut inds, v20, v19, v22, v21, sheet_x, sheet_y, tex_u, tex_v, tex_u + dx, tex_v + dy, false, false, model_face_light(v20, v19, v22, false, false), sky8, blk8, false)
+}
+
+/// A `ModelPart.Cube` of no height: its down and up faces lie on each other, each with its own texels.
+/// @derived net/minecraft/client/model/geom/ModelPart$Cube.compile
+pub fn emit_model_flat_box(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, tex_u: f32, tex_v: f32, dx: f32, dz: f32, sheet_x: u32, sheet_y: u32, sky8: u8, blk8: u8) -> u64 {
+    let v19 = pose.transform_pt(0.0f32, 0.0f32, 0.0f32)
+    let v20 = pose.transform_pt(dx / 16.0f32, 0.0f32, 0.0f32)
+    let v23 = pose.transform_pt(0.0f32, 0.0f32, dz / 16.0f32)
+    let v24 = pose.transform_pt(dx / 16.0f32, 0.0f32, dz / 16.0f32)
+    let u1 = tex_u + dz
+    let u2 = u1 + dx
+    let v1 = tex_v + dz
+    let q = push_model_part_polygon(mut verts, mut inds, v24, v23, v19, v20, sheet_x, sheet_y, u1, tex_v, u2, v1, false, false, model_face_light(v24, v23, v19, false, false), sky8, blk8, false)
+    q + push_model_part_polygon(mut verts, mut inds, v20, v19, v23, v24, sheet_x, sheet_y, u2, v1, u2 + dx, tex_v, false, false, model_face_light(v20, v19, v23, false, false), sky8, blk8, false)
+}
+
+/// Exact Mojang `LivingEntityRenderer.render` + `setupRotations` root pose:
+/// `translate(ex, ey, ez) -> rotateY(180 - bodyYaw) -> scale(-1, -1, 1) -> translate(0, -1.501, 0)`.
+/// @derived net/minecraft/client/renderer/entity/LivingEntityRenderer.render & setupRotations
+pub fn living_entity_root_pose(ex: f32, ey: f32, ez: f32, body_yaw_deg: f32) -> Pose4 {
+    let d2r: f32 = 0.0174532925f32
+    Pose4.translation(ex, ey, ez)
+        .mul(Pose4.rot_y((180.0f32 - body_yaw_deg) * d2r))
+        .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
+        .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
+}
+
+/// Evaluates a `LayerDefinition` part hierarchy under `root_pose` and `anim`, compiling all cubes into GPU quads.
+/// @derived net/minecraft/client/model/geom/ModelPart.render
+pub fn render_layer_definition(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    layer: LayerDefinition,
+    root_pose: Pose4,
+    anim: MobAnimPose,
+    sheet_x: u32,
+    sheet_y: u32,
+    sky8: u8,
+    blk8: u8,
+    emissive: bool,
+) -> u64 {
+    let n = layer.parts.len()
+    let world_poses: Vec<Pose4> = Vec.with_capacity(n)
+    let quads: u64 = 0u64
+
+    for i in 0u64..n {
+        let pd = layer.parts[i]
+        let base_pose = if pd.parent >= 0 && pd.parent.to_u64() < world_poses.len() {
+            world_poses[pd.parent.to_u64()]
+        } else if anim.baby {
+            // `AgeableListModel.renderToBuffer`: a big head on a half-size body.
+            if pd.role == PART_ROLE_HEAD { root_pose.mul(Pose4.scaling(0.75f32, 0.75f32, 0.75f32)).mul(Pose4.translation(0.0f32, 1.0f32, 0.0f32)) }
+            else { root_pose.mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.translation(0.0f32, 1.5f32, 0.0f32)) }
+        } else {
+            root_pose
+        }
+        let px = pd.pose.x
+        let pz = pd.pose.z
+        let xr = pd.pose.x_rot
+        let yr = pd.pose.y_rot
+        let zr = pd.pose.z_rot
+        if pd.role == PART_ROLE_BODY {
+            yr += anim.body_y
+        } else if pd.role == PART_ROLE_HEAD {
+            xr += anim.head_x
+            yr += anim.head_y
+        } else if pd.role == PART_ROLE_RIGHT_ARM {
+            xr += anim.r_arm_x
+            yr += anim.r_arm_y
+            zr += anim.r_arm_z
+            px += anim.arm_in
+            pz += anim.arm_back
+        } else if pd.role == PART_ROLE_LEFT_ARM {
+            px -= anim.arm_in
+            pz -= anim.arm_back
+            xr += anim.l_arm_x
+            yr += anim.l_arm_y
+            zr += anim.l_arm_z
+        } else if pd.role == PART_ROLE_RIGHT_LEG {
+            xr += anim.r_leg_x
+            yr += anim.leg_twist
+            zr += anim.leg_twist
+        } else if pd.role == PART_ROLE_LEFT_LEG {
+            xr += anim.l_leg_x
+            yr -= anim.leg_twist
+            zr -= anim.leg_twist
+        } else if pd.role == PART_ROLE_RIGHT_HIND_LEG {
+            xr += anim.r_leg_x
+        } else if pd.role == PART_ROLE_LEFT_HIND_LEG {
+            xr += anim.l_leg_x
+        } else if pd.role == PART_ROLE_RIGHT_FRONT_LEG {
+            xr += anim.rf_leg_x
+        } else if pd.role == PART_ROLE_LEFT_FRONT_LEG {
+            xr += anim.lf_leg_x
+        } else if pd.role == PART_ROLE_TAIL {
+            xr += anim.tail_x
+        }
+        let py = pd.pose.y
+        if anim.crouch && pd.parent < 0 {
+            // `HumanoidModel.setupAnim` of a crouching figure.
+            if pd.role == PART_ROLE_HEAD { py += 4.2f32 }
+            else if pd.role == PART_ROLE_BODY { py += 3.2f32; xr += 0.5f32 }
+            else if pd.role == PART_ROLE_RIGHT_ARM || pd.role == PART_ROLE_LEFT_ARM { py += 3.2f32 }
+            else if pd.role == PART_ROLE_RIGHT_LEG || pd.role == PART_ROLE_LEFT_LEG { py += 0.2f32; pz += 4.0f32 }
+        }
+        let part_pose = base_pose.apply_model_part(px, py, pz, xr, yr, zr)
+        world_poses.push(part_pose)
+        for ci in 0u64..pd.cubes.len() {
+            quads += compile_model_part_cube(
+                mut verts, mut inds, part_pose, pd.cubes[ci], layer.uv_scale,
+                sheet_x, sheet_y, sky8, blk8, emissive,
+            )
+        }
+    }
+    quads
+}
+
+// -----------------------------------------------------------------------------
+// Exact Vanilla 1.21.1 `LayerDefinition` tables (1:1 from Mojang `createBodyLayer()`)
+// -----------------------------------------------------------------------------
+
+priv fn grown_cube(u: f32, v: f32, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, inflate: f32) -> CubeDef {
+    CubeDef { tex_u: u, tex_v: v, ox, oy, oz, dx, dy, dz, inflate, mirror: false }
+}
+
+/// `LlamaDecorLayer`: the trader llama's blanket, the llama model grown by half a pixel.
+/// @derived net/minecraft/client/renderer/entity/layers/LlamaDecorLayer & net/minecraft/client/model/LlamaModel.createBodyLayer
+pub fn emit_trader_llama_decor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    let layer = LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.zero(), cubes: [
+                grown_cube(0.0f32, 0.0f32, -2.0f32, -7.0f32, -16.0f32, 4.0f32, 4.0f32, 9.0f32, 0.5f32),
+                grown_cube(0.0f32, 14.0f32, -4.0f32, -9.0f32, -12.0f32, 8.0f32, 18.0f32, 6.0f32, 0.5f32),
+                grown_cube(17.0f32, 0.0f32, -4.0f32, -12.0f32, -10.0f32, 3.0f32, 3.0f32, 2.0f32, 0.5f32),
+                grown_cube(17.0f32, 0.0f32, 1.0f32, -12.0f32, -10.0f32, 3.0f32, 3.0f32, 2.0f32, 0.5f32),
+                grown_cube(29.0f32, 29.0f32, -5.0f32, 10.0f32, -7.0f32, 4.0f32, 14.0f32, 4.0f32, 0.5f32),
+                grown_cube(29.0f32, 29.0f32, 2.0f32, 10.0f32, -7.0f32, 4.0f32, 14.0f32, 4.0f32, 0.5f32),
+                grown_cube(29.0f32, 29.0f32, -5.0f32, 10.0f32, 4.0f32, 4.0f32, 14.0f32, 4.0f32, 0.5f32),
+                grown_cube(29.0f32, 29.0f32, 2.0f32, 10.0f32, 4.0f32, 4.0f32, 14.0f32, 4.0f32, 0.5f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(0.0f32, 5.0f32, 2.0f32, 1.5707964f32, 0.0f32, 0.0f32), cubes: [
+                grown_cube(29.0f32, 0.0f32, -6.0f32, -10.0f32, -7.0f32, 12.0f32, 18.0f32, 10.0f32, 0.5f32),
+            ] },
+        ],
+    }
+    let root = living_entity_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg)
+    render_layer_definition(mut verts, mut inds, layer, root, MobAnimPose {}, TRADER_LLAMA_DECOR_X, TRADER_LLAMA_DECOR_Y, sky8, blk8, false)
+}
+
+/// @derived net/minecraft/client/model/CowModel.createBodyLayer
+priv fn cow_layer_definition() -> LayerDefinition {
+    let hp: f32 = 1.5707963f32
+    let leg = CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false }
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition {
+                role: PART_ROLE_HEAD, parent: -1, pose: PartPose.offset(0.0f32, 4.0f32, -8.0f32),
+                cubes: [
+                    CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -4.0f32, oz: -6.0f32, dx: 8.0f32, dy: 8.0f32, dz: 6.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 22.0f32, tex_v: 0.0f32, ox: -5.0f32, oy: -5.0f32, oz: -4.0f32, dx: 1.0f32, dy: 3.0f32, dz: 1.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 22.0f32, tex_v: 0.0f32, ox: 4.0f32, oy: -5.0f32, oz: -4.0f32, dx: 1.0f32, dy: 3.0f32, dz: 1.0f32, inflate: 0.0f32, mirror: false },
+                ],
+            },
+            PartDefinition {
+                role: PART_ROLE_BODY, parent: -1, pose: PartPose.offset_rot(0.0f32, 5.0f32, 2.0f32, hp, 0.0f32, 0.0f32),
+                cubes: [
+                    CubeDef { tex_u: 18.0f32, tex_v: 4.0f32, ox: -6.0f32, oy: -10.0f32, oz: -7.0f32, dx: 12.0f32, dy: 18.0f32, dz: 10.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 52.0f32, tex_v: 0.0f32, ox: -2.0f32, oy: 2.0f32, oz: -8.0f32, dx: 4.0f32, dy: 6.0f32, dz: 1.0f32, inflate: 0.0f32, mirror: false },
+                ],
+            },
+            PartDefinition { role: PART_ROLE_RIGHT_HIND_LEG, parent: -1, pose: PartPose.offset(-4.0f32, 12.0f32, 7.0f32), cubes: [leg] },
+            PartDefinition { role: PART_ROLE_LEFT_HIND_LEG, parent: -1, pose: PartPose.offset(4.0f32, 12.0f32, 7.0f32), cubes: [leg] },
+            PartDefinition { role: PART_ROLE_RIGHT_FRONT_LEG, parent: -1, pose: PartPose.offset(-4.0f32, 12.0f32, -6.0f32), cubes: [leg] },
+            PartDefinition { role: PART_ROLE_LEFT_FRONT_LEG, parent: -1, pose: PartPose.offset(4.0f32, 12.0f32, -6.0f32), cubes: [leg] },
+        ],
+    }
+}
+
+/// @derived net/minecraft/client/model/PigModel.createBodyLayer & QuadrupedModel.createBodyMesh
+priv fn pig_layer_definition() -> LayerDefinition {
+    let hp: f32 = 1.5707963f32
+    let leg = CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 6.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false }
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition {
+                role: PART_ROLE_HEAD, parent: -1, pose: PartPose.offset(0.0f32, 12.0f32, -6.0f32),
+                cubes: [
+                    CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -4.0f32, oz: -8.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 16.0f32, tex_v: 16.0f32, ox: -2.0f32, oy: 0.0f32, oz: -9.0f32, dx: 4.0f32, dy: 3.0f32, dz: 1.0f32, inflate: 0.0f32, mirror: false },
+                ],
+            },
+            PartDefinition {
+                role: PART_ROLE_BODY, parent: -1, pose: PartPose.offset_rot(0.0f32, 11.0f32, 2.0f32, hp, 0.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 28.0f32, tex_v: 8.0f32, ox: -5.0f32, oy: -10.0f32, oz: -7.0f32, dx: 10.0f32, dy: 16.0f32, dz: 8.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition { role: PART_ROLE_RIGHT_HIND_LEG, parent: -1, pose: PartPose.offset(-3.0f32, 18.0f32, 7.0f32), cubes: [leg] },
+            PartDefinition { role: PART_ROLE_LEFT_HIND_LEG, parent: -1, pose: PartPose.offset(3.0f32, 18.0f32, 7.0f32), cubes: [leg] },
+            PartDefinition { role: PART_ROLE_RIGHT_FRONT_LEG, parent: -1, pose: PartPose.offset(-3.0f32, 18.0f32, -5.0f32), cubes: [leg] },
+            PartDefinition { role: PART_ROLE_LEFT_FRONT_LEG, parent: -1, pose: PartPose.offset(3.0f32, 18.0f32, -5.0f32), cubes: [leg] },
+        ],
+    }
+}
+
+/// @derived net/minecraft/client/model/SheepModel.createBodyLayer
+priv fn sheep_layer_definition() -> LayerDefinition {
+    let hp: f32 = 1.5707963f32
+    let leg = CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false }
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition {
+                role: PART_ROLE_HEAD, parent: -1, pose: PartPose.offset(0.0f32, 6.0f32, -8.0f32),
+                cubes: [CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -3.0f32, oy: -4.0f32, oz: -6.0f32, dx: 6.0f32, dy: 6.0f32, dz: 8.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_BODY, parent: -1, pose: PartPose.offset_rot(0.0f32, 5.0f32, 2.0f32, hp, 0.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 28.0f32, tex_v: 8.0f32, ox: -4.0f32, oy: -10.0f32, oz: -7.0f32, dx: 8.0f32, dy: 16.0f32, dz: 6.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition { role: PART_ROLE_RIGHT_HIND_LEG, parent: -1, pose: PartPose.offset(-3.0f32, 12.0f32, 7.0f32), cubes: [leg] },
+            PartDefinition { role: PART_ROLE_LEFT_HIND_LEG, parent: -1, pose: PartPose.offset(3.0f32, 12.0f32, 7.0f32), cubes: [leg] },
+            PartDefinition { role: PART_ROLE_RIGHT_FRONT_LEG, parent: -1, pose: PartPose.offset(-3.0f32, 12.0f32, -5.0f32), cubes: [leg] },
+            PartDefinition { role: PART_ROLE_LEFT_FRONT_LEG, parent: -1, pose: PartPose.offset(3.0f32, 12.0f32, -5.0f32), cubes: [leg] },
+        ],
+    }
+}
+
+/// @derived net/minecraft/client/model/SheepFurModel.createFurLayer
+priv fn sheep_fur_layer_definition() -> LayerDefinition {
+    let hp: f32 = 1.5707963f32
+    let leg = CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 6.0f32, dz: 4.0f32, inflate: 0.5f32, mirror: false }
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition {
+                role: PART_ROLE_HEAD, parent: -1, pose: PartPose.offset(0.0f32, 6.0f32, -8.0f32),
+                cubes: [CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -3.0f32, oy: -4.0f32, oz: -4.0f32, dx: 6.0f32, dy: 6.0f32, dz: 6.0f32, inflate: 0.6f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_BODY, parent: -1, pose: PartPose.offset_rot(0.0f32, 5.0f32, 2.0f32, hp, 0.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 28.0f32, tex_v: 8.0f32, ox: -4.0f32, oy: -10.0f32, oz: -7.0f32, dx: 8.0f32, dy: 16.0f32, dz: 6.0f32, inflate: 1.75f32, mirror: false }],
+            },
+            PartDefinition { role: PART_ROLE_RIGHT_HIND_LEG, parent: -1, pose: PartPose.offset(-3.0f32, 12.0f32, 7.0f32), cubes: [leg] },
+            PartDefinition { role: PART_ROLE_LEFT_HIND_LEG, parent: -1, pose: PartPose.offset(3.0f32, 12.0f32, 7.0f32), cubes: [leg] },
+            PartDefinition { role: PART_ROLE_RIGHT_FRONT_LEG, parent: -1, pose: PartPose.offset(-3.0f32, 12.0f32, -5.0f32), cubes: [leg] },
+            PartDefinition { role: PART_ROLE_LEFT_FRONT_LEG, parent: -1, pose: PartPose.offset(3.0f32, 12.0f32, -5.0f32), cubes: [leg] },
+        ],
+    }
+}
+
+/// One `CubeListBuilder.addBox`: texture offset, origin, size and `CubeDeformation`.
+/// @derived net/minecraft/client/model/geom/builders/CubeListBuilder.addBox
+priv fn vbox(tex_u: f32, tex_v: f32, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, inflate: f32) -> CubeDef {
+    CubeDef { tex_u, tex_v, ox, oy, oz, dx, dy, dz, inflate, mirror: false }
+}
+
+/// Draws a mob model standing still (`setupAnim` at age and limb swing zero), already posed in its parts.
+/// @derived net/minecraft/client/renderer/entity/LivingEntityRenderer.render
+pub fn emit_still_model(mut verts: Vec<Vertex>, mut inds: Vec<u32>, layer: LayerDefinition, root: Pose4, sx: u32, sy: u32, sky8: u8, blk8: u8) -> u64 {
+    render_layer_definition(mut verts, mut inds, layer, root, MobAnimPose {}, sx, sy, sky8, blk8, false)
+}
+
+/// `BreezeModel.setupAnim`: the funnels circle each on its own phase, the head bobs, the rods turn, and the pose
+/// plays its keyframes.
+/// @derived net/minecraft/client/model/BreezeModel.setupAnim & world/entity/monster/breeze/Breeze.onSyncedDataUpdated
+priv fn breeze_poses(l: u64, ent: RemoteEntity, age: f32) -> Vec<ModelPose> {
+    let poses = model_poses(l)
+    let a = age * -0.31415927f32
+    let c = std.f32.cos(a); let n = std.f32.sin(a)
+    for (name, x, z) in [("wind_top", c * 0.6f32, n * 0.6f32), ("wind_mid", n * 0.4f32, c * 0.8f32), ("wind_bottom", c * -0.25f32, n * -0.25f32)] {
+        let p = poses[model_part(l, name)]
+        place_part(l, mut poses, name, x, p.y, z)
+    }
+    let head = poses[model_part(l, "head")]
+    place_part(l, mut poses, "head", head.x, 4.0f32 + c / 4.0f32, head.z)
+    turn_part(l, mut poses, "rods", 0.0f32, age * 0.31415927f32, 0.0f32)
+    let since = (ent.age + 1u32 - ent.pose_since).to_f32() * 0.05f32
+    // Sliding (15), inhaling (17), which plays the long jump, and shooting (16); one that stops sliding slides back.
+    if ent.pose == 16u8 { animate_model(l, mut poses, ANIM_SHOOT, since, 1.0f32) }
+    else if ent.pose == 15u8 { animate_model(l, mut poses, ANIM_SLIDE, since, 1.0f32) }
+    else if ent.pose == 17u8 { animate_model(l, mut poses, ANIM_JUMP, since, 1.0f32) }
+    if ent.left_pose == 15u8 && ent.pose != 15u8 {
+        animate_model(l, mut poses, ANIM_SLIDE_BACK, (ent.age + 1u32 - ent.left_at).to_f32() * 0.05f32, 1.0f32)
+    }
+    poses
+}
+
+/// Breezes: head and rods with their fullbright eyes go on the entity mesh, the wind on the translucent one.
+/// The wind is unlit by faces, drawn from both sides and scrolls 0.02 of its texture a tick.
+/// @derived net/minecraft/client/renderer/entity/BreezeRenderer & layers/BreezeWindLayer & layers/BreezeEyesLayer
+pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world: VoxelWorld, anim_time_sec: f32) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        // `tickCount + partialTick`.
+        let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+        let first_mesh = mesh.vertices.len()
+        if ent.entity_type == ENTITY_TYPE_WIND_CHARGE || ent.entity_type == ENTITY_TYPE_BREEZE_WIND_CHARGE {
+            let first = translucent.vertices.len()
+            append_wind_charge(mut translucent, world, ent)
+            redden_hurt(mut translucent.vertices, first, ent)
+            continue
+        }
+        if ent.entity_type == ENTITY_TYPE_SHULKER_BULLET {
+            let (sky, _) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32()), floor_f32_to_i32(ent.z.to_f32()))
+            let first = translucent.vertices.len()
+            let q = emit_spark_shell(mut translucent.vertices, mut translucent.indices, ent, vanilla_light_to_u8(sky.to_f32()))
+            mark_see_through(mut translucent.vertices, first)
+            translucent.raw_exposed_faces += q
+            translucent.greedy_quads += q
+            continue
+        }
+        if ent.entity_type != ENTITY_TYPE_BREEZE { continue }
+        let (sl, bl) = world.entity_light(ent, floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
+        let sky8 = vanilla_light_to_u8(sl.to_f32())
+        let blk8 = vanilla_light_to_u8(bl.to_f32())
+        let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+        // `BreezeRenderer.enable`: the body shows head and rods, the eyes layer head and eyes, the wind layer the wind.
+        let poses = breeze_poses(MODEL_BREEZE, ent, age)
+        hide_part(MODEL_BREEZE, mut poses, "eyes"); hide_part(MODEL_BREEZE, mut poses, "wind_body")
+        let q = if ent.invisible { 0u64 } else { render_model(mut mesh.vertices, mut mesh.indices, MODEL_BREEZE, root, poses, model_sheet(ENTITY_SHEET_BREEZE_X, ENTITY_SHEET_BREEZE_Y, 32u32, 32u32), sky8, blk8) }
+        let eyes = breeze_poses(MODEL_BREEZE, ent, age)
+        hide_part(MODEL_BREEZE, mut eyes, "rods"); hide_part(MODEL_BREEZE, mut eyes, "wind_body")
+        let first_eyes = mesh.vertices.len()
+        q += render_model(mut mesh.vertices, mut mesh.indices, MODEL_BREEZE, root, eyes, model_sheet(ENTITY_SHEET_BREEZE_EYES_X, ENTITY_SHEET_BREEZE_EYES_Y, 32u32, 32u32), 255u8, 255u8)
+        mesh.raw_exposed_faces += q
+        mesh.greedy_quads += q
+        // `BreezeEyesLayer` and `BreezeWindLayer` draw with `NO_OVERLAY`: a hurt breeze's eyes and wind keep their colour.
+        never_redden(mut mesh.vertices, first_eyes)
+        redden_hurt(mut mesh.vertices, first_mesh, ent)
+
+        let first = translucent.vertices.len()
+        let wind = breeze_poses(MODEL_BREEZE_WIND, ent, age)
+        hide_part(MODEL_BREEZE_WIND, mut wind, "head"); hide_part(MODEL_BREEZE_WIND, mut wind, "rods")
+        let w = render_model(mut translucent.vertices, mut translucent.indices, MODEL_BREEZE_WIND, root, wind, model_sheet(ENTITY_SHEET_BREEZE_WIND_X, ENTITY_SHEET_BREEZE_WIND_Y, 128u32, 128u32), sky8, blk8)
+        mark_see_through(mut translucent.vertices, first)
+        let turns = age * 0.02f32
+        let shift = (turns - turns.to_u32().to_f32()) * 128.0f32
+        scroll_quads(mut translucent.vertices, mut translucent.indices, first, shift)
+        translucent.raw_exposed_faces += w
+        translucent.greedy_quads += w
+    }
+}
+
+/// `WindChargeRenderer`: two shells spinning against each other, blended, scrolling 0.03 of the texture a tick.
+/// @derived net/minecraft/client/renderer/entity/WindChargeRenderer.render & model/WindChargeModel.setupAnim
+priv fn append_wind_charge(mut translucent: ChunkMesh, world: VoxelWorld, ent: RemoteEntity) {
+    let (sl, bl) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32()), floor_f32_to_i32(ent.z.to_f32()))
+    let own = ent.age.to_f32() + 1.0f32
+    let l = MODEL_WIND_CHARGE
+    let poses = model_poses(l)
+    for (name, way) in [("wind_charge", -1.0f32), ("wind", 1.0f32)] {
+        let p = poses[model_part(l, name)]
+        turn_part(l, mut poses, name, p.xr, way * own * 16.0f32 * 0.0174532925f32, p.zr)
+    }
+    let first = translucent.vertices.len()
+    let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+    let q = render_model(mut translucent.vertices, mut translucent.indices, l, root, poses, model_sheet(ENTITY_SHEET_WIND_CHARGE_X, ENTITY_SHEET_WIND_CHARGE_Y, 64u32, 32u32), vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()))
+    mark_see_through(mut translucent.vertices, first)
+    let turns = (own + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)) * 0.03f32
+    scroll_quads(mut translucent.vertices, mut translucent.indices, first, (turns - turns.to_u32().to_f32()) * 64.0f32)
+    translucent.raw_exposed_faces += q
+    translucent.greedy_quads += q
+}
+
+/// Says the vertices from `first` on blend (`entity_translucent`), keeping their texture's own alpha.
+fn mark_see_through(mut verts: Vec<Vertex>, first: u64) {
+    for i in first..verts.len() {
+        let v = verts[i]
+        verts[i].packed_meta = (v.packed_meta & 0xffffffe7u32) | (PASS_TRANSLUCENT.to_u32() << 3u32)
+    }
+}
+
+/// `VexRenderer`: the vex blends like the allay.
+pub fn append_vex_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_time_sec: f32) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        let first_translucent = translucent.vertices.len()
+        if ent.entity_type != ENTITY_TYPE_VEX { continue }
+        if ent.invisible { continue }
+        let (sl, _) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
+        let first = translucent.vertices.len()
+        if emit_vanilla_model_mob(mut translucent.vertices, mut translucent.indices, ent, anim_time_sec * 20.0f32, world.dimension, stands_in_water(world, ent), vanilla_light_to_u8(sl.to_f32()), 255u8) is .Some(q) {
+            translucent.raw_exposed_faces += q
+            translucent.greedy_quads += q
+        }
+        mark_see_through(mut translucent.vertices, first)
+        redden_hurt(mut translucent.vertices, first_translucent, ent)
+    }
+}
+
+pub fn append_warden_glow_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_time_sec: f32) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        let first_translucent = translucent.vertices.len()
+        if ent.entity_type != ENTITY_TYPE_WARDEN { continue }
+        let first = translucent.vertices.len()
+        let part = std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+        let q = emit_warden_glow(mut translucent.vertices, mut translucent.indices, ent, anim_time_sec * 20.0f32, part)
+        translucent.raw_exposed_faces += q
+        translucent.greedy_quads += q
+        mark_see_through(mut translucent.vertices, first)
+        redden_hurt(mut translucent.vertices, first_translucent, ent)
+    }
+}
+
+/// Every horse's markings, a hair off the coat so that they lie over it.
+pub fn append_horse_markings_mesh(mut translucent: ChunkMesh, world: VoxelWorld) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if ent.entity_type != ENTITY_TYPE_HORSE { continue }
+        let posed = ent
+        if world.saddled.contains(ent.entity_id) {
+            posed.stance = posed.stance | (if world.ridden.contains(ent.entity_id) { 0x18u8 } else { 0x08u8 })
+        }
+        let (sl, bl) = world.entity_light(ent, floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 1.5f32), floor_f32_to_i32(ent.z.to_f32()))
+        let first = translucent.vertices.len()
+        let q = emit_horse_markings(mut translucent.vertices, mut translucent.indices, posed, stands_in_water(world, posed), vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()))
+        inflate_quads(mut translucent.vertices, first, 0.001f32)
+        translucent.raw_exposed_faces += q
+        translucent.greedy_quads += q
+        mark_see_through(mut translucent.vertices, first)
+        redden_hurt(mut translucent.vertices, first, ent)
+    }
+}
+
+/// `AllayRenderer`: the model blends (`entityTranslucent`).
+/// @derived net/minecraft/client/renderer/entity/AllayRenderer
+pub fn append_allay_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_time_sec: f32) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        let first_translucent = translucent.vertices.len()
+        if ent.entity_type != ENTITY_TYPE_ALLAY { continue }
+        if ent.invisible { continue }
+        let (sl, _) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.3f32), floor_f32_to_i32(ent.z.to_f32()))
+        let first = translucent.vertices.len()
+        if emit_vanilla_model_mob(mut translucent.vertices, mut translucent.indices, ent, anim_time_sec * 20.0f32, world.dimension, false, vanilla_light_to_u8(sl.to_f32()), 255u8) is .Some(q) {
+            translucent.raw_exposed_faces += q
+            translucent.greedy_quads += q
+        }
+        mark_see_through(mut translucent.vertices, first)
+        redden_hurt(mut translucent.vertices, first_translucent, ent)
+    }
+}
+
+/// Slides the u of the quads from `first` on by `shift` pixels, into the second copy of their texture, and draws
+/// each from both sides (`breezeWind` culls nothing).
+priv fn scroll_quads(mut verts: Vec<Vertex>, mut inds: Vec<u32>, first: u64, shift: f32) {
+    let by = shift / ATLAS_WIDTH.to_f32()
+    let at = first
+    while at + 3u64 < verts.len() {
+        for k in 0u64..4u64 {
+            let v = verts[at + k]
+            v.u += by
+            verts[at + k] = v
+        }
+        let base = at.to_u32()
+        for n in [0u32, 2u32, 1u32, 0u32, 3u32, 2u32] { inds.push(base + n) }
+        at += 4u64
+    }
+}
+
+/// `DyeColor.getTextureDiffuseColor`.
+priv fn dye_diffuse_rgb(bname: str) -> (u8, u8, u8) {
+    if bname.starts_with("light_blue_") { return (58u8, 179u8, 218u8) }
+    if bname.starts_with("light_gray_") { return (157u8, 157u8, 151u8) }
+    if bname.starts_with("orange_") { return (249u8, 128u8, 29u8) }
+    if bname.starts_with("magenta_") { return (199u8, 78u8, 189u8) }
+    if bname.starts_with("yellow_") { return (254u8, 216u8, 61u8) }
+    if bname.starts_with("lime_") { return (128u8, 199u8, 31u8) }
+    if bname.starts_with("pink_") { return (243u8, 139u8, 170u8) }
+    if bname.starts_with("gray_") { return (71u8, 79u8, 82u8) }
+    if bname.starts_with("cyan_") { return (22u8, 156u8, 156u8) }
+    if bname.starts_with("purple_") { return (137u8, 50u8, 184u8) }
+    if bname.starts_with("blue_") { return (60u8, 68u8, 170u8) }
+    if bname.starts_with("brown_") { return (131u8, 84u8, 50u8) }
+    if bname.starts_with("green_") { return (94u8, 124u8, 22u8) }
+    if bname.starts_with("red_") { return (176u8, 46u8, 38u8) }
+    if bname.starts_with("black_") { return (29u8, 29u8, 33u8) }
+    (249u8, 255u8, 254u8)
+}
+
+/// How many states back the first state of the block named `bname` lies.
+pub fn block_state_offset(state: u16, bname: str) -> u16 {
+    let off = 0u16
+    while off < 63u16 && state > off {
+        let (other, _) = vanilla_state_to_name_and_variant(state - off - 1u16)
+        if other != bname { break }
+        off += 1u16
+    }
+    off
+}
+
+/// `BannerRenderer.createBodyLayer`: the flag swung by `phase` (0..1) and dyed, its pole unless it hangs
+/// on a wall, and the bar. `root` maps the banner's own block (0..1 a side) into the mesh.
+/// @derived net/minecraft/client/renderer/blockentity/BannerRenderer.render
+priv fn emit_banner(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, state: u16, root: Pose4, phase: f32, sky8: u8, blk8: u8,
+) -> u64 {
+    let (bname, _) = vanilla_state_to_name_and_variant(state)
+    let (on_wall, yaw) = banner_stand(state, bname)
+    emit_banner_model(mut verts, mut inds, bname, on_wall, yaw, root, phase, sky8, blk8)
+}
+
+priv fn emit_banner_model(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, on_wall: bool, yaw: f32, root: Pose4, phase: f32, sky8: u8, blk8: u8,
+) -> u64 {
+    let pose = banner_pose(on_wall, yaw, root)
+    let wood: Vec<PartDefinition> = Vec.new()
+    wood.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.zero(), cubes: [
+        vbox(0.0f32, 42.0f32, -10.0f32, -32.0f32, -1.0f32, 20.0f32, 2.0f32, 2.0f32, 0.0f32),
+    ] })
+    if !on_wall {
+        wood.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.zero(), cubes: [
+            vbox(44.0f32, 0.0f32, -1.0f32, -30.0f32, -1.0f32, 2.0f32, 42.0f32, 2.0f32, 0.0f32),
+        ] })
+    }
+    let q = render_layer_definition(mut verts, mut inds, LayerDefinition { uv_scale: 1.0f32, parts: wood }, pose, MobAnimPose {}, SPRITE_BANNER_BASE_X, SPRITE_BANNER_Y, sky8, blk8, false)
+    // `renderPatterns`' base layer: `entity/banner/base.png` in the dye's colour, over the whole flag.
+    q + emit_banner_flag(mut verts, mut inds, pose, phase, (SPRITE_BANNER_PATTERN_X, SPRITE_BANNER_Y), dye_diffuse_rgb(bname), sky8, blk8)
+}
+
+/// Whether a banner hangs on a wall, and which way it faces.
+priv fn banner_stand(state: u16, bname: str) -> (bool, f32) {
+    let on_wall = bname.ends_with("_wall_banner")
+    // States of one banner are consecutive: facing north, south, west, east, or `rotation` 0..15.
+    let off = block_state_offset(state, bname)
+    let wall_yaws: [f32; 4] = [180.0f32, 0.0f32, 90.0f32, 270.0f32]
+    (on_wall, if on_wall { wall_yaws[(off % 4u16).to_u64()] } else { off.to_f32() * 22.5f32 })
+}
+
+/// A banner's space, on its pole or its wall.
+/// @derived net/minecraft/client/renderer/blockentity/BannerRenderer.render
+priv fn banner_pose(on_wall: bool, yaw: f32, root: Pose4) -> Pose4 {
+    let centre = Pose4.translation(0.5f32, if on_wall { -0.16666667f32 } else { 0.5f32 }, 0.5f32)
+    let turned = root.mul(centre).mul(Pose4.rot_y(-yaw * 0.0174532925f32))
+    let hung = if on_wall { turned.mul(Pose4.translation(0.0f32, -0.3125f32, -0.4375f32)) } else { turned }
+    hung.mul(Pose4.scaling(0.6666667f32, -0.6666667f32, -0.6666667f32))
+}
+
+/// The flag alone, from the sheet at `at` in a dye's colour, `phase` through its sway.
+/// @derived net/minecraft/client/renderer/blockentity/BannerRenderer.renderPatternLayer
+priv fn emit_banner_flag(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, phase: f32, at: (u32, u32), rgb: (u8, u8, u8), sky8: u8, blk8: u8) -> u64 {
+    let swing = (-0.0125f32 + 0.01f32 * std.f32.cos(6.2831853f32 * phase)) * 3.14159265f32
+    let flag = LayerDefinition { uv_scale: 1.0f32, parts: [
+        PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(0.0f32, -32.0f32, 0.0f32, swing, 0.0f32, 0.0f32), cubes: [
+            vbox(0.0f32, 0.0f32, -10.0f32, 0.0f32, -2.0f32, 20.0f32, 40.0f32, 1.0f32, 0.0f32),
+        ] },
+    ] }
+    let first = verts.len()
+    let q = render_layer_definition(mut verts, mut inds, flag, pose, MobAnimPose {}, at.0, at.1, sky8, blk8, false)
+    for i in first..verts.len() {
+        verts[i].packed_color = pack_vertex_color(rgb.0, rgb.1, rgb.2, (verts[i].packed_color >> 24u32).to_f32() / 255.0f32)
+    }
+    q
+}
+
+/// The patterns a banner bears, one over another on its flag; the first sixteen are drawn.
+/// @derived net/minecraft/client/renderer/blockentity/BannerRenderer.renderPatterns
+priv fn emit_banner_patterns(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, state: u16, root: Pose4, phase: f32, patterns: [(i32, u8)], sky8: u8, blk8: u8,
+) -> u64 {
+    if patterns.len() == 0u64 { return 0u64 }
+    let (bname, _) = vanilla_state_to_name_and_variant(state)
+    if !bname.ends_with("_banner") { return 0u64 }
+    let (on_wall, yaw) = banner_stand(state, bname)
+    let pose = banner_pose(on_wall, yaw, root)
+    let first = verts.len()
+    let q: u64 = 0u64
+    for i in 0u64..(if patterns.len() < 16u64 { patterns.len() } else { 16u64 }) {
+        let at = if patterns[i].0 < 0 { (SPRITE_BANNER_PATTERN_X, SPRITE_BANNER_Y) } else { banner_pattern_at(patterns[i].0.to_u32()) }
+        q += emit_banner_flag(mut verts, mut inds, pose, phase, at, dye_diffuse_rgb("${DYE_NAMES[patterns[i].1.to_u64()]}_"), sky8, blk8)
+    }
+    mark_see_through(mut verts, first)
+    q
+}
+
+/// One head's model: `SkullModel`'s 8px cube (players and zombies add the hat grown by a quarter pixel),
+/// `PiglinHeadModel` with its ears or `DragonHeadModel` with its jaw, all as an unpowered block holds them.
+/// @derived net/minecraft/client/model/SkullModel, PiglinHeadModel & dragon/DragonHeadModel
+priv fn skull_layer_definition(bname: str) -> LayerDefinition {
+    let parts: Vec<PartDefinition> = Vec.new()
+    if bname == "dragon_head" {
+        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.zero(), cubes: [
+            vbox(176.0f32, 44.0f32, -6.0f32, -1.0f32, -24.0f32, 12.0f32, 5.0f32, 16.0f32, 0.0f32),
+            vbox(112.0f32, 30.0f32, -8.0f32, -8.0f32, -10.0f32, 16.0f32, 16.0f32, 16.0f32, 0.0f32),
+            CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -5.0f32, oy: -12.0f32, oz: -4.0f32, dx: 2.0f32, dy: 4.0f32, dz: 6.0f32, inflate: 0.0f32, mirror: true },
+            CubeDef { tex_u: 112.0f32, tex_v: 0.0f32, ox: -5.0f32, oy: -3.0f32, oz: -22.0f32, dx: 2.0f32, dy: 2.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: true },
+            vbox(0.0f32, 0.0f32, 3.0f32, -12.0f32, -4.0f32, 2.0f32, 4.0f32, 6.0f32, 0.0f32),
+            vbox(112.0f32, 0.0f32, 3.0f32, -3.0f32, -22.0f32, 2.0f32, 2.0f32, 4.0f32, 0.0f32),
+        ] })
+        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 0, pose: PartPose.offset_rot(0.0f32, 4.0f32, -8.0f32, 0.2f32, 0.0f32, 0.0f32), cubes: [
+            vbox(176.0f32, 65.0f32, -6.0f32, 0.0f32, -16.0f32, 12.0f32, 4.0f32, 16.0f32, 0.0f32),
+        ] })
+    } else if bname == "piglin_head" {
+        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.zero(), cubes: [
+            vbox(0.0f32, 0.0f32, -5.0f32, -8.0f32, -4.0f32, 10.0f32, 8.0f32, 8.0f32, 0.0f32),
+            vbox(31.0f32, 1.0f32, -2.0f32, -4.0f32, -5.0f32, 4.0f32, 4.0f32, 1.0f32, 0.0f32),
+            vbox(2.0f32, 4.0f32, 2.0f32, -2.0f32, -5.0f32, 1.0f32, 2.0f32, 1.0f32, 0.0f32),
+            vbox(2.0f32, 0.0f32, -3.0f32, -2.0f32, -5.0f32, 1.0f32, 2.0f32, 1.0f32, 0.0f32),
+        ] })
+        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 0, pose: PartPose.offset_rot(4.5f32, -6.0f32, 0.0f32, 0.0f32, 0.0f32, -0.7f32), cubes: [
+            vbox(51.0f32, 6.0f32, 0.0f32, 0.0f32, -2.0f32, 1.0f32, 5.0f32, 4.0f32, 0.0f32),
+        ] })
+        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 0, pose: PartPose.offset_rot(-4.5f32, -6.0f32, 0.0f32, 0.0f32, 0.0f32, 0.7f32), cubes: [
+            vbox(39.0f32, 6.0f32, -1.0f32, 0.0f32, -2.0f32, 1.0f32, 5.0f32, 4.0f32, 0.0f32),
+        ] })
+    } else {
+        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.zero(), cubes: [
+            vbox(0.0f32, 0.0f32, -4.0f32, -8.0f32, -4.0f32, 8.0f32, 8.0f32, 8.0f32, 0.0f32),
+        ] })
+        if bname == "player_head" || bname == "zombie_head" {
+            parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 0, pose: PartPose.zero(), cubes: [
+                vbox(32.0f32, 0.0f32, -4.0f32, -8.0f32, -4.0f32, 8.0f32, 8.0f32, 8.0f32, 0.25f32),
+            ] })
+        }
+    }
+    LayerDefinition { uv_scale: 1.0f32, parts }
+}
+
+priv fn skull_sheet(bname: str) -> (u32, u32) {
+    if bname == "wither_skeleton_skull" || bname == "wither_skeleton_wall_skull" { return (ENTITY_SHEET_WITHER_SKELETON_X, ENTITY_SHEET_WITHER_SKELETON_Y) }
+    if bname == "zombie_head" { return (ENTITY_SHEET_ZOMBIE_X, ENTITY_SHEET_ZOMBIE_Y) }
+    if bname == "creeper_head" { return (ENTITY_SHEET_CREEPER_X, ENTITY_SHEET_CREEPER_Y) }
+    if bname == "dragon_head" { return (ENTITY_SHEET_DRAGON_X, ENTITY_SHEET_DRAGON_Y) }
+    if bname == "piglin_head" { return (ENTITY_SHEET_PIGLIN_X, ENTITY_SHEET_PIGLIN_Y) }
+    if bname == "player_head" { return (ENTITY_SHEET_STEVE_X, ENTITY_SHEET_STEVE_Y) }
+    (ENTITY_SHEET_SKELETON_X, ENTITY_SHEET_SKELETON_Y)
+}
+
+/// A head on the floor turned by `rotation`, or on a wall half a block up facing out of it.
+/// @derived net/minecraft/client/renderer/blockentity/SkullBlockRenderer.renderSkull
+priv fn emit_skull(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, state: u16, bname: str, root: Pose4, sky8: u8, blk8: u8,
+) -> u64 {
+    let on_wall = bname.ends_with("_wall_skull") || bname.ends_with("_wall_head")
+    // `ground` is the standing block's name, which picks the model and sheet.
+    let ground = bname.replace("_wall_", "_")
+    let off = block_state_offset(state, bname)
+    // Wall states run facing north, south, west, east, each powered then not; floor states powered, then `rotation`.
+    let facing = ((off / 2u16) % 4u16).to_u64()
+    let wall_yaws: [f32; 4] = [0.0f32, 180.0f32, 270.0f32, 90.0f32]
+    let step_x: [f32; 4] = [0.0f32, 0.0f32, -1.0f32, 1.0f32]
+    let step_z: [f32; 4] = [-1.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let yaw = if on_wall { wall_yaws[facing] } else { (off % 16u16).to_f32() * 22.5f32 }
+    let at = if on_wall {
+        Pose4.translation(0.5f32 - step_x[facing] * 0.25f32, 0.25f32, 0.5f32 - step_z[facing] * 0.25f32)
+    } else {
+        Pose4.translation(0.5f32, 0.0f32, 0.5f32)
+    }
+    let pose = root.mul(at).mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32)).mul(Pose4.rot_y(yaw * 0.0174532925f32))
+    // `DragonHeadModel.renderToBuffer` shrinks and lifts its head.
+    let posed = if ground == "dragon_head" {
+        pose.mul(Pose4.translation(0.0f32, -0.374375f32, 0.0f32)).mul(Pose4.scaling(0.75f32, 0.75f32, 0.75f32))
+    } else {
+        pose
+    }
+    let (sx, sy) = skull_sheet(ground)
+    render_layer_definition(mut verts, mut inds, skull_layer_definition(ground), posed, MobAnimPose {}, sx, sy, sky8, blk8, false)
+}
+
+/// Draws the block entity of `state`. `root` maps the block's own space (0..1 a side) into the mesh,
+/// `phase` is how far a banner is through its sway, `motion` what its events have set moving and `held` what it holds.
+pub fn emit_block_entity(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, state: u16, root: Pose4, phase: f32, motion: BlockMotion, held: BlockEntityData, sky8: u8, blk8: u8,
+) -> u64 {
+    let (bname, _) = vanilla_state_to_name_and_variant(state)
+    if bname.ends_with("_banner") { return emit_banner(mut verts, mut inds, state, root, phase, sky8, blk8) }
+    if emit_renderer_block(mut verts, mut inds, bname, block_state_offset(state, bname), root, motion, held, sky8, blk8) is .Some(q) { return q }
+    emit_skull(mut verts, mut inds, state, bname, root, sky8, blk8)
+}
+
+priv fn append_one_block_entity(mut mesh: ChunkMesh, mut layers: ChunkMesh, world: VoxelWorld, reg: BakedRegistry, bx: i32, by: i32, bz: i32, st: u16) {
+    if st == STATE_END_PORTAL || st == STATE_END_GATEWAY { append_end_portal(mut mesh, world, reg, st, bx, by, bz); return }
+    let ticks = (bx.to_i64() * 7i64 + by.to_i64() * 9i64 + bz.to_i64() * 13i64 + world.game_time) % 100i64
+    let phase = (if ticks < 0i64 { ticks + 100i64 } else { ticks }).to_i32().to_f32() / 100.0f32
+    let (sl, bl) = world.get_light(bx, by, bz)
+    let at = mc_pack_block_pos_1211(bx, by, bz)
+    let motion = world.block_motion(at)
+    let (bname, _) = vanilla_state_to_name_and_variant(st)
+    let off = block_state_offset(st, bname)
+    // `ChestBlock.combine` (`opennessCombiner` + `BrightnessCombiner`): both halves of a double chest share the
+    // wider lid openness and brighter light so neither lid nor lighting splits down the seam.
+    if double_chest_partner_offset(bname, off) is .Some((dx, dy, dz, want_facing, want_kind)) {
+        let pst = world.get_block(bx + dx, by + dy, bz + dz)
+        let (pbname, _) = vanilla_state_to_name_and_variant(pst)
+        if pbname == bname {
+            let poff = block_state_offset(pst, pbname)
+            if ((poff / 6u16) % 4u16) == want_facing && ((poff % 6u16) / 2u16) == want_kind {
+                let pat = mc_pack_block_pos_1211(bx + dx, by + dy, bz + dz)
+                let popen = world.lid_openness(pat)
+                if popen > motion.open { motion.open = popen }
+                let (psl, pbl) = world.get_light(bx + dx, by + dy, bz + dz)
+                if psl > sl { sl = psl }
+                if pbl > bl { bl = pbl }
+            }
+        }
+    } else if bed_partner_offset(bname, off) is .Some((dx, dy, dz, want_facing, want_head)) {
+        // `BedRenderer`: head and foot halves share the brighter light (`BrightnessCombiner`).
+        let pst = world.get_block(bx + dx, by + dy, bz + dz)
+        let (pbname, _) = vanilla_state_to_name_and_variant(pst)
+        if pbname == bname {
+            let poff = block_state_offset(pst, pbname)
+            if ((poff / 4u16) % 4u16) == want_facing && ((poff % 2u16) == 0u16) == want_head {
+                let (psl, pbl) = world.get_light(bx + dx, by + dy, bz + dz)
+                if psl > sl { sl = psl }
+                if pbl > bl { bl = pbl }
+            }
+        }
+    }
+    let held = BlockEntityData {}
+    if world.block_entities.lookup(at) is .Some(told) { held = told }
+    let root = Pose4.translation(bx.to_f32(), by.to_f32(), bz.to_f32())
+    // `ConduitRenderer.render`: a conduit that has slept again keeps the turn it had come to.
+    // @derived net/minecraft/world/level/block/entity/ConduitBlockEntity.getActiveRotation
+    if is_conduit(st) && world.conduits.lookup(at) is .Some(c) && !c.awake && c.turned > 0i64 {
+        root = root.mul(Pose4.translation(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.rot_y(c.turned.to_i32().to_f32() * -0.0375f32 * 0.0174532925f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    }
+    let sky8 = vanilla_light_to_u8(sl.to_f32())
+    let glows = reg.model_for_state(st).light_emission
+    let blk8 = vanilla_light_to_u8((if glows > bl { glows } else { bl }).to_f32())
+    let q = if is_conduit(st) && world.conduits.lookup(at) is .Some(c) && c.awake {
+        emit_awake_conduit(mut mesh.vertices, mut mesh.indices, c, world.tick_part(), world.view_yaw_deg, world.view_pitch_deg, root, sky8, blk8)
+    } else {
+        emit_block_entity(mut mesh.vertices, mut mesh.indices, st, root, phase, motion, held, sky8, blk8)
+    }
+    mesh.raw_exposed_faces += q
+    mesh.greedy_quads += q
+    let l = emit_banner_patterns(mut layers.vertices, mut layers.indices, st, root, phase, held.patterns.view_of(), sky8, blk8)
+    layers.raw_exposed_faces += l
+    layers.greedy_quads += l
+    emit_sign_text(mut layers, bname, off, root, held, sky8, blk8, reg)
+}
+
+/// Every block entity in the loaded sections, a banner's flag swaying with the game time and its position.
+/// @derived net/minecraft/client/renderer/blockentity/BannerRenderer.render & SkullBlockRenderer.render
+pub fn append_block_entities_mesh(mut mesh: ChunkMesh, mut layers: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    if world.special_sections_ready && world.special_sections_count == world.sections.len() {
+        for i in 0u64..world.be_blocks.len() {
+            let (bx, by, bz, st) = world.be_blocks[i]
+            append_one_block_entity(mut mesh, mut layers, world, reg, bx, by, bz, st)
+        }
+        return
+    }
+    let skeys = world.sections.keys_view()
+    for si in 0u64..skeys.len() {
+        let sk = skeys[si]
+        let .Some(sec) = world.sections.lookup(sk) else { continue }
+        let has_any = if sec.pal_bits == 0u8 {
+            reg.has_block_entity(sec.fill_block)
+        } else if sec.pal_bits == 16u8 {
+            true
+        } else {
+            let found = false
+            for pi in 0u64..sec.palette.len() {
+                if reg.has_block_entity(sec.palette[pi]) { found = true; break }
+            }
+            found
+        }
+        if !has_any { continue }
+        for ly in 0i64..16i64 {
+            for lz in 0i64..16i64 {
+                for lx in 0i64..16i64 {
+                    let st = sec.get(lx, ly, lz)
+                    if !reg.has_block_entity(st) { continue }
+                    append_one_block_entity(mut mesh, mut layers, world, reg, sk.cx * 16 + lx.to_i32(), sk.sy * 16 + ly.to_i32(), sk.cz * 16 + lz.to_i32(), st)
+                }
+            }
+        }
+    }
+}
+
+/// Adult without eggs: head, shell and belly on their back, two hind and two front flippers.
+/// @derived net/minecraft/client/model/TurtleModel.createBodyLayer
+pub fn turtle_layer_definition() -> LayerDefinition {
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(0.0f32, 19.0f32, -10.0f32), cubes: [
+                vbox(3.0f32, 0.0f32, -3.0f32, -1.0f32, -3.0f32, 6.0f32, 5.0f32, 6.0f32, 0.0f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(0.0f32, 11.0f32, -10.0f32, 1.5707964f32, 0.0f32, 0.0f32), cubes: [
+                vbox(7.0f32, 37.0f32, -9.5f32, 3.0f32, -10.0f32, 19.0f32, 20.0f32, 6.0f32, 0.0f32),
+                vbox(31.0f32, 1.0f32, -5.5f32, 3.0f32, -13.0f32, 11.0f32, 18.0f32, 3.0f32, 0.0f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(-3.5f32, 22.0f32, 11.0f32), cubes: [
+                vbox(1.0f32, 23.0f32, -2.0f32, 0.0f32, 0.0f32, 4.0f32, 1.0f32, 10.0f32, 0.0f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(3.5f32, 22.0f32, 11.0f32), cubes: [
+                vbox(1.0f32, 12.0f32, -2.0f32, 0.0f32, 0.0f32, 4.0f32, 1.0f32, 10.0f32, 0.0f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(-5.0f32, 21.0f32, -4.0f32), cubes: [
+                vbox(27.0f32, 30.0f32, -13.0f32, 0.0f32, -2.0f32, 13.0f32, 1.0f32, 5.0f32, 0.0f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(5.0f32, 21.0f32, -4.0f32), cubes: [
+                vbox(27.0f32, 24.0f32, 0.0f32, 0.0f32, -2.0f32, 13.0f32, 1.0f32, 5.0f32, 0.0f32),
+            ] },
+        ],
+    }
+}
+
+/// Standing panda.
+/// @derived net/minecraft/client/model/PandaModel.createBodyLayer
+pub fn panda_layer_definition() -> LayerDefinition {
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(0.0f32, 11.5f32, -17.0f32), cubes: [
+                vbox(0.0f32, 6.0f32, -6.5f32, -5.0f32, -4.0f32, 13.0f32, 10.0f32, 9.0f32, 0.0f32),
+                vbox(45.0f32, 16.0f32, -3.5f32, 0.0f32, -6.0f32, 7.0f32, 5.0f32, 2.0f32, 0.0f32),
+                vbox(52.0f32, 25.0f32, 3.5f32, -8.0f32, -1.0f32, 5.0f32, 4.0f32, 1.0f32, 0.0f32),
+                vbox(52.0f32, 25.0f32, -8.5f32, -8.0f32, -1.0f32, 5.0f32, 4.0f32, 1.0f32, 0.0f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(0.0f32, 10.0f32, 0.0f32, 1.5707964f32, 0.0f32, 0.0f32), cubes: [
+                vbox(0.0f32, 25.0f32, -9.5f32, -13.0f32, -6.5f32, 19.0f32, 26.0f32, 13.0f32, 0.0f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(-5.5f32, 15.0f32, 9.0f32), cubes: [
+                vbox(40.0f32, 0.0f32, -3.0f32, 0.0f32, -3.0f32, 6.0f32, 9.0f32, 6.0f32, 0.0f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(-5.5f32, 15.0f32, -9.0f32), cubes: [
+                vbox(40.0f32, 0.0f32, -3.0f32, 0.0f32, -3.0f32, 6.0f32, 9.0f32, 6.0f32, 0.0f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(5.5f32, 15.0f32, 9.0f32), cubes: [
+                vbox(40.0f32, 0.0f32, -3.0f32, 0.0f32, -3.0f32, 6.0f32, 9.0f32, 6.0f32, 0.0f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(5.5f32, 15.0f32, -9.0f32), cubes: [
+                vbox(40.0f32, 0.0f32, -3.0f32, 0.0f32, -3.0f32, 6.0f32, 9.0f32, 6.0f32, 0.0f32),
+            ] },
+        ],
+    }
+}
+
+/// The robe illagers and witches wear over the body, down to the shins (`CubeDeformation(0.5F)`).
+/// @derived net/minecraft/client/model/IllagerModel.createBodyLayer
+pub fn illager_robe_layer_definition() -> LayerDefinition {
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.zero(), cubes: [
+                vbox(0.0f32, 38.0f32, -4.0f32, 0.0f32, -3.0f32, 8.0f32, 20.0f32, 6.0f32, 0.5f32),
+            ] },
+        ],
+    }
+}
+
+/// Stray and bogged overcoat: the humanoid mesh, four wide, grown by `inflate`.
+/// @derived net/minecraft/client/model/geom/LayerDefinitions.createRoots
+pub fn skeleton_clothing_layer_definition(inflate: f32) -> LayerDefinition {
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition { role: PART_ROLE_HEAD, parent: -1, pose: PartPose.offset(0.0f32, 0.0f32, 0.0f32), cubes: [
+                vbox(0.0f32, 0.0f32, -4.0f32, -8.0f32, -4.0f32, 8.0f32, 8.0f32, 8.0f32, inflate),
+                vbox(32.0f32, 0.0f32, -4.0f32, -8.0f32, -4.0f32, 8.0f32, 8.0f32, 8.0f32, inflate + 0.5f32),
+            ] },
+            PartDefinition { role: PART_ROLE_BODY, parent: -1, pose: PartPose.offset(0.0f32, 0.0f32, 0.0f32), cubes: [
+                vbox(16.0f32, 16.0f32, -4.0f32, 0.0f32, -2.0f32, 8.0f32, 12.0f32, 4.0f32, inflate),
+            ] },
+            PartDefinition { role: PART_ROLE_RIGHT_ARM, parent: -1, pose: PartPose.offset(-5.0f32, 2.0f32, 0.0f32), cubes: [
+                vbox(40.0f32, 16.0f32, -3.0f32, -2.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, inflate),
+            ] },
+            PartDefinition { role: PART_ROLE_LEFT_ARM, parent: -1, pose: PartPose.offset(5.0f32, 2.0f32, 0.0f32), cubes: [
+                CubeDef { tex_u: 40.0f32, tex_v: 16.0f32, ox: -1.0f32, oy: -2.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: inflate, mirror: true },
+            ] },
+            PartDefinition { role: PART_ROLE_RIGHT_LEG, parent: -1, pose: PartPose.offset(-1.9f32, 12.0f32, 0.0f32), cubes: [
+                vbox(0.0f32, 16.0f32, -2.0f32, 0.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, inflate),
+            ] },
+            PartDefinition { role: PART_ROLE_LEFT_LEG, parent: -1, pose: PartPose.offset(1.9f32, 12.0f32, 0.0f32), cubes: [
+                CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: inflate, mirror: true },
+            ] },
+        ],
+    }
+}
+
+/// Zombie villager with its robe, arms held out as `animateZombieArms` leaves them.
+/// @derived net/minecraft/client/model/ZombieVillagerModel.createBodyLayer
+pub fn zombie_villager_layer_definition(grow: f32, hat: bool) -> LayerDefinition {
+    // `ZombieVillagerModel.hatVisible` hides the head and nose along with the hat and its rim.
+    let head: Vec<CubeDef> = Vec.new()
+    if hat {
+        head.push(vbox(0.0f32, 0.0f32, -4.0f32, -10.0f32, -4.0f32, 8.0f32, 10.0f32, 8.0f32, grow))
+        head.push(vbox(24.0f32, 0.0f32, -1.0f32, -3.0f32, -6.0f32, 2.0f32, 4.0f32, 2.0f32, grow))
+        head.push(vbox(32.0f32, 0.0f32, -4.0f32, -10.0f32, -4.0f32, 8.0f32, 10.0f32, 8.0f32, 0.5f32 + grow))
+    }
+    let parts: Vec<PartDefinition> = [
+        PartDefinition { role: PART_ROLE_HEAD, parent: -1, pose: PartPose.zero(), cubes: head },
+        PartDefinition { role: PART_ROLE_BODY, parent: -1, pose: PartPose.zero(), cubes: [
+            vbox(16.0f32, 20.0f32, -4.0f32, 0.0f32, -3.0f32, 8.0f32, 12.0f32, 6.0f32, grow),
+            vbox(0.0f32, 38.0f32, -4.0f32, 0.0f32, -3.0f32, 8.0f32, 20.0f32, 6.0f32, 0.05f32 + grow),
+        ] },
+        PartDefinition { role: PART_ROLE_RIGHT_ARM, parent: -1, pose: PartPose.offset(-5.0f32, 2.0f32, 0.0f32), cubes: [
+            vbox(44.0f32, 22.0f32, -3.0f32, -2.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, grow),
+        ] },
+        PartDefinition { role: PART_ROLE_LEFT_ARM, parent: -1, pose: PartPose.offset(5.0f32, 2.0f32, 0.0f32), cubes: [
+            CubeDef { tex_u: 44.0f32, tex_v: 22.0f32, ox: -1.0f32, oy: -2.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: grow, mirror: true },
+        ] },
+        PartDefinition { role: PART_ROLE_RIGHT_LEG, parent: -1, pose: PartPose.offset(-2.0f32, 12.0f32, 0.0f32), cubes: [
+            vbox(0.0f32, 22.0f32, -2.0f32, 0.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, grow),
+        ] },
+        PartDefinition { role: PART_ROLE_LEFT_LEG, parent: -1, pose: PartPose.offset(2.0f32, 12.0f32, 0.0f32), cubes: [
+            CubeDef { tex_u: 0.0f32, tex_v: 22.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: grow, mirror: true },
+        ] },
+    ]
+    if hat {
+        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 0, pose: PartPose.offset_rot(0.0f32, 0.0f32, 0.0f32, -1.5707963f32, 0.0f32, 0.0f32), cubes: [
+            vbox(30.0f32, 47.0f32, -8.0f32, -8.0f32, -6.0f32, 16.0f32, 16.0f32, 1.0f32, grow),
+        ] })
+    }
+    LayerDefinition { uv_scale: 1.0f32, parts }
+}
+
+/// `VillagerProfessionLayer` over a zombie villager: the biome's clothes, the profession's, then the level badge,
+/// with a profession hat replacing the biome's head as on a villager.
+/// @derived net/minecraft/client/renderer/entity/layers/VillagerProfessionLayer.render
+pub fn emit_zombie_villager_clothes(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, root: Pose4, anim: MobAnimPose, sky8: u8, blk8: u8) -> u64 {
+    let kind = ent.villager_look & 15u8
+    let prof = ent.villager_prof & 15u8
+    let type_hat_full = kind == 1u8 || kind == 4u8
+    let prof_hat_full = prof == VILLAGER_PROF_FARMER || prof == VILLAGER_PROF_FISHERMAN || prof == VILLAGER_PROF_FLETCHER
+        || prof == VILLAGER_PROF_LIBRARIAN || prof == VILLAGER_PROF_SHEPHERD
+    let type_hat = !(prof_hat_full || (prof == VILLAGER_PROF_BUTCHER && type_hat_full))
+    let slots: Vec<(u32, bool)> = [((if kind < 7u8 { kind } else { 0u8 }).to_u32(), type_hat)]
+    if !ent.baby && prof != VILLAGER_PROF_NONE && prof <= VILLAGER_PROF_SHEPHERD {
+        slots.push((6u32 + prof.to_u32(), true))
+        if prof != VILLAGER_PROF_NITWIT {
+            let level = (ent.villager_look >> 4u8).to_u32()
+            slots.push((21u32 + (if level <= 1u32 { 0u32 } else if level >= 5u32 { 4u32 } else { level - 1u32 }), true))
+        }
+    }
+    let q: u64 = 0u64
+    for i in 0u64..slots.len() {
+        let (slot, hat) = slots[i]
+        q += render_layer_definition(mut verts, mut inds, zombie_villager_layer_definition(0.0f32, hat), root, anim,
+            (slot % 16u32) * 64u32, ZOMBIE_VILLAGER_CLOTHES_Y + (slot / 16u32) * 64u32, sky8, blk8, false)
+    }
+    q
+}
+
+/// @derived net/minecraft/client/model/SkeletonModel.createBodyLayer & HumanoidModel.createMesh
+pub fn skeleton_layer_definition() -> LayerDefinition {
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition {
+                role: PART_ROLE_HEAD, parent: -1, pose: PartPose.zero(),
+                cubes: [CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -8.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_BODY, parent: -1, pose: PartPose.zero(),
+                cubes: [CubeDef { tex_u: 16.0f32, tex_v: 16.0f32, ox: -4.0f32, oy: 0.0f32, oz: -2.0f32, dx: 8.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_RIGHT_ARM, parent: -1, pose: PartPose.offset(-5.0f32, 2.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 40.0f32, tex_v: 16.0f32, ox: -1.0f32, oy: -2.0f32, oz: -1.0f32, dx: 2.0f32, dy: 12.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_LEFT_ARM, parent: -1, pose: PartPose.offset(5.0f32, 2.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 40.0f32, tex_v: 16.0f32, ox: -1.0f32, oy: -2.0f32, oz: -1.0f32, dx: 2.0f32, dy: 12.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: true }],
+            },
+            PartDefinition {
+                role: PART_ROLE_RIGHT_LEG, parent: -1, pose: PartPose.offset(-2.0f32, 12.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -1.0f32, oy: 0.0f32, oz: -1.0f32, dx: 2.0f32, dy: 12.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_LEFT_LEG, parent: -1, pose: PartPose.offset(2.0f32, 12.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -1.0f32, oy: 0.0f32, oz: -1.0f32, dx: 2.0f32, dy: 12.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: true }],
+            },
+        ],
+    }
+}
+
+/// @derived net/minecraft/client/model/ZombieModel & HumanoidModel.createMesh
+/// `DrownedModel.createBodyLayer`: the zombie's mesh, except the left arm and leg have their own skin.
+/// @derived net/minecraft/client/model/DrownedModel.createBodyLayer
+pub fn drowned_layer_definition() -> LayerDefinition {
+    let layer = zombie_layer_definition()
+    layer.parts[3u64].cubes[0u64].tex_u = 32.0f32
+    layer.parts[3u64].cubes[0u64].tex_v = 48.0f32
+    layer.parts[3u64].cubes[0u64].mirror = false
+    layer.parts[5u64].cubes[0u64].tex_u = 16.0f32
+    layer.parts[5u64].cubes[0u64].tex_v = 48.0f32
+    layer.parts[5u64].cubes[0u64].mirror = false
+    layer
+}
+
+pub fn zombie_layer_definition() -> LayerDefinition {
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition {
+                role: PART_ROLE_HEAD, parent: -1, pose: PartPose.zero(),
+                cubes: [CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -8.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_BODY, parent: -1, pose: PartPose.zero(),
+                cubes: [CubeDef { tex_u: 16.0f32, tex_v: 16.0f32, ox: -4.0f32, oy: 0.0f32, oz: -2.0f32, dx: 8.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_RIGHT_ARM, parent: -1, pose: PartPose.offset(-5.0f32, 2.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 40.0f32, tex_v: 16.0f32, ox: -3.0f32, oy: -2.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_LEFT_ARM, parent: -1, pose: PartPose.offset(5.0f32, 2.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 40.0f32, tex_v: 16.0f32, ox: -1.0f32, oy: -2.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: true }],
+            },
+            PartDefinition {
+                role: PART_ROLE_RIGHT_LEG, parent: -1, pose: PartPose.offset(-1.9f32, 12.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_LEFT_LEG, parent: -1, pose: PartPose.offset(1.9f32, 12.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: true }],
+            },
+        ],
+    }
+}
+
+/// @derived net/minecraft/client/model/VillagerModel.createBodyModel
+priv fn villager_layer_definition(inflate_base: f32, include_nose: bool, include_hat: bool, include_hat_rim: bool) -> LayerDefinition {
+    let head_cubes: Vec<CubeDef> = [
+        CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -10.0f32, oz: -4.0f32, dx: 8.0f32, dy: 10.0f32, dz: 8.0f32, inflate: inflate_base, mirror: false },
+    ]
+    if include_hat {
+        head_cubes.push(CubeDef { tex_u: 32.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -10.0f32, oz: -4.0f32, dx: 8.0f32, dy: 10.0f32, dz: 8.0f32, inflate: 0.51f32 + inflate_base, mirror: false })
+    }
+    let parts: Vec<PartDefinition> = [
+        PartDefinition { role: PART_ROLE_HEAD, parent: -1, pose: PartPose.zero(), cubes: head_cubes },
+        PartDefinition {
+            role: PART_ROLE_BODY, parent: -1, pose: PartPose.zero(),
+            cubes: [
+                CubeDef { tex_u: 16.0f32, tex_v: 20.0f32, ox: -4.0f32, oy: 0.0f32, oz: -3.0f32, dx: 8.0f32, dy: 12.0f32, dz: 6.0f32, inflate: inflate_base, mirror: false },
+                CubeDef { tex_u: 0.0f32, tex_v: 38.0f32, ox: -4.0f32, oy: 0.0f32, oz: -3.0f32, dx: 8.0f32, dy: 20.0f32, dz: 6.0f32, inflate: 0.5f32 + inflate_base, mirror: false },
+            ],
+        },
+        PartDefinition {
+            role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(0.0f32, 3.0f32, -1.0f32, -0.75f32, 0.0f32, 0.0f32),
+            cubes: [
+                CubeDef { tex_u: 44.0f32, tex_v: 22.0f32, ox: -8.0f32, oy: -2.0f32, oz: -2.0f32, dx: 4.0f32, dy: 8.0f32, dz: 4.0f32, inflate: inflate_base, mirror: false },
+                CubeDef { tex_u: 44.0f32, tex_v: 22.0f32, ox: 4.0f32, oy: -2.0f32, oz: -2.0f32, dx: 4.0f32, dy: 8.0f32, dz: 4.0f32, inflate: inflate_base, mirror: true },
+                CubeDef { tex_u: 40.0f32, tex_v: 38.0f32, ox: -4.0f32, oy: 2.0f32, oz: -2.0f32, dx: 8.0f32, dy: 4.0f32, dz: 4.0f32, inflate: inflate_base, mirror: false },
+            ],
+        },
+        PartDefinition {
+            role: PART_ROLE_RIGHT_LEG, parent: -1, pose: PartPose.offset(-2.0f32, 12.0f32, 0.0f32),
+            cubes: [CubeDef { tex_u: 0.0f32, tex_v: 22.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: inflate_base, mirror: false }],
+        },
+        PartDefinition {
+            role: PART_ROLE_LEFT_LEG, parent: -1, pose: PartPose.offset(2.0f32, 12.0f32, 0.0f32),
+            cubes: [CubeDef { tex_u: 0.0f32, tex_v: 22.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: inflate_base, mirror: true }],
+        },
+    ]
+    if include_nose {
+        parts.push(PartDefinition {
+            role: PART_ROLE_STATIC, parent: 0, pose: PartPose.offset(0.0f32, -2.0f32, 0.0f32),
+            cubes: [CubeDef { tex_u: 24.0f32, tex_v: 0.0f32, ox: -1.0f32, oy: -1.0f32, oz: -6.0f32, dx: 2.0f32, dy: 4.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false }],
+        })
+    }
+    if include_hat_rim {
+        parts.push(PartDefinition {
+            role: PART_ROLE_STATIC, parent: 0, pose: PartPose.offset_rot(0.0f32, 0.0f32, 0.0f32, -1.5707963f32, 0.0f32, 0.0f32),
+            cubes: [CubeDef { tex_u: 30.0f32, tex_v: 47.0f32, ox: -8.0f32, oy: -8.0f32, oz: -6.0f32, dx: 16.0f32, dy: 16.0f32, dz: 1.0f32, inflate: 0.0f32, mirror: false }],
+        })
+    }
+    LayerDefinition { uv_scale: 1.0f32, parts }
+}
+
+/// @derived net/minecraft/client/model/IronGolemModel.createBodyLayer
+priv fn iron_golem_layer_definition() -> LayerDefinition {
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition {
+                role: PART_ROLE_HEAD, parent: -1, pose: PartPose.offset(0.0f32, -7.0f32, -2.0f32),
+                cubes: [
+                    CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -12.0f32, oz: -5.5f32, dx: 8.0f32, dy: 10.0f32, dz: 8.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 24.0f32, tex_v: 0.0f32, ox: -1.0f32, oy: -5.0f32, oz: -7.5f32, dx: 2.0f32, dy: 4.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false },
+                ],
+            },
+            PartDefinition {
+                role: PART_ROLE_BODY, parent: -1, pose: PartPose.offset(0.0f32, -7.0f32, 0.0f32),
+                cubes: [
+                    CubeDef { tex_u: 0.0f32, tex_v: 40.0f32, ox: -9.0f32, oy: -2.0f32, oz: -6.0f32, dx: 18.0f32, dy: 12.0f32, dz: 11.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 0.0f32, tex_v: 70.0f32, ox: -4.5f32, oy: 10.0f32, oz: -3.0f32, dx: 9.0f32, dy: 5.0f32, dz: 6.0f32, inflate: 0.5f32, mirror: false },
+                ],
+            },
+            PartDefinition {
+                role: PART_ROLE_RIGHT_ARM, parent: -1, pose: PartPose.offset(0.0f32, -7.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 60.0f32, tex_v: 21.0f32, ox: -13.0f32, oy: -2.5f32, oz: -3.0f32, dx: 4.0f32, dy: 30.0f32, dz: 6.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_LEFT_ARM, parent: -1, pose: PartPose.offset(0.0f32, -7.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 60.0f32, tex_v: 58.0f32, ox: 9.0f32, oy: -2.5f32, oz: -3.0f32, dx: 4.0f32, dy: 30.0f32, dz: 6.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_RIGHT_LEG, parent: -1, pose: PartPose.offset(-4.0f32, 11.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 37.0f32, tex_v: 0.0f32, ox: -3.5f32, oy: -3.0f32, oz: -3.0f32, dx: 6.0f32, dy: 16.0f32, dz: 5.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_LEFT_LEG, parent: -1, pose: PartPose.offset(5.0f32, 11.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 60.0f32, tex_v: 0.0f32, ox: -3.5f32, oy: -3.0f32, oz: -3.0f32, dx: 6.0f32, dy: 16.0f32, dz: 5.0f32, inflate: 0.0f32, mirror: true }],
+            },
+        ],
+    }
+}
+
+/// @derived net/minecraft/client/model/ChickenModel.createBodyLayer
+priv fn chicken_layer_definition() -> LayerDefinition {
+    let hp: f32 = 1.5707963f32
+    let leg = CubeDef { tex_u: 26.0f32, tex_v: 0.0f32, ox: -1.0f32, oy: 0.0f32, oz: -3.0f32, dx: 3.0f32, dy: 5.0f32, dz: 3.0f32, inflate: 0.0f32, mirror: false }
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition {
+                role: PART_ROLE_HEAD, parent: -1, pose: PartPose.offset(0.0f32, 15.0f32, -4.0f32),
+                cubes: [
+                    CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -2.0f32, oy: -6.0f32, oz: -2.0f32, dx: 4.0f32, dy: 6.0f32, dz: 3.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 14.0f32, tex_v: 0.0f32, ox: -2.0f32, oy: -4.0f32, oz: -4.0f32, dx: 4.0f32, dy: 2.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 14.0f32, tex_v: 4.0f32, ox: -1.0f32, oy: -2.0f32, oz: -3.0f32, dx: 2.0f32, dy: 2.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false },
+                ],
+            },
+            PartDefinition {
+                role: PART_ROLE_BODY, parent: -1, pose: PartPose.offset_rot(0.0f32, 16.0f32, 0.0f32, hp, 0.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 0.0f32, tex_v: 9.0f32, ox: -3.0f32, oy: -4.0f32, oz: -3.0f32, dx: 6.0f32, dy: 8.0f32, dz: 6.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition { role: PART_ROLE_RIGHT_LEG, parent: -1, pose: PartPose.offset(-2.0f32, 19.0f32, 1.0f32), cubes: [leg] },
+            PartDefinition { role: PART_ROLE_LEFT_LEG, parent: -1, pose: PartPose.offset(1.0f32, 19.0f32, 1.0f32), cubes: [leg] },
+            PartDefinition {
+                role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(-4.0f32, 13.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 24.0f32, tex_v: 13.0f32, ox: 0.0f32, oy: 0.0f32, oz: -3.0f32, dx: 1.0f32, dy: 4.0f32, dz: 6.0f32, inflate: 0.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(4.0f32, 13.0f32, 0.0f32),
+                cubes: [CubeDef { tex_u: 24.0f32, tex_v: 13.0f32, ox: -1.0f32, oy: 0.0f32, oz: -3.0f32, dx: 1.0f32, dy: 4.0f32, dz: 6.0f32, inflate: 0.0f32, mirror: false }],
+            },
+        ],
+    }
+}
+
+/// @derived net/minecraft/client/model/PlayerModel.createMesh & HumanoidModel.createMesh
+priv fn player_layer_definition(slim: bool) -> LayerDefinition {
+    let arm_w: f32 = if slim { 3.0f32 } else { 4.0f32 }
+    // `HumanoidModel.setupAnim` puts both shoulders back at 2 whatever the mesh said.
+    let arm_y: f32 = 2.0f32
+    let r_arm_ox: f32 = if slim { -2.0f32 } else { -3.0f32 }
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition {
+                role: PART_ROLE_HEAD, parent: -1, pose: PartPose.zero(),
+                cubes: [
+                    CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -8.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 32.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -8.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: 0.5f32, mirror: false },
+                ],
+            },
+            PartDefinition {
+                role: PART_ROLE_BODY, parent: -1, pose: PartPose.zero(),
+                cubes: [
+                    CubeDef { tex_u: 16.0f32, tex_v: 16.0f32, ox: -4.0f32, oy: 0.0f32, oz: -2.0f32, dx: 8.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 16.0f32, tex_v: 32.0f32, ox: -4.0f32, oy: 0.0f32, oz: -2.0f32, dx: 8.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.25f32, mirror: false },
+                ],
+            },
+            PartDefinition {
+                role: PART_ROLE_RIGHT_ARM, parent: -1, pose: PartPose.offset(-5.0f32, arm_y, 0.0f32),
+                cubes: [
+                    CubeDef { tex_u: 40.0f32, tex_v: 16.0f32, ox: r_arm_ox, oy: -2.0f32, oz: -2.0f32, dx: arm_w, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 40.0f32, tex_v: 32.0f32, ox: r_arm_ox, oy: -2.0f32, oz: -2.0f32, dx: arm_w, dy: 12.0f32, dz: 4.0f32, inflate: 0.25f32, mirror: false },
+                ],
+            },
+            PartDefinition {
+                role: PART_ROLE_LEFT_ARM, parent: -1, pose: PartPose.offset(5.0f32, arm_y, 0.0f32),
+                cubes: [
+                    CubeDef { tex_u: 32.0f32, tex_v: 48.0f32, ox: -1.0f32, oy: -2.0f32, oz: -2.0f32, dx: arm_w, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 48.0f32, tex_v: 48.0f32, ox: -1.0f32, oy: -2.0f32, oz: -2.0f32, dx: arm_w, dy: 12.0f32, dz: 4.0f32, inflate: 0.25f32, mirror: false },
+                ],
+            },
+            PartDefinition {
+                role: PART_ROLE_RIGHT_LEG, parent: -1, pose: PartPose.offset(-1.9f32, 12.0f32, 0.0f32),
+                cubes: [
+                    CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 0.0f32, tex_v: 32.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.25f32, mirror: false },
+                ],
+            },
+            PartDefinition {
+                role: PART_ROLE_LEFT_LEG, parent: -1, pose: PartPose.offset(1.9f32, 12.0f32, 0.0f32),
+                cubes: [
+                    CubeDef { tex_u: 16.0f32, tex_v: 48.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false },
+                    CubeDef { tex_u: 0.0f32, tex_v: 48.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.25f32, mirror: false },
+                ],
+            },
+        ],
+    }
+}
+
+/// Computes exact Mojang `ItemInHandLayer.renderArmWithItem` + `SkeletonModel.translateToHand(RIGHT)`
+/// + `ItemRenderer.render` + JAR-parsed `assets/minecraft/models/item/bow.json` `thirdperson_righthand`
+/// world-space `Pose4` from the right arm `PartPose` (`ModelPart.translateAndRotate`).
+/// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer.renderArmWithItem & net/minecraft/client/model/SkeletonModel.translateToHand & assets/minecraft/models/item/bow.json
+pub fn compute_skeleton_hand_item_pose(
+    root_pose: Pose4,
+    right_arm_pose: PartPose,
+    r_arm_x_rot: f32,
+    r_arm_y_rot: f32,
+    r_arm_z_rot: f32,
+    bow_tp_disp: ItemDisplayTransform,
+) -> Pose4 {
+    let d2r: f32 = 0.0174532925f32
+    // 1. `SkeletonModel.translateToHand(RIGHT)`: `rightArm.x += 1.0F` then `ModelPart.translateAndRotate`
+    let p = root_pose.apply_model_part(
+        right_arm_pose.x + 1.0f32,
+        right_arm_pose.y,
+        right_arm_pose.z,
+        r_arm_x_rot,
+        r_arm_y_rot,
+        r_arm_z_rot,
+    )
+    // 2. `ItemInHandLayer.renderArmWithItem`: rotateX(-90), rotateY(180), translate(+1/16, 0.125, -0.625)
+    p = p.mul(Pose4.rot_x(-90.0f32 * d2r))
+        .mul(Pose4.rot_y(180.0f32 * d2r))
+        .mul(Pose4.translation(1.0f32 / 16.0f32, 0.125f32, -0.625f32))
+    // 3. `ItemTransform.apply(false, poseStack)` using JAR-parsed `bow.json` `display.thirdperson_righthand`
+    p = p.apply_item_transform(bow_tp_disp)
+    // 4. `ItemRenderer.render`: translate(-0.5, -0.5, -0.5)
+    p.mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+}
+
+/// Emits one authentic Vanilla 1.21.1 mob or player using Mojang's exact `LayerDefinition` hierarchy
+/// and `setupAnim` pose equations. Returns the number of quads emitted.
+/// @derived net/minecraft/client/model/HumanoidModel & net/minecraft/client/model/QuadrupedModel & net/minecraft/client/model/SkeletonModel
+priv fn emit_vanilla_entity(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    ent: RemoteEntity,
+    reg: BakedRegistry,
+    sky8: u8,
+    blk8: u8,
+) -> u64 {
+    let ex = ent.x.to_f32()
+    let ey = ent.y.to_f32()
+    let ez = ent.z.to_f32()
+    let root_pose = living_entity_root_pose(ex, ey, ez, ent.yaw_deg)
+    let gait = mob_anim(ent)
+    let head_rel_y = gait.head_y
+    let swing = gait.r_leg_x
+    let et = ent.entity_type
+
+    if et == ENTITY_TYPE_SKELETON {
+        let anim = humanoid_anim(ent)
+        let skel_layer = skeleton_layer_definition()
+        let r_arm_pose = skel_layer.parts[2u64].pose
+        let q = render_layer_definition(mut verts, mut inds, skel_layer, living_root(ent, 1.0f32), anim, ENTITY_SHEET_SKELETON_X, ENTITY_SHEET_SKELETON_Y, sky8, blk8, false)
+        if ent.main_item.to_u32().to_u64().to_i32() == ITEM_ID_BOW {
+            let bow_pose = compute_skeleton_hand_item_pose(living_root(ent, 1.0f32), r_arm_pose, anim.r_arm_x, anim.r_arm_y, anim.r_arm_z, reg.tp_bow_transform)
+            q += emit_item_model_generator_mesh(bow_pose, TILE_ITEM_BOW, sky8, blk8, reg, mut verts, mut inds)
+        }
+        return q
+    }
+    if et == ENTITY_TYPE_ZOMBIE {
+        let anim = humanoid_anim(ent)
+        return render_layer_definition(mut verts, mut inds, zombie_layer_definition(), living_root(ent, 1.0f32), anim, ENTITY_SHEET_ZOMBIE_X, ENTITY_SHEET_ZOMBIE_Y, sky8, blk8, false)
+    }
+    // Player (`entity/player/slim/alex.png` with 3px slim arms for Alex, or `wide/steve.png` with 4px arms for Steve)
+    // Exact Vanilla `PlayerRenderer.scale` (0.9375f).
+    let pp = living_root(ent, 0.9375f32)
+    let skin = ent.skin.to_u32()
+    let layer = player_layer_definition(skin < 9u32)
+    // `PlayerModel` shows each outer layer only where the player's settings ask for it:
+    // head, body, right arm, left arm, right leg, left leg.
+    let bits: [u8; 6] = [64u8, 2u8, 8u8, 4u8, 32u8, 16u8]
+    for i in 0u64..6u64 {
+        if (ent.skin_parts & bits[i]) == 0u8 { let _ = try layer.parts[i].cubes.pop() }
+    }
+    render_layer_definition(mut verts, mut inds, layer, pp, humanoid_anim(ent), (skin % 16u32) * 64u32, DEFAULT_SKINS_Y + (skin / 16u32) * 64u32, sky8, blk8, false)
+}
+
+/// Both arms level, the off hand reaching across: `(right x, right y, left x, left y)`.
+/// @derived net/minecraft/client/model/AnimationUtils.animateCrossbowHold
+pub fn crossbow_hold(head_y: f32, head_x: f32) -> (f32, f32, f32, f32) {
+    (-1.4707963f32 + head_x, -0.3f32 + head_y, -1.5f32 + head_x, 0.6f32 + head_y)
+}
+
+/// Rest poses of the six biped parts: head, body, right arm, left arm, right leg, left leg.
+/// An armour stand holds `ArmorStand.DEFAULT_*_POSE`.
+/// @derived net/minecraft/world/entity/decoration/ArmorStand & net/minecraft/client/model/HumanoidModel.createMesh
+priv fn biped_part_pose(part: u8, stand: bool) -> PartPose {
+    let deg: f32 = if stand { 0.0174532925f32 } else { 0.0f32 }
+    let leg_x: f32 = if stand { 1.9f32 } else { 2.0f32 }
+    if part == 2u8 { return PartPose.offset_rot(-5.0f32, 2.0f32, 0.0f32, -15.0f32 * deg, 0.0f32, 10.0f32 * deg) }
+    if part == 3u8 { return PartPose.offset_rot(5.0f32, 2.0f32, 0.0f32, -10.0f32 * deg, 0.0f32, -10.0f32 * deg) }
+    if part == 4u8 { return PartPose.offset_rot(-leg_x, 12.0f32, 0.0f32, deg, 0.0f32, deg) }
+    if part == 5u8 { return PartPose.offset_rot(leg_x, 12.0f32, 0.0f32, -deg, 0.0f32, -deg) }
+    PartPose.zero()
+}
+
+priv fn biped_part_role(part: u8) -> u8 {
+    if part == 0u8 { PART_ROLE_HEAD }
+    else if part == 2u8 { PART_ROLE_RIGHT_ARM }
+    else if part == 3u8 { PART_ROLE_LEFT_ARM }
+    else if part == 4u8 { PART_ROLE_RIGHT_LEG }
+    else if part == 5u8 { PART_ROLE_LEFT_LEG }
+    else { PART_ROLE_BODY }
+}
+
+/// @derived net/minecraft/client/model/ElytraModel.createLayer & setupAnim
+priv fn elytra_layer_definition(x: f32, y: f32, z: f32, drop: f32) -> LayerDefinition {
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition {
+                role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(5.0f32, drop, 2.0f32, x, y, z),
+                cubes: [CubeDef { tex_u: 22.0f32, tex_v: 0.0f32, ox: -10.0f32, oy: 0.0f32, oz: 0.0f32, dx: 10.0f32, dy: 20.0f32, dz: 2.0f32, inflate: 1.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(-5.0f32, drop, 2.0f32, x, -y, -z),
+                cubes: [CubeDef { tex_u: 22.0f32, tex_v: 0.0f32, ox: 0.0f32, oy: 0.0f32, oz: 0.0f32, dx: 10.0f32, dy: 20.0f32, dz: 2.0f32, inflate: 1.0f32, mirror: true }],
+            },
+        ],
+    }
+}
+
+priv fn tint_vertices(mut verts: Vec<Vertex>, from: u64, r: u32, g: u32, b: u32) {
+    let rgb = r | (g << 8u32) | (b << 16u32)
+    for i in from..verts.len() {
+        verts[i].packed_color = (verts[i].packed_color & 0xff00_0000u32) | rgb
+    }
+}
+
+/// Where `ElytraModel.setupAnim` sends the left wing, and how far down it hangs: gliding, crouched or standing.
+/// @derived net/minecraft/client/model/ElytraModel.setupAnim
+priv fn elytra_target(ent: RemoteEntity) -> (f32, f32, f32, f32) {
+    if ent.flying {
+        let f = ent.elytra_spread
+        return (f * 0.34906584f32 + (1.0f32 - f) * 0.2617994f32, 0.0f32, f * -1.5707964f32 + (1.0f32 - f) * -0.2617994f32, 0.0f32)
+    }
+    if (ent.stance & 0x40u8) != 0u8 { return (0.6981317f32, 0.08726646f32, -0.7853982f32, 3.0f32) }
+    (0.2617994f32, 0.0f32, -0.2617994f32, 0.0f32)
+}
+
+/// Each player's wings a frame nearer to where they are going, once that frame is drawn.
+/// @derived net/minecraft/client/model/ElytraModel.setupAnim
+pub fn VoxelWorld.ease_elytra(mut world: VoxelWorld) {
+    let eids: Vec<i32> = Vec.new()
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() { eids.push(keys[i]) }
+    for i in 0u64..eids.len() {
+        let .Some(found) = world.entities.lookup(eids[i]) else { continue }
+        // Gear's third nibble is the chest.
+        if found.entity_type != ENTITY_TYPE_PLAYER || ((found.gear >> 8u16) & 0x000fu16).to_u32() != ARMOR_ELYTRA { continue }
+        let ent = found
+        let (x, y, z, _) = elytra_target(ent)
+        ent.elytra_x += (x - ent.elytra_x) * 0.1f32
+        ent.elytra_y += (y - ent.elytra_y) * 0.1f32
+        ent.elytra_z += (z - ent.elytra_z) * 0.1f32
+        world.upsert_entity(ent)
+    }
+}
+
+/// `HumanoidArmorLayer`, `ElytraLayer` and the block half of `CustomHeadLayer` over one biped.
+/// @derived net/minecraft/client/renderer/entity/layers/HumanoidArmorLayer & ElytraLayer & CustomHeadLayer
+pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
+    if ent.gear == 0u16 { return 0u64 }
+    let et = ent.entity_type
+    let stand = et == ENTITY_TYPE_ARMOR_STAND
+    let trader = et == ENTITY_TYPE_VILLAGER || et == ENTITY_TYPE_WANDERING_TRADER
+    let root = if trader { living_root(ent, 0.9375f32) } else { biped_root_pose(ent) }
+    let anim = humanoid_anim(ent)
+    let q: u64 = 0u64
+    // `HumanoidArmorLayer.render` goes chest, legs, feet, head; gear counts from the feet. Where two pieces share a
+    // face the later one is seen.
+    for slot in [2u32, 1u32, 0u32, 3u32] {
+        let material = ((ent.gear >> (slot.to_u16() * 4u16)) & 0x000fu16).to_u32()
+        if material == ARMOR_NONE || trader && material != ARMOR_PUMPKIN { continue }
+        let shimmers = ent.foils & (1u8 << (FOIL_BOOTS + slot.to_u8())) != 0u8
+        let first = verts.len()
+        if material == ARMOR_PUMPKIN {
+            // `CustomHeadLayer.translateToHead`, a villager's a little lower.
+            let pose = root.apply_model_part(0.0f32, if stand { 1.0f32 } else if anim.crouch { 4.2f32 } else { 0.0f32 }, 0.0f32, anim.head_x, anim.head_y, 0.0f32)
+                .mul(Pose4.translation(0.0f32, -0.25f32, 0.0f32))
+                .mul(Pose4.rot_y(3.1415927f32))
+                .mul(Pose4.scaling(0.625f32, -0.625f32, -0.625f32))
+                .mul(Pose4.translation(0.0f32, if et == ENTITY_TYPE_VILLAGER || et == ENTITY_TYPE_ZOMBIE_VILLAGER { 0.1875f32 } else { 0.0f32 }, 0.0f32))
+                .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+            q += append_posed_block_model(mut verts, mut inds, reg, 5_866u16, pose, sky8, blk8)
+            if shimmers { glint_over(mut verts, first, TILE_GLINT) }
+            continue
+        } else if material == ARMOR_ELYTRA {
+            let (x, y, z, drop) = elytra_target(ent)
+            // A player's wings ease a tenth of the way there each frame; anything else wears them there at once.
+            if et == ENTITY_TYPE_PLAYER {
+                x = ent.elytra_x + (x - ent.elytra_x) * 0.1f32
+                y = ent.elytra_y + (y - ent.elytra_y) * 0.1f32
+                z = ent.elytra_z + (z - ent.elytra_z) * 0.1f32
+            }
+            q += render_layer_definition(mut verts, mut inds, elytra_layer_definition(x, y, z, drop), root, anim, ELYTRA_SHEET_X, ARMOR_SHEETS_Y, sky8, blk8, false)
+        } else {
+            let sheet_x = ARMOR_SHEETS_X + (material - 1u32) * 64u32
+            let sheet_y = ARMOR_SHEETS_Y + if slot == 1u32 { 32u32 } else { 0u32 }
+            let from = verts.len()
+            q += emit_armor_piece(mut verts, mut inds, ent, slot, root, anim, sheet_x, sheet_y, sky8, blk8)
+            if material == ARMOR_LEATHER {
+                // The dye, or `DyedItemColor.LEATHER_COLOR`, under the untinted stitching overlay.
+                let dye = ent.dyes[slot.to_u64()]
+                tint_vertices(mut verts, from, (dye >> 16u32) & 255u32, (dye >> 8u32) & 255u32, dye & 255u32)
+                q += emit_armor_piece(mut verts, mut inds, ent, slot, root, anim, LEATHER_OVERLAY_SHEET_X, sheet_y, sky8, blk8)
+            }
+            if ent.trim_at[slot.to_u64()] != 0u8 {
+                let (trim_x, trim_y) = trim_sheet_at(ent.trim_at[slot.to_u64()].to_u64() - 1u64)
+                q += emit_armor_piece(mut verts, mut inds, ent, slot, root, anim, trim_x, trim_y, sky8, blk8)
+            }
+        }
+        if shimmers { glint_over(mut verts, first, TILE_GLINT_ARMOR) }
+    }
+    q
+}
+
+/// Worn-armour materials stored per slot in `RemoteEntity.gear`; 1..7 also index the armour sheets.
+pub const ARMOR_NONE: u32 = 0u32
+pub const ARMOR_LEATHER: u32 = 1u32
+pub const ARMOR_ELYTRA: u32 = 8u32
+pub const ARMOR_PUMPKIN: u32 = 9u32
+/// `models/armor/<material>_layer_1.png`, layer 2 below it; then the leather overlay and the elytra.
+pub const ARMOR_SHEETS_Y: u32 = 3_456u32
+pub const ARMOR_SHEETS_X: u32 = 128u32
+pub const LEATHER_OVERLAY_SHEET_X: u32 = 576u32
+pub const ELYTRA_SHEET_X: u32 = 640u32
+
+/// Item registry id to worn material.
+/// @derived net/minecraft/world/item/ArmorMaterials
+pub fn worn_armor_material(item_id: i32) -> u16 {
+    if item_id >= 856 && item_id <= 879 {
+        // leather, chainmail, iron, diamond, golden, netherite: four pieces each.
+        let set = (item_id - 856) / 4
+        if set == 3 { 4u16 } else if set == 4 { 5u16 } else { (set + 1).to_u16() }
+    } else if item_id == 794 { 7u16 }
+    else if item_id == 773 { 8u16 }
+    else if item_id == 323 { 9u16 }
+    else { 0u16 }
+}
+
+/// The standing player as `InventoryScreen` poses it, feet at the origin, for the GUI to project.
+/// @derived net/minecraft/client/gui/screens/inventory/InventoryScreen.renderEntityInInventoryFollowsMouse
+pub fn emit_gui_player_model(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, body_yaw_deg: f32, head_yaw_rad: f32, head_pitch_rad: f32, slim: bool,
+) {
+    let pose = Pose4.rot_y((180.0f32 - body_yaw_deg) * 0.0174532925f32)
+        .mul(Pose4.scaling(-0.9375f32, -0.9375f32, 0.9375f32))
+        .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
+    let anim = MobAnimPose { head_y: head_yaw_rad }
+    anim.head_x = head_pitch_rad
+    anim.r_arm_z = 0.05f32
+    anim.l_arm_z = -0.05f32
+    let _ = render_layer_definition(mut verts, mut inds, player_layer_definition(slim), pose, anim, ENTITY_SHEET_STEVE_X, ENTITY_SHEET_STEVE_Y, 255u8, 255u8, false)
+}
+
+priv fn biped_root_pose(ent: RemoteEntity) -> Pose4 {
+    // `PlayerRenderer.scale`, `IllagerRenderer.scale`, `WitchRenderer.scale`
+    let t = ent.entity_type
+    let small = t == ENTITY_TYPE_PLAYER || t == ENTITY_TYPE_ILLUSIONER || t == ENTITY_TYPE_PILLAGER || t == ENTITY_TYPE_VINDICATOR || t == ENTITY_TYPE_EVOKER || t == ENTITY_TYPE_WITCH
+    living_root(ent, if small { 0.9375f32 } else if t == ENTITY_TYPE_HUSK { 1.0625f32 } else if t == ENTITY_TYPE_WITHER_SKELETON { 1.2f32 } else if t == ENTITY_TYPE_GIANT { 6.0f32 } else { 1.0f32 })
+}
+
+/// `ItemInHandLayer.renderArmWithItem` for one hand: the item hangs from the posed arm and takes its
+/// model's `thirdperson_*hand` display transform; the left hand mirrors it.
+/// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer & net/minecraft/client/renderer/block/model/ItemTransform.apply
+priv fn emit_hand_item(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, item: u16, left: bool,
+    reg: BakedRegistry, sky8: u8, blk8: u8,
+) -> u64 {
+    let stand = ent.entity_type == ENTITY_TYPE_ARMOR_STAND
+    let anim = humanoid_anim(ent)
+    let arm = biped_part_pose(if left { 3u8 } else { 2u8 }, stand)
+    let xr = arm.x_rot + if left { anim.l_arm_x } else { anim.r_arm_x }
+    let yr = arm.y_rot + if left { anim.l_arm_y } else { anim.r_arm_y }
+    let zr = arm.z_rot + if left { anim.l_arm_z } else { anim.r_arm_z }
+    let side: f32 = if left { -1.0f32 } else { 1.0f32 }
+    // `SkeletonModel.translateToHand`: a skeleton's arm is thin, so what it holds sits a pixel inwards.
+    let thin = ent.entity_type == ENTITY_TYPE_SKELETON || ent.entity_type == ENTITY_TYPE_STRAY
+        || ent.entity_type == ENTITY_TYPE_WITHER_SKELETON || ent.entity_type == ENTITY_TYPE_BOGGED
+    // `PlayerModel.translateToHand`: a slim arm holds half a pixel further out.
+    let slim = ent.entity_type == ENTITY_TYPE_PLAYER && ent.skin.to_u32() < 9u32
+    let shift: f32 = if thin { side } else if slim { 0.5f32 * side } else { 0.0f32 }
+    let illager = ent.entity_type == ENTITY_TYPE_PILLAGER || ent.entity_type == ENTITY_TYPE_VINDICATOR
+        || ent.entity_type == ENTITY_TYPE_EVOKER || ent.entity_type == ENTITY_TYPE_ILLUSIONER
+    // An illager's arms are its own model's, which does not breathe as a man's do.
+    let at = if illager { illager_hand_frame(ent, left) }
+        else { biped_root_pose(ent).apply_model_part(arm.x + shift + side * anim.arm_in, arm.y + if anim.crouch { 3.2f32 } else { 0.0f32 }, arm.z + side * anim.arm_back, xr, yr, zr) }
+    // `ItemProperties` `cast`: the rod in the main hand, else the one in the other.
+    let rod = item.to_u32().to_u64().to_i32() == ITEM_ID_FISHING_ROD
+    let cast = ent.casting && rod && (item == ent.main_item || ent.main_item.to_u32().to_u64().to_i32() != ITEM_ID_FISHING_ROD)
+    emit_item_from_hand(mut verts, mut inds, at, item, left, reg, sky8, blk8, cast)
+}
+
+/// The rest of `renderArmWithItem`, once the pose stands where the arm's `translateToHand` leaves it.
+priv fn emit_item_from_hand(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, hand: Pose4, item: u16, left: bool, reg: BakedRegistry, sky8: u8, blk8: u8, cast: bool) -> u64 {
+    let side: f32 = if left { -1.0f32 } else { 1.0f32 }
+    let at = hand.mul(Pose4.rot_x(-1.5707963f32)).mul(Pose4.rot_y(3.1415927f32))
+        .mul(Pose4.translation(side / 16.0f32, 0.125f32, -0.625f32))
+    emit_item_shown(mut verts, mut inds, at, item, left, false, reg, sky8, blk8, cast)
+}
+
+/// `ItemRenderer.render`: the model's display transform for where it is seen, then the model about its middle.
+/// @derived net/minecraft/client/renderer/entity/ItemRenderer.render
+priv fn emit_item_shown(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, at: Pose4, item: u16, left: bool, ground: bool,
+    reg: BakedRegistry, sky8: u8, blk8: u8, cast: bool) -> u64 {
+    if item == 0u16 { return 0u64 }
+    let id = item.to_u32().to_u64().to_i32()
+    // A trident lying or carried in a mouth is its flat picture.
+    let trident = id == ITEM_ID_TRIDENT && !ground
+    let shield = id == ITEM_ID_SHIELD
+    let (tile, _) = reg.item_visual(id)
+    let block = reg.resolve_item_state(40_000u16 + item)
+    if !trident && !shield && tile == 0u32 && block == 0u16 { return 0u64 }
+    let kind: u64 = if trident { HELD_TRIDENT }
+        else if shield { HELD_SHIELD }
+        else if id == ITEM_ID_CROSSBOW { HELD_CROSSBOW }
+        else if id == ITEM_ID_BOW { HELD_BOW }
+        else if id == ITEM_ID_FISHING_ROD { HELD_ROD }
+        else if tile == 0u32 { HELD_BLOCK }
+        else if item.to_u64() < reg.handheld_items.len() && reg.handheld_items[item.to_u64()] { HELD_HANDHELD }
+        else { HELD_GENERATED }
+    let index = if ground { 16u64 + kind } else { kind * 2u64 + if left { 1u64 } else { 0u64 } }
+    if index >= reg.held_transforms.len() { return 0u64 }
+    let disp = reg.held_transforms[index]
+    // A model without its own left-hand entry uses the right-hand one.
+    if !disp.loaded && !ground { disp = reg.held_transforms[kind * 2u64] }
+    // `handheld`, the bow, the rod and the crossbow say nothing of the ground: they lie as `generated` has them.
+    if !disp.loaded && ground { disp = reg.held_transforms[16u64 + HELD_GENERATED] }
+    if left {
+        disp.tx = -disp.tx
+        disp.rot_y = -disp.rot_y
+        disp.rot_z = -disp.rot_z
+    }
+    let pose = at.apply_item_transform(disp).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    if trident || shield {
+        // `BlockEntityWithoutLevelRenderer`: `scale(1, -1, -1)` over the entity model.
+        let model = pose.mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32))
+        if shield {
+            return emit_shield(mut verts, mut inds, pose, sky8, blk8)
+        }
+        // `TridentModel.createLayer`: pole, crossbar and three tines (boxes on half pixels in x and z).
+        let half = model.mul(Pose4.translation(-0.5f32 / 16.0f32, 0.0f32, -0.5f32 / 16.0f32))
+        let boxes: [[i32; 8]; 5] = [
+            [0, 6, 0, 2, 0, 1, 25, 1],
+            [4, 0, -1, 0, 0, 3, 2, 1],
+            [4, 3, -2, -3, 0, 1, 4, 1],
+            [0, 0, 0, -4, 0, 1, 4, 1],
+            [4, 3, 2, -3, 0, 1, 4, 1],
+        ]
+        let q: u64 = 0u64
+        for i in 0u64..boxes.len() {
+            q += emit_extra_uv_box(mut verts, mut inds, half, boxes[i], TRIDENT_SHEET_X, TRIDENT_SHEET_Y, sky8, blk8, false)
+        }
+        return q
+    }
+    if tile > 0u32 {
+        if id == ITEM_ID_CROSSBOW && reg.looks.len() > id.to_u64() { tile = reg.looks[id.to_u64()].layers[0u64] }
+        if cast {
+            let held = ContainerSlotItem { item_id: id, count: 1, turn: 1.0f32 }
+            let look = reg.look_of(held, ItemUse.none())
+            if look < reg.looks.len() && reg.looks[look].layers.len() > 0u64 { tile = reg.looks[look].layers[0u64] }
+        }
+        return emit_item_model_generator_mesh(pose, tile, sky8, blk8, reg, mut verts, mut inds)
+    }
+    append_posed_item_block(mut verts, mut inds, reg, block, pose, sky8, blk8)
+}
+
+/// Both hands of one biped. A skeleton's bow is emitted with its body.
+pub fn emit_held_items(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
+    let main: u16 = if ent.entity_type == ENTITY_TYPE_SKELETON && ent.main_item == 801u16 { 0u16 } else { ent.main_item }
+    let first = verts.len()
+    let q = emit_hand_item(mut verts, mut inds, ent, main, ent.lefty, reg, sky8, blk8)
+    if reg.entity_foil(ent.foils, FOIL_MAIN, main.to_i32()) { glint_over(mut verts, first, item_glint_tile(main.to_i32())) }
+    let other = verts.len()
+    q += emit_hand_item(mut verts, mut inds, ent, ent.off_item, !ent.lefty, reg, sky8, blk8)
+    if reg.entity_foil(ent.foils, FOIL_OFF, ent.off_item.to_i32()) { glint_over(mut verts, other, item_glint_tile(ent.off_item.to_i32())) }
+    q
+}
+
+pub const ITEM_ID_SHIELD: i32 = 1_162
+priv const ITEM_ID_TRIDENT: i32 = 1_188
+/// `BakedRegistry.held_transforms` holds a (right, left) pair for each of these, in this order.
+pub const HELD_GENERATED: u64 = 0u64
+pub const HELD_HANDHELD: u64 = 1u64
+pub const HELD_TRIDENT: u64 = 2u64
+pub const HELD_SHIELD: u64 = 3u64
+pub const HELD_BLOCK: u64 = 4u64
+pub const HELD_CROSSBOW: u64 = 5u64
+pub const HELD_BOW: u64 = 6u64
+pub const HELD_ROD: u64 = 7u64
+pub const ITEM_ID_CROSSBOW: i32 = 1_192
+pub const ITEM_ID_BOW: i32 = 801
+priv const ITEM_ID_FISHING_ROD: i32 = 931
+pub const ITEM_ID_SPYGLASS: i32 = 933
+pub const ITEM_ID_FIREWORK_ROCKET: i32 = 1_112
+/// `entity/trident.png`
+pub const TRIDENT_SHEET_X: u32 = 256u32
+pub const TRIDENT_SHEET_Y: u32 = 3_136u32
+
+/// An item frame hung in the block the server names, turned to its side of it, with what it holds under its model's
+/// `fixed` transform. A glow frame lights itself to 5 and what it holds in full.
+/// @derived net/minecraft/client/renderer/entity/ItemFrameRenderer.render
+priv fn emit_item_frame(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
+    if reg.frame_models.len() < 4u64 { return 0u64 }
+    let glow = ent.entity_type == ENTITY_TYPE_GLOW_ITEM_FRAME
+    let d2r: f32 = 0.0174532925f32
+    let at = Pose4.translation(
+        floor_f32_to_i32(ent.x.to_f32()).to_f32() + 0.5f32,
+        floor_f32_to_i32(ent.y.to_f32()).to_f32() + 0.5f32,
+        floor_f32_to_i32(ent.z.to_f32()).to_f32() + 0.5f32,
+    )
+        .mul(Pose4.rot_x(ent.pitch_deg * d2r))
+        .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * d2r))
+    let model: u64 = if glow { 2u64 } else { 0u64 }
+    let five = vanilla_light_to_u8(5.0f32)
+    // `ItemFrameRenderer.render`: an invisible frame shows only what is in it.
+    let q = if ent.invisible { 0u64 } else {
+        emit_posed_elements(mut verts, mut inds, reg, reg.frame_models[model], reg.frame_models[model + 1u64],
+            at.mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32)), sky8, if glow && five > blk8 { five } else { blk8 })
+    }
+    if ent.item_state == 0u16 { return q }
+    let item = ContainerSlotItem { item_id: ent.item_state.to_i32(), count: 1 }
+    let look = reg.look_of(item, ItemUse.none())
+    if look >= reg.looks.len() { return q }
+    // `ItemRenderer.renderStatic` as things on display show it: the model's `fixed` transform.
+    let pose = at.mul(Pose4.translation(0.0f32, 0.0f32, if ent.invisible { 0.5f32 } else { 0.4375f32 }))
+        .mul(Pose4.rot_z((ent.villager_prof & 7u8).to_f32() * 45.0f32 * d2r))
+        .mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32))
+        .apply_item_transform(reg.looks[look].fixed)
+        .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    let first = verts.len()
+    q += emit_item_shape(mut verts, mut inds, pose, item, look, if glow { 255u8 } else { sky8 }, if glow { 255u8 } else { blk8 }, reg)
+    if !reg.has_foil(item) && reg.entity_foil(ent.foils, FOIL_OWN, item.item_id) { glint_over(mut verts, first, TILE_GLINT) }
+    q
+}
+
+// -----------------------------------------------------------------------------
+// Exact Vanilla 1.21.1 `EnderDragonRenderer` & `EndCrystalRenderer` `LayerDefinition` models
+// -----------------------------------------------------------------------------
+
+/// Emits a rotating, bobbing Vanilla 1.21.1 End Crystal (`entity/end_crystal/end_crystal.png`, 128x64)
+/// derived 1:1 from `EndCrystalRenderer.createBodyLayer()` and `EndCrystalRenderer.render()`.
+/// @derived net/minecraft/client/renderer/entity/EndCrystalRenderer.createBodyLayer & render
+priv fn emit_end_crystal_entity(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    ent: RemoteEntity,
+    t: f32,
+    sky8: u8,
+    blk8: u8,
+) -> u64 {
+    let sx = ENTITY_SHEET_END_CRYSTAL_X
+    let sy = ENTITY_SHEET_END_CRYSTAL_Y
+    let s_bob = std.f32.sin(t * 0.2f32) * 0.5f32 + 0.5f32
+    let bob_y = (s_bob * s_bob + s_bob) * 0.4f32 - 1.4f32
+    let spin_rad = (t * 3.0f32) * 0.0174532925f32
+    let sin45: f32 = 0.70710678f32
+    let tilt_rot = Pose4.rot_axis(1.04719755f32, sin45, 0.0f32, sin45) // exact PI/3 around (SIN_45, 0, SIN_45)
+
+    let base_cube = CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -6.0f32, oy: 0.0f32, oz: -6.0f32, dx: 12.0f32, dy: 4.0f32, dz: 12.0f32, inflate: 0.0f32, mirror: false }
+    let glass_cube = CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -4.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: 0.0f32, mirror: false }
+    let core_cube = CubeDef { tex_u: 32.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -4.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: 0.0f32, mirror: false }
+
+    let quads: u64 = 0u64
+    let p = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        .mul(Pose4.scaling(2.0f32, 2.0f32, 2.0f32))
+        .mul(Pose4.translation(0.0f32, -0.5f32, 0.0f32))
+    if ent.show_bottom() {
+        quads += compile_model_part_cube(mut verts, mut inds, p, base_cube, 2.0f32, sx, sy, sky8, blk8, false)
+    }
+    p = p.mul(Pose4.rot_y(spin_rad))
+        .mul(Pose4.translation(0.0f32, 1.5f32 + bob_y * 0.5f32, 0.0f32))
+        .mul(tilt_rot)
+    quads += compile_model_part_cube(mut verts, mut inds, p, glass_cube, 2.0f32, sx, sy, sky8, blk8, false)
+    p = p.mul(Pose4.scaling(0.875f32, 0.875f32, 0.875f32))
+        .mul(tilt_rot)
+        .mul(Pose4.rot_y(spin_rad))
+    quads += compile_model_part_cube(mut verts, mut inds, p, glass_cube, 2.0f32, sx, sy, sky8, blk8, false)
+    p = p.mul(Pose4.scaling(0.875f32, 0.875f32, 0.875f32))
+        .mul(tilt_rot)
+        .mul(Pose4.rot_y(spin_rad))
+    // `EndCrystalRenderer.render` passes the entity's normal `packedLight` (`iload 6`) to all 3 parts (base, glass, cube).
+    quads += compile_model_part_cube(mut verts, mut inds, p, core_cube, 2.0f32, sx, sy, sky8, blk8, false)
+    quads
+}
+
+/// `EndCrystal.getY`: how far its bob has it above or below two blocks over itself.
+/// @derived net/minecraft/client/renderer/entity/EndCrystalRenderer.getY
+priv fn crystal_bob(t: f32) -> f32 {
+    let s = std.f32.sin(t * 0.2f32) * 0.5f32 + 0.5f32
+    (s * s + s) * 0.4f32 - 1.4f32
+}
+
+/// An entity's age with the part of a tick being drawn, and for a crystal the number its `time` counted from.
+priv fn beam_clock(world: VoxelWorld, ent: RemoteEntity) -> f32 {
+    let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+    if ent.entity_type == ENTITY_TYPE_END_CRYSTAL && world.items_bob_apart { age + item_bob_start(ent.entity_id) * 20.0f32 } else { age }
+}
+
+/// `renderCrystalBeams`: eight strips from a narrow black end, two blocks above `from`, widening and whitening over
+/// `(dx, dy, dz)`, the picture running along them a hundredth of its height a tick. It is cut wherever that picture
+/// starts over, since an atlas cannot repeat it.
+/// @derived net/minecraft/client/renderer/entity/EnderDragonRenderer.renderCrystalBeams
+priv fn emit_crystal_beam(mut mesh: ChunkMesh, from: (f32, f32, f32), dx: f32, dy: f32, dz: f32, t: f32, sky8: u8, blk8: u8) {
+    let flat = std.f32.sqrt(dx * dx + dz * dz)
+    let long = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let half_pi: f32 = 1.5707964f32
+    let p = Pose4.translation(from.0, from.1 + 2.0f32, from.2)
+        .mul(Pose4.rot_y(-std.f32.atan2(dz, dx) - half_pi))
+        .mul(Pose4.rot_x(-std.f32.atan2(flat, dy) - half_pi))
+    // Every vertex's normal is straight down, turned with the beam.
+    let at = p.transform_pt(0.0f32, 0.0f32, 0.0f32); let under = p.transform_pt(0.0f32, -1.0f32, 0.0f32)
+    let shade = entity_light_of_normal(math.Vec3.new(under.0 - at.0, under.1 - at.1, under.2 - at.2))
+    let meta = pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, sky8, blk8)
+    let v0 = -t * 0.01f32
+    let v1 = long / 32.0f32 - t * 0.01f32
+    let aw = ATLAS_WIDTH.to_f32(); let ah = ATLAS_HEIGHT.to_f32()
+    let (last_x, last_y, last_u) = (0.0f32, 0.75f32, 0.0f32)
+    for k in 1u32..9u32 {
+        let turn = k.to_f32() * 6.2831855f32 / 8.0f32
+        let x = std.f32.sin(turn) * 0.75f32; let y = std.f32.cos(turn) * 0.75f32
+        let u = k.to_f32() / 8.0f32
+        let near = v0
+        while near < v1 {
+            let start = std.f32.floor(near)
+            let far = std.f32.min(v1, start + 1.0f32)
+            let base = mesh.vertices.len().to_u32()
+            for (side, v) in [(0u32, near), (0u32, far), (1u32, far), (1u32, near)] {
+                let along = (v - v0) / (v1 - v0)
+                let wide = 0.2f32 + 0.8f32 * along
+                let (sx, sy, su) = if side == 0u32 { (last_x, last_y, last_u) } else { (x, y, u) }
+                let q = p.transform_pt(sx * wide, sy * wide, long * along)
+                let lit = (along * 255.0f32).to_u32().to_u8()
+                mesh.vertices.push(Vertex {
+                    x: q.0, y: q.1, z: q.2,
+                    u: (SPRITE_CRYSTAL_BEAM_X.to_f32() + su * 16.0f32) / aw,
+                    v: (SPRITE_CRYSTAL_BEAM_Y.to_f32() + (v - start) * 256.0f32) / ah,
+                    tile_id: 0u32, packed_color: pack_vertex_color(lit, lit, lit, shade), packed_meta: meta,
+                })
+            }
+            for n in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 2u32, 1u32, 0u32, 3u32, 2u32] { mesh.indices.push(base + n) }
+            mesh.raw_exposed_faces += 2u64
+            mesh.greedy_quads += 2u64
+            near = far
+        }
+        last_x = x; last_y = y; last_u = u
+    }
+}
+
+/// The healing beams: each crystal's to the block it is told to point at, and each dragon's from the nearest crystal
+/// about it, which every client picks for itself.
+/// @derived net/minecraft/client/renderer/entity/EndCrystalRenderer.render & EnderDragonRenderer.render & EnderDragon.checkCrystals
+pub fn build_crystal_beams_mesh(world: VoxelWorld, anim_time_sec: f32) -> ChunkMesh {
+    let mesh = ChunkMesh.empty()
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        let crystal = ent.entity_type == ENTITY_TYPE_END_CRYSTAL && ent.beam_active()
+        if !crystal && ent.entity_type != ENTITY_TYPE_ENDER_DRAGON { continue }
+        let (ex, ey, ez) = (ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        let (sl, bl) = world.entity_light(ent, floor_f32_to_i32(ex), floor_f32_to_i32(ey), floor_f32_to_i32(ez))
+        let sky8 = vanilla_light_to_u8(sl.to_f32()); let blk8 = vanilla_light_to_u8(bl.to_f32())
+        let t = beam_clock(world, ent)
+        if crystal {
+            let tx = ent.beam_tx.to_i32().to_f32() + 0.5f32
+            let ty = ent.beam_ty.to_i32().to_f32() + 0.5f32
+            let tz = ent.beam_tz.to_i32().to_f32() + 0.5f32
+            emit_crystal_beam(mut mesh, (tx, ty, tz), ex - tx, ey - ty + crystal_bob(t), ez - tz, t, sky8, blk8)
+            continue
+        }
+        // Within 32 blocks of its 16 by 8 box.
+        let nearest = 1.0e9f32
+        let (hx, hy, hz, ht) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        for j in 0u64..keys.len() {
+            let .Some(other) = world.entities.lookup(keys[j]) else { continue }
+            if other.entity_type != ENTITY_TYPE_END_CRYSTAL { continue }
+            let ox = other.x.to_f32() - ex; let oy = other.y.to_f32() - ey; let oz = other.z.to_f32() - ez
+            let far = ox * ox + oy * oy + oz * oz
+            if std.f32.abs(ox) > 41.0f32 || std.f32.abs(oz) > 41.0f32 || oy < -34.0f32 || oy > 40.0f32 || far >= nearest { continue }
+            nearest = far
+            hx = ox; hy = oy; hz = oz; ht = beam_clock(world, other)
+        }
+        if nearest < 1.0e9f32 { emit_crystal_beam(mut mesh, (ex, ey, ez), hx, hy + crystal_bob(ht), hz, t, sky8, blk8) }
+    }
+    mesh
+}
+
+/// `TntRenderer.render`: the block itself about the entity's middle, swelling in its last ten ticks and washed white
+/// every other five of its fuse.
+/// @derived net/minecraft/client/renderer/entity/TntRenderer.render & TntMinecartRenderer.renderWhiteSolidBlock
+priv fn emit_primed_tnt_entity(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
+    let near = if ent.item_state > 0u16 && ent.item_state <= 10u16 { 1.0f32 - (ent.item_state - 1u16).to_u32().to_f32() / 10.0f32 } else { 0.0f32 }
+    let size = 1.0f32 + near * near * near * near * 0.3f32
+    let pose = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.5f32, ent.z.to_f32())
+        .mul(Pose4.scaling(size, size, size))
+        .mul(Pose4.rot_y(-1.5707964f32))
+        .mul(Pose4.translation(-0.5f32, -0.5f32, 0.5f32))
+        .mul(Pose4.rot_y(1.5707964f32))
+    let first = verts.len()
+    // TNT itself until `PrimedTnt.DATA_BLOCK_STATE_ID` names another block.
+    let state: u16 = if ent.variant > 0 { ent.variant.to_u32().to_u16() } else { 2_095u16 }
+    let quads = append_posed_block_model(mut verts, mut inds, reg, state, pose, sky8, blk8)
+    let fuse = if ent.item_state > 0u16 { ent.item_state - 1u16 } else { 80u16 }
+    if ((fuse / 5u16) % 2u16) == 0u16 { wash_block_white(mut verts, first) }
+    quads
+}
+
+/// Where the `copy`th of an unseen illusioner's four stands from it: `getIllusionOffsets` between the last two
+/// scatters, then the renderer's own slow sway.
+/// @derived net/minecraft/world/entity/monster/Illusioner.getIllusionOffsets & aiStep & IllusionerRenderer.render
+priv fn illusion_offset(world: VoxelWorld, ent: RemoteEntity, copy: u32) -> (f32, f32, f32) {
+    let part = std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+    let (tx, ty, tz) = illusion_scatter(ent, ent.illusion_to, copy)
+    if ent.illusion_ticks > 0u8 {
+        let left = std.f32.sqrt(std.f32.sqrt(std.f32.max((ent.illusion_ticks.to_u32().to_f32() - part) / 3.0f32, 0.0f32)))
+        let (fx, fy, fz) = illusion_scatter(ent, ent.illusion_from, copy)
+        tx += (fx - tx) * left; ty += (fy - ty) * left; tz += (fz - tz) * left
+    }
+    let at = copy.to_f32()
+    let age = ent.age.to_f32() + 1.0f32 + part
+    (tx + std.f32.cos(at + age * 0.5f32) * 0.025f32, ty + std.f32.cos(at + age * 0.75f32) * 0.0125f32,
+        tz + std.f32.cos(at + age * 0.7f32) * 0.025f32)
+}
+
+/// One copy's place in the scatter named `seed`, in the range vanilla rolls: up to three blocks along the ground, one up.
+priv fn illusion_scatter(ent: RemoteEntity, seed: u32, copy: u32) -> (f32, f32, f32) {
+    if seed == 0u32 { return (0.0f32, 0.0f32, 0.0f32) }
+    let mixed = (ent.entity_id.to_i64() * 31i64 + seed.to_i64()) * 4i64 + copy.to_i64()
+    let roll = (mixed * 2_654_435_761i64) % 1_000_003i64
+    let r = if roll < 0i64 { -roll } else { roll }
+    let along = ((r % 13i64).to_f32() - 6.0f32) * 0.5f32
+    let up = std.f32.max(((r / 13i64) % 6i64).to_f32() - 4.0f32, 0.0f32)
+    let across = (((r / 78i64) % 13i64).to_f32() - 6.0f32) * 0.5f32
+    (along, up, across)
+}
+
+/// The white end of `OverlayTexture`'s white row on block quads: only a quad read straight from the atlas carries it,
+/// so each is told its own texels.
+priv fn wash_block_white(mut verts: Vec<Vertex>, first: u64) {
+    for i in first..verts.len() {
+        let v = verts[i]
+        let across = (v.tile_id % 64u32).to_f32()
+        let down = (v.tile_id / 64u32).to_f32()
+        v.u = (across + v.u) * 16.0f32 / ATLAS_WIDTH.to_f32()
+        v.v = (down + v.v) * 16.0f32 / ATLAS_HEIGHT.to_f32()
+        v.packed_meta = v.packed_meta | UV_MODE_RAW_ATLAS | (7u32 << ENTITY_WHITE_SHIFT)
+        verts[i] = v
+    }
+}
+
+/// `EntityRenderDispatcher.renderFlame`: flame cards lit as block light 15 under no sky, facing the camera's yaw, `bbWidth * 1.4`
+/// wide, stacked every 0.45 of that unit up to the entity's height, narrowing and stepping back as they rise.
+/// @derived net/minecraft/client/renderer/entity/EntityRenderDispatcher.renderFlame
+priv fn emit_entity_fire_overlay(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    ent: RemoteEntity,
+    reg: BakedRegistry,
+    world: VoxelWorld,
+) -> u64 {
+    // Where the dispatcher stands when it draws the flames: a frame's `getRenderOffset` is still on then, and what
+    // hangs is where its block puts it rather than where the packet does.
+    let (bx, by, bz) = if ent.entity_type == ENTITY_TYPE_ITEM_FRAME || ent.entity_type == ENTITY_TYPE_GLOW_ITEM_FRAME {
+        let d2r: f32 = 0.0174532925f32
+        let flat = std.f32.cos(ent.pitch_deg * d2r)
+        let (lx, ly, lz) = (-std.f32.sin(ent.yaw_deg * d2r) * flat, -std.f32.sin(ent.pitch_deg * d2r), std.f32.cos(ent.yaw_deg * d2r) * flat)
+        // `ItemFrame.recalculateBoundingBox`, then `ItemFrameRenderer.getRenderOffset`: 0.3 out and 0.25 down.
+        (std.f32.floor(ent.x.to_f32()) + 0.5f32 - lx * 0.16875f32, std.f32.floor(ent.y.to_f32()) + 0.25f32 - ly * 0.46875f32,
+            std.f32.floor(ent.z.to_f32()) + 0.5f32 - lz * 0.16875f32)
+    } else if ent.entity_type == ENTITY_TYPE_LEASH_KNOT {
+        (std.f32.floor(ent.x.to_f32()) + 0.5f32, std.f32.floor(ent.y.to_f32()) + 0.375f32, std.f32.floor(ent.z.to_f32()) + 0.5f32)
+    } else if ent.entity_type == ENTITY_TYPE_PAINTING && painting_hung(world, reg, ent) is .Some((_, middle)) {
+        middle
+    } else { (ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32()) }
+    let fire_0 = reg.model_for_state(2_391u16).face_tile(2u32)
+    let fire_1 = if reg.tile_fire_1 != 0u32 { reg.tile_fire_1 } else { fire_0 }
+    let (half_full, full_h) = vanilla_entity_hitbox_size(ent.entity_type)
+    // `Pufferfish.getDefaultDimensions`: half, seven tenths or all of its size as it swells.
+    let swollen: f32 = if ent.entity_type != ENTITY_TYPE_PUFFERFISH { 1.0f32 }
+        else { let puff = ent.villager_prof & 3u8; if puff == 0u8 { 0.5f32 } else if puff == 1u8 { 0.7f32 } else { 1.0f32 } }
+    let half_bb = half_full * swollen
+    let bb_h = full_h * swollen
+    let unit: f32 = half_bb * 2.0f32 * 1.4f32
+    if unit <= 0.0f32 { return 0u64 }
+    let yaw = world.view_yaw_deg * 0.0174532925f32
+    let fx = -std.f32.sin(yaw); let fz = std.f32.cos(yaw)
+    let rx = -fz; let rz = fx
+    let left: f32 = bb_h / unit
+    let lift: f32 = 0.0f32
+    let half: f32 = 0.5f32
+    let depth: f32 = 0.3f32 - left.to_i32().to_f32() * 0.02f32
+    let tier: u32 = 0u32
+    let q: u64 = 0u64
+    while left > 0.0f32 {
+        let tile = if tier % 2u32 == 0u32 { fire_0 } else { fire_1 }
+        let cx = bx - fx * depth * unit
+        let cz = bz - fz * depth * unit
+        let y0 = by - lift * unit
+        let y1 = y0 + 1.4f32 * unit
+        let ax = rx * half * unit; let az = rz * half * unit
+        let mirrored = (tier / 2u32) % 2u32 != 0u32
+        let u0 = if mirrored { 1.0f32 } else { 0.0f32 }
+        let u1 = 1.0f32 - u0
+        push_lit_quad(mut verts, mut inds, (cx - ax, y1, cz - az), (cx - ax, y0, cz - az), (cx + ax, y0, cz + az), (cx + ax, y1, cz + az), u0, 0.0f32, u1, 1.0f32, tile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 0u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8)
+        q += 1u64
+        left -= 0.45f32
+        lift -= 0.45f32
+        half *= 0.9f32
+        depth -= 0.03f32
+        tier += 1u32
+    }
+    q
+}
+
+/// `CubeDeformation` for a layer drawn over a model: grows every quad from `start` outward by
+/// `pad` along its two edges and its outward normal.
+pub fn inflate_quads(mut verts: Vec<Vertex>, start: u64, pad: f32) {
+    let qi = start
+    while qi + 3u64 < verts.len() {
+        let v0 = verts[qi]
+        let v1 = verts[qi + 1u64]
+        let v3 = verts[qi + 3u64]
+        let (ax, ay, az) = unit3(v1.x - v0.x, v1.y - v0.y, v1.z - v0.z)
+        let (bx, by, bz) = unit3(v3.x - v0.x, v3.y - v0.y, v3.z - v0.z)
+        let nx = by * az - bz * ay
+        let ny = bz * ax - bx * az
+        let nz = bx * ay - by * ax
+        for k in 0u64..4u64 {
+            let sa: f32 = if k == 1u64 || k == 2u64 { pad } else { -pad }
+            let sb: f32 = if k >= 2u64 { pad } else { -pad }
+            verts[qi + k].x += ax * sa + bx * sb - nx * pad
+            verts[qi + k].y += ay * sa + by * sb - ny * pad
+            verts[qi + k].z += az * sa + bz * sb - nz * pad
+        }
+        qi += 4u64
+    }
+}
+
+priv fn unit3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let len = std.f32.sqrt(x * x + y * y + z * z)
+    if len < 1.0e-6f32 { return (0.0f32, 0.0f32, 0.0f32) }
+    (x / len, y / len, z / len)
+}
+
+/// One tracked entity's model, lit where it stands: what the mob mesh and the glow outline draw.
+/// The vertex meta bit of a layer vanilla draws with `OverlayTexture.NO_OVERLAY` (a llama's carpet, horse armour).
+const NO_HURT_META: u32 = 0x0400_0000u32
+
+pub fn never_redden(mut verts: Vec<Vertex>, first: u64) {
+    for i in first..verts.len() {
+        let v = verts[i]
+        v.packed_meta = v.packed_meta | NO_HURT_META
+        verts[i] = v
+    }
+}
+
+/// `LivingEntityRenderer.getOverlayCoords`: red while `hurtTime` or `deathTime` runs, on the mob's own sheets from
+/// vertex `first` on. What it holds is an item and keeps its colour.
+pub fn redden_hurt(mut verts: Vec<Vertex>, first: u64, ent: RemoteEntity) {
+    // `EntityRenderer.getBlockLightLevel`: a burning entity is lit as block light 15.
+    if (ent.villager_prof & 0x40u8) != 0u8 {
+        for i in first..verts.len() {
+            let v = verts[i]
+            v.packed_meta = v.packed_meta | (255u32 << 16u32)
+            verts[i] = v
+        }
+    }
+    if (ent.beam_flags & ENTITY_HURT_FLASH_BIT) == 0u8 && ent.hurt_ticks == 0u8 && ent.death_ticks == 0u8 { return }
+    for i in first..verts.len() {
+        let v = verts[i]
+        if (v.packed_meta & (64u32 | NO_HURT_META)) == 64u32 { v.packed_meta = v.packed_meta | ENTITY_HURT_META; verts[i] = v }
+    }
+}
+
+/// `CustomHeadLayer` for a skull worn on the head: on the posed head, a little larger than the block's.
+/// @derived net/minecraft/client/renderer/entity/layers/CustomHeadLayer.render
+pub fn emit_worn_skull(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    // `Items.SKELETON_SKULL` .. `Items.PIGLIN_HEAD`, in registry order.
+    let names: [str; 7] = ["skeleton_skull", "wither_skeleton_skull", "player_head", "zombie_head", "creeper_head", "dragon_head", "piglin_head"]
+    let id = ent.head_item.to_u32()
+    // `Items.WHITE_BANNER` .. `Items.BLACK_BANNER`.
+    let banner = id >= 1_133u32 && id <= 1_148u32
+    if !banner && (id < 1_103u32 || id > 1_109u32) { return 0u64 }
+    let name = if banner { "" } else { names[(id - 1_103u32).to_u64()] }
+    let et = ent.entity_type
+    let trading = et == ENTITY_TYPE_VILLAGER || et == ENTITY_TYPE_ZOMBIE_VILLAGER
+    let piglin = et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE || et == ENTITY_TYPE_ZOMBIFIED_PIGLIN
+    let humanoid = et == ENTITY_TYPE_PLAYER || et == ENTITY_TYPE_ZOMBIE || et == ENTITY_TYPE_HUSK || et == ENTITY_TYPE_DROWNED
+        || et == ENTITY_TYPE_GIANT || et == ENTITY_TYPE_SKELETON || et == ENTITY_TYPE_STRAY || et == ENTITY_TYPE_BOGGED
+        || et == ENTITY_TYPE_WITHER_SKELETON || et == ENTITY_TYPE_PILLAGER || et == ENTITY_TYPE_VINDICATOR
+        || et == ENTITY_TYPE_EVOKER || et == ENTITY_TYPE_ILLUSIONER || et == ENTITY_TYPE_ARMOR_STAND
+    if !humanoid && !trading && !piglin && et != ENTITY_TYPE_WANDERING_TRADER { return 0u64 }
+    let root = if et == ENTITY_TYPE_VILLAGER || et == ENTITY_TYPE_WANDERING_TRADER { living_root(ent, 0.9375f32) } else { biped_root_pose(ent) }
+    let stand = et == ENTITY_TYPE_ARMOR_STAND
+    let neck = biped_part_pose(0u8, stand)
+    let turn: f32 = if stand { 0.0f32 } else { (ent.head_yaw_deg - ent.yaw_deg) * 0.0174532925f32 }
+    let nod: f32 = if stand { 0.0f32 } else { ent.pitch_deg * 0.0174532925f32 }
+    let pose = root
+    if ent.baby && et != ENTITY_TYPE_VILLAGER && et != ENTITY_TYPE_ZOMBIE_VILLAGER {
+        pose = pose.mul(Pose4.translation(0.0f32, 0.03125f32, 0.0f32)).mul(Pose4.scaling(0.7f32, 0.7f32, 0.7f32)).mul(Pose4.translation(0.0f32, 1.0f32, 0.0f32))
+    }
+    pose = pose.apply_model_part(neck.x, if stand { 1.0f32 } else if crouches(ent) { 4.2f32 } else { 0.0f32 }, neck.z, nod, turn, 0.0f32)
+    if banner {
+        // `CustomHeadLayer.translateToHead`, the item model's `display.head` and `ItemRenderer`'s half block back.
+        let hung = pose.mul(Pose4.translation(0.0f32, -0.25f32, 0.0f32)).mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.scaling(0.625f32, -0.625f32, -0.625f32))
+        if trading { hung = hung.mul(Pose4.translation(0.0f32, 0.1875f32, 0.0f32)) }
+        let block = hung.mul(Pose4.translation(0.0f32, 1.0f32, 0.4375f32)).mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.scaling(1.5f32, 1.5f32, 1.5f32))
+            .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+        let dyes: [str; 16] = ["white_banner", "orange_banner", "magenta_banner", "light_blue_banner", "yellow_banner", "lime_banner", "pink_banner", "gray_banner",
+            "light_gray_banner", "cyan_banner", "purple_banner", "blue_banner", "brown_banner", "green_banner", "red_banner", "black_banner"]
+        let first = verts.len()
+        let q = emit_banner_model(mut verts, mut inds, dyes[(id - 1_133u32).to_u64()], false, 0.0f32, block, 0.0f32, sky8, blk8)
+        never_redden(mut verts, first)
+        return q
+    }
+    pose = pose.mul(Pose4.scaling(1.1875f32, 1.1875f32, 1.1875f32))
+    if trading { pose = pose.mul(Pose4.translation(0.0f32, -0.0625f32, 0.0f32)) }
+    if name == "dragon_head" { pose = pose.mul(Pose4.translation(0.0f32, -0.374375f32, 0.0f32)).mul(Pose4.scaling(0.75f32, 0.75f32, 0.75f32)) }
+    let (sx, sy) = skull_sheet(name)
+    let first = verts.len()
+    let q = render_layer_definition(mut verts, mut inds, skull_layer_definition(name), pose, MobAnimPose {}, sx, sy, sky8, blk8, false)
+    never_redden(mut verts, first)
+    q
+}
+
+/// The entity with the degrees `setupRotations` turns it by to shake, which its armour and what it holds share.
+/// @derived net/minecraft/client/renderer/entity/ArmorStandRenderer.setupRotations & LivingEntityRenderer.isShaking
+pub fn shaken(world: VoxelWorld, found: RemoteEntity) -> RemoteEntity {
+    let ent = found
+    let et = ent.entity_type
+    if et == ENTITY_TYPE_ARMOR_STAND {
+        // Struck, for five ticks. The client draws what the last tick left, a whole tick after the one before.
+        let f = (world.game_time - ent.last_hit).to_f32() + 1.0f32
+        if f < 5.0f32 { ent.wiggle = std.f32.sin(f / 1.5f32 * 3.1415927f32) * 3.0f32 }
+    }
+    // `ShulkerRenderer.getRenderOffset`: from the block it left to the one it is in, over six ticks.
+    if et == ENTITY_TYPE_SHULKER && ent.slide > 0u8 {
+        let left = (ent.slide - 1u8).to_u32().to_f32() / 6.0f32
+        let back = (left * left).to_f64()
+        ent.x -= ent.slid_x.to_f64() * back
+        ent.y -= ent.slid_y.to_f64() * back
+        ent.z -= ent.slid_z.to_f64() * back
+    }
+    // Out of the Nether a piglin or a hoglin is turning into its zombified kind, unless it is immune or has no AI
+    // (bits 1 and 2 of its flags).
+    let zombifies = et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE || et == ENTITY_TYPE_HOGLIN
+    if ent.converting || (zombifies && world.dimension != DIM_NETHER && (ent.villager_prof & 0x03u8) == 0u8) {
+        ent.wiggle = -std.f32.cos(ent.age.to_f32() * 3.25f32) * 3.1415927f32 * 0.4f32
+    }
+    ent
+}
+
+/// The layers vanilla still draws on an invisible mob that come from its body's emitter: eyes, saddles, carpets and
+/// animal armour. Each as where it lies in the atlas; armour, skulls and held things are drawn elsewhere.
+priv fn unseen_layers() -> Vec<(u32, u32, u32, u32)> {
+    let kept: Vec<(u32, u32, u32, u32)> = Vec.new()
+    // `spider_eyes` is slot 59 of the variant sheets.
+    kept.push((704u32, VARIANT_SHEETS_Y + 192u32, 64u32, 32u32))
+    kept.push((ENTITY_SHEET_ENDERMAN_EYES_X, ENTITY_SHEET_ENDERMAN_EYES_Y, 64u32, 32u32))
+    kept.push((ENTITY_SHEET_BREEZE_EYES_X, ENTITY_SHEET_BREEZE_EYES_Y, 32u32, 32u32))
+    kept.push((ENTITY_SHEET_PIG_SADDLE_X, ENTITY_SHEET_PIG_SADDLE_Y, 64u32, 32u32))
+    kept.push((ENTITY_SHEET_STRIDER_SADDLE_X, ENTITY_SHEET_STRIDER_SADDLE_Y, 64u32, 128u32))
+    kept.push((TRADER_LLAMA_DECOR_X, TRADER_LLAMA_DECOR_Y, 128u32, 64u32))
+    for dye in 0u32..16u32 { let (x, y) = llama_carpet_at(dye); kept.push((x, y, 128u32, 64u32)) }
+    kept.push((ENTITY_SHEET_WOLF_ARMOR_X, ENTITY_SHEET_WOLF_ARMOR_Y, 64u32, 32u32))
+    kept.push((704u32, HORSE_LAYERS_Y, 256u32, 64u32))
+    kept
+}
+
+/// Adds the quads of one entity's body to the mesh, leaving out what being invisible hides.
+/// @derived net/minecraft/client/renderer/entity/LivingEntityRenderer.render
+pub fn append_seen_layers(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, body: Vec<Vertex>, order: Vec<u32>) -> u64 {
+    let kept = unseen_layers()
+    let quads: u64 = 0u64
+    let at = 0u64
+    while at + 3u64 < body.len() {
+        let u = (body[at].u + body[at + 2u64].u) * 0.5f32 * ATLAS_WIDTH.to_f32()
+        let v = (body[at].v + body[at + 2u64].v) * 0.5f32 * ATLAS_HEIGHT.to_f32()
+        let shown = false
+        for (x, y, w, h) in kept {
+            if u >= x.to_f32() && u < (x + w).to_f32() && v >= y.to_f32() && v < (y + h).to_f32() { shown = true }
+        }
+        if shown {
+            let to = vertices.len().to_u32()
+            for k in 0u64..4u64 { vertices.push(body[at + k]) }
+            let from = (at / 4u64) * 6u64
+            for k in 0u64..6u64 { indices.push(order[from + k] - at.to_u32() + to) }
+            quads += 1u64
+        }
+        at += 4u64
+    }
+    quads
+}
+
+pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry, anim_time_sec: f32) -> u64 {
+    let ent = shaken(world, ent)
+    let first = vertices.len()
+    let quads: u64 = 0u64
+    let bx = floor_f32_to_i32(ent.x.to_f32())
+    let by = floor_f32_to_i32(ent.y.to_f32() + 0.8f32)
+    let bz = floor_f32_to_i32(ent.z.to_f32())
+    let (sl, bl) = world.entity_light(ent, bx, by, bz)
+    let sky8 = vanilla_light_to_u8(sl.to_f32())
+    let blk8 = vanilla_light_to_u8(bl.to_f32())
+    if ent.entity_type == ENTITY_TYPE_ITEM {
+        quads += emit_dropped_item(mut vertices, mut indices, world, ent, reg, anim_time_sec)
+    } else if ent.entity_type == ENTITY_TYPE_FALLING_BLOCK {
+        quads += emit_falling_block(mut vertices, mut indices, world, ent, reg)
+    } else if is_drawn_projectile(ent.entity_type) {
+        quads += emit_projectile(mut vertices, mut indices, ent, reg, sky8, blk8)
+    } else if ent.entity_type == ENTITY_TYPE_OMINOUS_ITEM_SPAWNER {
+        quads += emit_ominous_item(mut vertices, mut indices, world, ent, reg)
+    } else if thrown_item(ent.entity_type) is .Some(_) {
+        quads += emit_thrown_item(mut vertices, mut indices, world, ent, reg)
+    } else if ent.entity_type == ENTITY_TYPE_ITEM_FRAME || ent.entity_type == ENTITY_TYPE_GLOW_ITEM_FRAME {
+        quads += emit_item_frame(mut vertices, mut indices, ent, reg, sky8, blk8)
+    } else if ent.entity_type == ENTITY_TYPE_ENDER_DRAGON {
+        quads += emit_ender_dragon(mut vertices, mut indices, world, ent, sky8, blk8)
+    } else if ent.entity_type == ENTITY_TYPE_END_CRYSTAL {
+        // `EndCrystal.time` counts from a number each client draws for itself, so crystals do not turn in step.
+        let start = if world.items_bob_apart { item_bob_start(ent.entity_id) * 20.0f32 } else { 0.0f32 }
+        let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+        quads += emit_end_crystal_entity(mut vertices, mut indices, ent, age + start, sky8, blk8)
+    } else if ent.entity_type == ENTITY_TYPE_TNT {
+        quads += emit_primed_tnt_entity(mut vertices, mut indices, ent, reg, sky8, blk8)
+    } else {
+        let ent = settle_squid(world, ent)
+        let posed = ent
+        // A mount's saddle and rider are the world's to know; the model shows them.
+        if is_horse_like(ent.entity_type) && world.saddled.contains(ent.entity_id) {
+            posed.stance = posed.stance | (if world.ridden.contains(ent.entity_id) { 0x18u8 } else { 0x08u8 })
+        }
+        // `Strider.tick`: from its first tick a strider out of lava is cold, unless it has no AI.
+        if ent.entity_type == ENTITY_TYPE_STRIDER && anim_time_sec * 20.0f32 > 1.5f32 && (ent.villager_prof & 0x02u8) == 0u8 {
+            let bx = floor_f32_to_i32(ent.x.to_f32()); let bz = floor_f32_to_i32(ent.z.to_f32())
+            let in_lava = is_lava_state(world.get_block(bx, floor_f32_to_i32(ent.y.to_f32()), bz))
+                || is_lava_state(world.get_block(bx, floor_f32_to_i32(ent.y.to_f32() - 0.2f32), bz))
+            if !in_lava { posed.villager_prof = posed.villager_prof | 0x04u8 }
+        }
+        if emit_vanilla_model_mob(mut vertices, mut indices, posed, anim_time_sec * 20.0f32, world.dimension, stands_in_water(world, posed), sky8, blk8) is .Some(drawn) {
+            quads += drawn
+        } else {
+            quads += emit_vanilla_entity(mut vertices, mut indices, ent, reg, sky8, blk8)
+        }
+    }
+    quads += emit_worn_skull(mut vertices, mut indices, ent, sky8, blk8)
+    if ent.entity_type == ENTITY_TYPE_PLAYER {
+        quads += emit_stuck_in_body(mut vertices, mut indices, ent, biped_root_pose(ent), humanoid_anim(ent), sky8, blk8)
+        if (ent.stance & 0x02u8) != 0u8 { quads += emit_riptide_swirls(mut vertices, mut indices, biped_root_pose(ent), ent.age.to_f32() + 1.0f32, sky8, blk8) }
+    }
+    redden_hurt(mut vertices, first, ent)
+    quads
+}
+
+/// Builds the combined GPU mesh for all tracked Vanilla mobs, villagers, iron golems, Ender Dragon,
+/// End Crystals, remote players, and rotating 3D dropped item entities using Mojang `LayerDefinition` models!
+/// @derived net/minecraft/client/renderer/entity/EntityRenderDispatcher.render
+/// `MinecartRenderer`: a cart on a rail is drawn on the rail's centre line, turned and pitched by the
+/// rail's shape, whatever yaw the server sent. Shapes are `north_south`, `east_west`, four slopes, four corners.
+/// @derived net/minecraft/client/renderer/entity/MinecartRenderer.render & net/minecraft/world/entity/vehicle/AbstractMinecart.getPos
+pub fn align_minecart_to_rail(world: VoxelWorld, ent: RemoteEntity) -> RemoteEntity {
+    let t = ent.entity_type
+    let is_cart = t == ENTITY_TYPE_MINECART || t == ENTITY_TYPE_CHEST_MINECART || t == ENTITY_TYPE_HOPPER_MINECART ||
+        t == ENTITY_TYPE_TNT_MINECART || t == ENTITY_TYPE_COMMAND_BLOCK_MINECART || t == ENTITY_TYPE_FURNACE_MINECART ||
+        t == ENTITY_TYPE_SPAWNER_MINECART
+    let out = ent
+    if !is_cart { return out }
+    let bx = floor_f32_to_i32(ent.x.to_f32())
+    let bz = floor_f32_to_i32(ent.z.to_f32())
+    let by = floor_f32_to_i32(ent.y.to_f32())
+    for dy in 0i32..2i32 {
+        let state = world.get_block(bx, by - dy, bz).to_i32()
+        let shape = if state >= 4_662 && state <= 4_681 { (state - 4_662) / 2 }
+            else if state >= 1_944 && state <= 1_991 { ((state - 1_944) % 12) / 2 }
+            else if state >= 9_320 && state <= 9_343 { ((state - 9_320) % 12) / 2 }
+            else { -1 }
+        if shape < 0 { continue }
+        let (yaw, pitch) = match shape {
+            0 => (90.0f32, 0.0f32),
+            1 => (0.0f32, 0.0f32),
+            2 => (180.0f32, -45.0f32),
+            3 => (0.0f32, -45.0f32),
+            4 => (-90.0f32, 45.0f32),
+            5 => (-90.0f32, -45.0f32),
+            6 => (135.0f32, 0.0f32),
+            8 => (-45.0f32, 0.0f32),
+            _ => (45.0f32, 0.0f32),
+        }
+        out.yaw_deg = yaw
+        out.pitch_deg = pitch
+        if shape == 0 || shape == 4 || shape == 5 { out.x = bx.to_f64() + 0.5 }
+        if shape >= 1 && shape <= 3 { out.z = bz.to_f64() + 0.5 }
+        out.y = (by - dy).to_f64() + (if shape >= 2 && shape <= 5 { 0.5625 } else { 0.0625 })
+        break
+    }
+    out
+}
+
+/// Draws what every cart in the world carries.
+/// @derived net/minecraft/client/renderer/entity/MinecartRenderer.render
+pub fn append_minecart_contents_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(found) = world.entities.lookup(keys[i]) else { continue }
+        let ent = align_minecart_to_rail(world, found)
+        let (sl, bl) = world.entity_light(ent, floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
+        let sky8 = vanilla_light_to_u8(sl.to_f32())
+        let blk8 = vanilla_light_to_u8(bl.to_f32())
+        let q = append_minecart_contents(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
+            + append_display_entity(mut mesh.vertices, mut mesh.indices, world, ent, reg, sky8, blk8)
+            + append_carried_block(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
+        mesh.raw_exposed_faces += q
+        mesh.greedy_quads += q
+    }
+}
+
+/// `CarriedBlockLayer`: the block an enderman holds in both arms, half size, in the enderman's own turn.
+/// @derived net/minecraft/client/renderer/entity/layers/CarriedBlockLayer.render
+priv fn append_carried_block(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8,
+) -> u64 {
+    if ent.entity_type != ENTITY_TYPE_ENDERMAN || ent.item_state == STATE_AIR { return 0u64 }
+    let d2r: f32 = 0.0174532925f32
+    let pose = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+        .mul(Pose4.translation(0.0f32, 0.6875f32, -0.75f32))
+        .mul(Pose4.rot_x(20.0f32 * d2r))
+        .mul(Pose4.rot_y(45.0f32 * d2r))
+        .mul(Pose4.translation(0.25f32, 0.1875f32, 0.25f32))
+        .mul(Pose4.scaling(-0.5f32, -0.5f32, 0.5f32))
+        .mul(Pose4.rot_y(90.0f32 * d2r))
+    append_posed_block_model(mut verts, mut inds, reg, ent.item_state, pose, sky8, blk8)
+}
+
+/// `block_display` and `item_display`: the block fills the unit cube of the display's own space; the item is
+/// centred on its origin, turned half round.
+/// @derived net/minecraft/client/renderer/entity/DisplayRenderer
+priv fn append_display_entity(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry, around_sky: u8, around_blk: u8,
+) -> u64 {
+    if ent.item_state == STATE_AIR { return 0u64 }
+    let look = if world.displays.lookup(ent.entity_id) is .Some(kept) { kept } else { DisplayLook {} }
+    let part = std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+    let shown = look.at(ent.age.to_i32(), 1.0f32 + part)
+    let at = display_root(world, ent, look, shown)
+    let (sky8, blk8) = display_light(look, around_sky, around_blk)
+    if ent.entity_type == ENTITY_TYPE_BLOCK_DISPLAY {
+        return append_posed_block_model(mut verts, mut inds, reg, ent.item_state, at, sky8, blk8)
+    }
+    if ent.entity_type != ENTITY_TYPE_ITEM_DISPLAY { return 0u64 }
+    let pose = at.mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    let held = reg.resolve_item_state(ent.item_state)
+    if held >= 30_000u16 {
+        return emit_item_model_generator_mesh(pose, (held - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds)
+    }
+    if held == STATE_AIR { return 0u64 }
+    append_posed_block_model(mut verts, mut inds, reg, held, pose, sky8, blk8)
+}
+
+/// The block a chest, TNT, hopper, furnace, spawner or command-block cart carries, at three quarters size.
+/// @derived net/minecraft/client/renderer/entity/MinecartRenderer.renderMinecartContents
+priv fn append_minecart_contents(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8,
+) -> u64 {
+    let t = ent.entity_type
+    // `getDisplayBlockState` and `getDisplayOffset`: the cart's own where it has them, else its type's. A furnace
+    // cart with fuel shows its furnace lit.
+    let cart = t == ENTITY_TYPE_MINECART || t == ENTITY_TYPE_CHEST_MINECART || t == ENTITY_TYPE_HOPPER_MINECART
+        || t == ENTITY_TYPE_TNT_MINECART || t == ENTITY_TYPE_COMMAND_BLOCK_MINECART
+        || t == ENTITY_TYPE_FURNACE_MINECART || t == ENTITY_TYPE_SPAWNER_MINECART
+    let (state, offset): (u16, f32) = if cart && ent.cart_custom { (ent.cart_block, ent.cart_offset.to_i32().to_f32()) }
+        else if t == ENTITY_TYPE_FURNACE_MINECART && ent.item_state == 1u16 { (4_294u16, 6.0f32) }
+        else if t == ENTITY_TYPE_CHEST_MINECART { (2_955u16, 8.0f32) }
+        else if t == ENTITY_TYPE_TNT_MINECART { (2_095u16, 6.0f32) }
+        else if t == ENTITY_TYPE_HOPPER_MINECART { (9_225u16, 1.0f32) }
+        else if t == ENTITY_TYPE_FURNACE_MINECART { (4_295u16, 6.0f32) }
+        else if t == ENTITY_TYPE_SPAWNER_MINECART { (2_873u16, 6.0f32) }
+        else if t == ENTITY_TYPE_COMMAND_BLOCK_MINECART { (7_912u16, 6.0f32) }
+        else { return 0u64 }
+    if state == STATE_AIR { return 0u64 }
+    let pose = minecart_root(ent, 0.0f32)
+        .mul(Pose4.scaling(0.75f32, 0.75f32, 0.75f32))
+        .mul(Pose4.translation(-0.5f32, (offset - 8.0f32) / 16.0f32, 0.5f32))
+        .mul(Pose4.rot_y(1.5707964f32))
+    append_posed_block_model(mut verts, mut inds, reg, state, pose, sky8, blk8)
+}
+
+/// `CreeperPowerLayer`: a powered creeper's model grown by 2px, its armour sheet added over the frame
+/// at half brightness and full light, the sheet sliding along both ways.
+/// @derived net/minecraft/client/renderer/entity/layers/EnergySwirlLayer.render
+pub fn append_creeper_power_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        let creeper = ent.entity_type == ENTITY_TYPE_CREEPER && (ent.villager_prof & 1u8) != 0u8
+        // `WitherBoss.isPowered`: half of its 300 health or less.
+        let wither = ent.entity_type == ENTITY_TYPE_WITHER && (ent.dead || world.entity_health.lookup(keys[i]) is .Some(hp) && hp <= 150.0f32)
+        if !creeper && !wither { continue }
+        let first = mesh.vertices.len()
+        let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+        let q = if creeper { emit_creeper_armor(mut mesh.vertices, mut mesh.indices, ent, age) }
+            else { emit_wither_armor(mut mesh.vertices, mut mesh.indices, ent, age) }
+        for vi in first..mesh.vertices.len() {
+            let pc = mesh.vertices[vi].packed_color
+            let r0 = (pc & 255u32) / 2u32
+            let g0 = ((pc >> 8u32) & 255u32) / 2u32
+            let b0 = ((pc >> 16u32) & 255u32) / 2u32
+            // `energySwirl` takes no diffuse shade and no lightmap.
+            mesh.vertices[vi].packed_color = 0xff00_0000u32 | (b0 << 16u32) | (g0 << 8u32) | r0
+            mesh.vertices[vi].packed_meta = mesh.vertices[vi].packed_meta | 128u32
+            mesh.vertices[vi].tile_id = ADDITIVE_TILE
+        }
+        mesh.raw_exposed_faces += q
+        mesh.greedy_quads += q
+    }
+}
+
+/// A lightning bolt's quads are their own colour, three tenths opaque, with no picture.
+pub const LIGHTNING_TILE: u32 = 4_089u32
+
+/// Each bolt: a trunk and two forks, sixteen blocks a step up to 128 above where it strikes, each drawn as four ever
+/// wider tubes added over what is behind.
+/// @derived net/minecraft/client/renderer/entity/LightningBoltRenderer.render
+/// @derived net/minecraft/client/renderer/entity/LightningBoltRenderer.quad
+pub fn append_lightning_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
+    for b in 0u64..world.bolts.len() {
+        let (id, seed) = world.bolts[b]
+        let .Some(ent) = world.entities.lookup(id) else { continue }
+        let (ox, oy, oz) = (ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        let xs: [f32; 8] = [0.0f32; 8]
+        let zs: [f32; 8] = [0.0f32; 8]
+        let (x, z) = (0.0f32, 0.0f32)
+        let walk = JavaRandom.seeded(seed)
+        for up in 0u64..8u64 {
+            let i = 7u64 - up
+            xs[i] = x
+            zs[i] = z
+            x += bolt_step(mut walk, 11u64)
+            z += bolt_step(mut walk, 11u64)
+        }
+        for shell in 0u32..4u32 {
+            let luck = JavaRandom.seeded(seed)
+            for fork in 0u32..3u32 {
+                let top: u32 = 7u32 - fork
+                let bottom: u32 = if fork > 0u32 { top - 2u32 } else { 0u32 }
+                let px = xs[top.to_u64()] - x
+                let pz = zs[top.to_u64()] - z
+                for below in 0u32..(top - bottom + 1u32) {
+                    let n = top - below
+                    let (sx, sz) = (px, pz)
+                    let wide: u64 = if fork == 0u32 { 11u64 } else { 31u64 }
+                    px += bolt_step(mut luck, wide)
+                    pz += bolt_step(mut luck, wide)
+                    let over = 0.1f32 + shell.to_f32() * 0.2f32
+                    let under = over
+                    if fork == 0u32 {
+                        over *= n.to_f32() * 0.1f32 + 1.0f32
+                        under *= (n.to_f32() - 1.0f32) * 0.1f32 + 1.0f32
+                    }
+                    for side in [(false, false, true, false), (true, false, true, true), (true, true, false, true), (false, true, false, false)] {
+                        let (a, c, d, e) = side
+                        push_bolt_quad(mut mesh, [
+                            (ox + px + if a { under } else { -under }, oy + (n * 16u32).to_f32(), oz + pz + if c { under } else { -under }),
+                            (ox + sx + if a { over } else { -over }, oy + ((n + 1u32) * 16u32).to_f32(), oz + sz + if c { over } else { -over }),
+                            (ox + sx + if d { over } else { -over }, oy + ((n + 1u32) * 16u32).to_f32(), oz + sz + if e { over } else { -over }),
+                            (ox + px + if d { under } else { -under }, oy + (n * 16u32).to_f32(), oz + pz + if e { under } else { -under }),
+                        ])
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `nextInt(bound) - bound / 2`.
+priv fn bolt_step(mut r: JavaRandom, bound: u64) -> f32 { r.below(bound).to_u32().to_f32() - (bound / 2u64).to_u32().to_f32() }
+
+priv fn push_bolt_quad(mut mesh: ChunkMesh, at: [(f32, f32, f32); 4]) {
+    let base = mesh.vertices.len().to_u32()
+    for k in 0u64..4u64 {
+        mesh.vertices.push(Vertex {
+            x: at[k].0, y: at[k].1, z: at[k].2, u: 0.0f32, v: 0.0f32, tile_id: LIGHTNING_TILE,
+            packed_color: pack_vertex_color(114u8, 114u8, 127u8, 1.0f32), packed_meta: pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, 255u8, 255u8),
+        })
+    }
+    for n in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { mesh.indices.push(base + n) }
+    mesh.raw_exposed_faces += 1u64
+    mesh.greedy_quads += 1u64
+}
+
+/// Marks the quads among an entity mesh's see-through ones that are drawn in the additive slot instead.
+pub const ADDITIVE_TILE: u32 = 4_090u32
+
+/// `entity/creeper/creeper_armor.png`
+pub const SPRITE_CREEPER_ARMOR_X: u32 = 768u32
+pub const SPRITE_CREEPER_ARMOR_Y: u32 = 4_224u32
+
+pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_sec: f32) -> ChunkMesh {
+    let keys = world.entities.keys_view()
+    let count = keys.len()
+    let vertices: Vec<Vertex> = Vec.with_capacity(count * 240u64)
+    let indices: Vec<u32> = Vec.with_capacity(count * 360u64)
+    let quads: u64 = 0u64
+
+    for i in 0u64..count {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        // `Blaze.isOnFire`: while it is charged, whatever else says.
+        if (ent.villager_prof & 0x40u8) != 0u8 || (ent.entity_type == ENTITY_TYPE_BLAZE && (ent.mob_flags & 0x01u8) != 0u8) {
+            quads += emit_entity_fire_overlay(mut vertices, mut indices, ent, reg, world)
+        }
+        if ent.entity_type == ENTITY_TYPE_VEX || ent.entity_type == ENTITY_TYPE_ALLAY || !is_supported_mob_type(ent.entity_type) && !is_model_mob(ent.entity_type) && thrown_item(ent.entity_type) is .None && !is_drawn_projectile(ent.entity_type) && ent.entity_type != ENTITY_TYPE_OMINOUS_ITEM_SPAWNER { continue }
+        // `IllusionerRenderer.render`: an unseen illusioner is four of itself, each swaying about its own place.
+        if ent.invisible && ent.entity_type == ENTITY_TYPE_ILLUSIONER {
+            for copy in 0u32..4u32 {
+                let (dx, dy, dz) = illusion_offset(world, ent, copy)
+                let one = ent
+                one.x += dx.to_f64(); one.y += dy.to_f64(); one.z += dz.to_f64()
+                quads += emit_entity_body(mut vertices, mut indices, world, one, reg, anim_time_sec)
+            }
+            continue
+        }
+        // Item frames hide their own wood; a shulker its own shell.
+        if ent.invisible && is_living_type(ent.entity_type) && ent.entity_type != ENTITY_TYPE_SHULKER {
+            let body: Vec<Vertex> = Vec.new()
+            let order: Vec<u32> = Vec.new()
+            let _ = emit_entity_body(mut body, mut order, world, ent, reg, anim_time_sec)
+            quads += append_seen_layers(mut vertices, mut indices, body, order)
+            continue
+        }
+        quads += emit_entity_body(mut vertices, mut indices, world, ent, reg, anim_time_sec)
+    }
+
+    ChunkMesh {
+        vertices,
+        indices,
+        raw_exposed_faces: quads,
+        greedy_quads: quads,
+    }
+}
+
+/// A shield without a banner, under its item's pose.
+/// @derived net/minecraft/client/model/ShieldModel.createLayer & net/minecraft/client/renderer/BlockEntityWithoutLevelRenderer.renderByItem
+pub fn emit_shield(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, sky8: u8, blk8: u8) -> u64 {
+    let model = pose.mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32))
+    emit_extra_uv_box(mut verts, mut inds, model, [0, 0, -6, -11, -2, 12, 22, 1], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, false)
+        + emit_extra_uv_box(mut verts, mut inds, model, [26, 0, -1, -3, -1, 2, 6, 6], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, false)
+}

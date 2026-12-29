@@ -1,0 +1,1979 @@
+/// Pure-Blood Minecraft 1.21.1 (Protocol 767) entity combat, entity interaction, and survival
+/// respawn packet builders + ray-vs-entity AABB intersection (`Entity.getBoundingBox`).
+namespace voxel_client
+
+/// The protocol ids of the attributes read here: their places in the registry.
+/// @derived net/minecraft/world/entity/ai/attributes/Attributes.<clinit>
+const ATTRIBUTE_MAX_HEALTH: i32 = 18
+const ATTRIBUTE_MOVEMENT_SPEED: i32 = 21
+
+/// What a player has before the server says otherwise.
+/// @derived net/minecraft/world/entity/player/Player.createAttributes
+priv fn player_attributes() -> [f64; 32] {
+    let a: [f64; 32] = [0.0; 32]
+    a[7u64] = 1.0
+    a[10u64] = 1.0
+    a[13u64] = 0.08
+    a[14u64] = (0.42f32).to_f64()
+    a[21u64] = (0.1f32).to_f64()
+    a[23u64] = 3.0
+    a[24u64] = 1.0
+    a[25u64] = 0.3
+    a[27u64] = 0.6
+    a
+}
+
+pub const S2C_ANIMATE: i32 = 0x03
+pub const S2C_BLOCK_EVENT: i32 = 0x08
+pub const S2C_BLOCK_ENTITY_DATA: i32 = 0x07
+pub const S2C_CHANGE_DIFFICULTY: i32 = 0x0b
+pub const C2S_CLIENT_COMMAND: i32 = 0x09
+pub const C2S_INTERACT: i32 = 0x16
+pub const C2S_PLAYER_ABILITIES: i32 = 0x23
+pub const C2S_PLAYER_COMMAND: i32 = 0x25
+pub const C2S_PLAYER_INPUT: i32 = 0x26
+pub const C2S_USE_ITEM: i32 = 0x39
+pub const PLAYER_CMD_STOP_SLEEPING: i32 = 2
+/// `ServerboundPlayerCommandPacket.Action.OPEN_INVENTORY`.
+pub const PLAYER_CMD_OPEN_INVENTORY: i32 = 7
+pub const S2C_COOLDOWN: i32 = 0x17
+pub const S2C_DAMAGE_EVENT: i32 = 0x1a
+pub const S2C_EXPLODE: i32 = 0x20
+pub const S2C_ENTITY_EVENT: i32 = 0x1f
+pub const ENTITY_EVENT_ATTACK: u8 = 4u8
+pub const ENTITY_EVENT_STUNNED: u8 = 39u8
+pub const S2C_HURT_ANIMATION: i32 = 0x24
+pub const S2C_MOVE_VEHICLE: i32 = 0x31
+pub const S2C_INITIALIZE_BORDER: i32 = 0x25
+pub const S2C_LEVEL_EVENT: i32 = 0x28
+pub const S2C_LEVEL_PARTICLES: i32 = 0x29
+pub const S2C_LIGHT_UPDATE: i32 = 0x2a
+pub const S2C_PLAYER_ABILITIES: i32 = 0x38
+pub const S2C_PLAYER_COMBAT_KILL: i32 = 0x3c
+pub const S2C_REMOVE_MOB_EFFECT: i32 = 0x43
+pub const S2C_SET_ACTION_BAR_TEXT: i32 = 0x4c
+pub const S2C_SET_BORDER_CENTER: i32 = 0x4d
+pub const S2C_SET_BORDER_LERP_SIZE: i32 = 0x4e
+pub const S2C_SET_BORDER_SIZE: i32 = 0x4f
+pub const S2C_SET_CHUNK_CACHE_CENTER: i32 = 0x54
+pub const S2C_SET_CHUNK_CACHE_RADIUS: i32 = 0x55
+pub const S2C_SET_DEFAULT_SPAWN: i32 = 0x56
+pub const S2C_SET_ENTITY_MOTION: i32 = 0x5a
+pub const S2C_SET_EQUIPMENT: i32 = 0x5b
+pub const S2C_SET_PASSENGERS: i32 = 0x5f
+pub const S2C_SET_SIMULATION_DISTANCE: i32 = 0x62
+pub const S2C_SET_SUBTITLE_TEXT: i32 = 0x63
+pub const S2C_SET_TITLE_TEXT: i32 = 0x65
+pub const S2C_SET_TITLES_ANIMATION: i32 = 0x66
+pub const S2C_CLEAR_TITLES: i32 = 0x0f
+pub const S2C_SOUND_ENTITY: i32 = 0x67
+pub const S2C_SOUND: i32 = 0x68
+pub const S2C_STOP_SOUND: i32 = 0x6a
+pub const S2C_TAKE_ITEM_ENTITY: i32 = 0x6f
+pub const S2C_UPDATE_MOB_EFFECT: i32 = 0x76
+pub const MOB_EFFECT_SPEED: i32 = 0
+pub const MOB_EFFECT_SLOWNESS: i32 = 1
+pub const MOB_EFFECT_HASTE: i32 = 2
+pub const MOB_EFFECT_MINING_FATIGUE: i32 = 3
+pub const MOB_EFFECT_JUMP_BOOST: i32 = 7
+pub const MOB_EFFECT_NIGHT_VISION: i32 = 15
+pub const ENTITY_REACH_BLOCKS: f32 = 3.0f32
+
+/// `ItemCooldowns$CooldownInstance`, counted down in ticks.
+@derive(Copy, Eq)
+pub struct ItemCooldown {
+    pub item_id: i32
+    pub total: i32
+    pub left: i32
+}
+
+/// What the server does to this player's speed, in blocks a tick: sets it, adds to it, or stops it along each axis whose bit is not in `kept`.
+@derive(Copy, Eq)
+pub enum ServerPush {
+    Sets([f64; 3])
+    Adds([f64; 3])
+    Stops { kept: u8 }
+}
+
+/// Live server-synced combat, knockback velocity, hurt-flash, spawn/center, break-burst, and sound counters.
+@derive(Eq)
+pub struct CombatSyncState {
+    pub hurt_yaw_deg: f32
+    /// Ticks left of the last blow's ten (`LivingEntity.hurtTime`).
+    pub hurt_left: i32
+    pub center_cx: i32
+    pub center_cz: i32
+    pub spawn_x: i32
+    pub spawn_y: i32
+    pub spawn_z: i32
+    pub last_level_event: i32
+    pub damage_events: u64
+    pub hurt_anims: u64
+    pub entity_events: u64
+    /// Your own `Player.permissionLevel`, which the server tells by entity events 24 to 28.
+    pub permission: u8 = 0u8
+    pub level_events: u64
+    pub animate_events: u64
+    pub death_events: u64
+    pub level_ups: u64
+    pub mob_effect_updates: u64
+    pub passenger_updates: u64
+    pub title_events: u64
+    pub border_updates: u64
+    /// The chat lines seen at the last tick, and how many ticks each has been there.
+    pub chat_seen: Vec<str> = []
+    pub chat_ages: Vec<i32> = []
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub title_left: i32 = 0
+    pub action_bar: str = ""
+    pub action_bar_left: i32 = 0
+    /// Ticks since the death screen came up.
+    pub dead_ticks: u32 = 0u32
+    /// The entity whose eyes the server has this player look through; its own, or 0, for its own.
+    pub watches: i32 = 0
+    pub title_fade_in: i32
+    pub title_stay: i32
+    pub title_fade_out: i32
+    pub border_cx: f64
+    pub border_cz: f64
+    /// As it is now, on its way or not.
+    pub border_half_size: f64
+    pub border_change: BorderChange
+    pub abilities_flags: u8
+    pub abilities_synced: bool
+    pub abilities_updates: u64
+    pub fly_speed: f32
+    pub walk_speed: f32
+    pub cooldown_events: u64
+    /// The items that may not be used again yet.
+    pub cooldowns: Vec<ItemCooldown>
+    pub has_forced_hotbar: bool
+    pub forced_hotbar_slot: u32
+    pub pickup_events: u64
+    pub last_pickup_amount: i32
+    pub explosion_events: u64
+    pub particle_events: u64
+    pub light_updates: u64
+    pub attr_updates: u64
+    pub attr_speed_scale: f32
+    /// Each attribute of this player by its id, without sprinting's share of the speed.
+    pub own_attributes: [f64; 32]
+    /// Whether the server's last word on speed had sprinting's share in it.
+    pub sprint_share: Option<bool>
+    /// Since they were last looked at, in the order they came: a speed sent after a blast has that blast in it.
+    pub pushes: Vec<ServerPush>
+    pub max_health: f32
+    pub simulation_distance: u8
+    pub difficulty: u8
+    pub difficulty_locked: bool
+    pub block_events: u64
+    pub riding_vehicle_eid: i32
+    pub speed_amp: i8
+    pub slowness_amp: i8
+    pub haste_amp: i8
+    pub fatigue_amp: i8
+    pub jump_amp: i8
+    pub has_night_vision: bool
+    pub player_dead: bool
+    pub equipment_updates: u64
+    /// `StatsCounter`: each `type id` the server has given a figure for.
+    pub stats: Map<str, i32>
+    pub stats_arrived: bool
+}
+
+/// `Gui.setOverlayMessage`: the line over the hotbar stays 60 ticks.
+pub fn CombatSyncState.show_action_bar(mut combat: CombatSyncState, text: str) {
+    combat.action_bar = text.clone()
+    combat.action_bar_left = 60
+}
+
+/// Ages the chat lines by a tick. The log only grows at its end and drops from its front, so the
+/// lines still there are the longest tail of the old log that starts the new one.
+pub fn CombatSyncState.tick_chat(mut combat: CombatSyncState, lines: [str]) {
+    let old = combat.chat_seen.len()
+    let kept: u64 = if old < lines.len() { old } else { lines.len() }
+    while kept > 0u64 {
+        let same = true
+        for i in 0u64..kept {
+            if combat.chat_seen[old - kept + i] != lines[i] { same = false; break }
+        }
+        if same { break }
+        kept -= 1u64
+    }
+    let ages: Vec<i32> = []
+    let seen: Vec<str> = []
+    for i in 0u64..lines.len() {
+        ages.push(if i < kept { combat.chat_ages[old - kept + i] + 1 } else { 1 })
+        seen.push(lines[i].clone())
+    }
+    combat.chat_ages = ages
+    combat.chat_seen = seen
+}
+
+/// A closed chat's line is solid for 180 ticks and gone at 200.
+/// @derived net/minecraft/client/gui/components/ChatComponent.getTimeFactor
+pub fn chat_line_alpha(age: i32) -> f32 {
+    let left = (1.0f32 - age.to_f32() / 200.0f32) * 10.0f32
+    let f = if left < 0.0f32 { 0.0f32 } else if left > 1.0f32 { 1.0f32 } else { left }
+    f * f
+}
+
+/// `Gui.tick` for the title and action bar timers, `ItemCooldowns.tick`, and how long since a blow or death.
+pub fn CombatSyncState.tick_titles(mut combat: CombatSyncState) {
+    if combat.hurt_left > 0i32 { combat.hurt_left -= 1i32 }
+    if combat.player_dead { combat.dead_ticks += 1u32 } else { combat.dead_ticks = 0u32 }
+    if combat.action_bar_left > 0 { combat.action_bar_left -= 1 }
+    let i = combat.cooldowns.len()
+    while i > 0u64 {
+        i -= 1u64
+        combat.cooldowns[i].left -= 1
+        if combat.cooldowns[i].left <= 0 { let _ = try combat.cooldowns.remove(i) }
+    }
+    if combat.title_left > 0 {
+        combat.title_left -= 1
+        if combat.title_left == 0 { combat.title = ""; combat.subtitle = "" }
+    }
+}
+
+/// The title's opacity: in over `fade_in` ticks, out over `fade_out`.
+/// @derived net/minecraft/client/gui/Gui.renderTitle
+pub fn CombatSyncState.title_alpha(combat: CombatSyncState, partial: f32 = 0.0f32) -> f32 {
+    let ticks = combat.title_left
+    if ticks <= 0 { return 0.0f32 }
+    // `partial` of the next tick has passed.
+    let left = ticks.to_f32() - partial
+    let alpha = if ticks > combat.title_fade_out + combat.title_stay && combat.title_fade_in > 0 {
+        ((combat.title_fade_in + combat.title_stay + combat.title_fade_out).to_f32() - left) / combat.title_fade_in.to_f32()
+    } else if ticks <= combat.title_fade_out && combat.title_fade_out > 0 {
+        left / combat.title_fade_out.to_f32()
+    } else {
+        1.0f32
+    }
+    if alpha < 0.0f32 { 0.0f32 } else if alpha > 1.0f32 { 1.0f32 } else { alpha }
+}
+
+/// @derived net/minecraft/client/gui/Gui.renderOverlayMessage
+pub fn CombatSyncState.action_bar_alpha(combat: CombatSyncState, partial: f32 = 0.0f32) -> f32 {
+    if combat.action_bar_left <= 0 { return 0.0f32 }
+    let left = combat.action_bar_left.to_f32() - partial
+    if left >= 20.0f32 { 1.0f32 } else if left <= 0.0f32 { 0.0f32 } else { left / 20.0f32 }
+}
+
+/// Constructs default idle `CombatSyncState`.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener
+pub fn CombatSyncState.new() -> CombatSyncState {
+    CombatSyncState {
+        hurt_yaw_deg: 0.0f32,
+        hurt_left: 0i32,
+        center_cx: 0, center_cz: 0,
+        spawn_x: 0, spawn_y: 64, spawn_z: 0,
+        last_level_event: 0,
+        damage_events: 0u64,
+        hurt_anims: 0u64,
+        entity_events: 0u64,
+        permission: 0u8,
+        level_events: 0u64,
+        animate_events: 0u64,
+        death_events: 0u64,
+        level_ups: 0u64,
+        mob_effect_updates: 0u64,
+        passenger_updates: 0u64,
+        title_events: 0u64,
+        border_updates: 0u64,
+        title_fade_in: 10, title_stay: 70, title_fade_out: 20,
+        border_cx: 0.0, border_cz: 0.0, border_half_size: 29_999_984.0, border_change: BorderChange {},
+        abilities_flags: 0u8, abilities_synced: false, abilities_updates: 0u64,
+        fly_speed: 0.05f32, walk_speed: 0.1f32,
+        cooldown_events: 0u64, cooldowns: [],
+        has_forced_hotbar: false, forced_hotbar_slot: 0u32,
+        pickup_events: 0u64, last_pickup_amount: 0,
+        explosion_events: 0u64, particle_events: 0u64, light_updates: 0u64,
+        attr_updates: 0u64, attr_speed_scale: 1.0f32, max_health: 20.0f32, own_attributes: player_attributes(), sprint_share: .None, pushes: [],
+        simulation_distance: 10u8, difficulty: 2u8, difficulty_locked: false, block_events: 0u64,
+        riding_vehicle_eid: 0,
+        speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
+        has_night_vision: false,
+        player_dead: false,
+        equipment_updates: 0u64,
+        stats: Map.new(), stats_arrived: false,
+    }
+}
+
+/// Builds Play C2S `PlayerCommand` (`0x25`, protocol 767) payload for sprint/sneak transitions.
+/// @derived net/minecraft/network/protocol/game/ServerboundPlayerCommandPacket
+pub fn build_player_command_payload(entity_id: i32, action_id: i32, data: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut b, entity_id); mc_write_varint(mut b, action_id); mc_write_varint(mut b, data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `PlayerCommand (0x25)` for Start/Stop Sprinting and Press/Release Shift.
+/// @derived net/minecraft/client/player/LocalPlayer.sendIsSprintingIfNeeded
+pub fn McClientConn.send_player_command(mut conn: McClientConn, action_id: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_player_command_payload(conn.entity_id, action_id, 0)
+    queue_packet(mut conn.tx, C2S_PLAYER_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Horses, donkeys, mules, their undead and camels: the mounts with a jump bar.
+pub fn is_horse_like(et: i32) -> bool {
+    et == ENTITY_TYPE_HORSE || et == ENTITY_TYPE_DONKEY || et == ENTITY_TYPE_MULE || et == ENTITY_TYPE_CAMEL
+        || et == ENTITY_TYPE_SKELETON_HORSE || et == ENTITY_TYPE_ZOMBIE_HORSE
+}
+
+/// Whether the inventory key opens the mount's window instead of your own.
+/// @derived net/minecraft/client/player/LocalPlayer.isServerControlledInventory
+pub fn rides_with_inventory(world: VoxelWorld, vehicle: i32) -> bool {
+    if vehicle <= 0 { return false }
+    let .Some(mount) = world.entities.lookup(vehicle) else { return false }
+    // Every mount with a window of its own: the horses, the chested llamas and a boat with a chest.
+    let et = mount.entity_type
+    is_horse_like(et) || et == ENTITY_TYPE_LLAMA || et == ENTITY_TYPE_TRADER_LLAMA || et == ENTITY_TYPE_CHEST_BOAT
+}
+
+/// What `Gui` shows while riding `vehicle`: its hearts (0 for a boat or cart), how many half hearts are
+/// full, and whether the jump bar replaces the experience bar. Without an attribute update the maximum
+/// is the mob's own default.
+/// @derived net/minecraft/client/gui/Gui.renderVehicleHealth, getVehicleMaxHearts & renderJumpMeter
+pub fn vehicle_hud(world: VoxelWorld, vehicle: i32) -> (i32, i32, bool) {
+    if vehicle <= 0 { return (0, 0, false) }
+    let .Some(ent) = world.entities.lookup(vehicle) else { return (0, 0, false) }
+    let et = ent.entity_type
+    let base = if et == ENTITY_TYPE_HORSE || et == ENTITY_TYPE_DONKEY || et == ENTITY_TYPE_MULE || et == ENTITY_TYPE_LLAMA || et == ENTITY_TYPE_TRADER_LLAMA { 53.0f32 }
+        else if et == ENTITY_TYPE_SKELETON_HORSE || et == ENTITY_TYPE_ZOMBIE_HORSE { 15.0f32 }
+        else if et == ENTITY_TYPE_CAMEL { 32.0f32 }
+        else if et == ENTITY_TYPE_STRIDER { 20.0f32 }
+        else if et == ENTITY_TYPE_PIG { 10.0f32 }
+        else { return (0, 0, false) }
+    let max = match world.entity_max_health.lookup(vehicle) { .Some(m) => m, .None => base }
+    let health = match world.entity_health.lookup(vehicle) { .Some(h) => h, .None => max }
+    let hearts = (max + 0.5f32).to_i64().to_i32() / 2
+    (if hearts > 30 { 30 } else { hearts }, std.f32.ceil(health).to_i32(), is_horse_like(et) && world.saddled.contains(vehicle))
+}
+
+/// Builds Play C2S `UseItem` (`0x39`, protocol 767) payload (hand, sequence, yaw, pitch) for right-clicking air.
+/// @derived net/minecraft/network/protocol/game/ServerboundUseItemPacket
+pub fn build_use_item_payload(hand: i32, seq: i32, yaw_deg: f32, pitch_deg: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    mc_write_varint(mut b, hand); mc_write_varint(mut b, seq)
+    mc_write_f32_be(mut b, yaw_deg); mc_write_f32_be(mut b, pitch_deg)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `UseItem (0x39)` for food, ender pearls, bows, shields, and right-click air items.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.useItem
+pub fn McClientConn.send_use_item(mut conn: McClientConn, hand: i32, yaw_deg: f32, pitch_deg: f32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    // One number each, as digging and placing take them: the next is not taken before it is said.
+    let seq = conn.action_sequence
+    conn.action_sequence += 1
+    let p = build_use_item_payload(hand, seq, yaw_deg, pitch_deg)
+    queue_packet(mut conn.tx, C2S_USE_ITEM, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// The world border's four sides: least x and z, then most.
+/// @derived net/minecraft/world/level/border/WorldBorder.getMinX
+pub fn CombatSyncState.border_sides(combat: CombatSyncState) -> [f64; 4] {
+    combat.border_now().sides
+}
+
+/// Computes Vanilla 1.21.1 survival block-mining speed multiplier from Haste (`2`) and Mining Fatigue (`3`).
+/// @derived net/minecraft/world/entity/player/Player.getDestroySpeed
+pub fn CombatSyncState.mining_speed_mult(combat: CombatSyncState) -> f32 {
+    let m: f32 = 1.0f32
+    if combat.haste_amp >= 0i8 { m *= 1.0f32 + 0.20f32 * (combat.haste_amp.to_i32() + 1).to_f32() }
+    if combat.fatigue_amp >= 0i8 {
+        let f = if combat.fatigue_amp == 0i8 { 0.3f32 } else if combat.fatigue_amp == 1i8 { 0.09f32 } else if combat.fatigue_amp == 2i8 { 0.0027f32 } else { 0.00081f32 }
+        m *= f
+    }
+    m
+}
+
+/// Records `S2C_SET_EXPERIENCE` level-up feedback when `new_level > prev_level`.
+/// @derived net/minecraft/client/player/LocalPlayer.setExperienceValues
+pub fn record_xp_update(
+    got_prev: bool,
+    prev_level: i32,
+    new_level: i32,
+    mut combat: CombatSyncState,
+    mut chat_messages: Vec<str>,
+) {
+    if got_prev && new_level > prev_level {
+        combat.level_ups += 1u64
+        chat_messages.push("[XP] Level up! Level ${new_level}")
+        if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
+    }
+}
+
+priv fn stops_flight(world: VoxelWorld, state: u16) -> bool {
+    state.to_u64() < world.colliders.len() && world.colliders[state.to_u64()]
+}
+
+/// Notes which block states stop a thing in flight, once for a world.
+pub fn VoxelWorld.learn_colliders(mut world: VoxelWorld, reg: BakedRegistry) {
+    world.colliders = Vec.with_capacity(30_000u64)
+    for state in 0u16..30_000u16 { world.colliders.push(reg.is_solid_collider(state)) }
+}
+
+priv fn touches_solid(world: VoxelWorld, x: f64, y: f64, z: f64) -> bool {
+    let ways: [(f64, f64, f64); 6] = [(0.06, 0.0, 0.0), (-0.06, 0.0, 0.0), (0.0, 0.06, 0.0), (0.0, -0.06, 0.0), (0.0, 0.0, 0.06), (0.0, 0.0, -0.06)]
+    for (dx, dy, dz) in ways {
+        if stops_flight(world, world.get_block(floor_f32_to_i32((x + dx).to_f32()), floor_f32_to_i32((y + dy).to_f32()), floor_f32_to_i32((z + dz).to_f32()))) { return true }
+    }
+    false
+}
+
+/// One client tick of every flying projectile: move, drag, gravity, and stay
+/// where it first strikes a solid block. Projectiles turn to face along their velocity.
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.tick & Projectile.lerpRotation
+pub fn step_projectiles(mut world: VoxelWorld) {
+    if world.projectile_motion.len() == 0u64 { return }
+    let eids: Vec<i32> = []
+    let kview = world.projectile_motion.keys_view()
+    for i in 0u64..kview.len() { eids.push(kview[i]) }
+    for i in 0u64..eids.len() {
+        let eid = eids[i]
+        let .Some(held) = world.projectile_motion.lookup(eid) else { continue }
+        let .Some(ent) = world.entities.lookup(eid) else { let _ = world.projectile_motion.remove(eid); continue }
+        // `FireworkRocketEntity.tick`: one flying free gathers speed and climbs, before it moves. One boosting
+        // an elytra is carried by its flyer instead.
+        let m = if ent.entity_type != ENTITY_TYPE_FIREWORK_ROCKET || ent.attached { held }
+            else { ProjectileMotion { vx: held.vx * 1.15, vy: held.vy + 0.04, vz: held.vz * 1.15, gravity: held.gravity, drag: held.drag } }
+        // `AbstractArrow.shouldFall`: one at rest with a block within 0.06 of it stays stuck there.
+        let arrow = ent.entity_type == ENTITY_TYPE_ARROW || ent.entity_type == ENTITY_TYPE_SPECTRAL_ARROW
+        if (arrow || ent.entity_type == ENTITY_TYPE_TRIDENT) && m.vx == 0.0 && m.vy == 0.0 && m.vz == 0.0 && touches_solid(world, ent.x, ent.y, ent.z) {
+            let _ = world.projectile_motion.remove(eid)
+            continue
+        }
+        let flat = std.f32.sqrt((m.vx * m.vx + m.vz * m.vz).to_f32())
+        let heading = std.f32.atan2(m.vx.to_f32(), m.vz.to_f32()) * 57.29578f32
+        let climb = std.f32.atan2(m.vy.to_f32(), flat) * 57.29578f32
+        // An arrow or spit comes round to its heading a fifth a tick from the way it was thrown; one that was
+        // given no facing takes its heading at once.
+        let eases = arrow || ent.entity_type == ENTITY_TYPE_TRIDENT || ent.entity_type == ENTITY_TYPE_LLAMA_SPIT
+        if eases && (ent.yaw_deg != 0.0f32 || ent.pitch_deg != 0.0f32) {
+            ent.yaw_deg = heading - wrap_degrees(heading - ent.yaw_deg) * 0.8f32
+            ent.pitch_deg = climb - wrap_degrees(climb - ent.pitch_deg) * 0.8f32
+        } else {
+            ent.yaw_deg = heading
+            ent.pitch_deg = climb
+        }
+        let struck = false
+        for s in 1i32..17i32 {
+            let f = s.to_f64() / 16.0
+            let nx = ent.x + m.vx * f
+            let ny = ent.y + m.vy * f
+            let nz = ent.z + m.vz * f
+            let st = world.get_block(floor_f32_to_i32(nx.to_f32()), floor_f32_to_i32(ny.to_f32()), floor_f32_to_i32(nz.to_f32()))
+            if stops_flight(world, st) {
+                ent.x = nx; ent.z = nz
+                ent.y = ny
+                struck = true
+                break
+            }
+        }
+        if struck {
+            let _ = world.projectile_motion.remove(eid)
+        } else {
+            ent.x += m.vx; ent.y += m.vy; ent.z += m.vz
+            world.projectile_motion.insert(eid, ProjectileMotion { vx: m.vx * m.drag, vy: m.vy * m.drag - m.gravity, vz: m.vz * m.drag, gravity: m.gravity, drag: m.drag })
+        }
+        world.entities.insert(eid, ent)
+        world.entities_dirty = true
+    }
+}
+
+/// Runs as many whole client ticks of every entity as `dt_sec` completes.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.tickNonPassenger
+pub fn step_entity_lerps(mut world: VoxelWorld, dt_sec: f32) {
+    world.anim_ticks += dt_sec * 20.0f32
+    if world.block_events.len() > 0u64 || world.moving_blocks.len() > 0u64 { world.entities_dirty = true }
+    world.block_tick_accum += dt_sec
+    while world.block_tick_accum >= 0.0499f32 {
+        world.block_tick_accum -= 0.05f32
+        tick_block_entities(mut world)
+        world.tick_conduits()
+        if world.blocks_part.is_none() { world.tick_moving_blocks() }
+    }
+    if world.entities.len() == 0u64 { return }
+    world.entity_tick_accum += dt_sec
+    while world.entity_tick_accum >= 0.0499f32 {
+        world.entity_tick_accum -= 0.05f32
+        tick_entities(mut world)
+        step_projectiles(mut world)
+    }
+}
+
+/// One tick: timers, the arm swing, a third of what is left of a move (two left: half), then
+/// `WalkAnimationState` from how far that took it.
+/// @derived net/minecraft/world/entity/LivingEntity.tick, aiStep & calculateEntityAnimation
+priv fn tick_entities(mut world: VoxelWorld) {
+    let eids: Vec<i32> = Vec.with_capacity(world.entities.len())
+    let kview = world.entities.keys_view()
+    for i in 0u64..kview.len() { eids.push(kview[i]) }
+    for i in 0u64..eids.len() {
+        let eid = eids[i]
+        let .Some(ent) = world.entities.lookup(eid) else { continue }
+        ent.age += 1u32
+        // `LivingEntity.updateSwimAmount` & `fallFlyTicks`. `Pose.SWIMMING` is 3.
+        ent.fly_ticks = if !ent.flying { 0u16 } else if ent.fly_ticks < 1_000u16 { ent.fly_ticks + 1u16 } else { ent.fly_ticks }
+        ent.swim_amount = if ent.pose == 3u8 { std.f32.min(ent.swim_amount + 0.09f32, 1.0f32) } else { std.f32.max(ent.swim_amount - 0.09f32, 0.0f32) }
+        if ent.swim_amount > 0.0f32 { ent.swims_wet = stands_in_water(world, ent) }
+        // `Slime.tick`, and `decreaseSquish` of it and of `MagmaCube`.
+        let magma = ent.entity_type == ENTITY_TYPE_MAGMA_CUBE
+        if magma || ent.entity_type == ENTITY_TYPE_SLIME {
+            ent.squish += (ent.squish_to - ent.squish) * 0.5f32
+            let grounded = (ent.stance & 0x20u8) != 0u8
+            if grounded && !ent.was_grounded { ent.squish_to = -0.5f32 }
+            else if !grounded && ent.was_grounded { ent.squish_to = 1.0f32 }
+            ent.was_grounded = grounded
+            ent.squish_to *= if magma { 0.9f32 } else { 0.6f32 }
+        }
+        // `PrimedTnt.tick` burns its own fuse down; the word holds one more than it.
+        if ent.entity_type == ENTITY_TYPE_TNT && ent.item_state > 1u16 { ent.item_state -= 1u16 }
+        // `Camel.isInPoseTransition`: one that last stood up under 52 ticks ago is still rising.
+        ent.rising = ent.entity_type == ENTITY_TYPE_CAMEL && ent.pose_tick >= 0i64 && world.game_time - ent.pose_tick < 52i64
+        if ent.rising && ent.age == 2u32 {
+            ent.left_pose = POSE_SITTING
+            ent.left_at = 1u32
+        }
+        // `Camel.setupAnimationStates`: an idle at once, then one every four to six seconds.
+        if ent.entity_type == ENTITY_TYPE_CAMEL && ent.age >= 2u32 {
+            if ent.idle_left == 0u8 {
+                let roll = (ent.entity_id.to_i64() * 31i64 + ent.age.to_i64()) % 40i64
+                ent.idle_left = (80i64 + if roll < 0i64 { -roll } else { roll }).to_u8()
+                ent.idle_at = ent.age - 1u32
+            } else {
+                ent.idle_left -= 1u8
+            }
+        }
+        // `Allay.tick`: it spins for fifteen ticks of every 55 it dances.
+        if ent.entity_type == ENTITY_TYPE_ALLAY {
+            if ent.dancing {
+                ent.dance_ticks += 1u32
+                if ent.dance_ticks % 55u32 < 15u32 { if ent.spin_ticks < 15u8 { ent.spin_ticks += 1u8 } } else if ent.spin_ticks > 0u8 { ent.spin_ticks -= 1u8 }
+            } else {
+                ent.dance_ticks = 0u32
+                ent.spin_ticks = 0u8
+            }
+        }
+        // `Fox.tick`.
+        if ent.entity_type == ENTITY_TYPE_FOX {
+            ent.fox_tilt += ((if (ent.mob_flags & 0x08u8) != 0u8 { 1.0f32 } else { 0.0f32 }) - ent.fox_tilt) * 0.4f32
+            ent.fox_crouch = if (ent.mob_flags & 0x04u8) != 0u8 { std.f32.min(ent.fox_crouch + 0.2f32, 3.0f32) } else { 0.0f32 }
+        }
+        if ent.loading { if ent.load_ticks < 25u8 { ent.load_ticks += 1u8 } } else { ent.load_ticks = 0u8 }
+        // `Creeper.tick`.
+        // `Illusioner.aiStep`: an unseen one's copies scatter when it is struck, and once a minute, and close back up
+        // at the start of a blow.
+        if ent.entity_type == ENTITY_TYPE_ILLUSIONER && ent.invisible {
+            if ent.illusion_ticks > 0u8 { ent.illusion_ticks -= 1u8 }
+            let scatter = ent.hurt_ticks == 1u8 || ent.age % 1_200u32 == 0u32
+            if scatter || ent.hurt_ticks == 9u8 {
+                ent.illusion_ticks = 3u8
+                ent.illusion_from = ent.illusion_to
+                ent.illusion_to = if scatter { ent.age } else { 0u32 }
+            }
+        }
+        // `Warden.tick`: its heart beats every forty ticks, down to every ten as `CLIENT_ANGER_LEVEL` reaches eighty.
+        if ent.entity_type == ENTITY_TYPE_WARDEN {
+            let anger = if ent.variant < 0 { 0 } else if ent.variant > 80 { 80 } else { ent.variant }
+            if ent.age % (40 - anger * 30 / 80).to_u32() == 0u32 { ent.heart_at = ent.age }
+        }
+        if ent.swelling || ent.ignited { if ent.swell < 30u8 { ent.swell += 1u8 } } else if ent.swell > 0u8 { ent.swell -= 1u8 }
+        if ent.hurt_ticks > 0u8 {
+            ent.hurt_ticks -= 1u8
+            if ent.hurt_ticks == 0u8 && !ent.dead { ent.beam_flags = ent.beam_flags & (255u8 ^ ENTITY_HURT_FLASH_BIT) }
+        }
+        if ent.dead && ent.death_ticks < 20u8 { ent.death_ticks += 1u8 }
+        // `updateSwingTime`: a swing lasts six ticks.
+        if ent.swinging {
+            ent.swing_tick += 1u8
+            if ent.swing_tick > 6u8 { ent.swinging = false; ent.swing_tick = 0u8 }
+        }
+        // `VehicleEntity`: a blow wears off a tick at a time.
+        // `Goat.aiStep` and `GlowSquid.aiStep`.
+        if ent.lowering { if ent.head_low < 20u8 { ent.head_low += 1u8 } } else { ent.head_low = if ent.head_low > 2u8 { ent.head_low - 2u8 } else { 0u8 } }
+        if ent.dark_ticks > 0u8 { ent.dark_ticks -= 1u8 }
+        if ent.rock_time > 0u8 { ent.rock_time -= 1u8 }
+        if ent.rock_damage > 0.0f32 { ent.rock_damage -= 1.0f32 }
+        if ent.entity_type == ENTITY_TYPE_ENDER_DRAGON { tick_dragon(mut world, mut ent) }
+        // What this player steers moves in this player's own ticks.
+        if world.steers && eid == world.mounted { world.entities.insert(eid, ent); continue }
+        let ox = ent.x; let oy = ent.y; let oz = ent.z
+        if world.entity_lerps.lookup(eid) is .Some(lt) {
+            let frac = 1.0 / lt.steps_left.to_f64()
+            ent.x += (lt.tx - ent.x) * frac
+            ent.y += (lt.ty - ent.y) * frac
+            ent.z += (lt.tz - ent.z) * frac
+            if turns_body(ent.entity_type) { ent.y_rot += wrap_degrees(lt.tyaw - ent.y_rot) * frac.to_f32() }
+            else { ent.yaw_deg += wrap_degrees(lt.tyaw - ent.yaw_deg) * frac.to_f32() }
+            ent.pitch_deg += (lt.tpitch - ent.pitch_deg) * frac.to_f32()
+            lt.steps_left -= 1u8
+            if lt.steps_left == 0u8 { let _ = world.entity_lerps.remove(eid) }
+            else { world.entity_lerps.insert(eid, lt) }
+            // `Shulker.lerpTo` & `setPos`: it never glides, and stands in the middle of its block.
+            if ent.entity_type == ENTITY_TYPE_SHULKER {
+                let (x, y, z) = (std.f64.floor(lt.tx) + 0.5, std.f64.floor(lt.ty + 0.5), std.f64.floor(lt.tz) + 0.5)
+                if x != ox || y != oy || z != oz {
+                    ent.slid_x = (x - ox).to_f32(); ent.slid_y = (y - oy).to_f32(); ent.slid_z = (z - oz).to_f32()
+                    ent.slide = 6u8
+                }
+                ent.x = x
+                ent.y = y
+                ent.z = z
+                // The next move is measured from where the server has it, not from the middle of the block.
+                lt.steps_left = 1u8
+                world.entity_lerps.insert(eid, lt)
+            }
+        }
+        if ent.slide > 0u8 { ent.slide -= 1u8 }
+        // `updateWalkAnimation`: a frog's legs answer six times as fast as most, a camel's faster and more slowly.
+        let (quick, ease) = if ent.entity_type == ENTITY_TYPE_FROG { (25.0f32, 0.4f32) }
+            else if ent.entity_type == ENTITY_TYPE_CAMEL { (6.0f32, 0.2f32) }
+            else { (4.0f32, 0.4f32) }
+        // `ElytraModel.setupAnim`: the steeper a glide falls, the less the wings spread.
+        let (mx, my, mz) = ((ent.x - ox).to_f32(), (ent.y - oy).to_f32(), (ent.z - oz).to_f32())
+        let far = std.f32.sqrt(mx * mx + my * my + mz * mz)
+        ent.elytra_spread = if my < 0.0f32 && far > 0.0001f32 { let dive = -my / far; 1.0f32 - dive * std.f32.sqrt(dive) } else { 1.0f32 }
+        let moved = std.f32.sqrt(((ent.x - ox) * (ent.x - ox) + (ent.z - oz) * (ent.z - oz)).to_f32()) * quick
+        let target: f32 = if moved > 1.0f32 { 1.0f32 } else { moved }
+        ent.walk_speed += (target - ent.walk_speed) * ease
+        ent.walk_phase += ent.walk_speed
+        // `LivingEntity.aiStep`: the head turns before the body answers it.
+        if ent.head_steps > 0u8 {
+            ent.head_yaw_deg += wrap_degrees(ent.head_to - ent.head_yaw_deg) / ent.head_steps.to_u32().to_f32()
+            ent.head_steps -= 1u8
+        }
+        turn_body(mut ent, (ent.x - ox).to_f32(), (ent.z - oz).to_f32())
+        // `xRot != xRotO || yRot != yRotO`; its first tick has no facing to compare with.
+        let facing = if turns_body(ent.entity_type) { ent.y_rot } else { ent.yaw_deg }
+        ent.turned = ent.age > 1u32 && (facing != ent.ticked_yaw || ent.pitch_deg != ent.ticked_pitch)
+        ent.ticked_yaw = facing; ent.ticked_pitch = ent.pitch_deg
+        world.entities.insert(eid, ent)
+    }
+    world.entities_dirty = true
+}
+
+/// How many ticks a blow is felt (`LivingEntity.hurtDuration`).
+pub const HURT_LASTS: i32 = 10i32
+
+/// Result of raycasting against live `world.entities` AABBs.
+@derive(Copy, Eq)
+pub struct EntityRaycastHit {
+    pub entity_id: i32
+    pub entity_type: i32
+    pub dist: f32
+}
+
+/// Returns `(half_width, height)` for Vanilla 1.21.1 `EntityType.getDimensions()`.
+/// @derived net/minecraft/world/entity/EntityType & net/minecraft/client/renderer/LevelRenderer
+pub fn entity_hitbox_size(entity_type: i32) -> (f32, f32) {
+    vanilla_entity_hitbox_size(entity_type)
+}
+
+/// Ray-vs-AABB slab intersection returning entry distance `t >= 0` when hit within `max_t`.
+/// @derived net/minecraft/world/phys/AABB.clip & net/minecraft/client/renderer/LevelRenderer
+priv fn ray_aabb_hit(
+    origin: math.Vec3,
+    dir: math.Vec3,
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+    max_t: f32,
+) -> Option<f32> {
+    let tmin = 0.0f32
+    let tmax = max_t
+
+    if dir.x.abs() < 1e-6f32 {
+        if origin.x < min_x || origin.x > max_x { return .None }
+    } else {
+        let inv = 1.0f32 / dir.x
+        let t0 = (min_x - origin.x) * inv
+        let t1 = (max_x - origin.x) * inv
+        let lo = if t0 < t1 { t0 } else { t1 }
+        let hi = if t0 < t1 { t1 } else { t0 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+
+    if dir.y.abs() < 1e-6f32 {
+        if origin.y < min_y || origin.y > max_y { return .None }
+    } else {
+        let inv = 1.0f32 / dir.y
+        let t0 = (min_y - origin.y) * inv
+        let t1 = (max_y - origin.y) * inv
+        let lo = if t0 < t1 { t0 } else { t1 }
+        let hi = if t0 < t1 { t1 } else { t0 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+
+    if dir.z.abs() < 1e-6f32 {
+        if origin.z < min_z || origin.z > max_z { return .None }
+    } else {
+        let inv = 1.0f32 / dir.z
+        let t0 = (min_z - origin.z) * inv
+        let t1 = (max_z - origin.z) * inv
+        let lo = if t0 < t1 { t0 } else { t1 }
+        let hi = if t0 < t1 { t1 } else { t0 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+
+    .Some(tmin)
+}
+
+/// Raycasts against all live `world.entities` (excluding dropped items & `self_entity_id`) within `max_dist`.
+/// @derived net/minecraft/world/entity/projectile/ProjectileUtil.getEntityHitResult & net/minecraft/client/renderer/LevelRenderer
+pub fn raycast_entities(
+    world: VoxelWorld,
+    origin: math.Vec3,
+    dir: math.Vec3,
+    max_dist: f32,
+    self_entity_id: i32,
+) -> Option<EntityRaycastHit> {
+    let d = dir.normalize_or_zero()
+    if d.x * d.x + d.y * d.y + d.z * d.z < 1e-6f32 || max_dist <= 0.0f32 {
+        return .None
+    }
+    let best_t = max_dist
+    let best_id = -1
+    let best_type = 0
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let eid = keys[i]
+        // `ProjectileUtil.getEntityHitResult`: nobody hits what they sit on, or who sits there with them.
+        if eid == self_entity_id || world.mounted != 0 && (eid == world.mounted || world.rides_along(eid)) { continue }
+        let .Some(ent) = world.entities.get_view(eid) else { continue }
+        if ent.entity_type == ENTITY_TYPE_ITEM { continue }
+        let (hw, h) = entity_hitbox_size(ent.entity_type)
+        let pad = 0.1f32
+        let ex = ent.x.to_f32()
+        let ey = ent.y.to_f32()
+        let ez = ent.z.to_f32()
+        if ray_aabb_hit(origin, d, ex - hw - pad, ey - pad, ez - hw - pad, ex + hw + pad, ey + h + pad, ez + hw + pad, best_t) is .Some(t) {
+            best_t = t
+            best_id = ent.entity_id
+            best_type = ent.entity_type
+        }
+    }
+    if best_id < 0 { return .None }
+    .Some(EntityRaycastHit { entity_id: best_id, entity_type: best_type, dist: best_t })
+}
+
+/// Builds Play C2S `Interact` (`0x16`, protocol 767) payload with action `1` (`ATTACK`).
+/// @derived net/minecraft/network/protocol/game/ServerboundInteractPacket & net/minecraft/client/multiplayer/ClientLevel
+pub fn build_interact_attack_payload(entity_id: i32, sneaking: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut b, entity_id)
+    mc_write_varint(mut b, 1) // ATTACK
+    mc_write_bool(mut b, sneaking)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds Play C2S `Interact` (`0x16`, protocol 767) payload with action `0` (`INTERACT`).
+/// @derived net/minecraft/network/protocol/game/ServerboundInteractPacket & net/minecraft/client/multiplayer/ClientLevel
+pub fn build_interact_use_payload(entity_id: i32, hand: i32, sneaking: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    mc_write_varint(mut b, entity_id)
+    mc_write_varint(mut b, 0) // INTERACT
+    mc_write_varint(mut b, hand)
+    mc_write_bool(mut b, sneaking)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Says where on an entity the use key landed, `at` from the entity's own position: an armour stand is dressed by this.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.interactAt & net/minecraft/network/protocol/game/ServerboundInteractPacket
+pub fn McClientConn.send_interact_at(mut conn: McClientConn, entity_id: i32, at: [f32; 3], sneaking: bool) -> bool
+    needs { std.sys.Net }
+{
+    if conn.phase != ClientPhase.Play { return false }
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    mc_write_varint(mut b, entity_id)
+    mc_write_varint(mut b, 2) // INTERACT_AT
+    for a in 0u64..3u64 { mc_write_f32_be(mut b, at[a]) }
+    mc_write_varint(mut b, 0) // main hand
+    mc_write_bool(mut b, sneaking)
+    queue_packet(mut conn.tx, C2S_INTERACT, b.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Builds Play C2S `ClientCommand` (`0x09`, protocol 767) payload with action `0` (`PERFORM_RESPAWN`).
+/// @derived net/minecraft/network/protocol/game/ServerboundClientCommandPacket & net/minecraft/client/multiplayer/ClientLevel
+pub fn build_client_command_respawn_payload() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    mc_write_varint(mut b, 0) // PERFORM_RESPAWN
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `Interact (ATTACK)` + `SwingArm (MAIN_HAND)` for melee combat.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.attack & net/minecraft/client/multiplayer/ClientLevel
+pub fn McClientConn.send_attack_entity(mut conn: McClientConn, entity_id: i32, sneaking: bool) -> bool
+    needs { std.sys.Net }
+{
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_interact_attack_payload(entity_id, sneaking)
+    queue_packet(mut conn.tx, C2S_INTERACT, p.view_of(), conn.threshold, mut conn.packets_out)
+    let sw = std.bytes.Bytes.with_capacity(2u64)
+    mc_write_varint(mut sw, 0)
+    queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `Interact (INTERACT)` + `SwingArm (MAIN_HAND)` for villager/mob interaction.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.interact & net/minecraft/client/multiplayer/ClientLevel
+pub fn McClientConn.send_interact_entity(mut conn: McClientConn, entity_id: i32, sneaking: bool) -> bool
+    needs { std.sys.Net }
+{
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_interact_use_payload(entity_id, 0, sneaking)
+    queue_packet(mut conn.tx, C2S_INTERACT, p.view_of(), conn.threshold, mut conn.packets_out)
+    let sw = std.bytes.Bytes.with_capacity(2u64)
+    mc_write_varint(mut sw, 0)
+    queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `ClientCommand (PERFORM_RESPAWN)` after survival death.
+/// @derived net/minecraft/client/player/LocalPlayer.respawn & net/minecraft/client/multiplayer/ClientLevel
+pub fn McClientConn.send_respawn_request(mut conn: McClientConn) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_client_command_respawn_payload()
+    queue_packet(mut conn.tx, C2S_CLIENT_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Asks for the statistics (`ClientCommand` `REQUEST_STATS`); they come back in `award_stats`.
+/// @derived net/minecraft/client/gui/screens/achievement/StatsScreen.init
+pub fn McClientConn.send_stats_request(mut conn: McClientConn) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    conn.combat.stats_arrived = false
+    let p: Vec<u8> = [1u8]
+    queue_packet(mut conn.tx, C2S_CLIENT_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Decodes Play S2C `ForgetLevelChunk` (`0x21`, protocol 767): big-endian `i64` `ChunkPos.asLong(cx, cz)`
+/// where `cx` is the low 32 bits and `cz` is the high 32 bits (`ChunkPos.getX` / `ChunkPos.getZ`).
+/// @derived net/minecraft/network/protocol/game/ClientboundForgetLevelChunkPacket & net/minecraft/world/level/ChunkPos
+pub fn decode_forget_chunk_packet(raw: [u8]) -> (i32, i32) {
+    if raw.len() < 8u64 { return (0, 0) }
+    let hi: u32 = (raw[0u64].to_u32() << 24u32) | (raw[1u64].to_u32() << 16u32)
+        | (raw[2u64].to_u32() << 8u32) | raw[3u64].to_u32()
+    let lo: u32 = (raw[4u64].to_u32() << 24u32) | (raw[5u64].to_u32() << 16u32)
+        | (raw[6u64].to_u32() << 8u32) | raw[7u64].to_u32()
+    (lo.to_i32(), hi.to_i32())
+}
+
+/// Decodes Play S2C `SetEntityMotion` (`0x5A`): `(entity_id, velocity_blocks_per_sec)` from `1/8000` blocks/tick.
+/// @derived net/minecraft/network/protocol/game/ClientboundSetEntityMotionPacket
+pub fn decode_set_entity_motion_packet(raw: [u8]) -> (i32, math.Vec3) fails { NetError } {
+    let (eid, p1) = mc_read_varint(raw, 0u64)?
+    let (vx, p2) = mc_read_i16_be(raw, p1)?
+    let (vy, p3) = mc_read_i16_be(raw, p2)?
+    let (vz, _p4) = mc_read_i16_be(raw, p3)?
+    let scale = 20.0f32 / 8000.0f32
+    (eid, math.Vec3.new(vx.to_f32() * scale, vy.to_f32() * scale, vz.to_f32() * scale))
+}
+
+/// Decodes Play S2C `HurtAnimation` (`0x24`): `(entity_id, hurt_yaw_deg)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundHurtAnimationPacket
+pub fn decode_hurt_animation_packet(raw: [u8]) -> (i32, f32) fails { NetError } {
+    let (eid, p1) = mc_read_varint(raw, 0u64)?
+    let (yaw, _p2) = mc_read_f32_be(raw, p1)?
+    (eid, yaw)
+}
+
+/// Decodes Play S2C `DamageEvent` (`0x1A`): `(entity_id, source_type_id, cause_eid, direct_eid)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundDamageEventPacket
+pub fn decode_damage_event_packet(raw: [u8]) -> (i32, i32, i32, i32) fails { NetError } {
+    let (eid, p1) = mc_read_varint(raw, 0u64)?
+    let (stype, p2) = mc_read_varint(raw, p1)?
+    let (cause_p1, p3) = mc_read_varint(raw, p2)?
+    let (direct_p1, _p4) = mc_read_varint(raw, p3)?
+    (eid, stype, if cause_p1 > 0 { cause_p1 - 1 } else { 0 }, if direct_p1 > 0 { direct_p1 - 1 } else { 0 })
+}
+
+/// Decodes Play S2C `SetEquipment` (`0x5B`): `(entity_id, Vec<(slot_id, ContainerSlotItem)>)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundSetEquipmentPacket
+pub fn decode_set_equipment_packet(raw: [u8]) -> (i32, Vec<(u8, ContainerSlotItem)>) fails { NetError } {
+    let (eid, cur) = mc_read_varint(raw, 0u64)?
+    let entries: Vec<(u8, ContainerSlotItem)> = Vec.with_capacity(6u64)
+    let guard = 0u64
+    while cur < raw.len() && guard < 16u64 {
+        let (slot_byte, p1) = mc_read_u8(raw, cur)?
+        let (item, p2) = mc_read_wire_slot_1211(raw, p1)?
+        entries.push((slot_byte & 0x7fu8, item))
+        cur = p2
+        guard += 1u64
+        if (slot_byte & 0x80u8) == 0u8 { break }
+    }
+    (eid, entries)
+}
+
+/// Decodes Protocol 767 `S2C_LIGHT_UPDATE (0x2A)` and applies live sky/block light nibble arrays
+/// directly to loaded sections in `world`, marking modified columns dirty for immediate re-meshing.
+/// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacket
+pub fn apply_light_update_packet(raw: [u8], mut world: VoxelWorld) -> u64 fails { NetError } {
+    let (cx, p1) = mc_read_varint(raw, 0u64)?
+    let (cz, p2) = mc_read_varint(raw, p1)?
+    let (sky_mask, m1) = read_bitset_u64(raw, p2)?
+    let (blk_mask, m2) = read_bitset_u64(raw, m1)?
+    let (empty_sky_mask, m3) = read_bitset_u64(raw, m2)?
+    let (empty_blk_mask, m4) = read_bitset_u64(raw, m3)?
+    // One bit per section of the dimension, plus one below it and one above: the Overworld's 24
+    // start at `y = -64`, the Nether's and the End's 16 at `y = 0`.
+    let min_sy = dim_min_section_y(world.dimension)
+    let secs: u64 = if world.dimension == DIM_OVERWORLD { 24u64 } else { 16u64 }
+    let total_bits: u64 = secs + 2u64
+    let updated: u64 = 0u64
+
+    // Clear empty sky/block light sections
+    for b in 1u64..=secs {
+        let sy = min_sy + (b - 1u64).to_i32()
+        let sk = SectionKey { cx, sy, cz }
+        if bitset_is_set(empty_sky_mask.view_of(), b) {
+            if world.sections.remove(sk) is .Some(sec) { sec.fill_sky = 0u8; sec.sky_light = []; world.sections.insert(sk, move sec); updated += 1u64 }
+        }
+        if bitset_is_set(empty_blk_mask.view_of(), b) {
+            if world.sections.remove(sk) is .Some(sec) { sec.fill_blk = 0u8; sec.block_light = []; world.sections.insert(sk, move sec); updated += 1u64 }
+        }
+    }
+
+    // Apply SkyLight 2048-byte arrays
+    let (sky_cnt, scur) = mc_read_varint(raw, m4)?
+    if sky_cnt < 0 || sky_cnt > 64 { fail .InvalidLength }
+    let sbit: u64 = 0u64
+    for _ in 0u64..sky_cnt.to_u64() {
+        let (alen, astart) = mc_read_varint(raw, scur)?
+        if alen < 0 { fail .InvalidLength }
+        let aend = astart + alen.to_u64()
+        if aend > raw.len() { fail .Truncated }
+        scur = aend
+        while sbit < total_bits && !bitset_is_set(sky_mask.view_of(), sbit) { sbit += 1u64 }
+        let mb = sbit; sbit += 1u64
+        if alen.to_u64() == LIGHT_ARRAY_BYTES && mb >= 1u64 && mb <= secs {
+            let sk = SectionKey { cx, sy: min_sy + (mb - 1u64).to_i32(), cz }
+            if world.sections.remove(sk) is .Some(sec) {
+                sec.ensure_sky_dense()
+                let dst = sec.sky_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
+                for bi in 0u64..LIGHT_ARRAY_BYTES { dst[bi] = raw[astart + bi] }
+                world.sections.insert(sk, move sec)
+                updated += 1u64
+            }
+        }
+    }
+
+    // Apply BlockLight 2048-byte arrays
+    let (blk_cnt, bcur) = mc_read_varint(raw, scur)?
+    if blk_cnt < 0 || blk_cnt > 64 { fail .InvalidLength }
+    let bbit: u64 = 0u64
+    for _ in 0u64..blk_cnt.to_u64() {
+        let (alen, astart) = mc_read_varint(raw, bcur)?
+        if alen < 0 { fail .InvalidLength }
+        let aend = astart + alen.to_u64()
+        if aend > raw.len() { fail .Truncated }
+        bcur = aend
+        while bbit < total_bits && !bitset_is_set(blk_mask.view_of(), bbit) { bbit += 1u64 }
+        let mb = bbit; bbit += 1u64
+        if alen.to_u64() == LIGHT_ARRAY_BYTES && mb >= 1u64 && mb <= secs {
+            let sk = SectionKey { cx, sy: min_sy + (mb - 1u64).to_i32(), cz }
+            if world.sections.remove(sk) is .Some(sec) {
+                sec.ensure_blk_dense()
+                let dst = sec.block_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
+                for bi in 0u64..LIGHT_ARRAY_BYTES { dst[bi] = raw[astart + bi] }
+                world.sections.insert(sk, move sec)
+                updated += 1u64
+            }
+        }
+    }
+
+    if updated > 0u64 {
+        let _ = world.dirty_chunks.insert(ChunkColKey { cx, cz })
+        mark_columns_around_dirty(mut world, cx, cz)
+    }
+    updated
+}
+
+/// Handles world-sync, border, title, attribute, light, explosion, particle, and player-info Play S2C packets.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener
+priv fn apply_world_sync_play_packet(
+    pid: i32,
+    raw: [u8],
+    local_eid: i32,
+    mut combat: CombatSyncState,
+    mut chat_messages: Vec<str>,
+    mut world: VoxelWorld,
+) -> bool {
+    if pid == S2C_EXPLODE {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((ex, p1)) {
+            if (try mc_read_f64_be(raw, p1)) is .Ok((ey, p2)) {
+                if (try mc_read_f64_be(raw, p2)) is .Ok((ez, p3)) {
+                    if (try mc_read_f32_be(raw, p3)) is .Ok((_pow, p4)) {
+                        if (try mc_read_varint(raw, p4)) is .Ok((cnt, cur)) {
+                            combat.explosion_events += 1u64
+                            let cx = floor_f32_to_i32(ex.to_f32()); let cy = floor_f32_to_i32(ey.to_f32()); let cz = floor_f32_to_i32(ez.to_f32())
+                            let lim = if cnt < 0 { 0u64 } else if cnt > 4096 { 4096u64 } else { cnt.to_u64() }
+                            for _ in 0u64..lim {
+                                if cur + 3u64 > raw.len() { break }
+                                let dx = raw[cur].to_i8().to_i32(); let dy = raw[cur + 1u64].to_i8().to_i32(); let dz = raw[cur + 2u64].to_i8().to_i32()
+                                let _ = world.set_block(cx + dx, cy + dy, cz + dz, STATE_AIR)
+                                cur += 3u64
+                            }
+                            if (try mc_read_f32_be(raw, cur)) is .Ok((kx, k1)) {
+                                if (try mc_read_f32_be(raw, k1)) is .Ok((ky, k2)) {
+                                    if (try mc_read_f32_be(raw, k2)) is .Ok((kz, _k3)) {
+                                        if kx != 0.0f32 || ky != 0.0f32 || kz != 0.0f32 {
+                                            combat.pushes.push(.Adds([kx.to_f64(), ky.to_f64(), kz.to_f64()]))
+                                        }
+                                    }
+                                }
+                            }
+                            // `Explosion.finalizeExplosion`: large from power 2 up, unless it keeps blocks.
+                            let keeps = false
+                            if (try mc_read_varint(raw, cur + 12u64)) is .Ok((mode, d)) {
+                                keeps = mode == 0
+                                // Its two particle types carry nothing but their numbers; then its sound.
+                                if (try mc_read_varint(raw, d)) is .Ok((_small, e)) && (try mc_read_varint(raw, e)) is .Ok((_big, f)) && (try read_sound_event(raw, f)) is .Ok((boom, _g)) {
+                                    world.sounds.push(SoundCue { name: boom, source: SOUND_BLOCKS, x: ex, y: ey, z: ez, volume: 4.0f32, pitch: 0.7f32, wobble: 0.2f32 })
+                                }
+                            }
+                            let large = if _pow >= 2.0f32 && !keeps { 1 } else { 0 }
+                            if world.level_events.len() < 4_096u64 { world.level_events.push(LevelEvent { kind: EXPLOSION_EVENT, x: cx, y: cy, z: cz, data: large }) }
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_LEVEL_PARTICLES {
+        if raw.len() >= 45u64 {
+            if (try mc_read_f64_be(raw, 1u64)) is .Ok((px, p1)) {
+                if (try mc_read_f64_be(raw, p1)) is .Ok((py, p2)) {
+                    if (try mc_read_f64_be(raw, p2)) is .Ok((pz, _p3)) {
+                        combat.particle_events += 1u64
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_LIGHT_UPDATE {
+        if (try apply_light_update_packet(raw, mut world)) is .Ok(cnt) { combat.light_updates += cnt }
+        return true
+    }
+    if pid == S2C_SET_SIMULATION_DISTANCE {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((sd, _p1)) {
+            combat.simulation_distance = (if sd < 2 { 2 } else if sd > 32 { 32 } else { sd }).to_u8()
+        }
+        return true
+    }
+    if pid == S2C_CHANGE_DIFFICULTY {
+        if raw.len() >= 2u64 { combat.difficulty = raw[0u64]; combat.difficulty_locked = raw[1u64] != 0u8 }
+        return true
+    }
+    if apply_screen_sync_packet(pid, raw, mut combat, mut chat_messages) { return true }
+    if pid == S2C_STOP_SOUND {
+        if (try read_stop_sound_packet(raw)) is .Ok(cue) && world.sounds.len() < 4_096u64 { world.sounds.push(move cue) }
+        return true
+    }
+    if pid == S2C_UPDATE_ATTRIBUTES {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((eid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((cnt, cur)) {
+                combat.attr_updates += 1u64
+                let lim = if cnt < 0 { 0u64 } else if cnt > 64 { 64u64 } else { cnt.to_u64() }
+                for _ in 0u64..lim {
+                    let .Ok((aid, a1)) = try mc_read_varint(raw, cur) else { break }
+                    let .Ok((base_v, a2)) = try mc_read_f64_be(raw, a1) else { break }
+                    let .Ok((mcnt, mcur)) = try mc_read_varint(raw, a2) else { break }
+                    let add_sum = 0.0; let mul_base = 0.0; let mul_tot = 1.0; let sprints = false
+                    let mlim = if mcnt < 0 { 0u64 } else if mcnt > 64 { 64u64 } else { mcnt.to_u64() }
+                    cur = mcur
+                    for _ in 0u64..mlim {
+                        let .Ok((mid, r1)) = try mc_read_string(raw, cur) else { break }
+                        let .Ok((amt, r2)) = try mc_read_f64_be(raw, r1) else { break }
+                        let .Ok((op, r3)) = try mc_read_u8(raw, r2) else { break }
+                        if mid == "minecraft:sprinting" { sprints = true }
+                        // A strider's own chill: the client works it out for itself, as the server does.
+                        else if mid == "minecraft:suffocating" { }
+                        else if op == 0u8 { add_sum += amt } else if op == 1u8 { mul_base += amt } else if op == 2u8 { mul_tot *= (1.0 + amt) }
+                        cur = r3
+                    }
+                    if aid == ATTRIBUTE_MAX_HEALTH && eid != local_eid {
+                        world.entity_max_health.insert(eid, ((base_v + add_sum) * (1.0 + mul_base) * mul_tot).to_f32())
+                    }
+                    if eid != local_eid && aid >= 0 && aid < 32 && world.entities.lookup(eid) is .Some(ent) && steed_kind(ent) != STEED_OTHER {
+                        let told = match world.mount_attributes.lookup(eid) { .Some(had) => had, .None => { let none: [f64; 32] = [std.f64.NAN; 32]; none } }
+                        told[aid.to_u64()] = (base_v + add_sum) * (1.0 + mul_base) * mul_tot
+                        world.mount_attributes.insert(eid, told)
+                    }
+                    if eid == local_eid {
+                        let whole = (base_v + add_sum) * (1.0 + mul_base) * mul_tot
+                        if aid >= 0 && aid < 32 { combat.own_attributes[aid.to_u64()] = whole }
+                        if aid == ATTRIBUTE_MOVEMENT_SPEED { combat.sprint_share = .Some(sprints) }
+                        let val = (if sprints { whole * 1.3 } else { whole }).to_f32()
+                        if aid == ATTRIBUTE_MOVEMENT_SPEED {
+                            let sc = val / 0.1f32
+                            combat.attr_speed_scale = if sc < 0.1f32 { 0.1f32 } else if sc > 4.0f32 { 4.0f32 } else { sc }
+                        } else if aid == ATTRIBUTE_MAX_HEALTH && val >= 1.0f32 { combat.max_health = val }
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_ACTION_BAR_TEXT || pid == S2C_SET_TITLE_TEXT || pid == S2C_SET_SUBTITLE_TEXT {
+        combat.title_events += 1u64
+        if (try extract_network_nbt_text(raw, 0u64)) is .Ok((txt, _np)) {
+            if pid == S2C_SET_ACTION_BAR_TEXT {
+                combat.show_action_bar(txt)
+            } else if pid == S2C_SET_SUBTITLE_TEXT {
+                combat.subtitle = txt
+            } else {
+                // `Gui.setTitle`: the clock starts with the title, not the subtitle.
+                combat.title = txt
+                combat.title_left = combat.title_fade_in + combat.title_stay + combat.title_fade_out
+            }
+        }
+        return true
+    }
+    if pid == S2C_CLEAR_TITLES {
+        combat.title = ""
+        combat.subtitle = ""
+        combat.title_left = 0
+        if raw.len() > 0u64 && raw[0u64] != 0u8 { combat.title_fade_in = 10; combat.title_stay = 70; combat.title_fade_out = 20 }
+        return true
+    }
+    if pid == S2C_SET_TITLES_ANIMATION {
+        if (try mc_read_i32_be(raw, 0u64)) is .Ok((fi, p1)) {
+            if (try mc_read_i32_be(raw, p1)) is .Ok((st, p2)) {
+                if (try mc_read_i32_be(raw, p2)) is .Ok((fo, _p3)) {
+                    combat.title_events += 1u64
+                    combat.title_fade_in = fi; combat.title_stay = st; combat.title_fade_out = fo
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_INITIALIZE_BORDER {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((bx, p1)) {
+            if (try mc_read_f64_be(raw, p1)) is .Ok((bz, p2)) {
+                if (try mc_read_f64_be(raw, p2)) is .Ok((old_d, p3)) {
+                    if (try mc_read_f64_be(raw, p3)) is .Ok((new_d, p4)) {
+                        combat.border_updates += 1u64
+                        combat.border_cx = bx; combat.border_cz = bz
+                        combat.border_goes_to(old_d, new_d, if (try mc_read_varlong(raw, p4)) is .Ok((lasts, _p5)) { lasts.to_f64() } else { 0.0 })
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_BORDER_CENTER {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((bx, p1)) {
+            if (try mc_read_f64_be(raw, p1)) is .Ok((bz, _p2)) {
+                combat.border_updates += 1u64; combat.border_cx = bx; combat.border_cz = bz
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_BORDER_SIZE {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((diam, _p1)) {
+            combat.border_updates += 1u64
+            combat.border_goes_to(diam, diam, 0.0)
+        }
+        return true
+    }
+    if pid == S2C_SET_BORDER_LERP_SIZE {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((old_d, p1)) {
+            if (try mc_read_f64_be(raw, p1)) is .Ok((new_d, p2)) {
+                combat.border_updates += 1u64
+                combat.border_goes_to(old_d, new_d, if (try mc_read_varlong(raw, p2)) is .Ok((lasts, _p3)) { lasts.to_f64() } else { 0.0 })
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// What has been picked up goes: a stack only once all of it is taken, and an experience orb not by this.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleTakeItemEntity
+priv fn take_from(mut world: VoxelWorld, eid: i32, amount: i32) {
+    let .Some(e0) = world.entities.lookup(eid) else { return }
+    let e = e0
+    if e.entity_type == ENTITY_TYPE_EXPERIENCE_ORB { return }
+    if e.entity_type == ENTITY_TYPE_ITEM && e.stack > amount {
+        e.stack -= amount
+        world.entities.insert(eid, e)
+        world.set_entity_variant(eid, shown_item_count(e.stack))
+    } else {
+        let _ = world.entities.remove(eid)
+        let _ = world.entity_lerps.remove(eid)
+    }
+    world.entities_dirty = true
+}
+
+/// Applies Play S2C combat/sync packets (`SetChunkCacheRadius`, `SetEntityMotion`, `HurtAnimation`,
+/// `DamageEvent`, `SetEquipment`) to live client state and tracked remote entities.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener
+pub fn apply_combat_play_packet(
+    pid: i32,
+    raw: [u8],
+    local_eid: i32,
+    mut view_distance: u8,
+    mut combat: CombatSyncState,
+    mut chat_messages: Vec<str>,
+    mut world: VoxelWorld,
+) -> bool {
+    if pid == S2C_BLOCK_ENTITY_DATA { return apply_block_entity_data_packet(raw, mut world) }
+    if pid == S2C_BLOCK_EVENT {
+        if raw.len() >= 10u64 { combat.block_events += 1u64 }
+        if (try mc_read_i64_be(raw, 0u64)) is .Ok((packed, p1)) {
+            if (try mc_read_u8(raw, p1)) is .Ok((action, p2)) {
+                if (try mc_read_u8(raw, p2)) is .Ok((param, _p3)) {
+                    if world.piston_fires(mc_unpack_block_pos_1211(packed.to_u64()), action, param) { return true }
+                    // Action 1 is how many look into a chest or shulker box, or which way a bell was struck.
+                    if action == 1u8 {
+                        let pos = packed.to_u64()
+                        let from = world.lid_openness(pos)
+                        world.block_events.insert(pos, BlockEventState { param, at: world.anim_ticks, from })
+                        // `BaseSpawner.onEventTriggered`: it has just spawned.
+                        if world.block_entities.lookup(pos) is .Some(held) && held.kind == KIND_MOB_SPAWNER {
+                            let next = held.clone()
+                            next.delay = next.shortest
+                            world.block_entities.insert(pos, next)
+                        }
+                        world.entities_dirty = true
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_ANIMATE {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((eid, p1)) {
+            if (try mc_read_u8(raw, p1)) is .Ok((action, _p2)) {
+                combat.animate_events += 1u64
+                if (action == 0u8 || action == 3u8) && world.entities.lookup(eid) is .Some(ent) {
+                    // `LivingEntity.swing`: a swing past half way starts over.
+                    if !ent.swinging || ent.swing_tick > 3u8 || ent.swing_tick == 0u8 { ent.swinging = true; ent.swing_tick = 0u8 }
+                    world.entities.insert(eid, ent)
+                    world.entities_dirty = true
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_PLAYER_COMBAT_KILL {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((peid, p1)) {
+            combat.death_events += 1u64
+            if peid == local_eid { combat.player_dead = true }
+            let msg = if (try extract_network_nbt_text(raw, p1)) is .Ok((txt, _p2)) && !txt.is_empty() { txt } else { "You died" }
+            chat_messages.push("[Death] ${msg} (Click or Space to Respawn)")
+            if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
+        }
+        return true
+    }
+    if pid == S2C_SET_CHUNK_CACHE_CENTER {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((cx, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((cz, _p2)) {
+                combat.center_cx = cx
+                combat.center_cz = cz
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_DEFAULT_SPAWN {
+        if (try mc_read_i64_be(raw, 0u64)) is .Ok((packed, _p1)) {
+            let (sx, sy, sz) = mc_unpack_block_pos_1211(packed.to_u64())
+            combat.spawn_x = sx; combat.spawn_y = sy; combat.spawn_z = sz
+            world.needles.spawn = (sx, sy, sz)
+        }
+        return true
+    }
+    if pid == S2C_ENTITY_EVENT {
+        if (try mc_read_i32_be(raw, 0u64)) is .Ok((eid, p1)) {
+            if (try mc_read_u8(raw, p1)) is .Ok((status, _p2)) {
+                combat.entity_events += 1u64
+                if eid == local_eid && status >= 24u8 && status <= 28u8 { combat.permission = status - 24u8 }
+                if status == 35u8 { world.totem_uses.push((eid, eid == local_eid)) }
+                if (status == EVENT_GUARDIAN_ATTACK || status == EVENT_SNIFFER_DIG) && world.sound_events.len() < 256u64 { world.sound_events.push((eid, status)) }
+                // `EntityEvent.DEATH`.
+                if status == 3u8 && world.entities.lookup(eid) is .Some(ent) {
+                    ent.dead = true
+                    // The event takes all its health, so a golem cracks right through.
+                    if ent.entity_type == ENTITY_TYPE_IRON_GOLEM { ent.cracks = 3u8 }
+                    ent.beam_flags = ent.beam_flags | ENTITY_HURT_FLASH_BIT
+                    world.entities.insert(eid, ent)
+                    world.entities_dirty = true
+                }
+                // `Ravager.handleEntityEvent`: the bite, and the stun a shield gives it.
+                // `Goat.handleEntityEvent`: its head goes down to ram, and comes up again.
+                if (status == 58u8 || status == 59u8) && world.entities.lookup(eid) is .Some(goat) && goat.entity_type == ENTITY_TYPE_GOAT {
+                    goat.lowering = status == 58u8
+                    world.entities.insert(eid, goat)
+                    world.entities_dirty = true
+                }
+                // `Rabbit.handleEntityEvent`: a hop begins.
+                if status == 1u8 && world.entities.lookup(eid) is .Some(rabbit) && rabbit.entity_type == ENTITY_TYPE_RABBIT {
+                    rabbit.event_kind = status
+                    rabbit.event_at = rabbit.age
+                    world.entities.insert(eid, rabbit)
+                    world.entities_dirty = true
+                }
+                // An iron golem holds out a poppy (11) and puts it away (34).
+                if (status == 11u8 || status == 34u8) && world.entities.lookup(eid) is .Some(golem) && golem.entity_type == ENTITY_TYPE_IRON_GOLEM {
+                    golem.event_kind = status
+                    golem.event_at = golem.age
+                    world.entities.insert(eid, golem)
+                    world.entities_dirty = true
+                }
+                if (status == ENTITY_EVENT_ATTACK || status == ENTITY_EVENT_STUNNED) && world.entities.lookup(eid) is .Some(mob) {
+                    mob.event_kind = status
+                    mob.event_at = mob.age
+                    world.entities.insert(eid, mob)
+                    world.entities_dirty = true
+                }
+                // `Warden.handleEntityEvent`: the sonic boom (62), and tendrils that shiver (61).
+                if (status == 61u8 || status == 62u8) && world.entities.lookup(eid) is .Some(warden) && warden.entity_type == ENTITY_TYPE_WARDEN {
+                    if status == 61u8 {
+                        warden.tendril_at = warden.age + 1u32
+                    } else {
+                        warden.event_kind = status
+                        warden.event_at = warden.age
+                    }
+                    world.entities.insert(eid, warden)
+                    world.entities_dirty = true
+                }
+                // `Sheep.handleEntityEvent`: it puts its head down to eat.
+                if status == 10u8 && world.entities.lookup(eid) is .Some(sheep) && sheep.entity_type == ENTITY_TYPE_SHEEP {
+                    sheep.event_kind = status
+                    sheep.event_at = sheep.age
+                    world.entities.insert(eid, sheep)
+                    world.entities_dirty = true
+                }
+                // `Wolf.handleEntityEvent`: it shakes itself dry (8), until told to stop (56).
+                if (status == 8u8 || status == 56u8) && world.entities.lookup(eid) is .Some(wolf) && wolf.entity_type == ENTITY_TYPE_WOLF {
+                    wolf.event_kind = status
+                    wolf.event_at = wolf.age
+                    world.entities.insert(eid, wolf)
+                    world.entities_dirty = true
+                }
+                // `ArmorStand.handleEntityEvent`: struck.
+                if status == 32u8 && world.entities.lookup(eid) is .Some(stand) {
+                    stand.last_hit = world.game_time
+                    world.entities.insert(eid, stand)
+                    world.entities_dirty = true
+                }
+                if eid == local_eid && status == 2u8 { combat.hurt_left = HURT_LASTS }
+            }
+        }
+        return true
+    }
+    if pid == S2C_LEVEL_EVENT {
+        if (try mc_read_i32_be(raw, 0u64)) is .Ok((ev_id, p1)) {
+            combat.level_events += 1u64
+            combat.last_level_event = ev_id
+            if (try mc_read_i64_be(raw, p1)) is .Ok((at, p2)) {
+                if (try mc_read_i32_be(raw, p2)) is .Ok((data, _p3)) {
+                    let (ex, ey, ez) = mc_unpack_block_pos_1211(at.to_u64())
+                    if world.level_events.len() < 4_096u64 { world.level_events.push(LevelEvent { kind: ev_id, x: ex, y: ey, z: ez, data }) }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_UPDATE_MOB_EFFECT {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((eid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((eff_id, p2)) {
+                if (try mc_read_varint(raw, p2)) is .Ok((amp, _p3)) {
+                    combat.mob_effect_updates += 1u64
+                    if eid == local_eid {
+                        let a8 = (if amp < 0 { 0 } else if amp > 127 { 127 } else { amp }).to_i8()
+                        if eff_id == MOB_EFFECT_SPEED { combat.speed_amp = a8 }
+                        else if eff_id == MOB_EFFECT_SLOWNESS { combat.slowness_amp = a8 }
+                        else if eff_id == MOB_EFFECT_HASTE { combat.haste_amp = a8 }
+                        else if eff_id == MOB_EFFECT_MINING_FATIGUE { combat.fatigue_amp = a8 }
+                        else if eff_id == MOB_EFFECT_JUMP_BOOST { combat.jump_amp = a8 }
+                        else if eff_id == MOB_EFFECT_NIGHT_VISION { combat.has_night_vision = true }
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_REMOVE_MOB_EFFECT {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((eid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((eff_id, _p2)) {
+                combat.mob_effect_updates += 1u64
+                if eid == local_eid {
+                    if eff_id == MOB_EFFECT_SPEED { combat.speed_amp = -1i8 }
+                    else if eff_id == MOB_EFFECT_SLOWNESS { combat.slowness_amp = -1i8 }
+                    else if eff_id == MOB_EFFECT_HASTE { combat.haste_amp = -1i8 }
+                    else if eff_id == MOB_EFFECT_MINING_FATIGUE { combat.fatigue_amp = -1i8 }
+                    else if eff_id == MOB_EFFECT_JUMP_BOOST { combat.jump_amp = -1i8 }
+                    else if eff_id == MOB_EFFECT_NIGHT_VISION { combat.has_night_vision = false }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_PLAYER_ABILITIES {
+        if (try mc_read_u8(raw, 0u64)) is .Ok((fl, p1)) {
+            if (try mc_read_f32_be(raw, p1)) is .Ok((fs, p2)) {
+                if (try mc_read_f32_be(raw, p2)) is .Ok((ws, _p3)) {
+                    combat.abilities_flags = fl; combat.fly_speed = fs; combat.walk_speed = ws
+                    combat.abilities_synced = true; combat.abilities_updates += 1u64
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_COOLDOWN {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((item_id, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((dur_ticks, _p2)) {
+                combat.cooldown_events += 1u64
+                // No ticks ends the item's cooldown.
+                let i = combat.cooldowns.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    if combat.cooldowns[i].item_id == item_id { let _ = try combat.cooldowns.remove(i) }
+                }
+                if dur_ticks > 0 { combat.cooldowns.push(ItemCooldown { item_id, total: dur_ticks, left: dur_ticks }) }
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_HELD_ITEM {
+        if (try mc_read_u8(raw, 0u64)) is .Ok((slot, _p1)) {
+            if slot <= 8u8 {
+                combat.forced_hotbar_slot = slot.to_u32()
+                combat.has_forced_hotbar = true
+            }
+        }
+        return true
+    }
+    if pid == S2C_TAKE_ITEM_ENTITY {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((item_eid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((_collector_eid, p2)) {
+                if (try mc_read_varint(raw, p2)) is .Ok((amount, _p3)) {
+                    combat.pickup_events += 1u64
+                    combat.last_pickup_amount = amount
+                    take_from(mut world, item_eid, amount)
+                }
+            }
+        }
+        return true
+    }
+    if apply_world_sync_play_packet(pid, raw, local_eid, mut combat, mut chat_messages, mut world) { return true }
+    if pid == S2C_SET_PASSENGERS {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((veh_eid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((cnt, cur)) {
+                combat.passenger_updates += 1u64
+                let found_local = false
+                let party: Vec<i32> = []
+                if cnt > 0 { world.ridden.insert(veh_eid) } else { let _ = world.ridden.remove(veh_eid) }
+                let lim = if cnt < 0 { 0u64 } else if cnt > 64 { 64u64 } else { cnt.to_u64() }
+                for _ in 0u64..lim {
+                    let .Ok((peid, np)) = try mc_read_varint(raw, cur) else { break }
+                    if peid == local_eid { found_local = true }
+                    party.push(peid)
+                    cur = np
+                }
+                if found_local {
+                    if combat.riding_vehicle_eid != veh_eid {
+                        // Exact `en_us.json` `mount.onboard` (`"Press %1$s to Dismount"`) + `key.keyboard.left.shift` (`"Left Shift"`).
+                        combat.show_action_bar("Press Left Shift to Dismount")
+                    }
+                    combat.riding_vehicle_eid = veh_eid
+                    world.party = move party
+                } else if combat.riding_vehicle_eid == veh_eid {
+                    combat.riding_vehicle_eid = 0
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_SOUND || pid == S2C_SOUND_ENTITY {
+        if (try read_sound_packet(raw, pid == S2C_SOUND_ENTITY)) is .Ok(cue) && world.sounds.len() < 4_096u64 { world.sounds.push(move cue) }
+        return true
+    }
+    if pid == S2C_SET_CHUNK_CACHE_RADIUS {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((rad, _np)) {
+            let clamped = if rad < 2 { 2 } else if rad > 32 { 32 } else { rad }
+            view_distance = clamped.to_u8()
+        }
+        return true
+    }
+    if pid == S2C_SET_ENTITY_MOTION {
+        if (try decode_set_entity_motion_packet(raw)) is .Ok((eid, vel)) {
+            // Sent in eight thousandths of a block a tick.
+            let v: [f32; 3] = [vel.x, vel.y, vel.z]
+            let thrown: [f64; 3] = [0.0; 3]
+            for a in 0u64..3u64 { thrown[a] = std.f64.round(v[a].to_f64() * 400.0) / 8000.0 }
+            if eid == world.mounted && eid != 0 { world.mount_thrown = .Some(thrown) }
+            if eid == local_eid {
+                combat.pushes.push(.Sets(thrown))
+            } else if world.entities.lookup(eid) is .Some(mover) && mover.entity_type == ENTITY_TYPE_ENDER_DRAGON {
+                dragon_velocity(mut world, eid, (vel.x / 20.0f32, vel.y / 20.0f32, vel.z / 20.0f32))
+            } else if world.entities.lookup(eid) is .Some(mover) && (mover.entity_type == ENTITY_TYPE_BEE || is_minecart(mover.entity_type)) {
+                world.entity_motion.insert(eid, (vel.x / 20.0f32, vel.y / 20.0f32, vel.z / 20.0f32))
+            }
+        }
+        return true
+    }
+    if pid == S2C_MOVE_VEHICLE {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((x, p1)) && (try mc_read_f64_be(raw, p1)) is .Ok((y, p2)) && (try mc_read_f64_be(raw, p2)) is .Ok((z, p3)) && (try mc_read_f32_be(raw, p3)) is .Ok((yaw, p4)) && (try mc_read_f32_be(raw, p4)) is .Ok((pitch, _p5)) {
+            world.mount_put = .Some([x, y, z, yaw.to_f64(), pitch.to_f64()])
+        }
+        return true
+    }
+    if pid == S2C_HURT_ANIMATION {
+        if (try decode_hurt_animation_packet(raw)) is .Ok((eid, yaw)) {
+            combat.hurt_anims += 1u64
+            if eid == local_eid {
+                combat.hurt_yaw_deg = yaw
+                combat.hurt_left = HURT_LASTS
+            } else if world.entities.lookup(eid) is .Some(ent) {
+                ent.beam_flags = ent.beam_flags | ENTITY_HURT_FLASH_BIT
+                ent.hurt_ticks = 10u8
+                world.entities.insert(eid, ent)
+                world.entities_dirty = true
+            }
+        }
+        return true
+    }
+    if pid == S2C_DAMAGE_EVENT {
+        if (try decode_damage_event_packet(raw)) is .Ok((eid, _st, _c, _d)) {
+            combat.damage_events += 1u64
+            if eid == local_eid { combat.hurt_left = HURT_LASTS }
+            else if world.entities.lookup(eid) is .Some(ent) {
+                // `LivingEntity.handleDamageEvent`: hurt, with the legs kicking.
+                ent.beam_flags = ent.beam_flags | ENTITY_HURT_FLASH_BIT
+                ent.hurt_ticks = 10u8
+                ent.walk_speed = 1.5f32
+                world.entities.insert(eid, ent)
+                world.entities_dirty = true
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_EQUIPMENT {
+        if (try decode_set_equipment_packet(raw)) is .Ok((eid, entries)) {
+            combat.equipment_updates += 1u64
+            for i in 0u64..entries.len() {
+                let (slot_id, item) = entries[i]
+                if slot_id <= 5u8 && world.entities.lookup(eid) is .Some(ent) {
+                    let slot = slot_id
+                    let next = (ent.foils & (0xffu8 ^ (1u8 << slot))) | stack_foil_bit(item, slot)
+                    if ent.foils != next { ent.foils = next; world.entities.insert(eid, ent); world.entities_dirty = true }
+                }
+                if slot_id <= 1u8 && world.entities.lookup(eid) is .Some(ent) {
+                    let held: u16 = if item.count > 0 && item.item_id > 0 && item.item_id < 65_535 { item.item_id.to_u64().to_u16() } else { 0u16 }
+                    let changed = if slot_id == 0u8 { ent.main_item != held } else { ent.off_item != held }
+                    if changed {
+                        if slot_id == 0u8 { ent.main_item = held } else { ent.off_item = held }
+                        world.entities.insert(eid, ent)
+                        world.entities_dirty = true
+                    }
+                }
+                if slot_id == 0u8 && world.entities.lookup(eid) is .Some(ent) {
+                    let next_st = if item.count <= 0 || item.item_id <= 0 || item.item_id >= 25_536 { 0u16 } else { (40_000 + item.item_id).to_u16() }
+                    if ent.item_state != next_st { ent.item_state = next_st; world.entities.insert(eid, ent); world.entities_dirty = true }
+                } else if slot_id == 6u8 && world.entities.lookup(eid) is .Some(ent) && ent.entity_type != ENTITY_TYPE_HORSE {
+                    let worn: u16 = if item.count > 0 && item.item_id > 0 && item.item_id < 65_535 { item.item_id.to_u64().to_u16() } else { 0u16 }
+                    if ent.body_item != worn { ent.body_item = worn; world.entities.insert(eid, ent); world.entities_dirty = true }
+                } else if slot_id == 6u8 && world.entities.lookup(eid) is .Some(ent) && ent.entity_type == ENTITY_TYPE_HORSE {
+                    // Body slot: horse armour material in flag bits 4..6 (iron, gold, diamond, leather).
+                    let material: u8 = if item.count > 0 && item.item_id >= 1_124 && item.item_id <= 1_127 { (item.item_id - 1_123).to_u8() } else { 0u8 }
+                    ent.beam_flags = (ent.beam_flags & 0x0fu8) | (material << 4u8)
+                    world.entities.insert(eid, ent)
+                    world.entities_dirty = true
+                } else if slot_id >= 2u8 && slot_id <= 5u8 && world.entities.lookup(eid) is .Some(ent) {
+                    let shift = (slot_id - 2u8).to_u16() * 4u16
+                    let material = if item.count > 0 { worn_armor_material(item.item_id) } else { 0u16 }
+                    let next = (ent.gear & (0xffffu16 ^ (0x000fu16 << shift))) | (material << shift)
+                    let worn: u16 = if item.count > 0 && item.item_id > 0 && item.item_id < 65_535 { item.item_id.to_u64().to_u16() } else { 0u16 }
+                    let head = if slot_id == 5u8 { worn } else { ent.head_item }
+                    let dye: u32 = if item.dye < 0 { 10_511_680u32 } else { item.dye.to_u32() }
+                    let worn_slot = (slot_id - 2u8).to_u64()
+                    if ent.dyes[worn_slot] != dye { ent.dyes[worn_slot] = dye; world.entities.insert(eid, ent); world.entities_dirty = true }
+                    let trim: u16 = if item.count > 0 { item.trim } else { 0u16 }
+                    if ent.trims[worn_slot] != trim || (trim != 0u16 && ent.gear != next) {
+                        ent.trims[worn_slot] = trim; ent.trim_at[worn_slot] = 0u8
+                        world.trims_new = true
+                        world.entities.insert(eid, ent); world.entities_dirty = true
+                    }
+                    if ent.gear != next || ent.head_item != head { ent.gear = next; ent.head_item = head; world.entities.insert(eid, ent); world.entities_dirty = true }
+                }
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Sends Play C2S `PlayerAction (0x24)` for `DROP_ITEM (4)`, `DROP_ALL_ITEMS (3)`, or `SWAP_ITEM_WITH_OFFHAND (6)`.
+/// @derived net/minecraft/network/protocol/game/ServerboundPlayerActionPacket & net/minecraft/client/multiplayer/ClientLevel
+pub fn McClientConn.send_inventory_action(mut conn: McClientConn, action_status: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_player_action_payload(action_status, 0, 0, 0, 0u8, 0)
+    queue_packet(mut conn.tx, C2S_PLAYER_ACTION, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+test "protocol 767 entity attack, interact, respawn packets and entity AABB raycast" {
+    let atk = build_interact_attack_payload(42, false)
+    assert atk.len() == 3u64
+    assert atk[0u64] == 42u8 && atk[1u64] == 1u8 && atk[2u64] == 0u8
+
+    let use_p = build_interact_use_payload(7, 0, true)
+    assert use_p.len() == 4u64
+    assert use_p[0u64] == 7u8 && use_p[1u64] == 0u8 && use_p[2u64] == 0u8 && use_p[3u64] == 1u8
+
+    let resp = build_client_command_respawn_payload()
+    assert resp.len() == 1u64 && resp[0u64] == 0u8
+
+    let w = VoxelWorld.new()
+    let reg = make_minimal_physics_registry()
+    let cont = ContainerScreenState.new()
+    let sc = std.bytes.Bytes.with_capacity(64u64)
+    sc.push_byte(0u8)
+    mc_write_varint(mut sc, 1)
+    mc_write_varint(mut sc, 46)
+    for _ in 0u64..46u64 { mc_write_varint(mut sc, 0) }
+    mc_write_varint(mut sc, 0)
+    let .Ok((wid, sid, slots, carried)) = try decode_container_set_content_packet(sc.view_of()) else { assert false; return }
+    cont.apply_set_content(wid, sid, slots.view_of(), carried)
+    cont.has_server_inventory = true
+    let no_tools: [u32] = []
+    assert wid == 0u8 && slots.len() == 46u64 && resolve_held_item_synced(0u32, cont, reg, no_tools).is_none()
+
+    for z in -2i32..=2i32 {
+        for x in -2i32..=2i32 { let _ = w.set_block(x, 63, z, STATE_GRASS_BLOCK) }
+    }
+    w.upsert_entity(RemoteEntity {
+        entity_id: 10, entity_type: ENTITY_TYPE_COW, x: 0.0, y: 64.0, z: -2.5,
+        yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32,
+        item_state: 0u16, villager_prof: 0u8,
+    })
+    w.upsert_entity(RemoteEntity {
+        entity_id: 11, entity_type: ENTITY_TYPE_ZOMBIE, x: 0.0, y: 64.0, z: -4.5,
+        yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32,
+        item_state: 0u16, villager_prof: 0u8,
+    })
+    let hit = raycast_entities(w, math.Vec3.new(0.0f32, 65.62f32, 0.0f32), math.Vec3.new(0.0f32, -0.15f32, -1.0f32), ENTITY_REACH_BLOCKS, 1)
+    assert hit is .Some(h) && h.entity_id == 10 && h.entity_type == ENTITY_TYPE_COW
+    let miss = raycast_entities(w, math.Vec3.new(0.0f32, 65.62f32, 0.0f32), math.Vec3.new(0.0f32, 0.0f32, 1.0f32), ENTITY_REACH_BLOCKS, 1)
+    assert miss.is_none()
+
+    // S2C_FORGET_LEVEL_CHUNK (0x21) ChunkPos.asLong(cx=-3, cz=5) decoding & chunk/GPU-slot reclamation
+    let fp = std.bytes.Bytes.with_capacity(8u64)
+    let packed_pos: i64 = (((5i64) << 32i64) | ((-3i32).to_u32().to_i64()))
+    mc_write_i64_be(mut fp, packed_pos)
+    let (fcx, fcz) = decode_forget_chunk_packet(fp.view_of())
+    assert fcx == -3 && fcz == 5
+    assert w.loaded_chunks.contains(ChunkColKey { cx: 0, cz: 0 })
+    assert w.unload_chunk(0, 0) && !w.loaded_chunks.contains(ChunkColKey { cx: 0, cz: 0 })
+    assert !w.unload_chunk(0, 0)
+
+    // `FogRenderer.setupFog` under water: from 8 blocks behind the eye to 96 before it, and nearer while the eyes are new to it.
+    let eye = Camera.from_angles(math.Vec3.new(0.5f32, 50.0f32, 0.5f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
+    let wet = SkyMoment.clear_noon()
+    wet.eye_block = STATE_WATER
+    let used_to_it = frame_sky(eye, wet)
+    assert used_to_it.fog_start == -8.0f32 && used_to_it.fog_end == 96.0f32 && used_to_it.atmo.fog_b > used_to_it.atmo.fog_r
+    wet.water_ticks = 0i32
+    assert frame_sky(eye, wet).fog_end < 48.0f32
+    let clock = EyeClock {}
+    clock.advance(1_000_000_000u64, true)
+    clock.advance(1_500_000_000u64, true)
+    assert clock.water_ticks == 11i32
+    clock.advance(1_550_000_000u64, false)
+    assert clock.water_ticks == 1i32
+
+    // Snowy peaks to the north, and south of them desert to the east and plains to the west: what vanilla's own
+    // `CubicSampler` makes of their skies.
+    let lands = VoxelWorld.new()
+    for cz in -2i32..3i32 {
+        for cx in -2i32..4i32 {
+            let c = Chunk.new_empty()
+            for y in 0u64..4u64 {
+                for z in 0u64..4u64 {
+                    for x in 0u64..4u64 {
+                        c.set_biome_quart(x, y, z, if cz < 0i32 { BIOME_JAGGED_PEAKS } else if cx >= 1i32 { BIOME_DESERT } else { BIOME_PLAINS })
+                    }
+                }
+            }
+            lands.sections.insert(SectionKey { cx, sy: 4i32, cz }, c)
+        }
+    }
+    let seen: [(f32, f32, f32, f32, f32); 4] = [
+        (15.5f32, 70.62f32, 3.25f32, 0.468932f32, 0.659316f32), (12.1f32, 66.0f32, -1.9f32, 0.502714f32, 0.630754f32),
+        (21.7f32, 79.3f32, 8.0f32, 0.437278f32, 0.688580f32), (4.0f32, 70.0f32, 3.0f32, 0.483333f32, 0.645098f32),
+    ]
+    for i in 0u64..4u64 {
+        let q = seen[i]
+        let air = lands.air_around(math.Vec3.new(q.0, q.1, q.2)).sky
+        assert (air.x - q.3).abs() < 0.0002f32 && (air.y - q.4).abs() < 0.0002f32 && air.z > 0.9999f32
+    }
+
+    // A bolt lights the whole sky and the ground, and is over within its flickers.
+    let storm = EyeClock {}
+    storm.advance(1_000_000_000u64, false)
+    storm.see_lightning(1_000_000_000u64, [7i32])
+    assert storm.flash == 1.0f32
+    let dark = SkyMoment.clear_noon()
+    dark.time_of_day = 18_000i64
+    let before = frame_sky(eye, dark)
+    dark.flash = storm.flash
+    let lit = frame_sky(eye, dark)
+    assert lit.light.flashing && lit.light.sky_darken == before.light.sky_darken && (lit.atmo.sky_r - 0.36f32).abs() < 0.001f32 && before.atmo.sky_r < 0.01f32
+    for i in 1u64..100u64 {
+        storm.advance(1_000_000_000u64 + i * 50_000_000u64, false)
+        storm.see_lightning(1_000_000_000u64 + i * 50_000_000u64, [7i32])
+    }
+    assert storm.flash == 0.0f32
+
+    // Water turns from one biome's colour to the next over five seconds.
+    let sea = rgb24(vanilla_biome_water_fog_hex(BIOME_WARM_OCEAN))
+    let bog = rgb24(vanilla_biome_water_fog_hex(BIOME_SWAMP))
+    let _ = clock.water_colour(1_000_000_000u64, BIOME_WARM_OCEAN, true)
+    let _ = clock.water_colour(2_000_000_000u64, BIOME_SWAMP, true)
+    let .Some(half) = clock.water_colour(4_500_000_000u64, BIOME_SWAMP, true) else { assert false; return }
+    assert (half.x - (sea.x + bog.x) * 0.5f32).abs() < 0.005f32 && (half.z - (sea.z + bog.z) * 0.5f32).abs() < 0.005f32
+
+    // Wave 6: SetChunkCacheRadius (0x55), SetEntityMotion (0x5A), HurtAnimation (0x24), DamageEvent (0x1A), SetEquipment (0x5B)
+    let cs = CombatSyncState.new()
+    let chat_log: Vec<str> = []
+    let vd: u8 = 10u8
+    let rad_b = std.bytes.Bytes.with_capacity(4u64)
+    mc_write_varint(mut rad_b, 12)
+    assert apply_combat_play_packet(S2C_SET_CHUNK_CACHE_RADIUS, rad_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && vd == 12u8
+
+    let mot_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut mot_b, 1)
+    mot_b.push_u16_be(2000u16)
+    mot_b.push_u16_be(3200u16)
+    mot_b.push_u16_be(0u16)
+    assert apply_combat_play_packet(S2C_SET_ENTITY_MOTION, mot_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.pushes.len() == 1u64 && cs.pushes[0u64] == ServerPush.Sets([0.25, 0.4, 0.0])
+
+    let hurt_b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut hurt_b, 1)
+    mc_write_f32_be(mut hurt_b, 90.0f32)
+    assert apply_combat_play_packet(S2C_HURT_ANIMATION, hurt_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.hurt_anims == 1u64 && cs.hurt_yaw_deg == 90.0f32 && cs.hurt_left == 10i32
+
+    let dmg_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut dmg_b, 1)
+    mc_write_varint(mut dmg_b, 7)
+    mc_write_varint(mut dmg_b, 11)
+    mc_write_varint(mut dmg_b, 11)
+    dmg_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_DAMAGE_EVENT, dmg_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.damage_events == 1u64
+
+    let eq_b = std.bytes.Bytes.with_capacity(16u64)
+    mc_write_varint(mut eq_b, 10)
+    eq_b.push_byte(0x00u8) // main hand, final entry
+    mc_write_varint(mut eq_b, 1) // count=1
+    mc_write_varint(mut eq_b, 1) // stone item id
+    mc_write_varint(mut eq_b, 0) // 0 added components
+    mc_write_varint(mut eq_b, 0) // 0 removed components
+    assert apply_combat_play_packet(S2C_SET_EQUIPMENT, eq_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.equipment_updates == 1u64
+
+    // Wave 7: SetChunkCacheCenter (0x54), SetDefaultSpawnPosition (0x56), EntityEvent (0x1F), LevelEvent (0x28)
+    let cc_b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut cc_b, -2); mc_write_varint(mut cc_b, 4)
+    assert apply_combat_play_packet(S2C_SET_CHUNK_CACHE_CENTER, cc_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.center_cx == -2 && cs.center_cz == 4
+
+    let sp_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_i64_be(mut sp_b, mc_pack_block_pos_1211(16, 72, -32).to_i64())
+    mc_write_f32_be(mut sp_b, 0.0f32)
+    assert apply_combat_play_packet(S2C_SET_DEFAULT_SPAWN, sp_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.spawn_x == 16 && cs.spawn_y == 72 && cs.spawn_z == -32 && w.needles.spawn == (16i32, 72i32, -32i32)
+
+    let ee_b = std.bytes.Bytes.with_capacity(8u64)
+    ee_b.push_u32_be(1u32); ee_b.push_byte(2u8)
+    assert apply_combat_play_packet(S2C_ENTITY_EVENT, ee_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.entity_events == 1u64
+
+    let le_b = std.bytes.Bytes.with_capacity(20u64)
+    le_b.push_u32_be(2001u32)
+    mc_write_i64_be(mut le_b, mc_pack_block_pos_1211(4, 64, 5).to_i64())
+    le_b.push_u32_be(1u32); le_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_LEVEL_EVENT, le_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.level_events == 1u64 && cs.last_level_event == 2001
+
+    // Wave 8: a blow wears off a tick at a time, and Sound (0x68) decoding
+    cs.tick_titles()
+    assert cs.hurt_left == 9i32
+    let snd_b = std.bytes.Bytes.with_capacity(32u64)
+    mc_write_varint(mut snd_b, 43) // sound_id=42 (+1)
+    mc_write_varint(mut snd_b, 4) // BLOCKS category
+    snd_b.push_u32_be(32u32); snd_b.push_u32_be(512u32); snd_b.push_u32_be(40u32)
+    mc_write_f32_be(mut snd_b, 0.8f32); mc_write_f32_be(mut snd_b, 1.1f32)
+    mc_write_i64_be(mut snd_b, 99i64)
+    assert apply_combat_play_packet(S2C_SOUND, snd_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    let last_heard = w.sounds.len() - 1u64
+    assert w.sounds[last_heard].name == SOUND_EVENT_NAMES[42u64] && w.sounds[last_heard].source == SOUND_BLOCKS
+    assert w.sounds[last_heard].x == 4.0 && w.sounds[last_heard].y == 64.0 && w.sounds[last_heard].z == 5.0 && w.sounds[last_heard].volume == 0.8f32
+
+    // Wave 9: S2C_ANIMATE (0x03) arm-swing sync & S2C_PLAYER_COMBAT_KILL (0x3C) death screen
+    w.entities_dirty = false
+    let anim_b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut anim_b, 10); anim_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_ANIMATE, anim_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.animate_events == 1u64 && w.entities_dirty
+    let kill_b = std.bytes.Bytes.with_capacity(24u64)
+    mc_write_varint(mut kill_b, 1)
+    kill_b.push_byte(8u8); kill_b.push_u16_be(4u16); kill_b.push_bytes(std.bytes.of_str("Dead").view_of())
+    assert apply_combat_play_packet(S2C_PLAYER_COMBAT_KILL, kill_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.death_events == 1u64 && cs.player_dead && chat_log.len() == 1u64
+
+    // Wave 10: TeleportEntity smooth interpolation, remote entity hurt-flash tint, and XP level-up feedback
+    w.teleport_entity(10, 3.0, 64.0, -2.5, 45.0f32, 0.0f32)
+    assert w.entity_lerps.lookup(10).is_some()
+    let hurt_mob = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut hurt_mob, 10); mc_write_f32_be(mut hurt_mob, 0.0f32)
+    assert apply_combat_play_packet(S2C_HURT_ANIMATION, hurt_mob.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    if w.entities.lookup(10) is .Some(em) { assert (em.beam_flags & ENTITY_HURT_FLASH_BIT) != 0u8 } else { assert false }
+    step_entity_lerps(mut w, 0.05f32)
+    if w.entities.lookup(10) is .Some(em2) { assert em2.x > 0.5 && em2.x < 3.0 } else { assert false }
+    step_entity_lerps(mut w, 0.30f32); step_entity_lerps(mut w, 0.30f32)
+    if w.entities.lookup(10) is .Some(em3) { assert em3.x > 2.99 && (em3.beam_flags & ENTITY_HURT_FLASH_BIT) == 0u8 } else { assert false }
+    record_xp_update(true, 4, 5, mut cs, mut chat_log)
+    assert cs.level_ups == 1u64 && chat_log.len() == 2u64
+
+    // Wave 11: UpdateMobEffect (0x76), RemoveMobEffect (0x43) -> speed/jump mods, and hurt-flash vertex tint
+    let eff_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut eff_b, 1); mc_write_varint(mut eff_b, MOB_EFFECT_SPEED); mc_write_varint(mut eff_b, 1); mc_write_varint(mut eff_b, 200); eff_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_UPDATE_MOB_EFFECT, eff_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    let jb_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut jb_b, 1); mc_write_varint(mut jb_b, MOB_EFFECT_JUMP_BOOST); mc_write_varint(mut jb_b, 0); mc_write_varint(mut jb_b, 200); jb_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_UPDATE_MOB_EFFECT, jb_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    let rem_b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut rem_b, 1); mc_write_varint(mut rem_b, MOB_EFFECT_SPEED)
+    assert apply_combat_play_packet(S2C_REMOVE_MOB_EFFECT, rem_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    // A hurt entity is marked for the red overlay.
+    let hm_b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut hm_b, 10); mc_write_f32_be(mut hm_b, 0.0f32)
+    let _ = apply_combat_play_packet(S2C_HURT_ANIMATION, hm_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    if w.entities.lookup(10) is .Some(hurt) { assert (hurt.beam_flags & ENTITY_HURT_FLASH_BIT) != 0u8 } else { assert false }
+
+    // Wave 12: Haste/Mining Fatigue, Night Vision, and SetPassengers (0x61) mount riding
+    let haste_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut haste_b, 1); mc_write_varint(mut haste_b, MOB_EFFECT_HASTE); mc_write_varint(mut haste_b, 1); mc_write_varint(mut haste_b, 200); haste_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_UPDATE_MOB_EFFECT, haste_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.mining_speed_mult() > 1.39f32
+    let nv_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut nv_b, 1); mc_write_varint(mut nv_b, MOB_EFFECT_NIGHT_VISION); mc_write_varint(mut nv_b, 0); mc_write_varint(mut nv_b, 400); nv_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_UPDATE_MOB_EFFECT, nv_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.has_night_vision
+    let pass_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut pass_b, 77); mc_write_varint(mut pass_b, 1); mc_write_varint(mut pass_b, 1)
+    assert apply_combat_play_packet(S2C_SET_PASSENGERS, pass_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.riding_vehicle_eid == 77
+    let dism_b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut dism_b, 77); mc_write_varint(mut dism_b, 0)
+    assert apply_combat_play_packet(S2C_SET_PASSENGERS, dism_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.riding_vehicle_eid == 0
+
+    // Wave 13: ActionBar/Title/TitlesAnimation, and WorldBorder clamping
+    let ab_b = std.bytes.Bytes.with_capacity(16u64)
+    ab_b.push_byte(8u8); ab_b.push_u16_be(2u16); ab_b.push_bytes(std.bytes.of_str("Go").view_of())
+    assert apply_combat_play_packet(S2C_SET_ACTION_BAR_TEXT, ab_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.title_events == 1u64 && cs.action_bar == "Go" && cs.action_bar_left == 60
+    for _ in 0i32..41i32 { cs.tick_titles() }
+    // `Gui.renderOverlayMessage` fades over the last 20 ticks.
+    assert cs.action_bar_alpha() < 1.0f32 && cs.action_bar_alpha() > 0.9f32
+    // Lines age across the log dropping its oldest; a closed chat loses one at 200 ticks.
+    let first: Vec<str> = ["a", "b"]
+    let later: Vec<str> = ["b", "c"]
+    cs.tick_chat(first.view_of())
+    cs.tick_chat(later.view_of())
+    assert cs.chat_ages[0u64] == 2 && cs.chat_ages[1u64] == 1
+    assert chat_line_alpha(180) == 1.0f32 && chat_line_alpha(200) == 0.0f32
+    let ta_b = std.bytes.Bytes.with_capacity(12u64)
+    ta_b.push_u32_be(5u32); ta_b.push_u32_be(40u32); ta_b.push_u32_be(10u32)
+    assert apply_combat_play_packet(S2C_SET_TITLES_ANIMATION, ta_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.title_fade_in == 5 && cs.title_stay == 40 && cs.title_fade_out == 10
+    let bd_b = std.bytes.Bytes.with_capacity(16u64)
+    mc_write_f64_be(mut bd_b, 100.0)
+    assert apply_combat_play_packet(S2C_SET_BORDER_SIZE, bd_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.border_sides()[0u64] == -50.0
+
+    // Wave 14: PlayerAbilities (0x38/0x23), Cooldown (0x17), and SetHeldItem (0x53)
+    let pa_s2c = std.bytes.Bytes.with_capacity(12u64)
+    pa_s2c.push_byte(0x0fu8); mc_write_f32_be(mut pa_s2c, 0.05f32); mc_write_f32_be(mut pa_s2c, 0.1f32)
+    assert apply_combat_play_packet(S2C_PLAYER_ABILITIES, pa_s2c.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.abilities_synced && (cs.abilities_flags & 2u8) != 0u8 && cs.abilities_updates == 1u64
+    let cd_b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut cd_b, 921); mc_write_varint(mut cd_b, 20) // ender_pearl 1.0s cooldown
+    assert apply_combat_play_packet(S2C_COOLDOWN, cd_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.cooldown_events == 1u64 && cs.cooldowns.len() == 1u64 && cs.cooldowns[0u64].item_id == 921 && cs.cooldowns[0u64].left == 20
+    let hi_b = std.bytes.Bytes.with_capacity(4u64)
+    hi_b.push_byte(5u8)
+    assert apply_combat_play_packet(S2C_SET_HELD_ITEM, hi_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.has_forced_hotbar && cs.forced_hotbar_slot == 5u32
+
+    // Wave 15: UseItem (0x39), PlayerCommand (0x25) sprint/sneak, and TakeItemEntity (0x6F) pickup
+    let ui_p = build_use_item_payload(0, 7, 90.0f32, -15.0f32)
+    assert ui_p.len() == 10u64 && ui_p[0u64] == 0u8 && ui_p[1u64] == 7u8
+    w.upsert_entity(RemoteEntity {
+        entity_id: 99, entity_type: ENTITY_TYPE_ITEM, x: 1.0, y: 64.0, z: 1.0,
+        yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32,
+        item_state: STATE_GRASS_BLOCK, villager_prof: 0u8,
+    })
+    let tk_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut tk_b, 99); mc_write_varint(mut tk_b, 1); mc_write_varint(mut tk_b, 3)
+    assert apply_combat_play_packet(S2C_TAKE_ITEM_ENTITY, tk_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.pickup_events == 1u64 && cs.last_pickup_amount == 3 && w.entities.lookup(99).is_none()
+
+    // Wave 16: S2C_EXPLODE (0x20), S2C_LEVEL_PARTICLES (0x29), and ladder/lava physics
+    let _ = w.set_block(2, 63, 2, STATE_GRASS_BLOCK)
+    let exp_b = std.bytes.Bytes.with_capacity(48u64)
+    mc_write_f64_be(mut exp_b, 2.5); mc_write_f64_be(mut exp_b, 63.5); mc_write_f64_be(mut exp_b, 2.5)
+    mc_write_f32_be(mut exp_b, 3.0f32); mc_write_varint(mut exp_b, 1)
+    exp_b.push_byte(0u8); exp_b.push_byte(0u8); exp_b.push_byte(0u8)
+    mc_write_f32_be(mut exp_b, 0.5f32); mc_write_f32_be(mut exp_b, 0.4f32); mc_write_f32_be(mut exp_b, 0.0f32)
+    assert apply_combat_play_packet(S2C_EXPLODE, exp_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.explosion_events == 1u64 && w.get_block(2, 63, 2) == STATE_AIR && cs.pushes.len() == 2u64 && cs.pushes[1u64] == ServerPush.Adds([0.5, (0.4f32).to_f64(), 0.0])
+    let lp_b = std.bytes.Bytes.with_capacity(48u64)
+    lp_b.push_byte(0u8); mc_write_f64_be(mut lp_b, 5.5); mc_write_f64_be(mut lp_b, 65.0); mc_write_f64_be(mut lp_b, -3.5)
+    for _ in 0u64..20u64 { lp_b.push_byte(0u8) }
+    assert apply_combat_play_packet(S2C_LEVEL_PARTICLES, lp_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.particle_events == 1u64
+    let _ = w.set_block(0, 64, 0, 4_655u16)
+    // Wave 17: S2C_LIGHT_UPDATE (0x2A) live block/sky light updates & Slime/SoulSand/Cobweb physics
+    let lu_b = std.bytes.Bytes.with_capacity(2100u64)
+    mc_write_varint(mut lu_b, 0); mc_write_varint(mut lu_b, 0) // cx=0, cz=0
+    mc_write_varint(mut lu_b, 0) // sky_mask empty
+    mc_write_varint(mut lu_b, 1); mc_write_i64_be(mut lu_b, 1i64 << 9i64) // blk_mask bit 9 -> sy=4 (y=64..79)
+    mc_write_varint(mut lu_b, 0); mc_write_varint(mut lu_b, 0) // empty masks
+    mc_write_varint(mut lu_b, 0) // 0 sky arrays
+    mc_write_varint(mut lu_b, 1); mc_write_varint(mut lu_b, 2048) // 1 block light array
+    for _ in 0u64..2048u64 { lu_b.push_byte(0xeeu8) }
+    assert apply_combat_play_packet(S2C_LIGHT_UPDATE, lu_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    let (_sl, bl) = w.get_light(0, 64, 0)
+    assert cs.light_updates == 1u64 && bl == 14u8
+    // Wave 18: UpdateAttributes (0x75), SetSimulationDistance (0x62), ChangeDifficulty (0x0B)
+    let attr_b = std.bytes.Bytes.with_capacity(48u64)
+    mc_write_varint(mut attr_b, 1); mc_write_varint(mut attr_b, 1) // local_eid=1, 1 attr
+    mc_write_varint(mut attr_b, ATTRIBUTE_MOVEMENT_SPEED); mc_write_f64_be(mut attr_b, 0.1) // movement_speed base 0.1
+    mc_write_varint(mut attr_b, 1); mc_write_string(mut attr_b, "minecraft:sprinting"); mc_write_f64_be(mut attr_b, 0.3); attr_b.push_byte(2u8)
+    assert apply_combat_play_packet(S2C_UPDATE_ATTRIBUTES, attr_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.attr_updates == 1u64 && cs.attr_speed_scale > 1.29f32
+    let sd_b = std.bytes.Bytes.with_capacity(4u64); mc_write_varint(mut sd_b, 8)
+    assert apply_combat_play_packet(S2C_SET_SIMULATION_DISTANCE, sd_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.simulation_distance == 8u8
+    let df_b = std.bytes.Bytes.with_capacity(4u64); df_b.push_byte(3u8); df_b.push_byte(1u8)
+    assert apply_combat_play_packet(S2C_CHANGE_DIFFICULTY, df_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.difficulty == 3u8 && cs.difficulty_locked
+
+    // Wave 19: StopSound (0x6A)
+    let ss_b = std.bytes.Bytes.with_capacity(2u64); ss_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_STOP_SOUND, ss_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && w.sounds[w.sounds.len() - 1u64].stop
+}

@@ -1,0 +1,263 @@
+/// Screens that ask or tell one thing: confirm, alert, disconnected, server address forms, world selection, world recovery, and social interactions.
+/// @derived net/minecraft/client/gui/screens/worldselection/SelectWorldScreen & net/minecraft/client/gui/screens/RecoverWorldDataScreen & net/minecraft/client/gui/screens/social/SocialInteractionsScreen
+namespace voxel_client
+
+/// `MultiLineLabel`: `text` broken into lines of at most `width` GUI pixels, at spaces and newlines.
+pub fn wrap_lines(text: str, width: i32, reg: BakedRegistry) -> Vec<str> {
+    let lines: Vec<str> = []
+    let paragraphs = text.split("\n")
+    for p in 0u64..paragraphs.len() {
+        let words = paragraphs[p].split(" ")
+        let line = ""
+        for i in 0u64..words.len() {
+            let longer = if line.is_empty() { words[i].clone() } else { "${line} ${words[i]}" }
+            if !line.is_empty() && mc_text_width(longer, 1.0f32, reg) > width.to_f32() {
+                lines.push(line.clone())
+                line = words[i].clone()
+            } else {
+                line = longer
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+/// A title over a paragraph, laid out as one column: the column is as wide as the widest line and centred
+/// whole, and each thing is centred in it, so an odd width sits a pixel left of centring each alone.
+/// Returns the column's left edge and width.
+/// @derived net/minecraft/client/gui/layouts/LinearLayout.arrangeElements & net/minecraft/client/gui/components/MultiLineLabel
+pub fn text_column(mut out: Vec<UiWidget>, title: str, lines: [str], title_y: i32, lines_y: i32, gui_w: i32, reg: BakedRegistry) -> (i32, i32) {
+    let title_w = ui_text_width(title.clone(), reg)
+    let wide = title_w
+    for i in 0u64..lines.len() {
+        let w = ui_text_width(lines[i].clone(), reg)
+        if w > wide { wide = w }
+    }
+    let left = (gui_w - wide) / 2
+    out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: left + (wide - title_w) / 2, y: title_y, w: 0, h: 9, text: title.clone() })
+    for i in 0u64..lines.len() {
+        let x = left + wide / 2 - ui_text_width(lines[i].clone(), reg) / 2
+        out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x, y: lines_y + i.to_u32().to_i32() * 9, w: 0, h: 9, text: lines[i].clone() })
+    }
+    (left, wide)
+}
+
+priv fn centred(out_y: i32, gui_w: i32, text: str) -> UiWidget {
+    UiWidget { kind: WIDGET_TEXT, x: 0, y: out_y, w: gui_w, h: 9, text: text.clone() }
+}
+
+priv fn grey_label(x: i32, y: i32, text: str) -> UiWidget {
+    UiWidget { kind: WIDGET_PLAIN_TEXT, x, y, w: 0, h: 9, text: text.clone(), active: false }
+}
+
+priv fn edit_box(x: i32, y: i32, value: str, focused: bool) -> UiWidget {
+    UiWidget { kind: WIDGET_EDIT_BOX, x, y, w: 200, h: 20, text: value.clone(), value: if focused { 1.0f32 } else { 0.0f32 } }
+}
+
+/// A field holds no more than its longest value.
+priv fn first_chars(text: str, most: u64) -> str {
+    let n = 0u64
+    let at = 0u64
+    while at < text.len() && n < most {
+        at += 1u64
+        while !text.is_char_boundary(at) { at += 1u64 }
+        n += 1u64
+    }
+    text[0u64..at].clone()
+}
+
+priv fn plain_button(x: i32, y: i32, w: i32, text: str, active: bool) -> UiWidget {
+    UiWidget { kind: WIDGET_BUTTON, x, y, w, h: 20, text: text.clone(), active }
+}
+
+priv fn dialog_clamp(v: i32, low: i32, high: i32) -> i32 {
+    if v < low { low } else if v > high { high } else { v }
+}
+
+priv fn word(words: [str], i: u64) -> str {
+    if i < words.len() { words[i].clone() } else { "" }
+}
+
+/// The widgets of a dialog, from the texts its constructor is handed; `.None` for any other screen.
+/// @derived net/minecraft/client/gui/screens/ConfirmScreen.init & AlertScreen.init & DisconnectedScreen.init & DirectJoinServerScreen.init & EditServerScreen.init
+pub fn dialog_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, reg: BakedRegistry, turned: [str]) -> Option<Vec<UiWidget>> {
+    let out: Vec<UiWidget> = []
+    let cx = gui_w / 2
+    if name == "ConfirmScreen" {
+        let lines = wrap_lines(word(words, 1u64), gui_w - 50, reg)
+        let tall = lines.len().to_u32().to_i32() * 9
+        let title_top = dialog_clamp((gui_h - tall) / 2 - 20 - 9, 10, 80)
+        out.push(centred(title_top, gui_w, word(words, 0u64)))
+        for i in 0u64..lines.len() { out.push(centred(title_top + 20 + i.to_u32().to_i32() * 9, gui_w, lines[i])) }
+        let y = dialog_clamp(title_top + 20 + tall + 20, gui_h / 6 + 96, gui_h - 24)
+        out.push(plain_button(cx - 155, y, 150, if words.len() > 2u64 { word(words, 2u64) } else { ui_lang(reg, "gui.yes") }, true))
+        out.push(plain_button(cx + 5, y, 150, if words.len() > 3u64 { word(words, 3u64) } else { ui_lang(reg, "gui.no") }, true))
+    } else if name == "AlertScreen" {
+        let lines = wrap_lines(word(words, 1u64), gui_w - 50, reg)
+        let tall = lines.len().to_u32().to_i32() * 9
+        out.push(centred(70, gui_w, word(words, 0u64)))
+        for i in 0u64..lines.len() { out.push(centred(90 + i.to_u32().to_i32() * 9, gui_w, lines[i])) }
+        out.push(plain_button((gui_w - 150) / 2, dialog_clamp(tall + 90 + 12, gui_h / 6 + 96, gui_h - 24), 150, if words.len() > 2u64 { word(words, 2u64) } else { ui_lang(reg, "gui.back") }, true))
+    } else if name == "DisconnectedScreen" {
+        // A centred column: title and reason padded by 10, the button by 2.
+        let lines = wrap_lines(word(words, 1u64), gui_w - 50, reg)
+        let tall = lines.len().to_u32().to_i32() * 9
+        let top = (gui_h - (29 + tall + 20 + 24)) / 2
+        let (left, wide) = text_column(mut out, word(words, 0u64), lines.view_of(), top + 10, top + 39, gui_w, reg)
+        let label = if words.len() > 2u64 { word(words, 2u64) } else { ui_lang(reg, "gui.toMenu") }
+        out.push(plain_button(left + (wide - 200) / 2, top + 29 + tall + 20 + 2, 200, label, true))
+    } else if name == "DirectJoinServerScreen" {
+        out.push(centred(20, gui_w, ui_lang(reg, "selectServer.direct")))
+        out.push(grey_label(cx - 99, 100, ui_lang(reg, "addServer.enterIp")))
+        out.push(edit_box(cx - 100, 116, "", true))
+        out.push(plain_button(cx - 100, gui_h / 4 + 108, 200, ui_lang(reg, "selectServer.select"), false))
+        out.push(plain_button(cx - 100, gui_h / 4 + 132, 200, ui_lang(reg, "gui.cancel"), true))
+    } else if name == "EditServerScreen" {
+        out.push(centred(17, gui_w, ui_lang(reg, "addServer.title")))
+        out.push(grey_label(cx - 99, 53, ui_lang(reg, "addServer.enterName")))
+        // The fields hold the server being edited: its name, then its address.
+        out.push(edit_box(cx - 100, 66, if words.len() > 0u64 { words[0u64].clone() } else { ui_lang(reg, "selectServer.defaultName") }, true))
+        out.push(grey_label(cx - 99, 94, ui_lang(reg, "addServer.enterIp")))
+        out.push(edit_box(cx - 100, 106, if words.len() > 1u64 { first_chars(words[1u64].clone(), 128u64) } else { "" }, false))
+        // The button goes round: ask, always take the server's packs, never.
+        let presses = 0u64
+        for i in 0u64..turned.len() { if turned[i] == "serverPacks" { presses += 1u64 } }
+        let choices = ["prompt", "enabled", "disabled"]
+        out.push(UiWidget { kind: WIDGET_BUTTON, x: cx - 100, y: gui_h / 4 + 72, w: 200, h: 20, text: "${ui_lang(reg, "addServer.resourcePack")}: ${ui_lang(reg, "addServer.resourcePack.${choices[presses % 3u64]}")}", action: ACTION_TURN, opens: "serverPacks" })
+        out.push(plain_button(cx - 100, gui_h / 4 + 114, 200, ui_lang(reg, "addServer.add"), false))
+        out.push(plain_button(cx - 100, gui_h / 4 + 138, 200, ui_lang(reg, "gui.cancel"), true))
+    } else if name == "JoinMultiplayerScreen" {
+        // Nothing saved yet: the list holds only the search for games on the local network.
+        out.push(centred(20, gui_w, ui_lang(reg, "multiplayer.title")))
+        out.push(centred(36 + 32 / 2 - 9 / 2, gui_w, ui_lang(reg, "lanServer.scanning")))
+        out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: 36 + 32 / 2 - 9 / 2 + 9, w: gui_w, h: 9, text: "O o o", active: false, value: 128.0f32 / 255.0f32 })
+        let top = gui_h - 54
+        out.push(plain_button(cx - 154, top, 100, ui_lang(reg, "selectServer.select"), false))
+        out.push(plain_button(cx - 50, top, 100, ui_lang(reg, "selectServer.direct"), true))
+        out.push(plain_button(cx + 54, top, 100, ui_lang(reg, "selectServer.add"), true))
+        out.push(plain_button(cx - 154, top + 24, 74, ui_lang(reg, "selectServer.edit"), false))
+        out.push(plain_button(cx - 76, top + 24, 74, ui_lang(reg, "selectServer.delete"), false))
+        out.push(plain_button(cx + 2, top + 24, 74, ui_lang(reg, "selectServer.refresh"), true))
+        out.push(plain_button(cx + 80, top + 24, 74, ui_lang(reg, "gui.back"), true))
+    } else if name == "SelectWorldScreen" {
+        out.push(centred(8, gui_w, ui_lang(reg, "selectWorld.title")))
+        out.push(edit_box(cx - 100, 22, "", true))
+        for i in 0u64..words.len() {
+            let parts = words[i].split("|")
+            if parts.len() < 6u64 { continue }
+            let row_y = 52 + i.to_u32().to_i32() * 36
+            out.push(UiWidget { kind: WIDGET_ART, x: cx - 133, y: row_y, w: 32, h: 32, text: "", colour: ART_UNKNOWN_SERVER, listed: true })
+            out.push(UiWidget { kind: WIDGET_INK, x: cx - 98, y: row_y + 1, w: 0, h: 9, text: parts[1u64].clone(), colour: 0xFFFFFFu32, listed: true })
+            let ms = parse_i64_digits(parts[2u64])
+            let stamp = format_utc_stamp(ms)
+            out.push(UiWidget { kind: WIDGET_INK, x: cx - 98, y: row_y + 12, w: 0, h: 9, text: "${parts[0u64]} (${stamp})", colour: 0x808080u32, listed: true })
+            let hardcore = parts[4u64] == "true"
+            let cheats = parts[5u64] == "true"
+            let ver = ", ${ui_lang(reg, "selectWorld.version")} 1.21.1"
+            if hardcore {
+                let hc = ui_lang(reg, "gameMode.hardcore")
+                let hcw = ui_text_width(hc.clone(), reg)
+                out.push(UiWidget { kind: WIDGET_INK, x: cx - 98, y: row_y + 21, w: 0, h: 9, text: hc, colour: 0xFF0000u32, listed: true })
+                out.push(UiWidget { kind: WIDGET_INK, x: cx - 98 + hcw, y: row_y + 21, w: 0, h: 9, text: ver, colour: 0x808080u32, listed: true })
+            } else {
+                let mode_key = if parts[3u64] == "1" { "gameMode.creative" } else if parts[3u64] == "2" { "gameMode.adventure" } else if parts[3u64] == "3" { "gameMode.spectator" } else { "gameMode.survival" }
+                let info = ui_lang(reg, mode_key)
+                if cheats { info = "${info}, ${ui_lang(reg, "selectWorld.commands")}" }
+                info = "${info}${ver}"
+                out.push(UiWidget { kind: WIDGET_INK, x: cx - 98, y: row_y + 21, w: 0, h: 9, text: info, colour: 0x808080u32, listed: true })
+            }
+        }
+        out.push(plain_button(cx - 154, gui_h - 52, 150, ui_lang(reg, "selectWorld.select"), false))
+        out.push(UiWidget { kind: WIDGET_BUTTON, x: cx + 4, y: gui_h - 52, w: 150, h: 20, text: ui_lang(reg, "selectWorld.create"), action: ACTION_OPEN, opens: "CreateWorldScreen" })
+        out.push(plain_button(cx - 154, gui_h - 28, 72, ui_lang(reg, "selectWorld.edit"), false))
+        out.push(plain_button(cx - 76, gui_h - 28, 72, ui_lang(reg, "selectWorld.delete"), false))
+        out.push(plain_button(cx + 4, gui_h - 28, 72, ui_lang(reg, "selectWorld.recreate"), false))
+        out.push(plain_button(cx + 82, gui_h - 28, 72, ui_lang(reg, "gui.back"), true))
+    } else if name == "RecoverWorldDataScreen" {
+        let title = "§l${ui_lang(reg, "recover_world.title")}"
+        let tw = ui_text_width(title.clone(), reg)
+        out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: cx - tw / 2 - 1, y: 121, w: 0, h: 9, text: title })
+        let msg = ui_lang(reg, "recover_world.message").replace("%s", "§7a_world§r")
+        let lines = msg.split("\n")
+        for i in 0u64..lines.len() {
+            let lw = ui_text_width(lines[i].clone(), reg)
+            out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: cx - lw / 2 - 1, y: 138 + i.to_u32().to_i32() * 9, w: 0, h: 9, text: lines[i].clone() })
+        }
+        for i in 0u64..words.len() {
+            let parts = words[i].split("|")
+            if parts.len() < 3u64 { continue }
+            let stamp = format_utc_stamp(parse_i64_digits(parts[1u64]))
+            let prefix = ui_lang(reg, "recover_world.state_entry").replace("%s", "§7${stamp}§r")
+            let tail = if parts[2u64].is_empty() { "§a${ui_lang(reg, "recover_world.issue.none")}" } else { "§cjava.util.zip.ZipException: ${parts[2u64]}" }
+            out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: cx - 187, y: 164 + i.to_u32().to_i32() * 9, w: 0, h: 9, text: "${prefix}${tail}" })
+        }
+        out.push(plain_button(cx - 123, 190, 120, ui_lang(reg, "recover_world.bug_tracker"), true))
+        out.push(plain_button(cx + 2, 190, 120, ui_lang(reg, "recover_world.restore"), true))
+        out.push(plain_button(cx - 61, 218, 120, ui_lang(reg, "gui.back"), true))
+    } else if name == "PopupScreen" {
+        // `PopupScreen.init`: centred vertical layout (width 214 inside 250px `popup/background` with 18px padding).
+        // @derived net/minecraft/client/gui/components/PopupScreen.init
+        let title = "§l${word(words, 0u64)}"
+        let lines = wrap_lines(word(words, 1u64), 214, reg)
+        let msg_h = lines.len().to_u32().to_i32() * 9
+        let total_h = 10 + 16 + msg_h + 16 + 20
+        let top = (gui_h - total_h) / 2
+        out.push(centred(top, gui_w, title))
+        for i in 0u64..lines.len() {
+            out.push(centred(top + 26 + i.to_u32().to_i32() * 9, gui_w, lines[i]))
+        }
+        let btn_y = top + 26 + msg_h + 16
+        let left = cx - 107
+        if words.len() > 3u64 {
+            out.push(plain_button(left, btn_y, 103, word(words, 2u64), true))
+            out.push(plain_button(left + 111, btn_y, 103, word(words, 3u64), true))
+        } else {
+            out.push(plain_button(left, btn_y, 214, if words.len() > 2u64 { word(words, 2u64) } else { ui_lang(reg, "gui.ok") }, true))
+        }
+    } else if name == "SocialInteractionsScreen" {
+        out.push(layout_title(12, gui_w, ui_lang(reg, "gui.socialInteractions.title"), reg))
+        let all_txt = ui_lang(reg, "gui.socialInteractions.tab_all")
+        let all_w = ui_text_width(all_txt.clone(), reg)
+        out.push(plain_button(cx - 108, 45, 73, all_txt, true))
+        out.push(UiWidget { kind: WIDGET_UNDERLINE, x: cx - 108 + (73 - all_w) / 2 - 1, y: 59, w: all_w + 1, h: 1, text: "" })
+        out.push(plain_button(cx - 34, 45, 73, ui_lang(reg, "gui.socialInteractions.tab_hidden"), true))
+        out.push(plain_button(cx + 40, 45, 73, ui_lang(reg, "gui.socialInteractions.tab_blocked"), true))
+        out.push(UiWidget { kind: WIDGET_EDIT_BOX, x: cx - 91, y: 74, w: 200, h: 15, text: "", value: 1.0f32, colour: 0xFFFFFFu32 })
+        out.push(plain_button(cx - 100, gui_h - 26, 200, ui_lang(reg, "gui.done"), true))
+    } else {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn parse_i64_digits(s: str) -> i64 {
+    let v = 0i64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 { v = v * 10i64 + (b - 48u8).to_i64() }
+    }
+    v
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10i64 { "0${n}" } else { "${n}" } }
+
+/// Formats UTC epoch milliseconds as `DD/MM/YYYY, HH:MM` (Howard Hinnant civil-from-days).
+priv fn format_utc_stamp(ms: i64) -> str {
+    let secs = ms / 1_000i64
+    let days = secs / 86_400i64
+    let rem = secs - days * 86_400i64
+    let hour = rem / 3_600i64
+    let minute = (rem - hour * 3_600i64) / 60i64
+    let z = days + 719_468i64
+    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    "${two_digits(d)}/${two_digits(m)}/${year}, ${two_digits(hour)}:${two_digits(minute)}"
+}

@@ -1,0 +1,211 @@
+/// Thin `extern service` FFI bridges to `c/wgpu_shim.c` (`wgpu-native` C11 backend)
+/// and `c/win32_window.c` (native Win32 desktop window + WASD/mouse input).
+/// Blood owns all chunk state, world streaming, meshing, avatar geometry, camera matrices,
+/// texture decoding, PNG encoding, and GPU bookkeeping.
+namespace voxel_client
+
+pub extern service WgpuHost {
+    fn init(width: u32, height: u32) -> i32 = "wgpu_host_init"
+    /// The full-screen passes every frame goes through from now on; none for an empty plan. Not 0 when one cannot be run.
+    fn set_chain(plan: [u8], glsl: [u8]) -> i32 = "wgpu_host_set_chain"
+    fn create_shader(shader_id: u32, wgsl: [u8]) -> i32 = "wgpu_host_create_shader"
+    fn upload_unit_mesh(kind: u32, verts: [u8], inds: [u8]) -> i32 = "wgpu_host_upload_unit_mesh"
+    fn build_pipelines() -> i32 = "wgpu_host_build_pipelines"
+    fn resize(width: u32, height: u32) -> i32 = "wgpu_host_resize"
+    fn upload_atlas(rgba: [u8], width: u32, height: u32) -> i32 = "wgpu_host_upload_atlas"
+    fn update_atlas_tile(tile_id: u32, rgba: [u8]) -> i32 = "wgpu_host_update_atlas_tile"
+    fn upload_mesh_slot(slot: u32, vertices: [u8], indices: [u8], index_count: u32, is_u16: u32) -> i32 = "wgpu_host_upload_mesh_slot"
+    fn clear_mesh_slot(slot: u32) -> i32 = "wgpu_host_clear_mesh_slot"
+    fn clear_all_meshes() -> i32 = "wgpu_host_clear_all_meshes"
+    fn flush_uploads() -> i32 = "wgpu_host_flush_uploads"
+    fn set_pass_draw_list(pass_id: u32, slot_ids_le: [u8], slot_count: u32) -> i32 = "wgpu_host_set_pass_draw_list"
+    fn upload_hud(vertices: [u8], indices: [u8], index_count: u32) -> i32 = "wgpu_host_upload_hud"
+    fn upload_instances(kind: u32, instances: [u8], instance_count: u32) -> i32 = "wgpu_host_upload_instances"
+    /// Of the HUD's indices, `under` lie beneath a menu and go through the passes that blur what is behind it.
+    fn render_frame(uniforms: [u8], under: u32, mut out_bgra: [u8], out_bpr: u32) -> i32 = "wgpu_host_render_frame"
+    fn render_only(uniforms: [u8], under: u32) -> i32 = "wgpu_host_render_only"
+    fn attach_window_win32(hinstance: u64, hwnd: u64) -> i32 = "wgpu_host_attach_window_win32"
+    fn present_window(uniforms: [u8], under: u32) -> i32 = "wgpu_host_present_window"
+    fn adapter_name(mut out: [u8]) -> u64 = "wgpu_host_adapter_name"
+    fn shutdown() -> i32 = "wgpu_host_shutdown"
+}
+
+pub extern service Win32Host {
+    fn open(title: [u8], width: u32, height: u32) -> i32 = "win32_window_open"
+    fn poll(mut out_state: [u8]) -> i32 = "win32_window_poll"
+    fn poll_chat(mut out_bytes: [u8]) -> i32 = "win32_window_poll_chat"
+    fn set_title(title: [u8]) -> i32 = "win32_window_set_title"
+    fn set_mode(mode: i32) -> i32 = "win32_window_set_mode"
+    fn hinstance() -> u64 = "win32_window_hinstance"
+    fn hwnd() -> u64 = "win32_window_hwnd"
+    /// The three letters of the country the computer is set to and a 0; returns how many bytes that is, 0 where it is unknown.
+    fn country(mut out: [u8]) -> i32 = "win32_country"
+    fn close() -> i32 = "win32_window_close"
+    /// Hands the speakers one block of 44.1 kHz stereo, 4,096 bytes at most, or none. Returns how many of its eight
+    /// blocks are free; 0 where there is nothing to play on.
+    fn queue_sound(pcm: [u8]) -> i32 = "win32_queue_sound"
+}
+
+/// Decoded Win32 per-frame window + input snapshot returned by `poll_win32_window`.
+@derive(Copy, Eq)
+pub struct WindowPollState {
+    pub open: bool = false
+    pub resized: bool = false
+    pub captured: bool = false
+    pub lmb_clicked: bool = false
+    pub rmb_clicked: bool = false
+    pub lmb_held: bool = false
+    pub rmb_held: bool = false
+    pub toggle_fly: bool = false
+    pub toggle_f3: bool = false
+    pub toggle_inv: bool = false
+    pub escape_pressed: bool = false
+    pub drop_pressed: bool = false
+    pub swap_offhand: bool = false
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub forward: bool = false
+    pub backward: bool = false
+    pub left: bool = false
+    pub right: bool = false
+    pub up: bool = false
+    pub down: bool = false
+    pub sprint: bool = false
+    pub tab_held: bool = false
+    pub f3_held: bool = false
+    pub f4_held: bool = false
+    pub mouse_dx: i32 = 0i32
+    pub mouse_dy: i32 = 0i32
+    pub scroll_delta: i32 = 0i32
+    pub hotbar_key: u32 = 0u32
+    pub cursor_x: i32 = 0i32
+    pub cursor_y: i32 = 0i32
+}
+
+/// Reads a little-endian `u32` from Win32 poll buffer.
+/// @derived net/minecraft/client/MouseHandler & net/minecraft/client/KeyboardHandler
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+/// Polls native Win32 window + keyboard/mouse input state.
+/// @derived net/minecraft/client/MouseHandler & net/minecraft/client/KeyboardHandler
+pub fn poll_win32_window() -> WindowPollState needs { Win32Host } {
+    let raw: Vec<u8> = Vec.with_capacity(40u64)
+    for _ in 0u64..40u64 {
+        raw.push(0u8)
+    }
+    let alive = Win32Host.poll(mut raw.items.slice_mut(0u64, 40u64))
+    let s = raw.view_of()
+    let flags = read_u32_le(s, 0u64)
+    let keys = read_u32_le(s, 4u64)
+    let width = read_u32_le(s, 8u64)
+    let height = read_u32_le(s, 12u64)
+    let mouse_dx = read_u32_le(s, 16u64).to_i32()
+    let mouse_dy = read_u32_le(s, 20u64).to_i32()
+    let scroll_delta = read_u32_le(s, 24u64).to_i32()
+    let hotbar_key = read_u32_le(s, 28u64)
+    let buttons_held = read_u32_le(s, 32u64)
+    let cursor_xy = read_u32_le(s, 36u64)
+    WindowPollState {
+        open: alive != 0 && (flags & 1u32) == 0u32,
+        resized: (flags & 2u32) != 0u32,
+        captured: (flags & 4u32) != 0u32,
+        lmb_clicked: (flags & 8u32) != 0u32,
+        rmb_clicked: (flags & 16u32) != 0u32,
+        lmb_held: (buttons_held & 1u32) != 0u32,
+        rmb_held: (buttons_held & 2u32) != 0u32,
+        toggle_fly: (flags & 32u32) != 0u32,
+        toggle_f3: (flags & 64u32) != 0u32,
+        toggle_inv: (flags & 128u32) != 0u32,
+        escape_pressed: (flags & 256u32) != 0u32,
+        drop_pressed: (flags & 512u32) != 0u32,
+        swap_offhand: (flags & 1024u32) != 0u32,
+        width,
+        height,
+        forward: (keys & 1u32) != 0u32,
+        backward: (keys & 2u32) != 0u32,
+        left: (keys & 4u32) != 0u32,
+        right: (keys & 8u32) != 0u32,
+        up: (keys & 16u32) != 0u32,
+        down: (keys & 32u32) != 0u32,
+        sprint: (keys & 64u32) != 0u32,
+        tab_held: (keys & 128u32) != 0u32,
+        f3_held: (keys & 256u32) != 0u32,
+        f4_held: (keys & 512u32) != 0u32,
+        mouse_dx,
+        mouse_dy,
+        scroll_delta,
+        hotbar_key,
+        cursor_x: (cursor_xy & 0xFFFFu32).to_i32(),
+        cursor_y: ((cursor_xy >> 16u32) & 0xFFFFu32).to_i32(),
+    }
+}
+
+/// Polls queued UTF-8 chat characters typed in the native Win32 window.
+/// @derived net/minecraft/client/KeyboardHandler.charTyped
+pub fn poll_win32_chat_bytes() -> Vec<u8> needs { Win32Host } {
+    let raw: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let n = Win32Host.poll_chat(mut raw.items.slice_mut(0u64, 64u64))
+    let out: Vec<u8> = []
+    if n > 0 {
+        let cnt = if n.to_u64() > 64u64 { 64u64 } else { n.to_u64() }
+        for i in 0u64..cnt {
+            out.push(raw[i])
+        }
+    }
+    out
+}
+
+/// Whom the mouse and keys are for: `0` the world, `1` a screen, which has the cursor, `2` a screen being typed on.
+/// @derived net/minecraft/client/MouseHandler.releaseMouse & net/minecraft/client/KeyboardHandler.keyPress
+pub fn query_country() -> str needs { Win32Host } {
+    let letters: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    let n = Win32Host.country(mut letters.items.slice_mut(0u64, 16u64))
+    if n < 2 { return "" }
+    std.text.from_utf8_lossy(letters.view_of()[0u64..(n - 1).to_u64()])
+}
+
+pub fn set_win32_mode(mode: i32) needs { Win32Host } {
+    let _ = Win32Host.set_mode(mode)
+}
+
+/// Queries the active WebGPU adapter name string.
+/// @derived net/minecraft/client/renderer/LevelRenderer
+pub fn query_adapter_name() -> str needs { WgpuHost } {
+    let buf: Vec<u8> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 {
+        buf.push(0u8)
+    }
+    let n = WgpuHost.adapter_name(mut buf.items.slice_mut(0u64, 256u64))
+    let clamped = if n > 256u64 { 256u64 } else { n }
+    try {
+        std.text.from_utf8_slice(buf.view_of()[0u64..clamped])?
+    } catch {
+        std.Malformed { .. } => "unknown"
+    }
+}
+
+/// Compacts indices into 4-byte-aligned `u16` little-endian when `vcount <= 65535`, else `u32`.
+/// Returns `(bytes, is_u16)` so the thin `wgpu` FFI uploads directly with zero C malloc/loop.
+/// @derived net/minecraft/client/renderer/LevelRenderer
+pub fn pack_indices_compact(inds: [u32], vcount: u64) -> (Vec<u8>, u32) {
+    if vcount <= 65535u64 {
+        let n = inds.len()
+        let cap = ((n * 2u64) + 3u64) & (std.u64.MAX ^ 3u64)
+        let b = std.bytes.Bytes.with_capacity(cap)
+        let i = 0u64
+        while i + 1u64 < n {
+            b.push_u32_le((inds[i] & 0xFFFFu32) | ((inds[i + 1u64] & 0xFFFFu32) << 16u32))
+            i += 2u64
+        }
+        if i < n {
+            b.push_u32_le(inds[i] & 0xFFFFu32)
+        }
+        return (std.bytes.Bytes.into_vec(move b), 1u32)
+    }
+    (pack_indices_bytes(inds), 0u32)
+}

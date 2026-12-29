@@ -1,0 +1,881 @@
+/// Pure-Blood Vanilla 1.21.1 WGSL shaders, unit-quad geometry builders, and WebGPU renderer
+/// initialization. Keeps `c/wgpu_shim.c` as a thin, dumb `wgpu-native` FFI bridge with zero
+/// embedded Minecraft shaders or geometry.
+namespace voxel_client
+
+pub const SHADER_SKY: u32 = 0u32
+pub const SHADER_VOXEL: u32 = 1u32
+pub const SHADER_WEATHER: u32 = 2u32
+pub const SHADER_PARTICLE: u32 = 3u32
+pub const SHADER_HUD: u32 = 4u32
+
+pub const UNIT_MESH_WEATHER: u32 = 0u32
+pub const UNIT_MESH_PARTICLE: u32 = 1u32
+
+pub const DRAW_PASS_OPAQUE: u32 = 0u32
+pub const DRAW_PASS_CUTOUT: u32 = 1u32
+pub const DRAW_PASS_TRANSLUCENT: u32 = 2u32
+
+/// Shared WGSL Uniforms header used across sky, voxel, weather, and particle passes.
+/// @derived net/minecraft/client/renderer/LevelRenderer & assets/minecraft/shaders/core/rendertype_solid.vsh
+priv fn wgsl_uniforms_header() -> str {
+    """
+struct Uniforms {
+  vp: mat4x4<f32>,
+  cam_pos: vec4<f32>, // w: where the fog ends
+  sun_dir: vec4<f32>, // w: where the fog begins
+  cam_fwd: vec4<f32>, // w: tangent of half the view's height
+  cam_right: vec4<f32>, // w: the view's shape
+  cam_up: vec4<f32>, // w: 1 for fog measured as a cylinder, 0 as a sphere
+  atlas_info: vec4<f32>,
+  light_vp: mat4x4<f32>,
+  shadow_params: vec4<f32>, // how far the clouds have drifted since they were built, block light flicker, strength, brightness setting
+  fog_color: vec4<f32>, // w: the dimension
+  sky_zenith: vec4<f32>, // w: the darkness effect's pulse
+  sky_cycle: vec4<f32>, // sky light, 1 where a sky is drawn + 2 in a flash of lightning, stars, moon phase
+  sunrise: vec4<f32>,
+  weather_params: vec4<f32>, // rain, seconds, thunder, 1 for night vision + 2 for a boss that darkens the world
+};
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var atlas_tex: texture_2d<f32>;
+@group(0) @binding(2) var atlas_samp: sampler;
+// `fog.glsl`: how far a point counts as, and how much of the fog it takes.
+fn fog_distance(delta: vec3<f32>) -> f32 {
+  if (u.cam_up.w > 0.5) {
+    return max(length(delta.xz), abs(delta.y));
+  }
+  return length(delta);
+}
+fn fog_share(dist: f32, start: f32, end: f32) -> f32 {
+  if (dist <= start) { return 0.0; }
+  if (dist >= end) { return 1.0; }
+  return smoothstep(start, end, dist);
+}
+"""
+}
+
+/// Fullscreen multi-dimension sky dome (Overworld dynamic 24k-tick day/sunset/night + real Mojang
+/// `sun.png` + `moon_phases.png` + starfield, Nether crimson cavern haze, The End tiled `end_sky.png`).
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderSky & net/minecraft/client/renderer/LevelRenderer.renderEndSky & assets/minecraft/shaders/core/position_tex_color.fsh
+pub fn wgsl_sky_shader() -> str {
+    let s = wgsl_uniforms_header()
+    let (quads, spins) = star_table()
+    s.push("const STAR_QUADS = array<vec4<u32>, ${spins.len()}>(")
+    let i: u64 = 0u64
+    while i < quads.len() {
+        s.push("vec4<u32>(${quads[i]}u, ${quads[i + 1u64]}u, ${quads[i + 2u64]}u, ${quads[i + 3u64]}u),")
+        i += 4u64
+    }
+    s.push(");\nconst STAR_SPINS = array<u32, ${spins.len()}>(")
+    for spin in spins { s.push("${spin}u,") }
+    s.push(");")
+    s.push("""
+struct SOut { @builtin(position) clip: vec4<f32>, @location(0) @interpolate(linear) ndc: vec2<f32>, @location(1) @interpolate(flat) star: u32, };
+// Vertices 0..3 are the fullscreen sky; the rest are the star quads, turned with the sun (`YP(-90) XP(timeOfDay)`).
+fn star_vertex(vid: u32) -> SOut {
+  var o: SOut;
+  let i = vid / 6u;
+  // Vanilla adds each corner onto the last (`Vector3f.add` writes into the star's own vector), so a star is a diamond.
+  var corner = array<vec2<f32>, 6>(vec2<f32>(1.0, -1.0), vec2<f32>(2.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 0.0));
+  let st = bitcast<vec4<f32>>(STAR_QUADS[i]);
+  let a = bitcast<f32>(STAR_SPINS[i]);
+  let c = corner[vid % 6u] * st.w;
+  let r = vec3<f32>(c.x * cos(a) - c.y * sin(a), c.x * sin(a) + c.y * cos(a), 0.0);
+  let t = st.xyz;
+  let half = sqrt((1.0 - t.z) * 2.0);
+  let q = vec3<f32>(t.y / half, -t.x / half, 0.0);
+  let p = t * 100.0 + r + 2.0 * cross(q, cross(q, r) + r * (half * 0.5));
+  let sdir = normalize(u.sun_dir.xyz);
+  let ct = sdir.y;
+  let sn = -sdir.x;
+  let w = vec3<f32>(-(p.y * sn + p.z * ct), p.y * ct - p.z * sn, p.x);
+  // How much of each of the view's axes makes `w`; a view that swims has them askew.
+  let whole = dot(u.cam_fwd.xyz, cross(u.cam_right.xyz, u.cam_up.xyz));
+  let z = dot(w, cross(u.cam_right.xyz, u.cam_up.xyz)) / whole;
+  let x = dot(w, cross(u.cam_up.xyz, u.cam_fwd.xyz)) / whole / (u.cam_right.w * u.cam_fwd.w);
+  let y = dot(w, cross(u.cam_fwd.xyz, u.cam_right.xyz)) / whole / u.cam_fwd.w;
+  o.clip = vec4<f32>(x, y, 0.999999 * z, z);
+  o.ndc = vec2<f32>(x, y) / z;
+  o.star = 1u;
+  if (u.sky_cycle.z <= 0.0) {
+    o.clip = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  }
+  return o;
+}
+@vertex fn vs_sky(@builtin(vertex_index) vid: u32) -> SOut {
+  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  if (vid >= 3u) {
+    return star_vertex(vid - 3u);
+  }
+  var o: SOut;
+  o.clip = vec4<f32>(p[vid], 0.999999, 1.0);
+  o.ndc = p[vid];
+  o.star = 0u;
+  return o;
+}
+// `buildSkyDisc`: a flat eight-sided fan 512 blocks wide, 16 blocks off the eye. Its fog is worked out at its corners and
+// spread between them. `flat` is where the ray meets it for each block of height; beyond the rim there is nothing (-1).
+fn disc_fog(flat: vec2<f32>) -> f32 {
+  let a = abs(flat);
+  let across = max(max(a.x, a.y) * 0.92387953 + min(a.x, a.y) * 0.38268343, 0.0) / (512.0 * 0.92387953);
+  if (across > 1.0) { return -1.0; }
+  var rim = 512.0;
+  if (u.cam_up.w < 0.5) { rim = 512.24994; }
+  return fog_share(mix(16.0, rim, across), min(u.sun_dir.w, 0.0), u.cam_pos.w);
+}
+// How strong the sunrise's glow is: `renderSky` lays a fan of sixteen triangles over the horizon towards the sun, strongest
+// at the middle and gone at the rim.
+fn sunrise_share(ray: vec3<f32>, towards: f32) -> f32 {
+  let r = vec3<f32>(-towards * ray.z, towards * ray.x, -ray.y);
+  let dip = 40.0 * u.sunrise.w;
+  for (var i = 0; i < 16; i++) {
+    let a = f32(i) * 0.39269908;
+    let b = a + 0.39269908;
+    let p = vec3<f32>(sin(a) * 120.0, cos(a) * 120.0, -cos(a) * dip);
+    let q = vec3<f32>(sin(b) * 120.0, cos(b) * 120.0, -cos(b) * dip);
+    let c = vec3<f32>(0.0, 100.0, 0.0);
+    let whole = dot(c, cross(p, q));
+    if (abs(whole) > 0.001) {
+      let w = vec3<f32>(dot(r, cross(p, q)), dot(r, cross(q, c)), dot(r, cross(c, p))) / whole;
+      if (w.x >= 0.0 && w.y >= 0.0 && w.z >= 0.0) {
+        return u.sunrise.w * w.x / (w.x + w.y + w.z);
+      }
+    }
+  }
+  return 0.0;
+}
+@fragment fn fs_sky(f: SOut) -> @location(0) vec4<f32> {
+  let tan_hf = u.cam_fwd.w;
+  let aspect = u.cam_right.w;
+  let ray = normalize(u.cam_fwd.xyz + f.ndc.x * aspect * tan_hf * u.cam_right.xyz + f.ndc.y * tan_hf * u.cam_up.xyz);
+  let dim_mode = u.fog_color.w;
+  let rain = clamp(u.weather_params.x, 0.0, 1.0);
+  let ah = max(u.atlas_info.y * 16.0, 1024.0);
+  let sdir = normalize(u.sun_dir.xyz);
+  // The quads' own axes under `YP(-90) XP(timeOfDay)`: east-west stays fixed, the other turns with the sun.
+  let sun_u = vec3<f32>(0.0, 0.0, 1.0);
+  let sun_v = vec3<f32>(sdir.y, -sdir.x, 0.0);
+  let sd = dot(ray, sdir);
+  let sun_half = 0.30;
+  let su = (dot(ray, sun_u) / max(sd, 0.001)) / sun_half;
+  let sv = (dot(ray, sun_v) / max(sd, 0.001)) / sun_half;
+  let sun_uv = vec2<f32>((256.0 + clamp(su * 0.5 + 0.5, 0.0, 1.0) * 32.0) / 1024.0,
+                         (512.0 + clamp(0.5 - sv * 0.5, 0.0, 1.0) * 32.0) / ah);
+  let sun_tex = textureSample(atlas_tex, atlas_samp, sun_uv);
+  let mdir = -sdir;
+  let md = dot(ray, mdir);
+  let moon_half = 0.20;
+  let mu = (dot(ray, -sun_u) / max(md, 0.001)) / moon_half;
+  let mv = (dot(ray, sun_v) / max(md, 0.001)) / moon_half;
+  // LevelRenderer.renderSky: 8-phase moon_phases.png (4x2 atlas grid)
+  let mphase = u32(clamp(u.sky_cycle.w, 0.0, 7.0));
+  let mcol = f32(mphase & 3u);
+  let mrow = f32((mphase >> 2u) & 1u);
+  let moon_uv = vec2<f32>((mcol * 32.0 + clamp(mu * 0.5 + 0.5, 0.0, 0.999) * 32.0) / 1024.0,
+                          (1024.0 + mrow * 32.0 + clamp(0.5 - mv * 0.5, 0.0, 0.999) * 32.0) / ah);
+  let moon_tex = textureSample(atlas_tex, atlas_samp, moon_uv);
+  // `renderEndSky`: the down face and its five turns (`XP` 90, -90, 180, `ZP` 90, -90), each carrying its picture
+  // round with it. `p` is the ray turned back onto the down face.
+  let ear = abs(ray);
+  var p: vec3<f32>;
+  if (ear.y >= ear.x && ear.y >= ear.z) {
+    p = select(vec3<f32>(ray.x, -ray.y, -ray.z), ray, ray.y < 0.0);
+  } else if (ear.z >= ear.x) {
+    p = select(vec3<f32>(ray.x, -ray.z, ray.y), vec3<f32>(ray.x, ray.z, -ray.y), ray.z < 0.0);
+  } else {
+    p = select(vec3<f32>(-ray.y, ray.x, ray.z), vec3<f32>(ray.y, -ray.x, ray.z), ray.x > 0.0);
+  }
+  let es_tile = fract((p.xz / max(-p.y, 0.0001) * 0.5 + vec2<f32>(0.5, 0.5)) * 16.0);
+  let end_texel = min(es_tile * 128.0, vec2<f32>(127.5, 127.5));
+  let end_uv = vec2<f32>((768.0 + end_texel.x) / 1024.0, (512.0 + end_texel.y) / ah);
+  let end_tex = textureSample(atlas_tex, atlas_samp, end_uv);
+  // Where `renderSky` draws nothing, what is behind the world is the colour the frame was cleared to: the fog's.
+  if (u.sky_cycle.y - 2.0 * floor(u.sky_cycle.y * 0.5) < 0.5) {
+    return vec4<f32>(u.fog_color.rgb, 1.0);
+  }
+  if (dim_mode >= 1.5) {
+    return vec4<f32>(end_tex.rgb * (40.0 / 255.0), 1.0);
+  }
+  let star_vis = u.sky_cycle.z;
+  var col = u.fog_color.rgb;
+  if (ray.y > 0.0) {
+    let fogged = disc_fog(ray.xz * 16.0 / ray.y);
+    if (fogged >= 0.0) {
+      col = mix(u.sky_zenith.rgb, u.fog_color.rgb, fogged);
+    }
+  }
+  if (u.sunrise.w > 0.0) {
+    col = mix(col, u.sunrise.rgb, sunrise_share(ray, select(-1.0, 1.0, sdir.x > 0.0)));
+  }
+  let in_moon_box = (md > 0.2) && (abs(mu) <= 1.0) && (abs(mv) <= 1.0);
+  // Vanilla adds each star as (b, b, b, b) under `SRC_ALPHA, ONE`.
+  if (f.star > 0u) {
+    col = min(col + vec3<f32>(star_vis * star_vis), vec3<f32>(1.0));
+  }
+  // `renderSky` draws both at alpha `1 - rainLevel` wherever they are; only terrain hides them.
+  let body_alpha = 1.0 - rain;
+  if (sd > 0.2 && abs(su) <= 1.0 && abs(sv) <= 1.0) {
+    col = min(col + sun_tex.rgb * sun_tex.a * body_alpha, vec3<f32>(1.0));
+  }
+  if (in_moon_box) {
+    let moon_rgb = moon_tex.rgb * moon_tex.a * body_alpha;
+    col = min(col + moon_rgb, vec3<f32>(1.0));
+  }
+  // The black disc under an eye below the horizon's height, 4 blocks down, over whatever is there.
+  if (ray.y < 0.0 && u.cam_pos.y < 63.0) {
+    let fogged = disc_fog(ray.xz * 4.0 / -ray.y);
+    if (fogged >= 0.0) {
+      col = u.fog_color.rgb * fogged;
+    }
+  }
+  return vec4<f32>(col, 1.0);
+}
+""")
+    s
+}
+
+/// The light map, worked out texel by texel, for every shader that lights something.
+/// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture
+priv fn wgsl_light_map() -> str {
+    """
+fn not_gamma_ch(x: f32) -> f32 {
+  let inv = 1.0 - clamp(x, 0.0, 1.0);
+  let inv2 = inv * inv;
+  return 1.0 - inv2 * inv2;
+}
+// `LightTexture.getBrightness`: the Nether's ambient light is 0.1.
+fn level_brightness(level: f32) -> f32 {
+  let l = level / 15.0;
+  let b = l / (4.0 - 3.0 * l);
+  return select(b, mix(b, 1.0, 0.1), u.fog_color.w > 0.5 && u.fog_color.w < 1.5);
+}
+// One texel of `LightTexture.updateLightTexture`.
+fn light_texel(sky_level: f32, block_level: f32) -> vec3<f32> {
+  let red = level_brightness(block_level) * (1.5 + u.shadow_params.y);
+  var col = vec3<f32>(red, red * ((red * 0.6 + 0.4) * 0.6 + 0.4), red * (red * red * 0.6 + 0.4));
+  let bright = u.fog_color.w > 1.5;
+  if (bright) {
+    col = clamp(mix(col, vec3<f32>(0.99, 1.12, 1.0), 0.25), vec3<f32>(0.0), vec3<f32>(1.0));
+  } else {
+    let darken = (u.sky_cycle.x - 0.05) / 0.95;
+    col = col + mix(vec3<f32>(darken, darken, 1.0), vec3<f32>(1.0), 0.35) * (level_brightness(sky_level) * select(u.sky_cycle.x, 1.0, u.sky_cycle.y > 1.5));
+    col = mix(col, vec3<f32>(0.75), 0.04);
+    if (u.weather_params.w > 1.5) {
+      col = col * vec3<f32>(0.7, 0.6, 0.6);
+    }
+  }
+  let night = u.weather_params.w - 2.0 * floor(u.weather_params.w * 0.5);
+  if (night > 0.0) {
+    let most = max(col.x, max(col.y, col.z));
+    if (most < 1.0) {
+      col = mix(col, col / most, night);
+    }
+  }
+  if (!bright) {
+    col = clamp(col - vec3<f32>(u.sky_zenith.w), vec3<f32>(0.0), vec3<f32>(1.0));
+  }
+  col = mix(col, vec3<f32>(not_gamma_ch(col.x), not_gamma_ch(col.y), not_gamma_ch(col.z)), u.shadow_params.w);
+  return clamp(mix(col, vec3<f32>(0.75), 0.04), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+"""
+}
+
+/// `rendertype_glint`: the glint texture over the item's own atlas coordinates, drifting, turned ten degrees and
+/// eight times over vanilla's 1024 pixel item atlas; blended `SRC_COLOR, ONE`, so what is added is its square.
+/// @derived net/minecraft/client/renderer/RenderStateShard.setupGlintTexturing & assets/minecraft/shaders/core/rendertype_glint.fsh
+priv fn wgsl_glint_function() -> str {
+    """
+fn glint_added(uv: vec2<f32>) -> vec3<f32> {
+  let ah = max(u.atlas_info.y * 16.0, 1024.0);
+  let p = uv * vec2<f32>(1024.0, ah) / 128.0;
+  let turned = vec2<f32>(0.9848078 * p.x - 0.1736482 * p.y, 0.1736482 * p.x + 0.9848078 * p.y);
+  let g = turned + vec2<f32>(-fract(u.weather_params.y / 27.5), fract(u.weather_params.y / 7.5));
+  let at = (vec2<f32>(736.0, 3456.0) + fract(g) * 128.0) / vec2<f32>(1024.0, ah);
+  let c = textureSampleLevel(atlas_tex, atlas_samp, at, 0.0).rgb * 0.75;
+  return c * c;
+}
+// One texel of the 128 wide glint picture at `tex_x`, which repeats.
+fn glint_texel(i: vec2<f32>, tex_x: f32, ah: f32) -> vec3<f32> {
+  let at = vec2<f32>(tex_x + 0.5, 3456.5) + i - floor(i / 128.0) * 128.0;
+  return textureSampleLevel(atlas_tex, atlas_samp, at / vec2<f32>(1024.0, ah), 0.0).rgb;
+}
+// `entity_glint` over a model's own `size` sheet: the glint at `tex_x`, 0.16 of it across the sheet.
+fn entity_glint_added(uv: vec2<f32>, size: vec2<f32>, tex_x: f32) -> vec3<f32> {
+  let ah = max(u.atlas_info.y * 16.0, 1024.0);
+  let p = fract(uv * vec2<f32>(1024.0, ah) / size) * 0.16;
+  let turned = vec2<f32>(0.9848078 * p.x - 0.1736482 * p.y, 0.1736482 * p.x + 0.9848078 * p.y);
+  let g = turned + vec2<f32>(-fract(u.weather_params.y / 27.5), fract(u.weather_params.y / 7.5));
+  let q = fract(g) * 128.0 - 0.5;
+  let f = fract(q);
+  let i = floor(q);
+  let c00 = glint_texel(i, tex_x, ah);
+  let c10 = glint_texel(i + vec2<f32>(1.0, 0.0), tex_x, ah);
+  let c01 = glint_texel(i + vec2<f32>(0.0, 1.0), tex_x, ah);
+  let c11 = glint_texel(i + vec2<f32>(1.0, 1.0), tex_x, ah);
+  let c = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y) * 0.75;
+  return c * c;
+}
+"""
+}
+
+/// 3-pass voxel terrain + cutout + translucent + 3D clouds shader with Vanilla 1.21.1 LightTexture + smooth AO + fog.
+/// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture & assets/minecraft/shaders/core/rendertype_solid.fsh & assets/minecraft/shaders/core/rendertype_cutout.fsh & assets/minecraft/shaders/core/rendertype_translucent.fsh
+pub fn wgsl_voxel_shader() -> str {
+    let s = wgsl_uniforms_header()
+    s.push(wgsl_light_map())
+    s.push(wgsl_glint_function())
+    s.push(wgsl_end_portal_function())
+    s.push("""
+struct VIn {
+  @location(0) pos: vec3<f32>, @location(1) uv_packed: u32,
+  @location(2) packed_color: u32, @location(3) packed_tm: u32,
+};
+struct VOut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) @interpolate(flat) tile_id: u32,
+  @location(2) shade_ao: f32,
+  @location(3) world_pos: vec3<f32>,
+  @location(4) sky_level: f32,
+  @location(5) @interpolate(flat) flags: u32,
+  @location(6) tint_rgb: vec3<f32>,
+  @location(7) light: vec3<f32>,
+};
+// Vanilla's terrain shaders sample the light map between its texels (`minecraft_sample_lightmap` divides by 256, so level 15
+// lands half way from 14 to it); its entity shaders fetch one.
+fn world_light(sky: f32, blk: f32, whole: bool) -> vec3<f32> {
+  if (whole) {
+    return light_texel(sky, blk);
+  }
+  let s = clamp(sky - 0.5, 0.0, 15.0);
+  let b = clamp(blk - 0.5, 0.0, 15.0);
+  let s0 = floor(s);
+  let b0 = floor(b);
+  let low = mix(light_texel(s0, b0), light_texel(s0, b0 + 1.0), b - b0);
+  return mix(low, mix(light_texel(s0 + 1.0, b0), light_texel(s0 + 1.0, b0 + 1.0), b - b0), s - s0);
+}
+@vertex fn vs_main(v: VIn) -> VOut {
+  var o: VOut;
+  let pos = v.pos - vec3<f32>(select(0.0, u.shadow_params.x, (v.packed_tm & 4095u) == 4095u), 0.0, 0.0);
+  o.clip = u.vp * vec4<f32>(pos, 1.0);
+  // Raw without direct marks a tile-local quad the cutout pass culls from behind (`META_CULL_BACK`).
+  let r16 = (v.packed_tm >> 16u) & 1u;
+  // A raw `u` steps in 4096ths of the atlas, a raw `v` in its pixels.
+  let uv_inv = select(vec2<f32>(1.0 / 2048.0), vec2<f32>(1.0 / 4096.0, 1.0 / (u.atlas_info.y * 16.0)), r16 != 0u);
+  // A raw coordinate is at most 4096, so its top bit says the entity is hurt or dying.
+  o.uv = vec2<f32>(f32(v.uv_packed & select(65535u, 32767u, r16 != 0u)), f32((v.uv_packed >> 16u) & select(65535u, 8191u, r16 != 0u))) * uv_inv;
+  let t12 = v.packed_tm & 4095u;
+  o.tile_id = select(t12, 0xfffffffeu, t12 == 4095u);
+  o.tint_rgb = vec3<f32>(f32(v.packed_color & 255u), f32((v.packed_color >> 8u) & 255u), f32((v.packed_color >> 16u) & 255u)) / 255.0;
+  o.shade_ao = f32((v.packed_color >> 24u) & 255u) / 255.0;
+  o.world_pos = pos;
+  let ndir = (v.packed_tm >> 12u) & 7u;
+  let d15 = (v.packed_tm >> 15u) & 1u;
+  let culled = r16 & (1u - d15);
+  let direct = d15 | culled;
+  let is_raw = r16 & d15;
+  let no_sh = (v.packed_tm >> 17u) & 1u;
+  let hurt = is_raw & (v.uv_packed >> 15u);
+  // The red of a hurt entity lies between its tint and its light.
+  let own = select(o.tint_rgb, vec3<f32>(1.0), hurt == 1u);
+  let sky_l = f32((v.packed_tm >> 18u) & 127u) / 8.0;
+  let blk_l = f32((v.packed_tm >> 25u) & 127u) / 8.0;
+  o.sky_level = min(sky_l / 15.0, 1.0);
+  o.flags = ndir | (direct << 5u) | (is_raw << 6u) | (no_sh << 7u) | (culled << 8u) | (hurt << 9u) | ((is_raw * (v.uv_packed >> 29u)) << 10u);
+  // `ClientLevel.getShade`: the Nether lights the undersides of things as much as their tops.
+  var shade = o.shade_ao;
+  if (u.fog_color.w > 0.5 && u.fog_color.w < 1.5) {
+    if (ndir == 1u) { shade = shade * 1.8; }
+    if (ndir == 0u) { shade = shade * 0.9; }
+  }
+  if (is_raw == 1u && no_sh == 1u && sky_l >= 15.0 && blk_l >= 15.0) {
+    o.light = own;
+  } else {
+    o.light = own * world_light(sky_l, blk_l, is_raw == 1u || no_sh == 1u) * shade;
+  }
+  return o;
+}
+// One vanilla mip level of a block tile, from its slot 224 rows down (`mipmaps.blood`).
+fn sample_mip(tx: f32, ty: f32, local: vec2<f32>, level: i32) -> vec4<f32> {
+  if (level == 0) {
+    return textureSampleLevel(atlas_tex, atlas_samp, (vec2<f32>(tx, ty) + local) * u.atlas_info.zw, 0.0);
+  }
+  var xs = array<f32, 5>(0.0, 0.0, 8.0, 12.0, 14.0);
+  let px = vec2<f32>(tx * 16.0 + xs[level], (ty + 224.0) * 16.0) + local * f32(16 >> u32(level));
+  return textureSampleLevel(atlas_tex, atlas_samp, px * u.atlas_info.zw / 16.0, 0.0);
+}
+fn sample_mip_trilinear(tx: f32, ty: f32, local: vec2<f32>, raw_lod: f32) -> vec4<f32> {
+  // The driver the recordings come from blends two levels a quarter steeper than their share, as drivers' trilinear shortcuts
+  // do: exact blending leaves holes in far leaves that the recordings show filled.
+  let whole = floor(raw_lod);
+  let lod = whole + clamp((raw_lod - whole) * 1.25 - 0.125, 0.0, 1.0);
+  let lo = i32(floor(lod));
+  return mix(sample_mip(tx, ty, local, lo), sample_mip(tx, ty, local, min(lo + 1, 4)), fract(lod));
+}
+fn sample_voxel_tile(f: VOut) -> vec4<f32> {
+  let is_raw = (f.flags & 64u) != 0u;
+  var tx = f32(f.tile_id & 63u);
+  let ty = f32((f.tile_id >> 6u) & 31u);
+  let is_direct = (f.flags & 32u) != 0u;
+  // `FaceBakery.bakeQuad` draws a whole face's texture a 256th smaller, about its middle; loose shapes come so from the mesher.
+  var raw_uv = select(mix(fract(f.uv), vec2<f32>(0.5), 1.0 / 256.0), f.uv, is_direct);
+  // A 32-pixel sprite (the flowing fluids) lies in four tiles, one per quarter.
+  var texels = 16.0;
+  if ((f.tile_id & 2048u) != 0u && f.tile_id < 4000u) {
+    let quarter = min(floor(raw_uv * 2.0), vec2<f32>(1.0, 1.0));
+    raw_uv = raw_uv * 2.0 - quarter;
+    tx += quarter.y * 2.0 + quarter.x;
+    texels = 32.0;
+  }
+  var local = clamp(raw_uv, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));
+  // Subtle underwater refraction shimmer when the eye is submerged (`fog_start < 0.0` in `EyeIn.Water`).
+  if (u.sun_dir.w < 0.0 && !is_raw && (f.flags & 128u) == 0u) {
+    let wave_t = u.weather_params.y * 2.4;
+    let r_off = vec2<f32>(
+      sin(f.world_pos.y * 3.1 + f.world_pos.z * 2.3 + wave_t),
+      cos(f.world_pos.x * 2.7 + f.world_pos.y * 3.5 - wave_t * 0.85)
+    ) * 0.006;
+    local = clamp(local + r_off, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));
+  }
+  let tile_uv = vec2<f32>((tx + local.x) * u.atlas_info.z, (ty + local.y) * u.atlas_info.w);
+  let final_uv = select(tile_uv, clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), is_raw);
+  let base = textureSample(atlas_tex, atlas_samp, final_uv);
+  // `NEAREST_MIPMAP_LINEAR` over 4 levels with 4x anisotropic filtering along the major footprint axis.
+  // Crosses, torches and other loose shapes are vanilla's unmipped `cutout`.
+  let dx = dpdx(f.uv) * texels;
+  let dy = dpdy(f.uv) * texels;
+  let lx = length(dx);
+  let ly = length(dy);
+  let p_max = max(lx, ly);
+  let p_min = max(min(lx, ly), 0.0001);
+  let aniso = clamp(p_max / p_min, 1.0, 4.0);
+  let lod = clamp(log2(max(p_max / aniso, 1.0)), 0.0, 4.0);
+  if (is_raw || (f.flags & 7u) >= 6u || p_max <= 1.0 || (sample_mip(tx, ty, local, 1).a * 255.0 > 0.5 && sample_mip(tx, ty, local, 1).a * 255.0 < 1.5)) {
+    return base;
+  }
+  if (aniso <= 1.25) {
+    return sample_mip_trilinear(tx, ty, local, lod);
+  }
+  let major = select(dy, dx, lx >= ly) / texels;
+  let taps = i32(ceil(aniso));
+  let inv_taps = 1.0 / f32(taps);
+  var acc = vec4<f32>(0.0);
+  for (var ti = 0; ti < 4; ti++) {
+    if (ti >= taps) { break; }
+    let t = (f32(ti) + 0.5) * inv_taps - 0.5;
+    let tap_local = clamp(local + major * t, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));
+    acc += sample_mip_trilinear(tx, ty, tap_local, lod);
+  }
+  return acc * inv_taps;
+}
+fn shade_and_fog(rgb: vec3<f32>, f: VOut) -> vec3<f32> {
+  // `OverlayTexture`'s red row, laid over the colour before the light.
+  var albedo = rgb;
+  if ((f.flags & 512u) != 0u) { albedo = rgb * f.tint_rgb * (178.0 / 255.0) + vec3<f32>(77.0 / 255.0, 0.0, 0.0); }
+  // Its white row: seven steps from 0.35 of white to 0.75.
+  let white = (f.flags >> 10u) & 7u;
+  if (white != 0u && (f.flags & 512u) == 0u) { albedo = mix(albedo, vec3<f32>(1.0), 0.35 + f32(white - 1u) / 15.0); }
+  let lit = clamp(albedo * f.light, vec3<f32>(0.0), vec3<f32>(1.0));
+  let delta = f.world_pos - u.cam_pos.xyz;
+  if ((f.flags & 128u) != 0u && length(delta) < 1.8) { return lit; }
+  return mix(lit, u.fog_color.rgb, fog_share(fog_distance(delta), u.sun_dir.w, u.cam_pos.w));
+}
+fn cloud_weather(c: vec3<f32>, level: f32, grey: f32) -> vec3<f32> {
+  return mix(c, vec3<f32>((c.r * 0.3 + c.g * 0.59 + c.b * 0.11) * grey), level * 0.95);
+}
+// `ClientLevel.getCloudColor` and `rendertype_clouds.fsh`: rain greys the clouds before the hour darkens them, thunder after.
+fn cloud_colour(f: VOut) -> vec3<f32> {
+  let day = clamp(normalize(u.sun_dir.xyz).y * 2.0 + 0.5, 0.0, 1.0);
+  let hour = vec3<f32>(day * 0.9 + 0.1, day * 0.9 + 0.1, day * 0.85 + 0.15);
+  let c = cloud_weather(cloud_weather(vec3<f32>(1.0), u.weather_params.x, 0.6) * hour, u.weather_params.z, 0.2) * f.shade_ao;
+  return mix(c, u.fog_color.rgb, fog_share(fog_distance(f.world_pos - u.cam_pos.xyz), u.sun_dir.w, u.cam_pos.w));
+}
+@fragment fn fs_opaque(f: VOut) -> @location(0) vec4<f32> {
+  if (f.tile_id == 0xfffffffeu) {
+    return vec4<f32>(cloud_colour(f), 1.0);
+  }
+  let tex = sample_voxel_tile(f);
+  if (f.tile_id == 1u) {
+    return vec4<f32>(vec3<f32>(0.05), 1.0);
+  }
+  return vec4<f32>(shade_and_fog(tex.rgb, f), 1.0);
+}
+@fragment fn fs_cutout(f: VOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+  // Vanilla `RenderType.cutoutMipped()` enables backface culling on full-cube cutout blocks
+  // (all Fancy leaves & glass, encoded with `ndir < 6 && uv_mode == TILED (0)`), preventing
+  // reversed back-facing neighbor leaf faces from sealing canopy transparency holes.
+  // Block model quads are culled the same way and say so in bit 8.
+  if (!is_front && ((f.flags & 7u) == 7u || ((f.flags & 7u) < 6u && (f.flags & 96u) == 0u) || (f.flags & 256u) != 0u)) {
+    discard;
+  }
+  let tex = sample_voxel_tile(f);
+  if (f.tile_id == 4088u) { return vec4<f32>(end_portal_colour(f.world_pos, f.tint_rgb), 1.0); }
+  if (tex.a < 0.5) {
+    discard;
+  }
+  var lit = shade_and_fog(tex.rgb, f);
+  if ((f.flags & 64u) != 0u) {
+    if (f.tile_id == 4092u) { lit += glint_added(f.uv); }
+    if (f.tile_id == 4091u) { lit += entity_glint_added(f.uv, vec2<f32>(64.0, 32.0), 864.0); }
+    if (f.tile_id == 4090u) { lit += entity_glint_added(f.uv, vec2<f32>(32.0, 32.0), 736.0); }
+    if (f.tile_id == 4089u) { lit += entity_glint_added(f.uv, vec2<f32>(64.0, 64.0), 736.0); }
+  }
+  return vec4<f32>(lit, 1.0);
+}
+// `rendertype_outline`: flat, in the team's colour, wherever the picture is not wholly clear.
+@fragment fn fs_outline(f: VOut) -> @location(0) vec4<f32> {
+  if (sample_voxel_tile(f).a == 0.0) { discard; }
+  return vec4<f32>(f.tint_rgb, 1.0);
+}
+@fragment fn fs_translucent(f: VOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+  if (f.tile_id == 4093u) {
+    // `BeaconRenderer`'s glow: the beam texture at alpha 32/255, front faces only (`RenderType.beaconBeam` culls).
+    if (!is_front) { discard; }
+    let glow = textureSampleLevel(atlas_tex, atlas_samp, f.uv, 0.0);
+    return vec4<f32>(shade_and_fog(glow.rgb, f), glow.a * 32.0 / 255.0);
+  }
+  // `RenderType.waterMask`: a boat's patch writes depth and no colour, so water behind it is not drawn.
+  if (f.tile_id == 4091u) { return vec4<f32>(0.0); }
+  // `rendertype_lightning`: the bolt's colour, gone where the fog is whole.
+  if (f.tile_id == 4089u) {
+    let far = length(f.world_pos - u.cam_pos.xyz);
+    return vec4<f32>(f.tint_rgb, 0.3 * (1.0 - smoothstep(u.sun_dir.w, u.cam_pos.w, far)));
+  }
+  if (f.tile_id == 4094u) {
+    // Vanilla `LevelRenderer.renderWorldBorder`: tiled `misc/forcefield.png` (`SPRITE_WORLD_BORDER` at `(840, 1392)`),
+    // exact per-wall UV sign (`maxX/minZ`: `-0.5`, `minX/maxZ`: `+0.5`) and `BorderStatus.getColor()` (`0x20A0FF`).
+    let nd = f.flags & 7u;
+    var wb_u: f32 = 0.0;
+    if (nd == 2u) { wb_u = -f.world_pos.z * 0.5 + f.uv.x; }
+    else if (nd == 3u) { wb_u = f.world_pos.z * 0.5 + f.uv.x; }
+    else if (nd == 4u) { wb_u = f.world_pos.x * 0.5 + f.uv.x; }
+    else { wb_u = -f.world_pos.x * 0.5 + f.uv.x; }
+    let wb_tile = fract(vec2<f32>(wb_u, -f.world_pos.y * 0.5 + f.uv.y));
+    let wb_ah = max(u.atlas_info.y * 16.0, 1024.0);
+    let wb_uv = (vec2<f32>(840.0, 1392.0) + wb_tile * 16.0) / vec2<f32>(1024.0, wb_ah);
+    let wb_tex = textureSampleLevel(atlas_tex, atlas_samp, wb_uv, 0.0);
+    if (wb_tex.a < 0.05) {
+      discard;
+    }
+    let wb_col = f.tint_rgb * wb_tex.rgb;
+    return vec4<f32>(wb_col, clamp(wb_tex.a * f.shade_ao, 0.0, 1.0));
+  }
+  let tex = sample_voxel_tile(f);
+  if (f.tile_id == 0xfffffffeu) {
+    return vec4<f32>(cloud_colour(f), 0.8);
+  }
+  let col = shade_and_fog(tex.rgb, f);
+  // `OPACITY_TILE`: a raw quad's own opacity, which its colour has no room for.
+  var alpha = tex.a;
+  if ((f.flags & 64u) != 0u && f.tile_id >= 2816u && f.tile_id < 3072u) { alpha *= f32(f.tile_id - 2816u) / 255.0; }
+  return vec4<f32>(col, alpha);
+}
+""")
+    s
+}
+
+/// GPU-instanced Vanilla Minecraft 1.21.1 weather curtains (`environment/rain.png` & `environment/snow.png`).
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderSnowAndRain & assets/minecraft/shaders/core/particle.fsh
+pub fn wgsl_weather_shader() -> str {
+    let s = wgsl_uniforms_header()
+    s.push(wgsl_light_map())
+    s.push("""
+struct WIn {
+  @location(0) local_pos: vec3<f32>,
+  @location(1) local_uv: vec2<f32>,
+  @location(2) col_bounds: vec4<f32>, // x, foot + light / 256, z, top + 0.5 for snow + 0.25 for fast graphics' nearer rain
+  @location(3) col_meta: vec4<f32>, // rain: speed, lead; snow: start and speed across, start and speed along
+};
+struct WOut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) color: vec4<f32>,
+  @location(2) sheet_x: f32,
+  @location(3) dist: f32,
+};
+@vertex fn vs_weather(v: WIn) -> WOut {
+  var o: WOut;
+  let foot = floor(v.col_bounds.y);
+  let top = floor(v.col_bounds.w);
+  let is_snow = fract(v.col_bounds.w) > 0.375;
+  let packed = fract(v.col_bounds.y) * 256.0;
+  let sky = floor(packed / 16.0);
+  let block = packed - sky * 16.0;
+  let ticks = u.weather_params.y * 20.0;
+  // `rainSizeX` and `rainSizeZ`: across the line between the eye's block and the column's, in whole blocks.
+  let away = floor(v.col_bounds.xz) - floor(u.cam_pos.xz);
+  let side = vec2<f32>(-away.y, away.x) / length(away) * v.local_pos.x;
+  let wp = vec3<f32>(v.col_bounds.x + side.x, mix(foot, top, v.local_pos.y), v.col_bounds.z + side.y);
+  o.clip = u.vp * vec4<f32>(wp, 1.0);
+  o.dist = fog_distance(wp - u.cam_pos.xyz);
+  let d = length(v.col_bounds.xz - u.cam_pos.xz) / select(10.0, 5.0, fract(v.col_bounds.w * 2.0) > 0.25);
+  let strength = clamp(u.weather_params.x, 0.0, 1.0);
+  // Beyond the furthest corner this falls under nothing, and as one of 256 steps it comes round to nearly solid.
+  let shown = ((1.0 - d * d) * select(0.5, 0.3, is_snow) + 0.5) * strength;
+  let alpha = f32(i32(shown * 255.0) & 255) / 255.0;
+  // The picture hangs upside down: its foot is drawn at the top's height.
+  let along = mix(top, foot, v.local_pos.y) * 0.25;
+  if (is_snow) {
+    o.uv = vec2<f32>(v.local_uv.x + v.col_meta.x + ticks * v.col_meta.y, along - fract(ticks / 512.0) + v.col_meta.z + ticks * v.col_meta.w);
+    o.color = vec4<f32>(light_texel(floor((sky * 12.0 + 60.0) / 16.0), floor((block * 12.0 + 60.0) / 16.0)), alpha);
+    o.sheet_x = 960.0;
+  } else {
+    let fallen = ticks - floor(ticks / 131072.0) * 131072.0 + v.col_meta.y;
+    o.uv = vec2<f32>(v.local_uv.x, along - fract(fallen / 32.0 * v.col_meta.x));
+    o.color = vec4<f32>(light_texel(sky, block), alpha);
+    o.sheet_x = 896.0;
+  }
+  return o;
+}
+@fragment fn fs_weather(f: WOut) -> @location(0) vec4<f32> {
+  let rows = max(u.atlas_info.y * 16.0, 1024.0);
+  let at = floor(fract(f.uv) * vec2<f32>(64.0, 256.0)) + vec2<f32>(0.5, 0.5);
+  let c = textureSampleLevel(atlas_tex, atlas_samp, vec2<f32>((f.sheet_x + at.x) / 1024.0, (512.0 + at.y) / rows), 0.0) * f.color;
+  if (c.a < 0.1) { discard; }
+  return vec4<f32>(mix(c.rgb, u.fog_color.rgb, fog_share(f.dist, u.sun_dir.w, u.cam_pos.w)), c.a);
+}
+""")
+    s
+}
+
+/// The particle engine's quads: each instance carries its own facing, size, sprite, colour and light.
+/// @derived assets/minecraft/shaders/core/particle.vsh & assets/minecraft/shaders/core/particle.fsh
+pub fn wgsl_engine_particle_shader() -> str {
+    let s = wgsl_uniforms_header()
+    s.push(wgsl_light_map())
+    s.push("""
+struct PIn {
+  @location(0) corner: vec2<f32>,
+  @location(1) uv: vec2<f32>,
+  @location(2) pos_uw: vec4<f32>,
+  @location(3) right_u0: vec4<f32>,
+  @location(4) up_v0: vec4<f32>,
+  @location(5) tint: vec4<f32>,
+  @location(6) vh_light: vec4<f32>,
+};
+struct POut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) tint: vec4<f32>,
+  @location(2) @interpolate(flat) light: vec3<f32>,
+  @location(3) world_pos: vec3<f32>,
+};
+@vertex fn vs_particle(v: PIn) -> POut {
+  var o: POut;
+  let wp = v.pos_uw.xyz + v.right_u0.xyz * (v.corner.x * 2.0) + v.up_v0.xyz * (v.corner.y * 2.0);
+  o.clip = u.vp * vec4<f32>(wp, 1.0);
+  let ah = max(u.atlas_info.y * 16.0, 1024.0);
+  o.uv = vec2<f32>((v.right_u0.w + v.uv.x * v.pos_uw.w) / 1024.0, (v.up_v0.w + v.uv.y * v.vh_light.x) / ah);
+  o.tint = v.tint;
+  o.light = v.vh_light.yzw;
+  o.world_pos = wp;
+  return o;
+}
+@fragment fn fs_particle(f: POut) -> @location(0) vec4<f32> {
+  let color = textureSampleLevel(atlas_tex, atlas_samp, f.uv, 0.0) * f.tint;
+  if (color.a < 0.1) { discard; }
+  let dim_mode = u.fog_color.w;
+  // `particle.vsh` fetches one texel of the light map: a whole level of each light.
+  let lit = color.rgb * light_texel(floor(f.light.y * 15.0 + 0.001), floor(f.light.x * 15.0 + 0.001));
+  let delta = f.world_pos - u.cam_pos.xyz;
+  let fog_start = u.sun_dir.w;
+  let fog_end = max(fog_start + 0.5, u.cam_pos.w);
+  let dist = select(max(length(delta.xz), abs(delta.y)), length(delta), dim_mode >= 0.5 || fog_start < 0.0 || fog_end <= 16.0);
+  let t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
+  let out_alpha = select(color.a, 1.0, f.light.z > 0.5);
+  return vec4<f32>(mix(lit, u.fog_color.rgb, t * t * (3.0 - 2.0 * t)), out_alpha);
+}
+""")
+    s
+}
+
+/// 2D HUD pass for real Mojang Gui sprites and `ascii.png` bitmap font quads.
+/// @derived net/minecraft/client/gui/GuiGraphics & assets/minecraft/shaders/core/position_tex_color.fsh & assets/minecraft/shaders/core/position_color.fsh
+pub fn wgsl_hud_shader() -> str {
+    let s = wgsl_uniforms_header()
+    s.push(wgsl_glint_function())
+    s.push("""
+struct HIn {
+  @location(0) pos: vec2<f32>,
+  @location(1) uv: vec2<f32>,
+  @location(2) color: vec4<f32>,
+};
+struct HOut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) color: vec4<f32>,
+};
+@vertex fn vs_hud(v: HIn) -> HOut {
+  var o: HOut;
+  o.clip = vec4<f32>(v.pos, 0.0, 1.0);
+  o.uv = v.uv;
+  o.color = v.color;
+  return o;
+}
+// Colours leave already multiplied by their alpha: one with none is added to what is there.
+fn laid_over(c: vec4<f32>) -> vec4<f32> {
+  return vec4<f32>(c.rgb * c.a, c.a);
+}
+@fragment fn fs_hud(f: HOut) -> @location(0) vec4<f32> {
+  let sample_uv = clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+  let tex = textureSample(atlas_tex, atlas_samp, sample_uv);
+  if (f.uv.x < -2.0) {
+    // A glinting icon's second layer: its own texel again with the glint added.
+    let at = f.uv + vec2<f32>(4.0, 0.0);
+    let own = textureSampleLevel(atlas_tex, atlas_samp, at, 0.0);
+    return laid_over(vec4<f32>(own.rgb * f.color.rgb + glint_added(at), own.a));
+  }
+  if (f.uv.x < 0.0) {
+    return laid_over(f.color);
+  }
+  let ah = max(u.atlas_info.y * 16.0, 1024.0);
+  let px = sample_uv.x * 1024.0;
+  let py = sample_uv.y * ah;
+  // Mojang `pumpkinblur.png.mcmeta` & `vignette.png.mcmeta` specify `"blur": true` (GL_LINEAR).
+  let is_pumpkin = px >= 0.0 && px < 256.0 && py >= 2048.0 && py < 2304.0;
+  let is_vignette = px >= 576.0 && px < 832.0 && py >= 1736.0 && py < 1992.0;
+  if (is_pumpkin || is_vignette) {
+    let bx = select(0.0, 576.0, is_vignette);
+    let by = select(2048.0, 1736.0, is_vignette);
+    let lx = clamp(px - bx - 0.5, 0.0, 255.0);
+    let ly = clamp(py - by - 0.5, 0.0, 255.0);
+    let ix0 = i32(floor(lx));
+    let iy0 = i32(floor(ly));
+    let ix1 = min(ix0 + 1, 255);
+    let iy1 = min(iy0 + 1, 255);
+    let fx = lx - f32(ix0);
+    let fy = ly - f32(iy0);
+    let c00 = textureLoad(atlas_tex, vec2<i32>(i32(bx) + ix0, i32(by) + iy0), 0);
+    let c10 = textureLoad(atlas_tex, vec2<i32>(i32(bx) + ix1, i32(by) + iy0), 0);
+    let c01 = textureLoad(atlas_tex, vec2<i32>(i32(bx) + ix0, i32(by) + iy1), 0);
+    let c11 = textureLoad(atlas_tex, vec2<i32>(i32(bx) + ix1, i32(by) + iy1), 0);
+    let btex = mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+    return laid_over(vec4<f32>(btex.rgb * f.color.rgb, btex.a * f.color.a));
+  }
+  // Crosshair (`crosshair.png` at `(224, 512, 15x15)`) is drawn in `fs_hud_invert` with exact
+  // Vanilla `Gui.renderCrosshair` (`bc 218..230`) `ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_COLOR` blend.
+  if (px >= 223.0 && px <= 241.0 && py >= 510.0 && py <= 530.0) {
+    discard;
+  }
+  if (f.color.a < 0.0) {
+    return vec4<f32>(tex.rgb * f.color.rgb, 0.0);
+  }
+  return laid_over(vec4<f32>(tex.rgb * f.color.rgb, tex.a * f.color.a));
+}
+// Another's eyes: the frame drawn so far, which stands where the atlas does, as a creeper (1), a spider (2) or an enderman (3)
+// sees it. `shaders/post/creeper.json`, `spider.json` and `invert.json`, their passes run one inside the other.
+@fragment fn fs_hud_invert(f: HOut) -> @location(0) vec4<f32> {
+  let sample_uv = clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+  let tex = textureSample(atlas_tex, atlas_samp, sample_uv);
+  if (f.uv.x < 0.0) {
+    discard;
+  }
+  let ah = max(u.atlas_info.y * 16.0, 1024.0);
+  let px = sample_uv.x * 1024.0;
+  let py = sample_uv.y * ah;
+  if (!(px >= 223.0 && px <= 241.0 && py >= 510.0 && py <= 530.0) || tex.a < 0.5) {
+    discard;
+  }
+  return vec4<f32>(tex.rgb, 1.0);
+}
+""")
+    s
+}
+
+/// Packs little-endian `f32` vertex attributes for GPU upload.
+/// @derived net/minecraft/client/renderer/LevelRenderer
+priv fn push_f32s(mut out: std.bytes.Bytes, vals: [f32]) {
+    for i in 0u64..vals.len() {
+        out.push_u32_le(vals[i].to_bits())
+    }
+}
+
+/// Packs little-endian `u16` indices for GPU upload.
+/// @derived net/minecraft/client/renderer/LevelRenderer
+priv fn push_u16s(mut out: std.bytes.Bytes, vals: [u16]) {
+    for i in 0u64..vals.len() {
+        out.push_u16_le(vals[i])
+    }
+}
+
+/// Single radial quad unit geometry for GPU-instanced Vanilla weather curtains (4 verts x 20B, 6 u16 indices).
+/// Oriented tangentially in `vs_weather` via `rainSizeX = -dz/len`, `rainSizeZ = dx/len` (`LevelRenderer.<init>`).
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderSnowAndRain
+pub fn build_weather_unit_mesh() -> (Vec<u8>, Vec<u8>) {
+    let v = std.bytes.Bytes.with_capacity(80u64)
+    let coords: [f32; 20] = [
+        -0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+         0.5f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32,
+         0.5f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32,
+        -0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    push_f32s(mut v, coords)
+    let ind = std.bytes.Bytes.with_capacity(12u64)
+    let inds: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+    push_u16s(mut ind, inds)
+    (std.bytes.Bytes.into_vec(move v), std.bytes.Bytes.into_vec(move ind))
+}
+
+/// Billboard unit quad for GPU-instanced particles (4 verts x 16B, 6 u16 indices).
+/// @derived net/minecraft/client/particle/ParticleEngine.render
+pub fn build_particle_unit_mesh() -> (Vec<u8>, Vec<u8>) {
+    let v = std.bytes.Bytes.with_capacity(64u64)
+    let coords: [f32; 16] = [
+        -0.5f32,  0.5f32, 0.0f32, 0.0f32,
+        -0.5f32, -0.5f32, 0.0f32, 1.0f32,
+         0.5f32, -0.5f32, 1.0f32, 1.0f32,
+         0.5f32,  0.5f32, 1.0f32, 0.0f32,
+    ]
+    push_f32s(mut v, coords)
+    let ind = std.bytes.Bytes.with_capacity(12u64)
+    let inds: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+    push_u16s(mut ind, inds)
+    (std.bytes.Bytes.into_vec(move v), std.bytes.Bytes.into_vec(move ind))
+}
+
+/// Initializes the thin `wgpu-native` host, uploads the Blood-owned WGSL shaders and unit
+/// meshes, and compiles the render pipelines.
+/// @derived net/minecraft/client/renderer/LevelRenderer
+pub fn init_wgpu_renderer(width: u32, height: u32) -> i32 needs { WgpuHost } {
+    let none: Vec<str> = []
+    init_wgpu_renderer_with(width, height, none.view_of())
+}
+
+/// `init_wgpu_renderer` with the game's terrain programs (`read_terrain_shaders`) built beside the client's own.
+pub fn init_wgpu_renderer_with(width: u32, height: u32, terrain: [str]) -> i32 needs { WgpuHost } {
+    let rc0 = WgpuHost.init(width, height)
+    if rc0 != 0 { return rc0 }
+
+    let s_sky = std.bytes.of_str(wgsl_sky_shader())
+    let rc1 = WgpuHost.create_shader(SHADER_SKY, s_sky.view_of())
+    if rc1 != 0 { return rc1 }
+
+    let s_vox = std.bytes.of_str(wgsl_voxel_shader())
+    let rc3 = WgpuHost.create_shader(SHADER_VOXEL, s_vox.view_of())
+    if rc3 != 0 { return rc3 }
+
+    let s_w = std.bytes.of_str(wgsl_weather_shader())
+    let rc4 = WgpuHost.create_shader(SHADER_WEATHER, s_w.view_of())
+    if rc4 != 0 { return rc4 }
+
+    let s_p = std.bytes.of_str(wgsl_engine_particle_shader())
+    let rc5 = WgpuHost.create_shader(SHADER_PARTICLE, s_p.view_of())
+    if rc5 != 0 { return rc5 }
+
+    let s_h = std.bytes.of_str(wgsl_hud_shader())
+    let rc6 = WgpuHost.create_shader(SHADER_HUD, s_h.view_of())
+    if rc6 != 0 { return rc6 }
+
+    let (wv, wi) = build_weather_unit_mesh()
+    let rc7 = WgpuHost.upload_unit_mesh(UNIT_MESH_WEATHER, wv.view_of(), wi.view_of())
+    if rc7 != 0 { return rc7 }
+
+    let (pv, pi) = build_particle_unit_mesh()
+    let rc8 = WgpuHost.upload_unit_mesh(UNIT_MESH_PARTICLE, pv.view_of(), pi.view_of())
+    if rc8 != 0 { return rc8 }
+
+    // One that does not build has said why, and the client's own pipelines draw the ground.
+    let _ = create_terrain_shaders(terrain)
+
+    WgpuHost.build_pipelines()
+}

@@ -1,0 +1,1272 @@
+/// Pure-Blood Protocol 767 (Minecraft 1.21.1) interactive survival screen & container extensions:
+/// Anvil item renaming (`C2S_RENAME_ITEM 0x2A`), Crafting/Furnace recipe clicks (`C2S_PLACE_RECIPE 0x22`),
+/// Villager trading (`S2C_MERCHANT_OFFERS 0x2D` / `C2S_SELECT_TRADE 0x2E`), Sign editing
+/// (`S2C_OPEN_SIGN_EDITOR 0x34` / `C2S_SIGN_UPDATE 0x35`), and Mount inventories (`S2C_HORSE_SCREEN_OPEN 0x23`).
+namespace voxel_client
+
+pub const C2S_CLIENT_INFORMATION_PLAY: i32 = 0x0a
+pub const C2S_COMMAND_SUGGESTION: i32 = 0x0b
+pub const C2S_EDIT_BOOK: i32 = 0x14
+pub const C2S_PADDLE_BOAT: i32 = 0x1f
+pub const C2S_PICK_ITEM: i32 = 0x20
+pub const C2S_PLACE_RECIPE: i32 = 0x22
+pub const C2S_RENAME_ITEM: i32 = 0x2a
+pub const C2S_SELECT_TRADE: i32 = 0x2d
+pub const C2S_SET_BEACON: i32 = 0x2e
+pub const C2S_SET_CREATIVE_MODE_SLOT: i32 = 0x32
+pub const C2S_SIGN_UPDATE: i32 = 0x35
+pub const S2C_COMMAND_SUGGESTIONS: i32 = 0x10
+pub const S2C_HORSE_SCREEN_OPEN: i32 = 0x23
+pub const S2C_MERCHANT_OFFERS: i32 = 0x2d
+pub const S2C_OPEN_BOOK: i32 = 0x32
+pub const S2C_OPEN_SIGN_EDITOR: i32 = 0x34
+pub const S2C_PLAYER_LOOK_AT: i32 = 0x3f
+pub const S2C_SET_CAMERA: i32 = 0x52
+pub const S2C_SET_DISPLAY_OBJECTIVE: i32 = 0x57
+pub const S2C_SET_ENTITY_LINK: i32 = 0x59
+pub const S2C_SET_OBJECTIVE: i32 = 0x5e
+pub const S2C_SET_SCORE: i32 = 0x61
+pub const S2C_AWARD_STATS: i32 = 0x04
+pub const S2C_UPDATE_ADVANCEMENTS: i32 = 0x74
+pub const S2C_UPDATE_RECIPES: i32 = 0x77
+
+/// Builds Play C2S `PlaceRecipe (0x22)` payload for crafting table / furnace recipe-book clicks.
+/// @derived net/minecraft/network/protocol/game/ServerboundPlaceRecipePacket
+pub fn build_place_recipe_payload(window_id: u8, recipe_id: str, shift_down: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(recipe_id.len() + 8u64)
+    b.push_byte(window_id)
+    mc_write_string(mut b, recipe_id)
+    b.push_byte(if shift_down { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `PlaceRecipe (0x22)` for recipe-book autofill.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.handlePlaceRecipe
+pub fn McClientConn.send_place_recipe(mut conn: McClientConn, window_id: u8, recipe_id: str, shift_down: bool) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_place_recipe_payload(window_id, recipe_id, shift_down)
+    queue_packet(mut conn.tx, C2S_PLACE_RECIPE, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Builds Play C2S `RenameItem (0x2A)` payload for Anvil item renaming.
+/// @derived net/minecraft/network/protocol/game/ServerboundRenameItemPacket
+pub fn build_rename_item_payload(new_name: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(new_name.len() + 4u64)
+    mc_write_string(mut b, new_name)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `RenameItem (0x2A)` for live Anvil item renaming.
+/// @derived net/minecraft/client/gui/screens/inventory/AnvilScreen.onNameChanged
+pub fn McClientConn.send_rename_item(mut conn: McClientConn, new_name: str) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_rename_item_payload(new_name)
+    queue_packet(mut conn.tx, C2S_RENAME_ITEM, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Builds Play C2S `SelectTrade (0x2E)` payload for Villager trading screen selection.
+/// @derived net/minecraft/network/protocol/game/ServerboundSelectTradePacket
+pub fn build_select_trade_payload(trade_slot: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(6u64)
+    mc_write_varint(mut b, trade_slot)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `SelectTrade (0x2E)` for Villager trade selection.
+/// @derived net/minecraft/client/gui/screens/inventory/MerchantScreen.postButtonClick
+pub fn McClientConn.send_select_trade(mut conn: McClientConn, trade_slot: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_select_trade_payload(trade_slot)
+    queue_packet(mut conn.tx, C2S_SELECT_TRADE, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Builds Play C2S `SignUpdate (0x35)` payload for editing 4-line sign text (`front` or `back`).
+/// @derived net/minecraft/network/protocol/game/ServerboundSignUpdatePacket
+pub fn build_sign_update_payload(bx: i32, by: i32, bz: i32, is_front: bool, l0: str, l1: str, l2: str, l3: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    mc_write_i64_be(mut b, mc_pack_block_pos_1211(bx, by, bz).to_i64())
+    b.push_byte(if is_front { 1u8 } else { 0u8 })
+    mc_write_string(mut b, l0); mc_write_string(mut b, l1); mc_write_string(mut b, l2); mc_write_string(mut b, l3)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `SignUpdate (0x35)` to commit edited sign lines to the server.
+/// @derived net/minecraft/client/gui/screens/inventory/AbstractSignEditScreen.removed
+pub fn McClientConn.send_sign_update(mut conn: McClientConn, bx: i32, by: i32, bz: i32, is_front: bool, l0: str, l1: str, l2: str, l3: str) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_sign_update_payload(bx, by, bz, is_front, l0, l1, l2, l3)
+    queue_packet(mut conn.tx, C2S_SIGN_UPDATE, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Builds Play C2S `PickItem (0x20)` payload for middle-click pick-block from inventory slot.
+/// @derived net/minecraft/network/protocol/game/ServerboundPickItemPacket
+pub fn build_pick_item_payload(slot: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(6u64)
+    mc_write_varint(mut b, slot)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `PickItem (0x20)` to swap an inventory slot into the active hotbar slot.
+/// @derived net/minecraft/client/Minecraft.pickBlock
+pub fn McClientConn.send_pick_item(mut conn: McClientConn, slot: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_pick_item_payload(slot)
+    queue_packet(mut conn.tx, C2S_PICK_ITEM, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Builds Play C2S `SetBeacon (0x2E)` payload (`optional primary_effect`, `optional secondary_effect`).
+/// @derived net/minecraft/network/protocol/game/ServerboundSetBeaconPacket
+pub fn build_set_beacon_payload(primary_id: i32, secondary_id: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    if primary_id >= 0 { b.push_byte(1u8); mc_write_varint(mut b, primary_id) } else { b.push_byte(0u8) }
+    if secondary_id >= 0 { b.push_byte(1u8); mc_write_varint(mut b, secondary_id) } else { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `SetBeacon (0x2E)` to apply selected Beacon pyramid potion effects.
+/// @derived net/minecraft/client/gui/screens/inventory/BeaconScreen
+pub fn McClientConn.send_set_beacon(mut conn: McClientConn, primary_id: i32, secondary_id: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_set_beacon_payload(primary_id, secondary_id)
+    queue_packet(mut conn.tx, C2S_SET_BEACON, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Builds Play C2S `SetCreativeModeSlot (0x32)` payload (`i16 slot`, `VarInt count`, optional item+components).
+/// @derived net/minecraft/network/protocol/game/ServerboundSetCreativeModeSlotPacket
+pub fn build_set_creative_slot_payload(slot: i16, item_id: i32, count: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_u16_be(slot.to_u16())
+    if count <= 0 || item_id <= 0 {
+        mc_write_varint(mut b, 0)
+    } else {
+        mc_write_varint(mut b, count)
+        mc_write_varint(mut b, item_id)
+        mc_write_varint(mut b, 0) // 0 added components
+        mc_write_varint(mut b, 0) // 0 removed components
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `SetCreativeModeSlot (0x32)` to set or clear a Creative mode inventory slot.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.handleCreativeModeItemAdd
+pub fn McClientConn.send_set_creative_slot(mut conn: McClientConn, slot: i16, item_id: i32, count: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_set_creative_slot_payload(slot, item_id, count)
+    queue_packet(mut conn.tx, C2S_SET_CREATIVE_MODE_SLOT, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Sends Play C2S `PlayerAction (0x24)` with `RELEASE_USE_ITEM (5)` for bow draw, trident, or shield release.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.releaseUsingItem
+pub fn McClientConn.send_release_use_item(mut conn: McClientConn) -> bool needs { std.sys.Net } {
+    conn.send_inventory_action(5)
+}
+
+/// Tells the server how the client is set, when that is not what it was last told.
+/// @derived net/minecraft/client/Options.broadcastOptions
+pub fn McClientConn.send_client_information(mut conn: McClientConn, said: ClientSettings) -> bool needs { std.sys.Net } {
+    let id = if conn.phase == ClientPhase.Play { C2S_CLIENT_INFORMATION_PLAY } else if conn.phase == ClientPhase.Config { 0x00 } else { return false }
+    let body = client_information_body(said)
+    let told: [u8] = conn.told_settings.view_of()
+    let now: [u8] = body.view_of()
+    if told == now { return true }
+    queue_packet(mut conn.tx, id, now, conn.threshold, mut conn.packets_out)
+    conn.told_settings = move body
+    conn.flush()
+}
+
+/// Builds Play C2S `CommandSuggestion (0x0B)` payload (`transaction_id`, `partial_command`) for Tab-completion.
+/// @derived net/minecraft/network/protocol/game/ServerboundCommandSuggestionPacket
+pub fn build_command_suggestion_payload(tx_id: i32, text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 8u64)
+    mc_write_varint(mut b, tx_id); mc_write_string(mut b, text)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `CommandSuggestion (0x0B)` to request server Tab-completion candidates.
+/// @derived net/minecraft/client/gui/components/CommandSuggestions.updateCommandInfo
+pub fn McClientConn.send_command_suggestion(mut conn: McClientConn, tx_id: i32, text: str) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_command_suggestion_payload(tx_id, text)
+    queue_packet(mut conn.tx, C2S_COMMAND_SUGGESTION, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Builds Play C2S `PaddleBoat (0x1F)` payload (`left_paddle`, `right_paddle`).
+/// @derived net/minecraft/network/protocol/game/ServerboundPaddleBoatPacket
+pub fn build_paddle_boat_payload(left: bool, right: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(if left { 1u8 } else { 0u8 }); b.push_byte(if right { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `PaddleBoat (0x1F)` for boat oar animation & steering sync.
+/// @derived net/minecraft/client/player/LocalPlayer.rideTick
+pub fn McClientConn.send_paddle_boat(mut conn: McClientConn, left: bool, right: bool) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_paddle_boat_payload(left, right)
+    queue_packet(mut conn.tx, C2S_PADDLE_BOAT, p.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// Computes Vanilla 1.21.1 XP points needed to advance from `level` to `level + 1` (`Player.getXpNeededForNextLevel`).
+/// @derived net/minecraft/world/entity/player/Player.getXpNeededForNextLevel
+pub fn xp_needed_for_next_level(level: i32) -> i32 {
+    if level >= 30 { return 112 + (level - 30) * 9 }
+    if level >= 15 { return 37 + (level - 15) * 5 }
+    7 + level * 2
+}
+
+/// Computes Vanilla 1.21.1 survival block-breaking duration in ticks (`BlockBehaviour.getDestroyProgress`).
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getDestroyProgress
+pub fn compute_tool_dig_ticks(hardness: f32, tool_speed: f32, can_harvest: bool, haste_mult: f32, in_water: bool, on_ground: bool) -> i32 {
+    if hardness < 0.0f32 { return -1 }
+    if hardness == 0.0f32 { return 0 }
+    let spd = tool_speed * haste_mult
+    if in_water { spd *= 0.2f32 }
+    if !on_ground { spd *= 0.2f32 }
+    let div = if can_harvest { 30.0f32 } else { 100.0f32 }
+    let dmg = spd / hardness / div
+    if dmg >= 1.0f32 { return 0 }
+    if dmg <= 1e-6f32 { return 99999 }
+    let t = 1.0f32 / dmg
+    let ti = t.to_i32()
+    if t > ti.to_f32() { ti + 1 } else { ti }
+}
+
+/// Computes Vanilla 1.21.1 per-tick block destroy progress delta (`BlockBehaviour.getDestroyProgress`).
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getDestroyProgress & net/minecraft/client/multiplayer/MultiPlayerGameMode.continueDestroyBlock
+pub fn compute_destroy_progress_per_tick(
+    hardness: f32,
+    tool_speed: f32,
+    can_harvest: bool,
+    haste_mult: f32,
+    in_water: bool,
+    on_ground: bool,
+) -> f32 {
+    if hardness < 0.0f32 { return 0.0f32 }
+    if hardness == 0.0f32 { return 1.0f32 }
+    let spd = tool_speed * haste_mult
+    if in_water { spd *= 0.2f32 }
+    if !on_ground { spd *= 0.2f32 }
+    let div = if can_harvest { 30.0f32 } else { 100.0f32 }
+    spd / hardness / div
+}
+
+/// Advances one Vanilla 1.21.1 exhaustion/saturation step (`FoodData.tick`), returning `true` if hunger changed.
+/// @derived net/minecraft/world/food/FoodData.tick
+pub fn step_survival_food_exhaustion(mut food: i32, mut saturation: f32, mut exhaust: f32, difficulty: u8) -> bool {
+    if exhaust < 4.0f32 { return false }
+    exhaust -= 4.0f32
+    if saturation > 0.0f32 {
+        saturation = if saturation > 1.0f32 { saturation - 1.0f32 } else { 0.0f32 }
+        return true
+    }
+    if difficulty > 0u8 && food > 0 { food -= 1; return true }
+    false
+}
+
+/// Computes Vanilla 1.21.1 melee attack recharge scale `[0.0, 1.0]` (`Player.getAttackStrengthScale`).
+/// @derived net/minecraft/world/entity/player/Player.getAttackStrengthScale
+pub fn compute_attack_strength_scale(ticks_since_swing: f32, attack_speed: f32) -> f32 {
+    if attack_speed <= 0.01f32 { return 1.0f32 }
+    let period = 20.0f32 / attack_speed
+    let v = (ticks_since_swing + 0.5f32) / period
+    if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+}
+
+/// Computes Vanilla 1.21.1 bow draw power `[0.0, 1.0]` (`BowItem.getPowerForTime`).
+/// @derived net/minecraft/world/item/BowItem.getPowerForTime
+pub fn compute_bow_draw_power(use_ticks: i32) -> f32 {
+    if use_ticks <= 0 { return 0.0f32 }
+    let f = use_ticks.to_f32() / 20.0f32
+    let p = (f * f + f * 2.0f32) / 3.0f32
+    if p > 1.0f32 { 1.0f32 } else { p }
+}
+
+/// Computes Vanilla 1.21.1 post-armor damage (`CombatRules.getDamageAfterAbsorb`).
+/// @derived net/minecraft/world/damagesource/CombatRules.getDamageAfterAbsorb
+pub fn compute_armor_damage_reduction(damage: f32, armor: f32, toughness: f32) -> f32 {
+    if damage <= 0.0f32 { return 0.0f32 }
+    let f = 2.0f32 + toughness * 0.25f32
+    let min_a = armor * 0.2f32
+    let eff = armor - damage / f
+    let clamped = if eff < min_a { min_a } else { eff }
+    let capped = if clamped < 0.0f32 { 0.0f32 } else if clamped > 20.0f32 { 20.0f32 } else { clamped }
+    damage * (1.0f32 - capped / 25.0f32)
+}
+
+impl mc_rules.MenuStack for ContainerSlotItem {
+    fn units(st: ContainerSlotItem) -> i32 { if st.is_empty() { 0 } else { st.count } }
+    fn capacity(st: ContainerSlotItem) -> i32 { if st.max_stack > 0 { st.max_stack } else { mc_rules.stack_limit(st.item_id) } }
+    fn number(st: ContainerSlotItem) -> i32 { st.item_id }
+    fn amount(st: ContainerSlotItem, count: i32) -> ContainerSlotItem {
+        if count <= 0 { return ContainerSlotItem.empty() }
+        let out = st
+        out.count = count
+        out
+    }
+    fn combines(st: ContainerSlotItem, other: ContainerSlotItem) -> bool {
+        let one = st
+        one.count = other.count
+        one == other
+    }
+}
+
+/// Use the same slot restrictions, item limits and order of moves as the server.
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
+pub fn predict_container_slot_click(mut cont: ContainerScreenState, slot_idx: i32, button: u8, mode: i32, creative: bool = false) {
+    let click = mc_rules.MenuClick { slot: slot_idx, button: button.to_i32(), mode, creative }
+    if cont.window_id == 0u8 {
+        let menu = mc_rules.MenuLayout { kind: mc_rules.PLAYER_MENU, first: 9u64, slots: cont.player_slots.len() }
+        let _ = mc_rules.transact(menu, mut cont.player_slots, mut cont.carried, mut cont.drag_slots, click)
+        return
+    }
+    let kind = cont.menu_type
+    let lectern = kind == mc_rules.LECTERN_MENU
+    let slots = cont.open_slots.len()
+    if !lectern && slots < 36u64 { return }
+    let first = if lectern { slots } else if kind == mc_rules.CRAFTER_MENU { 9u64 } else { slots - 36u64 }
+    let menu = mc_rules.MenuLayout { kind, first, slots }
+    // The lectern's menu contains no inventory slots. Number keys still access the player's hotbar.
+    if lectern && cont.player_slots.len() >= 45u64 {
+        for i in 36u64..45u64 { cont.open_slots.push(cont.player_slots[i]) }
+    }
+    let _ = mc_rules.transact(menu, mut cont.open_slots, mut cont.carried, mut cont.drag_slots, click)
+    if lectern && cont.open_slots.len() > slots {
+        for i in 0u64..9u64 { cont.player_slots[i + 36u64] = cont.open_slots[slots + i] }
+        cont.open_slots.truncate(slots)
+    } else { cont.mirror_inventory() }
+}
+
+/// Decodes Protocol 767 `S2C_SET_ENTITY_DATA (0x58)` index-0 shared entity flags byte
+/// (`0x01=fire, 0x02=crouch, 0x08=sprint, 0x10=swim, 0x20=invis, 0x40=glow, 0x80=elytra`).
+/// @derived net/minecraft/world/entity/Entity.setSharedFlag
+pub fn decode_entity_shared_flags(raw: [u8]) -> Option<(i32, u8)> {
+    let .Ok((eid, p1)) = try mc_read_varint(raw, 0u64) else { return .None }
+    if p1 + 2u64 < raw.len() && raw[p1] == 0u8 && raw[p1 + 1u64] == 0u8 {
+        return .Some((eid, raw[p1 + 2u64]))
+    }
+    .None
+}
+
+/// Decodes Protocol 767 `S2C_PLAYER_LOOK_AT (0x3F)` returning target world coordinates `(tx, ty, tz)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundPlayerLookAtPacket
+pub fn decode_player_look_at_packet(raw: [u8]) -> (f64, f64, f64) fails { NetError } {
+    let (_anchor, p1) = mc_read_varint(raw, 0u64)?
+    let (tx, p2) = mc_read_f64_be(raw, p1)?
+    let (ty, p3) = mc_read_f64_be(raw, p2)?
+    let (tz, _p4) = mc_read_f64_be(raw, p3)?
+    (tx, ty, tz)
+}
+
+/// Decodes Protocol 767 `S2C_OPEN_SIGN_EDITOR (0x34)`, and
+/// `S2C_MERCHANT_OFFERS (0x2D)` into live `CombatSyncState` & chat feedback.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener
+pub fn apply_screen_sync_packet(pid: i32, raw: [u8], mut combat: CombatSyncState, mut chat_messages: Vec<str>) -> bool {
+    if pid == S2C_AWARD_STATS {
+        if stats_taken(raw, mut combat.stats) { combat.stats_arrived = true }
+        return true
+    }
+    if pid == S2C_MERCHANT_OFFERS {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((_wid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((offers, _p2)) {
+                combat.block_events += 1u64
+                chat_messages.push("[Villager] ${offers} trade offer(s) available")
+                if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_CAMERA {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((cam_eid, _p1)) {
+            combat.block_events += 1u64
+            combat.watches = cam_eid
+        }
+        return true
+    }
+    if pid == S2C_PLAYER_LOOK_AT {
+        if (try decode_player_look_at_packet(raw)) is .Ok((_tx, _ty, _tz)) { combat.block_events += 1u64 }
+        return true
+    }
+    if pid == S2C_COMMAND_SUGGESTIONS {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((_tid, _p1)) { combat.block_events += 1u64 }
+        return true
+    }
+    if pid == S2C_SET_ENTITY_LINK {
+        if raw.len() >= 8u64 { combat.block_events += 1u64 }
+        return true
+    }
+    false
+}
+
+/// Aggregated live HUD overlay state derived from server packets + local pause/attack state.
+pub struct LiveOverlayState {
+    pub death_msg: str
+    pub player_dead: bool
+    pub paused: bool
+    pub tab_held: bool
+    pub attack_strength: f32
+}
+
+/// Parses a Minecraft `host[:port]` server address string (defaulting to port `25565`).
+/// @derived net/minecraft/client/multiplayer/resolver/ServerAddress
+pub fn parse_server_address(addr: str) -> (str, u16) {
+    let parts = addr.split(":")
+    if parts.len() == 2u64 {
+        let p = try { std.num.parse_u64(parts[1u64])? } catch { _ => 25565u64 }
+        let port = if p > 0u64 && p <= 65535u64 { p.to_u16() } else { 25565u16 }
+        return (parts[0u64].clone(), port)
+    }
+    (addr.clone(), 25565u16)
+}
+
+/// The death message among the chat records, and the pause, Tab and attack state beside it.
+/// @derived net/minecraft/client/gui/Gui
+pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: bool, tab_held: bool, attack_strength: f32) -> LiveOverlayState {
+    let death_msg = ""
+    for i in 0u64..chat_lines.len() {
+        let line = chat_lines[i]
+        if line.starts_with("[Death] ") {
+            let raw_dm = line[8u64..line.len()].clone()
+            let suf = " (Click or Space to Respawn)"
+            death_msg = if raw_dm.ends_with(suf) && raw_dm.len() > suf.len() {
+                raw_dm[0u64..(raw_dm.len() - suf.len())].clone()
+            } else {
+                raw_dm
+            }
+        }
+    }
+    LiveOverlayState { death_msg, player_dead, paused, tab_held, attack_strength }
+}
+
+/// Projects live `LiveOverlayState` (death, pause, Tab player list, title/subtitle, action bar)
+/// onto official Mojang `HudState` slots (`boss_bar` sprite banner + `ascii.png` `chat_lines`)
+/// without inventing any custom solid-rect widgets.
+/// @derived net/minecraft/client/gui/Gui
+pub fn apply_live_overlay_to_hud_state(mut state: HudState, ov: LiveOverlayState) {
+    if ov.player_dead {
+        // Real DeathScreen is rendered by `append_death_screen_overlay` (no fake boss bar).
+    }
+}
+
+/// Translates Mojang `en_us.json` localization keys (`[advancements.*]`, `[item.*]`, `commands.*`)
+/// inside a live chat line using Mojang's `assets/minecraft/lang/en_us.json` (`Language.getOrDefault`).
+/// @derived net/minecraft/locale/Language
+pub fn translate_chat_line(line: str, lang: Map<str, str>) -> str {
+    if lang.len() == 0u64 || line.is_empty() { return line.clone() }
+    if lang.lookup(line) is .Some(full) { return full }
+    // Handle `key: arg` system command outputs (e.g. `commands.summon.success: Ender Dragon`)
+    let colon_parts = line.split(": ")
+    if colon_parts.len() == 2u64 {
+        if lang.lookup(colon_parts[0u64]) is .Some(tmpl) {
+            let arg = colon_parts[1u64]
+            let sp = tmpl.split("%s")
+            if sp.len() >= 2u64 { return "${sp[0u64]}${arg}${if sp.len() == 2u64 { sp[1u64] } else { "" }}" }
+            let sp1 = tmpl.split("%1$$s")
+            if sp1.len() >= 2u64 { return "${sp1[0u64]}${arg}${if sp1.len() == 2u64 { sp1[1u64] } else { "" }}" }
+            return "${tmpl}: ${arg}"
+        }
+    }
+    // Replace any bracketed `[some.mojang.key]` token with its `en_us.json` string
+    let bytes: [u8] = line
+    let open_pos: i64 = -1i64
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 91u8 { open_pos = i.to_i64() }
+        else if bytes[i] == 93u8 && open_pos >= 0i64 {
+            let k0 = (open_pos + 1i64).to_u64()
+            if i > k0 {
+                let key = line[k0..i].clone()
+                if lang.lookup(key) is .Some(val) {
+                    let pre = line[0u64..k0].clone()
+                    let post = line[i..line.len()].clone()
+                    return "${pre}${val}${post}"
+                }
+            }
+            open_pos = -1i64
+        }
+    }
+    line.clone()
+}
+
+/// Builds Mojang HUD mesh with live scoreboard/tab/title/death/pause overlays and uploads to the GPU.
+/// @derived net/minecraft/client/gui/Gui
+pub fn upload_hud_with_overlays(move state: HudState, player_dead: bool, paused: bool, tab_held: bool, attack_strength: f32, reg: BakedRegistry) needs { WgpuHost } {
+    let st = state
+    for ci in 0u64..st.chat_lines.len() {
+        st.chat_lines[ci] = translate_chat_line(st.chat_lines[ci].clone(), reg.lang_en_us)
+    }
+    let ov = extract_live_overlay_state(st.chat_lines.view_of(), player_dead, paused, tab_held, attack_strength)
+    apply_live_overlay_to_hud_state(mut st, ov)
+    let main_hud = build_hud_mesh(st, reg)
+    let hud = HudMesh { vertices: Vec.with_capacity(main_hud.vertices.len() + 16u64), indices: Vec.with_capacity(main_hud.indices.len() + 24u64) }
+    if st.container.player_slots.len() > 5u64 && st.container.player_slots[5u64].item_id == 323 {
+        append_fullscreen_atlas_overlay(mut hud, OVERLAY_PUMPKIN_BLUR_X, OVERLAY_PUMPKIN_BLUR_Y, 1.0f32)
+    }
+    let voff = hud.vertices.len().to_u32()
+    for vi in 0u64..main_hud.vertices.len() { hud.vertices.push(main_hud.vertices[vi]) }
+    for ii in 0u64..main_hud.indices.len() { hud.indices.push(main_hud.indices[ii] + voff) }
+    append_death_screen_overlay(mut hud, player_dead, st, ov.death_msg, reg)
+    let vb = pack_hud_vertices_bytes(hud.vertices.view_of())
+    let ib = pack_indices_bytes(hud.indices.view_of())
+    let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32())
+}
+
+/// Parses all remaining `assets/minecraft/models/block/*.json` and loads all remaining
+/// `assets/minecraft/textures/block/*.png.mcmeta` flipbook animations from `1.21.1/client.jar`
+/// so ModelManager & TextureAtlas cover every Vanilla block model and animated texture strip.
+/// @derived net/minecraft/client/resources/model/ModelManager
+pub fn load_remaining_jar_models_and_anims(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut raw_buf: Vec<u8>,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut reg: BakedRegistry,
+) {
+    let entries = archive.entries()
+    let total_block_models: u64 = 0u64
+    let total_block_textures: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let p = entries[i].path
+        if p.starts_with("assets/minecraft/models/block/") && p.ends_with(".json") {
+            if (try archive.bytes_at_into(i, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let _ = parse_raw_model_json(raw_buf.view_of())
+                total_block_models += 1u64
+            }
+        } else if p.starts_with("assets/minecraft/textures/block/") && p.ends_with(".png") {
+            let rel = p[26u64..(p.len() - 4u64)].clone()
+            let k0 = "${rel}@a0"; let k1 = "${rel}@a188"
+            if packer.tile_cache.lookup(k0).is_some() || packer.tile_cache.lookup(k1).is_some() {
+                total_block_textures += 1u64
+            } else {
+                let (tid, _hc, _ht) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, rel)
+                if tid != TILE_MISSING { total_block_textures += 1u64 }
+            }
+        }
+    }
+    let (fire_1, _f_cut, _f_tr) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/fire_1")
+    if fire_1 != TILE_MISSING { reg.tile_fire_1 = fire_1 }
+    let (sh_tid, _sh_cut, _sh_tr) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "misc/shadow")
+    if sh_tid != TILE_MISSING {
+        reg.tile_entity_shadow = sh_tid
+        // Scale Vanilla `misc/shadow.png` peak alpha to ~0.38 for soft sunlit ground contact shadows
+        let ox = (sh_tid % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+        let oy = (sh_tid / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+        for py in 0u32..ATLAS_TILE_PX {
+            for px in 0u32..ATLAS_TILE_PX {
+                let off = (((oy + py).to_u64() * ATLAS_WIDTH.to_u64()) + (ox + px).to_u64()) * 4u64 + 3u64
+                if off < packer.pixels.len() { packer.pixels[off] = ((packer.pixels[off].to_u32() * 96u32) / 255u32).to_u8() }
+            }
+        }
+    }
+    if total_block_textures > 0u64 { packer.jar_tiles_loaded = total_block_textures }
+    raw_buf.clear()
+    if (try archive.bytes_into("assets/minecraft/lang/en_us.json", opts, mut scratch, mut raw_buf)) is .Ok(_ln) {
+        let words = words_of(raw_buf.view_of())
+        for i in 0u64..words.len() { reg.lang_en_us.insert(words[i].0.clone(), words[i].1.clone()) }
+    }
+    if total_block_models > reg.models_parsed { reg.models_parsed = total_block_models }
+    bake_item_visuals(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
+    reg.particle_art = ParticleArt.load(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer)
+    // Every texture is packed by now.
+    reg.tile_row_masks = packer.tile_row_masks()
+    reg.see_through_tiles = packer.see_through_tiles()
+    reg.bake_item_icons()
+}
+
+/// One saved multiplayer server entry from Vanilla `.minecraft/servers.dat` NBT (`ServerData`).
+pub struct SavedServerEntry {
+    pub name: str
+    pub addr: str
+}
+
+/// Reads a big-endian `u16`-length UTF-8 NBT string at `pos`, returning `(text, next_pos)`.
+/// @derived net/minecraft/nbt/StringTag
+priv fn read_nbt_utf8(raw: [u8], pos: u64) -> Option<(str, u64)> {
+    if pos + 2u64 > raw.len() { return .None }
+    let n = ((raw[pos].to_u64() << 8u64) | raw[pos + 1u64].to_u64())
+    let s0 = pos + 2u64
+    if s0 + n > raw.len() { return .None }
+    let .Ok(txt) = try std.text.from_utf8_slice(raw[s0..(s0 + n)]) else { return .None }
+    .Some((txt, s0 + n))
+}
+
+/// Parses Vanilla `.minecraft/servers.dat` uncompressed NBT `servers` list (`name` + `ip` fields).
+/// @derived net/minecraft/client/multiplayer/ServerList
+pub fn parse_servers_dat_entries(raw: [u8]) -> Vec<SavedServerEntry> {
+    let out: Vec<SavedServerEntry> = []
+    let pos: u64 = 0u64
+    let cur_name = ""
+    let cur_ip = ""
+    while pos + 3u64 <= raw.len() {
+        let tag = raw[pos]
+        if tag == 8u8 {
+            if read_nbt_utf8(raw, pos + 1u64) is .Some((k, p1)) {
+                if read_nbt_utf8(raw, p1) is .Some((v, p2)) {
+                    if k == "name" { cur_name = v }
+                    else if k == "ip" { cur_ip = v }
+                    if !cur_ip.is_empty() && !cur_name.is_empty() {
+                        out.push(SavedServerEntry { name: cur_name.clone(), addr: cur_ip.clone() })
+                        cur_name = ""; cur_ip = ""
+                    }
+                    pos = p2; continue
+                }
+            }
+        }
+        pos += 1u64
+    }
+    if !cur_ip.is_empty() { out.push(SavedServerEntry { name: if cur_name.is_empty() { "Minecraft Server" } else { cur_name }, addr: cur_ip }) }
+    out
+}
+
+/// Resolves the default multiplayer server target from `.minecraft/servers.dat`, falling back to `127.0.0.1:25565`.
+/// @derived net/minecraft/client/multiplayer/ServerList
+pub fn discover_default_server_target() -> (str, u16) needs { std.sys.Env, std.sys.Fs } {
+    let paths: Vec<str> = []
+    if std.sys.Env.var("APPDATA") is .Some(ap) && !ap.is_empty() { paths.push("${ap}\\.minecraft\\servers.dat") }
+    if std.sys.Env.var("HOME") is .Some(hm) && !hm.is_empty() { paths.push("${hm}/.minecraft/servers.dat") }
+    for i in 0u64..paths.len() {
+        if (try std.sys.Fs.read(paths[i])) is .Ok(raw) {
+            let entries = parse_servers_dat_entries(raw.view_of())
+            if entries.len() > 0u64 { return parse_server_address(entries[0u64].addr) }
+        }
+    }
+    ("127.0.0.1", 25565u16)
+}
+
+/// Emits Vanilla `EntityRenderDispatcher.renderShadow` circular ground contact shadows using
+/// Mojang's `assets/minecraft/textures/misc/shadow.png` onto the translucent entity pass.
+/// @derived net/minecraft/client/renderer/entity/EntityRenderDispatcher.renderShadow
+pub fn append_entity_ground_shadows(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    if reg.tile_entity_shadow == 0u32 { return }
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if ent.invisible || ent.entity_type == ENTITY_TYPE_ITEM || ent.entity_type == ENTITY_TYPE_ENDER_DRAGON || ent.entity_type == ENTITY_TYPE_END_CRYSTAL { continue }
+        // `SlimeRenderer` and `MagmaCubeRenderer` grow the shadow with the cube's size.
+        let sized = ent.entity_type == ENTITY_TYPE_SLIME || ent.entity_type == ENTITY_TYPE_MAGMA_CUBE
+        let size = ent.size
+        let r = vanilla_entity_shadow_radius(ent.entity_type) * (if sized { size.to_f32() } else { 1.0f32 })
+        if r <= 0.0f32 { continue }
+        let ex = ent.x.to_f32(); let ey = ent.y.to_f32(); let ez = ent.z.to_f32()
+        let bx = floor_f32_to_i32(ex); let bz = floor_f32_to_i32(ez)
+        let by0 = floor_f32_to_i32(ey - 0.05f32)
+        let ground_y = -9999.0f32
+        for dy in 0i32..3i32 {
+            let cy = by0 - dy
+            if reg.is_solid_collider(world.get_block(bx, cy, bz)) { ground_y = (cy + 1).to_f32(); break }
+        }
+        if ground_y < -9000.0f32 { continue }
+        let dist_y = ey - ground_y
+        if dist_y < -0.25f32 || dist_y > 1.25f32 { continue }
+        // `renderBlockShadow` draws only above raw brightness 3; up to 4 its opacity is under 5%.
+        let (sky, blk) = world.get_light(bx, floor_f32_to_i32(ground_y), bz)
+        let sky_left = sky.to_i32() - world.sky_darken_levels.to_i32()
+        if sky_left <= 4 && blk.to_i32() <= 4 { continue }
+        let sy = ground_y + 0.018f32
+        let col = pack_vertex_color(255u8, 255u8, 255u8, 1.0f32)
+        let meta = 0u32 | (3u32 << 3u32) | (1u32 << 5u32) | (255u32 << 8u32)
+        let base = mesh.vertices.len().to_u32()
+        mesh.vertices.push(Vertex { x: ex - r, y: sy, z: ez - r, u: 0.0f32, v: 0.0f32, tile_id: reg.tile_entity_shadow, packed_color: col, packed_meta: meta })
+        mesh.vertices.push(Vertex { x: ex - r, y: sy, z: ez + r, u: 0.0f32, v: 1.0f32, tile_id: reg.tile_entity_shadow, packed_color: col, packed_meta: meta })
+        mesh.vertices.push(Vertex { x: ex + r, y: sy, z: ez + r, u: 1.0f32, v: 1.0f32, tile_id: reg.tile_entity_shadow, packed_color: col, packed_meta: meta })
+        mesh.vertices.push(Vertex { x: ex + r, y: sy, z: ez - r, u: 1.0f32, v: 0.0f32, tile_id: reg.tile_entity_shadow, packed_color: col, packed_meta: meta })
+        mesh.indices.push(base); mesh.indices.push(base + 1u32); mesh.indices.push(base + 2u32)
+        mesh.indices.push(base); mesh.indices.push(base + 2u32); mesh.indices.push(base + 3u32)
+        mesh.greedy_quads += 1u64
+    }
+}
+
+/// Slices a scrolled window of live chat messages (`ChatComponent.scrollChat`).
+/// @derived net/minecraft/client/gui/components/ChatComponent
+pub fn slice_chat_history_window(lines: [str], scroll_up: u64, max_rows: u64) -> Vec<str> {
+    let n = lines.len()
+    if n == 0u64 || max_rows == 0u64 { return [] }
+    let end = if scroll_up >= n { 1u64 } else { n - scroll_up }
+    let start = if end > max_rows { end - max_rows } else { 0u64 }
+    let out: Vec<str> = Vec.with_capacity(end - start)
+    for i in start..end { out.push(lines[i].clone()) }
+    out
+}
+
+/// Decodes Protocol 767 `S2C_SET_ENTITY_DATA (0x58)` index-2 `DATA_CUSTOM_NAME` (`Optional<Component>`)
+/// and updates `world.entity_names` so both remote players and named mobs display floating nametags.
+/// @derived net/minecraft/world/entity/Entity
+pub fn apply_entity_custom_name_metadata(raw: [u8], mut world: VoxelWorld) -> bool {
+    let .Ok((eid, pos)) = try mc_read_varint(raw, 0u64) else { return false }
+    while pos < raw.len() {
+        let idx = raw[pos]
+        if idx == 0xffu8 { break }
+        pos += 1u64
+        let .Ok((ser, p1)) = try mc_read_varint(raw, pos) else { break }
+        pos = p1
+        if idx == 2u8 && ser == 6 {
+            if pos >= raw.len() { break }
+            let present = raw[pos] != 0u8
+            pos += 1u64
+            if present {
+                if (try extract_network_nbt_text(raw, pos)) is .Ok((cname, _np)) && !cname.is_empty() {
+                    world.entity_names.insert(eid, cname)
+                    return true
+                }
+            } else {
+                let _ = world.entity_names.remove(eid)
+                return true
+            }
+            break
+        }
+        // Skip common preceding Entity metadata indices (0=BYTE, 1=VARINT) to reach index 2
+        if ser == 0 {
+            if pos + 1u64 > raw.len() { break }
+            pos += 1u64
+        } else if ser == 1 {
+            let .Ok((_v, p2)) = try mc_read_varint(raw, pos) else { break }
+            pos = p2
+        } else {
+            break
+        }
+    }
+    false
+}
+
+/// Projects floating Vanilla nametags above BOTH remote players and named mobs (`world.entity_names`)
+/// using each entity's `EntityType.getDimensions()` height + Vanilla `+0.45` offset.
+/// @derived net/minecraft/client/renderer/entity/EntityRenderer.renderNameTag
+pub fn project_all_entity_nameplates(world: VoxelWorld, cam: Camera, sw: f32, sh: f32) -> Vec<NameplateTag> {
+    let tags: Vec<NameplateTag> = []
+    let vp = cam.view_proj_matrix()
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let eid = keys[i]
+        let .Some(ent) = world.entities.lookup(eid) else { continue }
+        let .Some(pname) = world.entity_names.lookup(eid) else { continue }
+        if pname.is_empty() { continue }
+        let (_hw, eh) = entity_hitbox_size(ent.entity_type)
+        let wx = ent.x.to_f32(); let wy = ent.y.to_f32() + eh + 0.45f32; let wz = ent.z.to_f32()
+        let dx = wx - cam.position.x; let dy = wy - cam.position.y; let dz = wz - cam.position.z
+        let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist < 0.8f32 || dist > 64.0f32 { continue }
+        let clip = vp.mul_vec4(math.Vec4.new(wx, wy, wz, 1.0f32))
+        if clip.w <= 0.15f32 { continue }
+        let inv_w = 1.0f32 / clip.w
+        let ndc_x = clip.x * inv_w; let ndc_y = clip.y * inv_w; let ndc_z = clip.z * inv_w
+        if ndc_x < -1.05f32 || ndc_x > 1.05f32 || ndc_y < -1.05f32 || ndc_y > 1.05f32 || ndc_z < 0.0f32 || ndc_z > 1.0f32 { continue }
+        tags.push(NameplateTag { screen_x: (ndc_x * 0.5f32 + 0.5f32) * sw, screen_y: (0.5f32 - ndc_y * 0.5f32) * sh, dist, name: pname })
+    }
+    tags
+}
+
+/// Interactive Multiplayer server picker state backed by `.minecraft/servers.dat` + direct connect.
+pub struct MultiplayerPickerState {
+    pub servers: Vec<SavedServerEntry>
+    pub selected_idx: u64
+    pub direct_addr: str
+    /// What each server has said of itself, in the list's order.
+    pub says: Vec<str> = []
+}
+
+/// Loads saved server entries from `.minecraft/servers.dat` (`ServerList::load`).
+/// @derived net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen
+pub fn discover_saved_servers() -> Vec<SavedServerEntry> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<SavedServerEntry> = []
+    let paths: Vec<str> = []
+    if std.sys.Env.var("APPDATA") is .Some(ap) && !ap.is_empty() { paths.push("${ap}\\.minecraft\\servers.dat") }
+    if std.sys.Env.var("HOME") is .Some(hm) && !hm.is_empty() { paths.push("${hm}/.minecraft/servers.dat") }
+    for i in 0u64..paths.len() {
+        if (try std.sys.Fs.read(paths[i])) is .Ok(raw) {
+            let parsed = parse_servers_dat_entries(raw.view_of())
+            for j in 0u64..parsed.len() { out.push(parsed[j].clone()) }
+            if out.len() > 0u64 { break }
+        }
+    }
+    if out.len() == 0u64 { out.push(SavedServerEntry { name: "Localhost", addr: "127.0.0.1:25565" }) }
+    out
+}
+
+/// Resolves the currently selected server or direct-connect address into `(host, port)`.
+/// @derived net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen
+pub fn MultiplayerPickerState.selected_target(p: MultiplayerPickerState) -> (str, u16) {
+    if !p.direct_addr.is_empty() { return parse_server_address(p.direct_addr) }
+    if p.selected_idx < p.servers.len() { return parse_server_address(p.servers[p.selected_idx].addr) }
+    ("127.0.0.1", 25565u16)
+}
+
+/// Formats the interactive server list for Mojang `ascii.png` HUD rendering (`JoinMultiplayerScreen`).
+/// @derived net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen
+pub fn MultiplayerPickerState.format_hud_lines(p: MultiplayerPickerState) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in 0u64..p.servers.len() {
+        let mark = if i == p.selected_idx { "> " } else { "  " }
+        let said = if i < p.says.len() { "  ${p.says[i]}" } else { "" }
+        lines.push("${mark}${i + 1u64}. ${p.servers[i].name} (${p.servers[i].addr})${said}")
+    }
+    lines
+}
+
+/// Samples Vanilla `EntityRenderDispatcher.getPackedLightCoords` light at an entity's eye/center
+/// (`max` of `ey + eh * 0.85` and `ey + eh`) so mobs brushing solid blocks stay properly sunlit.
+/// @derived net/minecraft/client/renderer/entity/EntityRenderDispatcher.getPackedLightCoords
+pub fn sample_entity_eye_light(world: VoxelWorld, ent: RemoteEntity) -> (u8, u8) {
+    let (_hw, eh) = entity_hitbox_size(ent.entity_type)
+    let bx = floor_f32_to_i32(ent.x.to_f32()); let bz = floor_f32_to_i32(ent.z.to_f32())
+    let (s0, b0) = world.get_light(bx, floor_f32_to_i32(ent.y.to_f32() + eh * 0.85f32), bz)
+    let (s1, b1) = world.get_light(bx, floor_f32_to_i32(ent.y.to_f32() + eh + 0.1f32), bz)
+    let sl = if s1 > s0 { s1 } else { s0 }
+    let bl = if b1 > b0 { b1 } else { b0 }
+    (vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()))
+}
+
+/// Upgrades entity mesh vertices that sampled occluded feet light to eye-level `getPackedLightCoords`,
+/// then emits main-hand items (`ItemInHandLayer`) & worn armour (`HumanoidArmorLayer`) from `S2C_SET_EQUIPMENT`.
+/// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer
+pub fn apply_entity_eye_light_and_equipment(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    // Emit main-hand held items & armor plates (`S2C_SET_EQUIPMENT` slots 0, 2..5)
+    append_entity_equipped_items(mut mesh, world, reg)
+}
+
+/// Emits 3D main-hand equipped items (`S2C_SET_EQUIPMENT` slot 0) and worn armour (slots 2..5)
+/// for Zombies, Skeletons, Players, and Villagers using Mojang `textures/item/*.png` or block tiles.
+/// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer
+pub fn append_entity_equipped_items(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        ent.item_state = reg.resolve_item_state(ent.item_state)
+        ent.casting = has_hook(world, ent.entity_id)
+        if ent.entity_type == ENTITY_TYPE_SNOW_GOLEM {
+            // Exact Vanilla 1.21.1 `SnowGolemHeadLayer.render`: carved pumpkin (`5866`) at 0.625 scale (`r=5/16`)
+            // centered `0.34375` above the head pivot at `1.501 - 0.25` (`y = 1.28..1.91`).
+            // @derived net/minecraft/client/renderer/entity/layers/SnowGolemHeadLayer
+            let (sg_sky, sg_blk) = sample_entity_eye_light(world, ent)
+            // On the model's head: down 0.34375, turned half round, 0.625 and upside down as the layer scales it.
+            let poses = model_poses(MODEL_SNOW_GOLEM)
+            let neck = poses[model_part(MODEL_SNOW_GOLEM, "head")]
+            let d2r: f32 = 0.0174532925f32
+            let head = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+                .apply_model_part(neck.x, neck.y, neck.z, ent.pitch_deg * d2r, wrap_degrees(ent.head_yaw_deg - ent.yaw_deg) * d2r, 0.0f32)
+                .mul(Pose4.translation(0.0f32, -0.34375f32, 0.0f32)).mul(Pose4.rot_y(3.1415927f32))
+                .mul(Pose4.scaling(0.625f32, -0.625f32, -0.625f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+            if (ent.mob_flags & 0x01u8) != 0u8 { continue }
+            let first = mesh.vertices.len()
+            let q = append_posed_block_model(mut mesh.vertices, mut mesh.indices, reg, 5_866u16, head, sg_sky, sg_blk)
+            // `getOverlayCoords`: the pumpkin reddens and burns with the golem, unlike what a mob holds.
+            redden_hurt(mut mesh.vertices, first, ent)
+            if (ent.beam_flags & ENTITY_HURT_FLASH_BIT) != 0u8 || ent.hurt_ticks > 0u8 || ent.death_ticks > 0u8 {
+                for i in first..mesh.vertices.len() {
+                    let v = mesh.vertices[i]
+                    v.packed_meta = v.packed_meta | ENTITY_HURT_META
+                    mesh.vertices[i] = v
+                }
+            }
+            mesh.raw_exposed_faces += q
+            mesh.greedy_quads += q
+            continue
+        }
+        let is_hum = ent.entity_type == ENTITY_TYPE_ZOMBIE
+            || ent.entity_type == ENTITY_TYPE_SKELETON
+            || ent.entity_type == ENTITY_TYPE_PLAYER
+            || ent.entity_type == ENTITY_TYPE_ARMOR_STAND
+            || ent.entity_type == ENTITY_TYPE_PIGLIN
+            || ent.entity_type == ENTITY_TYPE_PIGLIN_BRUTE
+            || ent.entity_type == ENTITY_TYPE_PILLAGER
+            || ent.entity_type == ENTITY_TYPE_VINDICATOR
+            || ent.entity_type == ENTITY_TYPE_DROWNED
+            || ent.entity_type == ENTITY_TYPE_HUSK
+            || ent.entity_type == ENTITY_TYPE_STRAY
+            || ent.entity_type == ENTITY_TYPE_BOGGED
+            || ent.entity_type == ENTITY_TYPE_ZOMBIE_VILLAGER
+            || ent.entity_type == ENTITY_TYPE_ZOMBIFIED_PIGLIN
+            || ent.entity_type == ENTITY_TYPE_WITHER_SKELETON
+            || ent.entity_type == ENTITY_TYPE_EVOKER
+            || ent.entity_type == ENTITY_TYPE_WITCH
+            || ent.entity_type == ENTITY_TYPE_GIANT
+            || ent.entity_type == ENTITY_TYPE_ILLUSIONER
+        let beast = ent.entity_type == ENTITY_TYPE_ALLAY || ent.entity_type == ENTITY_TYPE_VEX
+            || ent.entity_type == ENTITY_TYPE_FOX || ent.entity_type == ENTITY_TYPE_DOLPHIN
+        if beast {
+            let (sky8, blk8) = sample_entity_eye_light(world, ent)
+            let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+            // `AllayRenderer` and `VexRenderer` light these two, and what they hold, as fully as any lamp.
+            let lit = if ent.entity_type == ENTITY_TYPE_ALLAY || ent.entity_type == ENTITY_TYPE_VEX { 255u8 } else { blk8 }
+            let q = emit_beast_items(mut mesh.vertices, mut mesh.indices, ent, age, reg, sky8, lit)
+            mesh.greedy_quads += q
+            continue
+        }
+        // A villager wears only what goes on its head, and holds things in its folded arms.
+        let trader = ent.entity_type == ENTITY_TYPE_VILLAGER || ent.entity_type == ENTITY_TYPE_WANDERING_TRADER
+        if !is_hum && !trader { continue }
+        let (sky8, blk8) = sample_entity_eye_light(world, ent)
+        let ent = shaken(world, ent)
+        let worn = emit_worn_armor(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
+        mesh.greedy_quads += worn
+        // A witch wears like a man but holds like a villager.
+        if !trader && ent.entity_type != ENTITY_TYPE_WITCH {
+            let held = emit_held_items(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
+            mesh.greedy_quads += held
+        } else {
+            let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+            let at = crossed_arms_frame(ent, age)
+            let held = emit_item_shown(mut mesh.vertices, mut mesh.indices, at, ent.main_item, false, true, reg, sky8, blk8, false)
+            mesh.greedy_quads += held
+        }
+    }
+}
+
+/// What an allay or a vex has in its hands, and what a fox or a dolphin has in its mouth.
+/// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer, FoxHeldItemLayer & DolphinCarryingItemLayer
+priv fn emit_beast_items(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, reg: BakedRegistry, sky8: u8, blk8: u8,
+) -> u64 {
+    if ent.entity_type == ENTITY_TYPE_ALLAY || ent.entity_type == ENTITY_TYPE_VEX {
+        let q = emit_item_from_hand(mut verts, mut inds, small_hand_frame(ent, age, false), ent.main_item, false, reg, sky8, blk8, false)
+        return q + emit_item_from_hand(mut verts, mut inds, small_hand_frame(ent, age, true), ent.off_item, true, reg, sky8, blk8, false)
+    }
+    let at = if ent.entity_type == ENTITY_TYPE_FOX { fox_mouth_frame(ent, age) } else { dolphin_mouth_frame(ent) }
+    emit_item_shown(mut verts, mut inds, at, ent.main_item, false, true, reg, sky8, blk8, false)
+}
+
+/// Runs the pre-connect interactive Multiplayer Server Picker inside the live Win32 + wgpu window
+/// (`JoinMultiplayerScreen`), backed by `.minecraft/servers.dat` and direct-connect typing.
+/// @derived net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen
+pub fn run_multiplayer_picker_screen(assets: LoadedVanillaAssets, width: u32, height: u32) -> Option<(str, u16)>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, WgpuHost, Win32Host }
+{
+    let asked: Vec<McClientConn> = []
+    let picked = pick_server(assets, width, height, mut asked)
+    for conn in move asked { conn.close() }
+    picked
+}
+
+priv fn pick_server(assets: LoadedVanillaAssets, width: u32, height: u32, mut asked: Vec<McClientConn>) -> Option<(str, u16)>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, WgpuHost, Win32Host }
+{
+    let picker = MultiplayerPickerState { servers: discover_saved_servers(), selected_idx: 0u64, direct_addr: "" }
+    // Every saved server is asked about itself as the list opens, one a frame.
+    let asked_at: Vec<u64> = []
+    let nowhere = VoxelWorld.new()
+    let chat_in = ChatInputState.new()
+    let cam = Camera.from_angles(math.Vec3.new(0.0f32, 80.0f32, 0.0f32), 0.0f32, -0.15f32, width, height)
+    let noon = SkyMoment.clear_noon()
+    let sky = frame_sky(cam, noon)
+    sky.atmo.shadow_strength = 0.0f32
+    let cur_w = width; let cur_h = height
+    loop {
+        let st = poll_win32_window()
+        if !st.open || st.escape_pressed { return .None }
+        if st.resized && st.width > 0u32 && st.height > 0u32 { let _ = WgpuHost.resize(st.width, st.height); cam.set_viewport(st.width, st.height); cur_w = st.width; cur_h = st.height }
+        let cbytes = poll_win32_chat_bytes()
+        if cbytes.len() > 0u64 {
+            if chat_in.apply_bytes(cbytes.view_of()) is .Some(typed) && !typed.is_empty() {
+                picker.direct_addr = typed
+                return .Some(picker.selected_target())
+            }
+        }
+        if !chat_in.open && st.hotbar_key >= 1u32 && (st.hotbar_key - 1u32).to_u64() < picker.servers.len() {
+            picker.selected_idx = (st.hotbar_key - 1u32).to_u64()
+        }
+        if !chat_in.open && (st.up || st.lmb_clicked) { return .Some(picker.selected_target()) }
+        if picker.says.len() < picker.servers.len() {
+            let at = picker.says.len()
+            let (host, port) = parse_server_address(picker.servers[at].addr)
+            picker.says.push(status_line(.None, -1i64, false))
+            if (try McClientConn.look(host, port)) is .Ok(conn) { asked.push(move conn); asked_at.push(at) }
+            else { picker.says[at] = status_line(.None, -1i64, true) }
+        }
+        for i in 0u64..asked.len() {
+            if asked[i].ping_answered || asked[i].phase == ClientPhase.Disconnected { continue }
+            let alive = asked[i].poll_step(mut nowhere, 0u64)
+            picker.says[asked_at[i]] = status_line(asked[i].server_says, asked[i].ping_ms, !alive)
+        }
+        let hs = HudState {
+            width: cur_w, height: cur_h, selected_slot: 0u32, fps: 60i64,
+            pos_x: 0.0f32, pos_y: 80.0f32, pos_z: 0.0f32, visible_chunks: 0u64, loaded_chunks: 0u64,
+            flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: false,
+            health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.0f32, xp_level: 0,
+            chat_lines: picker.format_hud_lines(), chat_input_open: chat_in.open, chat_input_text: chat_in.text.clone(),
+            slot_tool_tiles: [], container: ContainerScreenState.new(),
+            boss_bar: BossBarState { active: true, title: "Multiplayer — 1-9 Select, T Direct Connect, Space/Click Join", health_frac: 1.0f32, color: 6, division: 0, flags: 0u8 },
+            target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+        }
+        let hud = build_hud_mesh(hs, assets.registry)
+        let vb = pack_hud_vertices_bytes(hud.vertices.view_of()); let ib = pack_indices_bytes(hud.indices.view_of())
+        let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32())
+        let uni = frame_uniforms(cam, noon, sky, 0.0f32)
+        if WgpuHost.present_window(uni.view_of(), 0u32) != 0 { return .None }
+    }
+}
+
+/// Computes Vanilla 1.21.1 `AbstractContainerScreen.init` `(leftPos, topPos)` centered in `(gui_w, gui_h)`.
+/// @derived net/minecraft/client/gui/screens/inventory/AbstractContainerScreen.init
+pub fn compute_container_screen_origin(gui_w: i32, gui_h: i32, image_w: i32, image_h: i32) -> (i32, i32) {
+    ((gui_w - image_w) / 2, (gui_h - image_h) / 2)
+}
+
+/// Pushes a solid RGBA quad in pixel coordinates onto `mesh` for Mojang menu screen rendering.
+/// @derived net/minecraft/client/gui/GuiGraphics.fill
+priv fn push_menu_quad(mut mesh: HudMesh, sw: f32, sh: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, g: f32, b: f32, a: f32) {
+    let base = mesh.vertices.len().to_u32()
+    let nx0 = (x0 / sw) * 2.0f32 - 1.0f32
+    let nx1 = (x1 / sw) * 2.0f32 - 1.0f32
+    let ny0 = 1.0f32 - (y0 / sh) * 2.0f32
+    let ny1 = 1.0f32 - (y1 / sh) * 2.0f32
+    mesh.vertices.push(HudVertex { x: nx0, y: ny0, r, g, b, a, u: -1.0f32, v: 0.0f32 })
+    mesh.vertices.push(HudVertex { x: nx1, y: ny0, r, g, b, a, u: -1.0f32, v: 0.0f32 })
+    mesh.vertices.push(HudVertex { x: nx1, y: ny1, r, g, b, a, u: -1.0f32, v: 0.0f32 })
+    mesh.vertices.push(HudVertex { x: nx0, y: ny1, r, g, b, a, u: -1.0f32, v: 0.0f32 })
+    mesh.indices.push(base); mesh.indices.push(base + 1u32); mesh.indices.push(base + 2u32)
+    mesh.indices.push(base); mesh.indices.push(base + 2u32); mesh.indices.push(base + 3u32)
+}
+
+/// Renders one Mojang `TitleScreen` or `OptionsScreen` headless frame via `WgpuHost` (`--headless --screen title|options`).
+/// @derived net/minecraft/client/gui/screens/TitleScreen & net/minecraft/client/gui/screens/options/OptionsScreen
+pub fn maybe_run_headless_screen(args: [str]) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, WgpuHost }
+{
+    let screen_name: str = ""
+    let assets_path: str = ""
+    let width: u32 = 1280u32
+    let height: u32 = 720u32
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--screen" && i + 1u64 < args.len() {
+            screen_name = args[i + 1u64].clone(); i += 2u64
+        } else if args[i] == "--assets" && i + 1u64 < args.len() {
+            assets_path = args[i + 1u64].clone(); i += 2u64
+        } else if args[i] == "--width" && i + 1u64 < args.len() {
+            let w_opt: Option<i64> = try std.num.parse_i64(args[i + 1u64])
+            if w_opt is .Some(v) && v > 0i64 { width = v.to_u32() }
+            i += 2u64
+        } else if args[i] == "--height" && i + 1u64 < args.len() {
+            let h_opt: Option<i64> = try std.num.parse_i64(args[i + 1u64])
+            if h_opt is .Some(v) && v > 0i64 { height = v.to_u32() }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    if screen_name.is_empty() { return .None }
+    let assets = try { load_vanilla_assets_from_jar(assets_path)? } catch { _ => return .Some(10u8) }
+    if init_wgpu_renderer(width, height) != 0 { return .Some(11u8) }
+    let _ = WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h)
+
+    let panorama: Option<(f32, f32, f32)> = .None
+    if !assets_path.is_empty() {
+        let jar_res = try std.sys.Fs.read(assets_path)
+        if jar_res is .Ok(jar_bytes) {
+            let opts = jar_zip_options()
+            if (try zip.Archive.from_bytes_with(jar_bytes.view_of(), opts)) is .Ok(arc) {
+                let sc = zip.DecodeScratch.new()
+                let rb: Vec<u8> = Vec.with_capacity(65536u64)
+                if decode_jar_png_into(arc, opts, mut sc, mut rb, "assets/minecraft/textures/gui/title/background/panorama_0.png") is .Some(pano) {
+                    let sr: u64 = 0u64
+                    let sg: u64 = 0u64
+                    let sb: u64 = 0u64
+                    let cnt: u64 = 0u64
+                    let step_y: u32 = if pano.h >= 64u32 { pano.h / 64u32 } else { 1u32 }
+                    let step_x: u32 = if pano.w >= 64u32 { pano.w / 64u32 } else { 1u32 }
+                    let py: u32 = 0u32
+                    while py < pano.h {
+                        let px: u32 = 0u32
+                        while px < pano.w {
+                            let off = (py.to_u64() * pano.w.to_u64() + px.to_u64()) * 4u64
+                            if off + 3u64 < pano.pixels.len() {
+                                sr += pano.pixels[off].to_u64()
+                                sg += pano.pixels[off + 1u64].to_u64()
+                                sb += pano.pixels[off + 2u64].to_u64()
+                                cnt += 1u64
+                            }
+                            px += step_x
+                        }
+                        py += step_y
+                    }
+                    if cnt > 0u64 {
+                        panorama = .Some(((sr.to_f32() / cnt.to_f32()) / 255.0f32, (sg.to_f32() / cnt.to_f32()) / 255.0f32, (sb.to_f32() / cnt.to_f32()) / 255.0f32))
+                    }
+                }
+            }
+        }
+    }
+    let mesh = HudMesh { vertices: [], indices: [] }
+    let name = if screen_name == "options" { "OptionsScreen" } else { "TitleScreen" }
+    // Behind the menus stands the panorama, here as its average colour.
+    let (mr, mg, mb) = match panorama {
+        .Some(c) => c,
+        .None => (0.384f32, 0.435f32, 0.443f32),
+    }
+    push_menu_quad(mut mesh, width.to_f32(), height.to_f32(), 0.0f32, 0.0f32, width.to_f32(), height.to_f32(), mr, mg, mb, 1.0f32)
+    if menu_widgets(name, [], (width / 2u32).to_i32(), (height / 2u32).to_i32(), 0, assets.registry) is .Some(widgets) {
+        draw_menu(mut mesh, name, widgets.view_of(), width, height, -1, -1, false, assets.registry)
+    }
+    let vb = pack_hud_vertices_bytes(mesh.vertices.view_of())
+    let ib = pack_indices_bytes(mesh.indices.view_of())
+    let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), mesh.indices.len().to_u32())
+    let cam = Camera.from_angles(math.Vec3.new(0.0f32, 80.0f32, 0.0f32), 0.0f32, 0.0f32, width, height)
+    let noon = SkyMoment.clear_noon()
+    let sky = frame_sky(cam, noon)
+    sky.atmo.shadow_strength = 0.0f32
+    let uni = frame_uniforms(cam, noon, sky, 0.0f32)
+    let rc = WgpuHost.render_only(uni.view_of(), 0u32)
+    let _ = WgpuHost.shutdown()
+    .Some(if rc == 0 { 0u8 } else { 12u8 })
+}
+
+priv fn trace_find_after(line: str, needle: str) -> Option<u64> {
+    if line.len() < needle.len() { return .None }
+    let lim = line.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= lim {
+        if line[i..(i + needle.len())] == needle { return .Some(i + needle.len()) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn trace_json_str(line: str, key: str) -> str {
+    let pat = "\"${key}\":\""
+    let .Some(s0) = trace_find_after(line.clone(), pat) else { return "" }
+    let i = s0
+    while i < line.len() {
+        if line[i..(i + 1u64)] == "\"" { return line[s0..i].clone() }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn trace_json_int(line: str, key: str, def_v: i64) -> i64 {
+    let pat = "\"${key}\":"
+    let .Some(s0) = trace_find_after(line.clone(), pat) else { return def_v }
+    let i = s0
+    if i < line.len() && line[i..(i + 1u64)] == "-" { i += 1u64 }
+    while i < line.len() {
+        let ch = line[i..(i + 1u64)]
+        if ch >= "0" && ch <= "9" { i += 1u64 } else { break }
+    }
+    if i <= s0 { return def_v }
+    let parsed: Option<i64> = try std.num.parse_i64(line[s0..i])
+    if parsed is .Some(v) { v } else { def_v }
+}
+
+priv fn trace_json_bool(line: str, key: str) -> bool {
+    let pat = "\"${key}\":true"
+    trace_find_after(line, pat) is .Some(_)
+}
+
+/// Replays raw player inputs (`mouse_left`, `mouse_right`, `screen_click`, `hotbar_key`, `chat_text`, `key_esc`)
+/// through the real client raycasters, GUI slot hit-tester, and Protocol 767 C2S packet senders.
+/// @derived net/minecraft/client/Minecraft.handleKeybinds & net/minecraft/client/gui/screens/inventory/AbstractContainerScreen.mouseClicked
+pub fn run_input_trace_on_conn(
+    mut conn: McClientConn,
+    world: VoxelWorld,
+    reg: BakedRegistry,
+    cam: Camera,
+    width: u32,
+    height: u32,
+    init_slot: u32,
+    trace_path: str,
+) needs { std.sys.Fs, std.sys.Net } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(trace_path)
+    let .Some(content) = raw_opt else { return }
+    let lines = content.split("\n")
+    let digging = false
+    let dig_bx = 0; let dig_by = 0; let dig_bz = 0; let dig_face = 0
+    let dig_start_tick: i64 = 0i64
+    let using_item = false
+    let selected_slot: u32 = init_slot
+    let gui_scale: f32 = if height >= 960u32 { 3.0f32 } else { 2.0f32 }
+    let r2d: f32 = 57.2957795f32
+    for li in 0u64..lines.len() {
+        let line = lines[li].trim()
+        if line.is_empty() { continue }
+        let tick = trace_json_int(line.clone(), "tick", 0i64)
+        let action = trace_json_str(line.clone(), "action")
+        if action == "mouse_left" {
+            let down = trace_json_bool(line.clone(), "down")
+            if down {
+                let b_hit = raycast_world(world, reg, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
+                let ent_max_d = if b_hit is .Some(bh) {
+                    let dx = bh.bx.to_f32() + 0.5f32 - cam.position.x
+                    let dy = bh.by.to_f32() + 0.5f32 - cam.position.y
+                    let dz = bh.bz.to_f32() + 0.5f32 - cam.position.z
+                    let bd = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                    if bd < ENTITY_REACH_BLOCKS { bd } else { ENTITY_REACH_BLOCKS }
+                } else { ENTITY_REACH_BLOCKS }
+                let e_hit = raycast_entities(world, cam.position, cam.forward(), ent_max_d, conn.entity_id)
+                if e_hit is .Some(eh) {
+                    let _ = conn.send_attack_entity(eh.entity_id, false)
+                } else if b_hit is .Some(bh) {
+                    let _ = conn.send_start_dig(bh.bx, bh.by, bh.bz, bh.face_id)
+                    digging = true; dig_bx = bh.bx; dig_by = bh.by; dig_bz = bh.bz; dig_face = bh.face_id
+                    dig_start_tick = tick
+                }
+            } else if digging {
+                if tick - dig_start_tick >= 10i64 {
+                    let _ = conn.send_finish_dig(dig_bx, dig_by, dig_bz, dig_face)
+                } else {
+                    let _ = conn.send_abort_dig(dig_bx, dig_by, dig_bz, dig_face)
+                }
+                digging = false
+            }
+        } else if action == "mouse_right" {
+            let down = trace_json_bool(line.clone(), "down")
+            if down {
+                let b_hit = raycast_world(world, reg, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
+                if b_hit is .Some(bh) {
+                    let _ = conn.send_place_block(bh.bx, bh.by, bh.bz, bh.face_id, 0.5f32, 0.5f32, 0.5f32)
+                    if bh.state_id == 4_277u16 && !conn.container.is_open() {
+                        conn.container.open_server_window(1u8, WINDOW_TYPE_CRAFTING_TABLE, "Crafting")
+                    }
+                } else {
+                    let main_empty = conn.container.hotbar_item(selected_slot).is_empty()
+                    let off_has = conn.container.player_slots.len() > 45u64 && !conn.container.player_slots[45u64].is_empty()
+                    let hand = if main_empty && off_has { 1 } else { 0 }
+                    let _ = conn.send_use_item(hand, cam.yaw_deg, cam.pitch_deg)
+                    using_item = true
+                }
+            } else if using_item {
+                let _ = conn.send_release_use_item()
+                using_item = false
+            }
+        } else if action == "screen_click" {
+            let gx = trace_json_int(line.clone(), "x", -1i64)
+            let gy = trace_json_int(line.clone(), "y", -1i64)
+            let btn = trace_json_int(line.clone(), "button", 0i64)
+            let shift = trace_json_bool(line.clone(), "shift")
+            if gx >= 0i64 && gy >= 0i64 && conn.container.is_open() {
+                let slot = container_hit_test_slot(
+                    conn.container,
+                    width.to_f32(),
+                    height.to_f32(),
+                    gui_scale,
+                    gx.to_f32() * gui_scale,
+                    gy.to_f32() * gui_scale,
+                )
+                if slot >= 0 {
+                    let mode = if shift { 1 } else { 0 }
+                    let _ = conn.send_container_click(conn.container.window_id, conn.container.state_id, slot.to_i16(), btn.to_u8(), mode)
+                }
+            }
+        } else if action == "hotbar_key" {
+            let key = trace_json_int(line.clone(), "key", 1i64)
+            let slot_i = if key >= 1i64 && key <= 9i64 { key - 1i64 } else if key == 0i64 { 0i64 } else { 0i64 }
+            selected_slot = slot_i.to_u32()
+            let _ = conn.send_set_held_item(selected_slot)
+        } else if action == "chat_text" {
+            let txt = trace_json_str(line.clone(), "text")
+            if !txt.is_empty() { let _ = conn.send_chat_message(txt) }
+        } else if action == "key_esc" {
+            if conn.container.is_open() {
+                let wid = conn.container.window_id
+                let _ = conn.send_container_close(wid)
+                conn.container.close()
+            }
+        }
+    }
+}

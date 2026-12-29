@@ -1,0 +1,2200 @@
+/// Real Mojang Minecraft 1.21.1 dynamic GPU texture atlas, `.png.mcmeta` flipbook animation
+/// loader, biome colormap loader, HUD/environment sprites, and authentic entity texture sheets
+/// using pure-Blood `pkg/zip` + `pkg/image`.
+///
+/// Atlas layout (`1024 x 1024` RGBA8, single GPU texture):
+///   - Top half (`y = 0..511`, `64 x 32 = 2,048` tiles of `16 x 16` px):
+///       * Tile 0: missing-texture sentinel
+///       * Tile 1: wireframe selection outline
+///       * Tiles 2..4: real `steve.png` head/body/legs
+///       * Tiles 5..14: real `block/destroy_stage_0..9.png` mining crack overlays
+///       * Tiles 15..17: real `item/iron_pickaxe.png`, `diamond_pickaxe.png`, `iron_sword.png`
+///       * Tiles 18..2047: dynamically packed real `16x16` `assets/minecraft/textures/block/*.png`
+///         referenced by Mojang `blockstates/*.json` + `models/block/*.json`, preserving true PNG
+///         alpha channels and extracting all `.png.mcmeta` animation strips (`water_still`,
+///         `water_flow`, `lava_still`, `lava_flow`, `fire_0`, `nether_portal`, etc.) for live
+///         GPU `wgpuQueueWriteTexture` tile animation.
+///   - Bottom half (`y = 512..1023`, exact 1:1 Mojang sprite & entity sheet pixels):
+///       * `(0, 512, 182x22)`:   `gui/sprites/hud/hotbar.png`
+///       * `(192, 512, 24x23)`:  `gui/sprites/hud/hotbar_selection.png`
+///       * `(224, 512, 15x15)`:  `gui/sprites/hud/crosshair.png`
+///       * `(256, 512, 32x32)`:  `environment/sun.png`
+///       * `(0, 560, 256x256)`:  `environment/clouds.png`
+///       * `(0, 824, 182x5)`:    `gui/sprites/hud/experience_bar_background.png`
+///       * `(0, 832, 182x5)`:    `gui/sprites/hud/experience_bar_progress.png`
+///       * `(192, 824, 9x9)`:    `gui/sprites/hud/heart/container.png`
+///       * `(204, 824, 9x9)`:    `gui/sprites/hud/heart/full.png`
+///       * `(216, 824, 9x9)`:    `gui/sprites/hud/heart/half.png`
+///       * `(228, 824, 9x9)`:    `gui/sprites/hud/food_empty.png`
+///       * `(240, 824, 9x9)`:    `gui/sprites/hud/food_half.png`
+///       * `(252, 824, 9x9)`:    `gui/sprites/hud/food_full.png`
+///       * `(320, 512, 64x32)`:  `entity/cow/cow.png`
+///       * `(384, 512, 64x32)`:  `entity/pig/pig.png`
+///       * `(448, 512, 64x32)`:  `entity/sheep/sheep.png`
+///       * `(512, 512, 64x32)`:  `entity/sheep/sheep_fur.png`
+///       * `(576, 512, 64x32)`:  `entity/skeleton/skeleton.png`
+///       * `(640, 512, 64x32)`:  `entity/creeper/creeper.png`
+///       * `(704, 512, 64x32)`:  `entity/chicken.png`
+///       * `(320, 560, 64x64)`:  `entity/zombie/zombie.png`
+///       * `(384, 560, 64x64)`:  `entity/player/wide/steve.png`
+///       * `(448, 560, 64x64)`:  `entity/villager/villager.png`
+///       * `(512, 560, 64x64)`:  `entity/villager/type/plains.png`
+///       * `(576, 560, 64x64)`:  `entity/horse/horse_brown.png`
+///       * `(640, 560, 128x128)`: `entity/iron_golem/iron_golem.png`
+namespace voxel_client
+
+pub const ATLAS_TILES_PER_ROW: u32 = 64u32
+pub const ATLAS_TILE_ROWS: u32 = 32u32
+pub const ATLAS_MAX_TILES: u32 = 2_048u32
+pub const ATLAS_TILE_PX: u32 = 16u32
+pub const ATLAS_WIDTH: u32 = 1_024u32
+/// A whole number of 16-pixel tile rows.
+pub const ATLAS_HEIGHT: u32 = 8_192u32
+
+// Reserved fixed tile IDs inside the top 64x32 block-tile region.
+pub const TILE_MISSING: u32 = 0u32
+pub const TILE_OUTLINE: u32 = 1u32
+pub const TILE_PLAYER_HEAD: u32 = 2u32
+pub const TILE_PLAYER_BODY: u32 = 3u32
+pub const TILE_PLAYER_LEGS: u32 = 4u32
+pub const TILE_DESTROY_STAGE_0: u32 = 5u32
+pub const TILE_ITEM_IRON_PICKAXE: u32 = 15u32
+pub const TILE_ITEM_DIAMOND_PICKAXE: u32 = 16u32
+pub const TILE_ITEM_IRON_SWORD: u32 = 17u32
+pub const TILE_ITEM_DIAMOND_SWORD: u32 = 18u32
+pub const TILE_ITEM_IRON_AXE: u32 = 19u32
+pub const TILE_ITEM_IRON_SHOVEL: u32 = 20u32
+pub const TILE_ITEM_BOW: u32 = 21u32
+pub const TILE_ITEM_ARROW: u32 = 22u32
+pub const TILE_ITEM_APPLE: u32 = 23u32
+pub const TILE_ITEM_GOLDEN_APPLE: u32 = 24u32
+pub const TILE_ITEM_BREAD: u32 = 25u32
+pub const TILE_ITEM_COOKED_BEEF: u32 = 26u32
+pub const TILE_ITEM_STICK: u32 = 27u32
+pub const TILE_ITEM_COAL: u32 = 28u32
+pub const TILE_ITEM_IRON_INGOT: u32 = 29u32
+pub const TILE_ITEM_GOLD_INGOT: u32 = 30u32
+pub const TILE_ITEM_DIAMOND: u32 = 31u32
+pub const TILE_ITEM_EMERALD: u32 = 32u32
+pub const TILE_ITEM_IRON_HELMET: u32 = 33u32
+pub const TILE_ITEM_IRON_CHESTPLATE: u32 = 34u32
+pub const TILE_ITEM_IRON_LEGGINGS: u32 = 35u32
+pub const TILE_ITEM_IRON_BOOTS: u32 = 36u32
+pub const TILE_ITEM_ENDER_PEARL: u32 = 37u32
+pub const TILE_ITEM_BLAZE_ROD: u32 = 38u32
+pub const TILE_ITEM_TORCH: u32 = 39u32
+pub const TILE_ITEM_LANTERN: u32 = 40u32
+pub const TILE_ITEM_LAPIS_LAZULI: u32 = 41u32
+pub const TILE_ITEM_RAW_IRON: u32 = 42u32
+pub const TILE_ITEM_BOOK: u32 = 43u32
+pub const TILE_ITEM_ENCHANTED_BOOK: u32 = 44u32
+pub const TILE_CHEST_TOP: u32 = 45u32
+pub const TILE_CHEST_BOTTOM: u32 = 46u32
+pub const TILE_CHEST_FRONT: u32 = 47u32
+pub const TILE_CHEST_SIDE: u32 = 48u32
+pub const TILE_CHEST_LATCH: u32 = 49u32
+pub const TILE_ITEM_FISHING_ROD: u32 = 50u32
+pub const TILE_ITEM_TOTEM_OF_UNDYING: u32 = 51u32
+pub const TILE_ITEM_CROSSBOW: u32 = 52u32
+pub const TILE_ITEM_TRIDENT: u32 = 53u32
+pub const TILE_ITEM_REDSTONE: u32 = 54u32
+pub const TILE_ITEM_BLAZE_POWDER: u32 = 55u32
+pub const TILE_ITEM_NETHER_WART: u32 = 56u32
+pub const TILE_ITEM_POTION: u32 = 57u32
+pub const TILE_ITEM_GLASS_BOTTLE: u32 = 58u32
+pub const TILE_ITEM_ENDER_EYE: u32 = 59u32
+pub const TILE_ITEM_NETHERITE_INGOT: u32 = 60u32
+pub const TILE_ITEM_NETHERITE_SWORD: u32 = 61u32
+pub const TILE_ITEM_NETHERITE_PICKAXE: u32 = 62u32
+pub const TILE_ITEM_ELYTRA: u32 = 63u32
+pub const TILE_ITEM_SPYGLASS: u32 = 64u32
+pub const TILE_ITEM_GUNPOWDER: u32 = 65u32
+pub const TILE_ITEM_GLOWSTONE_DUST: u32 = 66u32
+pub const TILE_ITEM_SUGAR: u32 = 67u32
+pub const TILE_ITEM_SPIDER_EYE: u32 = 68u32
+pub const TILE_ITEM_MAGMA_CREAM: u32 = 69u32
+pub const TILE_ITEM_GHAST_TEAR: u32 = 70u32
+pub const TILE_ITEM_GOLDEN_CARROT: u32 = 71u32
+pub const TILE_ITEM_COMPASS: u32 = 72u32
+pub const TILE_ITEM_PAPER: u32 = 73u32
+pub const TILE_ITEM_GOLDEN_SWORD: u32 = 74u32
+pub const TILE_ITEM_GOLDEN_AXE: u32 = 75u32
+pub const TILE_ITEM_BOW_PULLING_2: u32 = 76u32
+pub const TILE_DYNAMIC_START: u32 = 77u32
+
+// Additional Vanilla container UI sprites packed in the dedicated `y = 2624..2720` region.
+pub const SPRITE_STONECUTTER_SCROLLER_DIS_X: u32 = 0u32
+pub const SPRITE_STONECUTTER_SCROLLER_DIS_Y: u32 = 2_624u32
+pub const SPRITE_LOOM_SCROLLER_DIS_X: u32 = 16u32
+pub const SPRITE_LOOM_SCROLLER_DIS_Y: u32 = 2_624u32
+pub const SPRITE_LOOM_BANNER_SLOT_X: u32 = 32u32
+pub const SPRITE_LOOM_BANNER_SLOT_Y: u32 = 2_624u32
+pub const SPRITE_LOOM_DYE_SLOT_X: u32 = 48u32
+pub const SPRITE_LOOM_DYE_SLOT_Y: u32 = 2_624u32
+pub const SPRITE_LOOM_PATTERN_SLOT_X: u32 = 64u32
+pub const SPRITE_LOOM_PATTERN_SLOT_Y: u32 = 2_624u32
+pub const SPRITE_CRAFTER_UNPOWERED_X: u32 = 80u32
+pub const SPRITE_CRAFTER_UNPOWERED_Y: u32 = 2_624u32
+pub const SPRITE_CRAFTER_DISABLED_X: u32 = 160u32
+pub const SPRITE_CRAFTER_DISABLED_Y: u32 = 2_642u32
+pub const SPRITE_CRAFTER_POWERED_X: u32 = 96u32
+pub const SPRITE_CRAFTER_POWERED_Y: u32 = 2_624u32
+pub const SPRITE_BREWING_FUEL_X: u32 = 112u32
+pub const SPRITE_BREWING_FUEL_Y: u32 = 2_624u32
+pub const SPRITE_BREWING_PROGRESS_X: u32 = 132u32
+pub const SPRITE_BREWING_PROGRESS_Y: u32 = 2_624u32
+pub const SPRITE_BREWING_BUBBLES_X: u32 = 144u32
+pub const SPRITE_BREWING_BUBBLES_Y: u32 = 2_624u32
+pub const SPRITE_ANVIL_TEXT_DIS_X: u32 = 160u32
+pub const SPRITE_ANVIL_TEXT_DIS_Y: u32 = 2_624u32
+pub const SPRITE_CARTOGRAPHY_MAP_X: u32 = 288u32
+pub const SPRITE_CARTOGRAPHY_MAP_Y: u32 = 2_624u32
+
+// Exact pixel rectangles of official Mojang GUI & environment sprites inside the 1024x1024 atlas.
+pub const SPRITE_HOTBAR_X: u32 = 0u32
+pub const SPRITE_HOTBAR_Y: u32 = 512u32
+pub const SPRITE_HOTBAR_W: u32 = 182u32
+pub const SPRITE_HOTBAR_H: u32 = 22u32
+
+pub const SPRITE_HOTBAR_SEL_X: u32 = 192u32
+pub const SPRITE_HOTBAR_SEL_Y: u32 = 512u32
+pub const SPRITE_HOTBAR_SEL_W: u32 = 24u32
+pub const SPRITE_HOTBAR_SEL_H: u32 = 23u32
+pub const SPRITE_HOTBAR_OFFHAND_X: u32 = 0u32
+pub const SPRITE_HOTBAR_OFFHAND_Y: u32 = 536u32
+pub const SPRITE_HOTBAR_OFFHAND_W: u32 = 29u32
+pub const SPRITE_HOTBAR_OFFHAND_H: u32 = 24u32
+
+pub const SPRITE_CROSSHAIR_X: u32 = 224u32
+pub const SPRITE_CROSSHAIR_Y: u32 = 512u32
+pub const SPRITE_CROSSHAIR_W: u32 = 15u32
+pub const SPRITE_CROSSHAIR_H: u32 = 15u32
+
+// Title & Options menu sprites (`gui/title/minecraft.png`, `edition.png`, `gui/sprites/widget/button.png`)
+// placed in 100% free band `x=320..912, y=1672..1736` (zero overlap with `OVERLAY_VILLAGER`/`BEACON`/`VIGNETTE`/mobs).
+pub const SPRITE_MC_LOGO_X: u32 = 320u32
+pub const SPRITE_MC_LOGO_Y: u32 = 1_672u32
+pub const SPRITE_MC_LOGO_W: u32 = 256u32
+pub const SPRITE_MC_LOGO_H: u32 = 64u32
+
+pub const SPRITE_MC_EDITION_X: u32 = 784u32
+pub const SPRITE_MC_EDITION_Y: u32 = 1_712u32
+pub const SPRITE_MC_EDITION_W: u32 = 128u32
+pub const SPRITE_MC_EDITION_H: u32 = 16u32
+
+pub const SPRITE_WIDGET_BTN_X: u32 = 576u32
+pub const SPRITE_WIDGET_BTN_Y: u32 = 1_672u32
+pub const SPRITE_WIDGET_BTN_W: u32 = 200u32
+pub const SPRITE_WIDGET_BTN_H: u32 = 20u32
+
+pub const SPRITE_WIDGET_BTN_DIS_X: u32 = 576u32
+pub const SPRITE_WIDGET_BTN_DIS_Y: u32 = 1_692u32
+pub const SPRITE_WIDGET_SLIDER_X: u32 = 576u32
+pub const SPRITE_WIDGET_SLIDER_Y: u32 = 1_712u32
+pub const SPRITE_WIDGET_SLIDER_HANDLE_X: u32 = 776u32
+pub const SPRITE_WIDGET_SLIDER_HANDLE_Y: u32 = 1_712u32
+pub const SPRITE_WIDGET_SLIDER_HANDLE_W: u32 = 8u32
+pub const SPRITE_WIDGET_BTN_HOVER_X: u32 = 824u32
+pub const SPRITE_WIDGET_BTN_HOVER_Y: u32 = 936u32
+pub const SPRITE_WIDGET_HANDLE_HOVER_X: u32 = 824u32
+pub const SPRITE_WIDGET_HANDLE_HOVER_Y: u32 = 956u32
+pub const SPRITE_MENU_BG_X: u32 = 336u32
+pub const SPRITE_INWORLD_MENU_BG_X: u32 = 352u32
+pub const SPRITE_MENU_BG_Y: u32 = 3_520u32
+pub const SPRITE_LIST_BG_X: u32 = 368u32
+pub const SPRITE_INWORLD_LIST_BG_X: u32 = 384u32
+pub const SPRITE_SCROLLER_X: u32 = 400u32
+pub const SPRITE_SCROLLER_BG_X: u32 = 408u32
+pub const SPRITE_SCROLLER_Y: u32 = 3_520u32
+/// The tabs (plain, hovered, shown, both), the tab bar's background and the in-world separators.
+pub const SPRITE_CHECKBOX_X: u32 = 768u32
+pub const SPRITE_CHECKBOX_Y: u32 = 4_448u32
+/// The checkbox ticked, ticked and focused, and focused, 20 across each; and the slider when focused.
+pub const SPRITE_CHECKBOX_TICKED_X: u32 = 800u32
+pub const SPRITE_CHECKBOX_TICKED_Y: u32 = 5_880u32
+pub const SPRITE_SLIDER_FOCUS_X: u32 = 800u32
+pub const SPRITE_SLIDER_FOCUS_Y: u32 = 5_904u32
+/// A book's page arrows: forward and hovered, then backward and hovered, 24 apart.
+pub const SPRITE_PAGE_ARROW_X: u32 = 792u32
+pub const SPRITE_PAGE_ARROW_Y: u32 = 4_448u32
+/// The hanging signs' screen boards, 16 apart, in `SIGN_WOODS`' order.
+pub const SPRITE_HANGING_X: u32 = 0u32
+pub const SPRITE_HANGING_Y: u32 = 4_496u32
+/// The recipe book's own pictures.
+pub const SPRITE_BOOK_PANEL_X: u32 = 0u32
+pub const SPRITE_BOOK_PANEL_Y: u32 = 5_600u32
+pub const SPRITE_BOOK_TAB_X: u32 = 160u32
+pub const SPRITE_BOOK_TAB_Y: u32 = 5_600u32
+pub const SPRITE_BOOK_SLOT_X: u32 = 240u32
+pub const SPRITE_BOOK_SLOT_Y: u32 = 5_600u32
+pub const SPRITE_BOOK_FILTER_X: u32 = 160u32
+pub const SPRITE_BOOK_FILTER_Y: u32 = 5_636u32
+pub const SPRITE_BOOK_ARROW_X: u32 = 160u32
+pub const SPRITE_BOOK_ARROW_Y: u32 = 5_660u32
+pub const SPRITE_BOOK_BUTTON_X: u32 = 216u32
+pub const SPRITE_BOOK_BUTTON_Y: u32 = 5_660u32
+pub const SPRITE_DEMO_X: u32 = 0u32
+pub const SPRITE_DEMO_Y: u32 = 5_424u32
+/// The creative inventory: its three panels, the tabs by column and state, and the scroller.
+pub const SPRITE_CREATIVE_PANEL_X: u32 = 0u32
+pub const SPRITE_CREATIVE_PANEL_Y: u32 = 5_856u32
+pub const SPRITE_CREATIVE_TAB_X: u32 = 600u32
+pub const SPRITE_CREATIVE_TAB_Y: u32 = 5_856u32
+pub const SPRITE_CREATIVE_SCROLLER_X: u32 = 800u32
+pub const SPRITE_CREATIVE_SCROLLER_Y: u32 = 5_856u32
+pub const SPRITE_TAB_X: u32 = 0u32
+pub const SPRITE_TAB_Y: u32 = 4_448u32
+/// The boss bar notches, 6, 10, 12 and 20 of them side by side: the background's row, then the progress's.
+pub const SPRITE_NOTCH_X: u32 = 0u32
+pub const SPRITE_NOTCH_Y: u32 = 4_472u32
+pub const SPRITE_TAB_HEADER_X: u32 = 528u32
+pub const SPRITE_INWORLD_HDR_SEP_X: u32 = 560u32
+pub const SPRITE_INWORLD_FTR_SEP_X: u32 = 596u32
+pub const SPRITE_INWORLD_SEP_Y: u32 = 4_448u32
+pub const SPRITE_TEXT_FIELD_X: u32 = 128u32
+pub const SPRITE_TEXT_FIELD_Y: u32 = 3_520u32
+pub const SPRITE_TEXT_FIELD_HOVER_Y: u32 = 3_540u32
+pub const SPRITE_PING_X: u32 = 416u32
+pub const SPRITE_PING_Y: u32 = 3_520u32
+
+// Free 176x166 dynamic container GUI slot (`x=832..1008, y=1736..1902`, zero overlap with overlays/mobs)
+// populated on demand from `1.21.1/client.jar` (`brewing_stand.png`, `loom.png`, `anvil.png`, `grindstone.png`,
+// `smithing.png`, `stonecutter.png`, `cartography_table.png`, `hopper.png`, `dispenser.png`, `crafter.png`).
+pub const SPRITE_GUI_DYNAMIC_X: u32 = 832u32
+pub const SPRITE_GUI_DYNAMIC_Y: u32 = 1_744u32
+
+pub const SPRITE_SUN_X: u32 = 256u32
+pub const SPRITE_SUN_Y: u32 = 512u32
+pub const SPRITE_SUN_W: u32 = 32u32
+pub const SPRITE_SUN_H: u32 = 32u32
+
+pub const SPRITE_CLOUDS_X: u32 = 0u32
+pub const SPRITE_CLOUDS_Y: u32 = 560u32
+pub const SPRITE_CLOUDS_W: u32 = 256u32
+pub const SPRITE_CLOUDS_H: u32 = 256u32
+
+// Survival HUD sprites (`experience_bar_*`, `heart/*`, `food_*`, `armor_*`, `air*`) in `y = 824..852`.
+pub const SPRITE_XP_BG_X: u32 = 0u32
+pub const SPRITE_XP_BG_Y: u32 = 824u32
+pub const SPRITE_XP_BG_W: u32 = 182u32
+pub const SPRITE_XP_BG_H: u32 = 5u32
+
+pub const SPRITE_XP_FILL_X: u32 = 0u32
+pub const SPRITE_XP_FILL_Y: u32 = 832u32
+pub const SPRITE_XP_FILL_W: u32 = 182u32
+pub const SPRITE_XP_FILL_H: u32 = 5u32
+
+pub const SPRITE_JUMP_BG_X: u32 = 0u32
+pub const SPRITE_JUMP_BG_Y: u32 = 840u32
+pub const SPRITE_JUMP_FILL_X: u32 = 0u32
+pub const SPRITE_JUMP_FILL_Y: u32 = 846u32
+pub const SPRITE_HEART_VEHICLE_BG_X: u32 = 264u32
+pub const SPRITE_HEART_VEHICLE_FULL_X: u32 = 276u32
+pub const SPRITE_HEART_VEHICLE_HALF_X: u32 = 288u32
+pub const SPRITE_HEART_VEHICLE_Y: u32 = 846u32
+
+pub const SPRITE_HEART_BG_X: u32 = 192u32
+pub const SPRITE_HEART_BG_Y: u32 = 824u32
+pub const SPRITE_HEART_FULL_X: u32 = 204u32
+pub const SPRITE_HEART_FULL_Y: u32 = 824u32
+pub const SPRITE_HEART_HALF_X: u32 = 216u32
+pub const SPRITE_HEART_HALF_Y: u32 = 824u32
+pub const SPRITE_HEART_POISON_FULL_X: u32 = 264u32
+pub const SPRITE_HEART_POISON_FULL_Y: u32 = 824u32
+pub const SPRITE_HEART_POISON_HALF_X: u32 = 276u32
+pub const SPRITE_HEART_POISON_HALF_Y: u32 = 824u32
+pub const SPRITE_HEART_WITHER_FULL_X: u32 = 288u32
+pub const SPRITE_HEART_WITHER_FULL_Y: u32 = 824u32
+pub const SPRITE_HEART_WITHER_HALF_X: u32 = 300u32
+pub const SPRITE_HEART_WITHER_HALF_Y: u32 = 824u32
+pub const SPRITE_HEART_ABSORB_FULL_X: u32 = 312u32
+pub const SPRITE_HEART_ABSORB_FULL_Y: u32 = 824u32
+pub const SPRITE_HEART_ABSORB_HALF_X: u32 = 324u32
+pub const SPRITE_HEART_ABSORB_HALF_Y: u32 = 824u32
+// The hardcore and frozen hearts, 12 pixels apart: the hardcore container, then full and half of the hardcore
+// plain, poisoned, withered and golden hearts, the frozen ones and the hardcore frozen ones.
+pub const SPRITE_HEART_MORE_X: u32 = 800u32
+pub const SPRITE_HEART_MORE_Y: u32 = 976u32
+pub const SPRITE_HEART_W: u32 = 9u32
+pub const SPRITE_HEART_H: u32 = 9u32
+
+pub const SPRITE_FOOD_BG_X: u32 = 228u32
+pub const SPRITE_FOOD_BG_Y: u32 = 824u32
+pub const SPRITE_FOOD_HALF_X: u32 = 240u32
+pub const SPRITE_FOOD_HALF_Y: u32 = 824u32
+pub const SPRITE_FOOD_FULL_X: u32 = 252u32
+pub const SPRITE_FOOD_FULL_Y: u32 = 824u32
+// `food_empty|half|full_hunger.png`: the drumsticks while the player has Hunger.
+pub const SPRITE_FOOD_HUNGER_Y: u32 = 846u32
+pub const SPRITE_FOOD_HUNGER_BG_X: u32 = 228u32
+pub const SPRITE_FOOD_HUNGER_HALF_X: u32 = 240u32
+pub const SPRITE_FOOD_HUNGER_FULL_X: u32 = 252u32
+pub const SPRITE_FOOD_W: u32 = 9u32
+pub const SPRITE_FOOD_H: u32 = 9u32
+
+pub const SPRITE_ARMOR_EMPTY_X: u32 = 192u32
+pub const SPRITE_ARMOR_EMPTY_Y: u32 = 836u32
+pub const SPRITE_ARMOR_HALF_X: u32 = 204u32
+pub const SPRITE_ARMOR_HALF_Y: u32 = 836u32
+pub const SPRITE_ARMOR_FULL_X: u32 = 216u32
+pub const SPRITE_ARMOR_FULL_Y: u32 = 836u32
+pub const SPRITE_ARMOR_W: u32 = 9u32
+pub const SPRITE_ARMOR_H: u32 = 9u32
+
+pub const SPRITE_AIR_X: u32 = 228u32
+pub const SPRITE_AIR_Y: u32 = 836u32
+pub const SPRITE_AIR_BURST_X: u32 = 240u32
+pub const SPRITE_AIR_BURST_Y: u32 = 836u32
+pub const SPRITE_AIR_W: u32 = 9u32
+pub const SPRITE_AIR_H: u32 = 9u32
+
+// Exact pixel origins of official Mojang 1.21.1 entity skin & villager profession sheets inside the 1024x1024 atlas.
+pub const ENTITY_SHEET_COW_X: u32 = 320u32
+pub const ENTITY_SHEET_COW_Y: u32 = 512u32
+pub const ENTITY_SHEET_PIG_X: u32 = 384u32
+pub const ENTITY_SHEET_PIG_Y: u32 = 512u32
+pub const ENTITY_SHEET_SHEEP_X: u32 = 448u32
+pub const ENTITY_SHEET_SHEEP_Y: u32 = 512u32
+pub const ENTITY_SHEET_SHEEP_FUR_X: u32 = 512u32
+pub const ENTITY_SHEET_SHEEP_FUR_Y: u32 = 512u32
+pub const ENTITY_SHEET_SKELETON_X: u32 = 576u32
+pub const ENTITY_SHEET_SKELETON_Y: u32 = 512u32
+pub const ENTITY_SHEET_CREEPER_X: u32 = 640u32
+pub const ENTITY_SHEET_CREEPER_Y: u32 = 512u32
+pub const ENTITY_SHEET_CHICKEN_X: u32 = 704u32
+pub const ENTITY_SHEET_CHICKEN_Y: u32 = 512u32
+pub const ENTITY_SHEET_ZOMBIE_X: u32 = 320u32
+pub const ENTITY_SHEET_ZOMBIE_Y: u32 = 560u32
+pub const ENTITY_SHEET_STEVE_X: u32 = 384u32
+pub const ENTITY_SHEET_STEVE_Y: u32 = 560u32
+pub const ENTITY_SHEET_VILLAGER_X: u32 = 448u32
+pub const ENTITY_SHEET_VILLAGER_Y: u32 = 560u32
+pub const ENTITY_SHEET_VILLAGER_PLAINS_X: u32 = 512u32
+pub const ENTITY_SHEET_VILLAGER_PLAINS_Y: u32 = 560u32
+pub const ENTITY_SHEET_VILLAGER_DESERT_X: u32 = 384u32
+pub const ENTITY_SHEET_VILLAGER_DESERT_Y: u32 = 960u32
+pub const ENTITY_SHEET_VILLAGER_JUNGLE_X: u32 = 448u32
+pub const ENTITY_SHEET_VILLAGER_JUNGLE_Y: u32 = 960u32
+pub const ENTITY_SHEET_VILLAGER_SAVANNA_X: u32 = 512u32
+pub const ENTITY_SHEET_VILLAGER_SAVANNA_Y: u32 = 960u32
+pub const ENTITY_SHEET_VILLAGER_SNOW_X: u32 = 576u32
+pub const ENTITY_SHEET_VILLAGER_SNOW_Y: u32 = 960u32
+pub const ENTITY_SHEET_VILLAGER_SWAMP_X: u32 = 640u32
+pub const ENTITY_SHEET_VILLAGER_SWAMP_Y: u32 = 960u32
+pub const ENTITY_SHEET_VILLAGER_TAIGA_X: u32 = 704u32
+pub const ENTITY_SHEET_VILLAGER_TAIGA_Y: u32 = 960u32
+pub const ENTITY_SHEET_VILLAGER_STONE_BADGE_X: u32 = 448u32
+pub const ENTITY_SHEET_VILLAGER_STONE_BADGE_Y: u32 = 3_136u32
+pub const ENTITY_SHEET_VILLAGER_IRON_BADGE_X: u32 = 512u32
+pub const ENTITY_SHEET_VILLAGER_IRON_BADGE_Y: u32 = 3_136u32
+pub const ENTITY_SHEET_VILLAGER_GOLD_BADGE_X: u32 = 576u32
+pub const ENTITY_SHEET_VILLAGER_GOLD_BADGE_Y: u32 = 3_136u32
+pub const ENTITY_SHEET_VILLAGER_EMERALD_BADGE_X: u32 = 640u32
+pub const ENTITY_SHEET_VILLAGER_EMERALD_BADGE_Y: u32 = 3_136u32
+pub const ENTITY_SHEET_VILLAGER_DIAMOND_BADGE_X: u32 = 704u32
+pub const ENTITY_SHEET_VILLAGER_DIAMOND_BADGE_Y: u32 = 3_136u32
+pub const ENTITY_SHEET_IRON_GOLEM_X: u32 = 640u32
+pub const ENTITY_SHEET_IRON_GOLEM_Y: u32 = 560u32
+pub const ENTITY_SHEET_PROF_FARMER_X: u32 = 320u32
+pub const ENTITY_SHEET_PROF_FARMER_Y: u32 = 624u32
+pub const ENTITY_SHEET_PROF_LIBRARIAN_X: u32 = 384u32
+pub const ENTITY_SHEET_PROF_LIBRARIAN_Y: u32 = 624u32
+pub const ENTITY_SHEET_PROF_WEAPONSMITH_X: u32 = 448u32
+pub const ENTITY_SHEET_PROF_WEAPONSMITH_Y: u32 = 624u32
+pub const ENTITY_SHEET_PROF_ARMORER_X: u32 = 512u32
+pub const ENTITY_SHEET_PROF_ARMORER_Y: u32 = 624u32
+pub const ENTITY_SHEET_PROF_TOOLSMITH_X: u32 = 576u32
+pub const ENTITY_SHEET_PROF_TOOLSMITH_Y: u32 = 624u32
+
+// Authentic Mojang End void sky (`environment/end_sky.png`), Ender Dragon & End Crystal sheets,
+// Weather curtains (`rain.png`, `snow.png`), Boss Bar sprites, and Container GUI sheets.
+pub const SPRITE_END_SKY_X: u32 = 768u32
+pub const SPRITE_END_SKY_Y: u32 = 512u32
+pub const SPRITE_END_SKY_W: u32 = 128u32
+pub const SPRITE_END_SKY_H: u32 = 128u32
+
+pub const ENTITY_SHEET_END_CRYSTAL_X: u32 = 768u32
+pub const ENTITY_SHEET_END_CRYSTAL_Y: u32 = 640u32
+pub const ENTITY_SHEET_END_CRYSTAL_W: u32 = 128u32
+pub const ENTITY_SHEET_END_CRYSTAL_H: u32 = 64u32
+
+pub const ENTITY_SHEET_DRAGON_X: u32 = 0u32
+pub const ENTITY_SHEET_DRAGON_Y: u32 = 4_096u32
+pub const ENTITY_SHEET_DRAGON_W: u32 = 256u32
+pub const ENTITY_SHEET_DRAGON_H: u32 = 256u32
+
+pub const SPRITE_CRYSTAL_BEAM_X: u32 = 736u32
+pub const SPRITE_CRYSTAL_BEAM_Y: u32 = 704u32
+pub const SPRITE_CRYSTAL_BEAM_W: u32 = 16u32
+pub const SPRITE_CRYSTAL_BEAM_H: u32 = 256u32
+
+pub const SPRITE_RAIN_X: u32 = 896u32
+pub const SPRITE_RAIN_Y: u32 = 512u32
+pub const SPRITE_RAIN_W: u32 = 64u32
+pub const SPRITE_RAIN_H: u32 = 256u32
+
+pub const SPRITE_SNOW_X: u32 = 960u32
+pub const SPRITE_SNOW_Y: u32 = 512u32
+pub const SPRITE_SNOW_W: u32 = 64u32
+pub const SPRITE_SNOW_H: u32 = 256u32
+
+pub const SPRITE_BOSS_PURPLE_BG_X: u32 = 552u32
+pub const SPRITE_BOSS_PURPLE_BG_Y: u32 = 704u32
+pub const SPRITE_BOSS_PURPLE_FILL_X: u32 = 552u32
+pub const SPRITE_BOSS_PURPLE_FILL_Y: u32 = 712u32
+pub const SPRITE_BOSS_PINK_BG_X: u32 = 552u32
+pub const SPRITE_BOSS_PINK_BG_Y: u32 = 720u32
+pub const SPRITE_BOSS_PINK_FILL_X: u32 = 552u32
+pub const SPRITE_BOSS_PINK_FILL_Y: u32 = 728u32
+pub const SPRITE_BOSS_RED_BG_X: u32 = 832u32
+pub const SPRITE_BOSS_RED_BG_Y: u32 = 1_994u32
+pub const SPRITE_BOSS_RED_FILL_X: u32 = 832u32
+pub const SPRITE_BOSS_RED_FILL_Y: u32 = 1_999u32
+pub const SPRITE_BOSS_BLUE_BG_X: u32 = 832u32
+pub const SPRITE_BOSS_BLUE_BG_Y: u32 = 2_004u32
+pub const SPRITE_BOSS_BLUE_FILL_X: u32 = 832u32
+pub const SPRITE_BOSS_BLUE_FILL_Y: u32 = 2_009u32
+pub const SPRITE_BOSS_GREEN_BG_X: u32 = 832u32
+pub const SPRITE_BOSS_GREEN_BG_Y: u32 = 2_014u32
+pub const SPRITE_BOSS_GREEN_FILL_X: u32 = 832u32
+pub const SPRITE_BOSS_GREEN_FILL_Y: u32 = 2_019u32
+pub const SPRITE_BOSS_YELLOW_BG_X: u32 = 832u32
+pub const SPRITE_BOSS_YELLOW_BG_Y: u32 = 2_024u32
+pub const SPRITE_BOSS_YELLOW_FILL_X: u32 = 832u32
+pub const SPRITE_BOSS_YELLOW_FILL_Y: u32 = 2_029u32
+pub const SPRITE_BOSS_WHITE_BG_X: u32 = 832u32
+pub const SPRITE_BOSS_WHITE_BG_Y: u32 = 2_034u32
+pub const SPRITE_BOSS_WHITE_FILL_X: u32 = 832u32
+pub const SPRITE_BOSS_WHITE_FILL_Y: u32 = 2_039u32
+pub const SPRITE_BOSS_BAR_W: u32 = 182u32
+pub const SPRITE_BOSS_BAR_H: u32 = 5u32
+
+pub const SPRITE_GUI_INV_X: u32 = 0u32
+pub const SPRITE_GUI_INV_Y: u32 = 856u32
+pub const SPRITE_GUI_INV_W: u32 = 176u32
+pub const SPRITE_GUI_INV_H: u32 = 166u32
+
+pub const SPRITE_GUI_CRAFT_X: u32 = 184u32
+pub const SPRITE_GUI_CRAFT_Y: u32 = 856u32
+pub const SPRITE_GUI_CRAFT_W: u32 = 176u32
+pub const SPRITE_GUI_CRAFT_H: u32 = 166u32
+
+pub const SPRITE_GUI_CHEST_X: u32 = 368u32
+pub const SPRITE_GUI_CHEST_Y: u32 = 704u32
+pub const SPRITE_GUI_CHEST_W: u32 = 176u32
+pub const SPRITE_GUI_CHEST_H: u32 = 222u32
+
+// Phase 11 sprites packed cleanly in the lower 1024x1024 band (`y = 1024..2047`, zero overlap).
+pub const SPRITE_MOON_PHASES_X: u32 = 0u32
+pub const SPRITE_MOON_PHASES_Y: u32 = 1_024u32
+pub const SPRITE_MOON_PHASES_W: u32 = 128u32
+pub const SPRITE_MOON_PHASES_H: u32 = 64u32
+
+pub const SPRITE_ENCHANT_BOOK_X: u32 = 0u32
+pub const SPRITE_ENCHANT_BOOK_Y: u32 = 1_120u32
+pub const SPRITE_ENCHANT_BOOK_W: u32 = 64u32
+pub const SPRITE_ENCHANT_BOOK_H: u32 = 32u32
+
+pub const SPRITE_GUI_FURNACE_X: u32 = 144u32
+pub const SPRITE_GUI_FURNACE_Y: u32 = 1_024u32
+pub const SPRITE_GUI_FURNACE_W: u32 = 176u32
+pub const SPRITE_GUI_FURNACE_H: u32 = 166u32
+
+pub const SPRITE_GUI_ENCHANT_X: u32 = 336u32
+pub const SPRITE_GUI_ENCHANT_Y: u32 = 1_024u32
+pub const SPRITE_GUI_ENCHANT_W: u32 = 176u32
+pub const SPRITE_GUI_ENCHANT_H: u32 = 166u32
+
+pub const SPRITE_FURNACE_LIT_X: u32 = 528u32
+pub const SPRITE_FURNACE_LIT_Y: u32 = 1_024u32
+pub const SPRITE_FURNACE_LIT_W: u32 = 14u32
+pub const SPRITE_FURNACE_LIT_H: u32 = 14u32
+
+pub const SPRITE_FURNACE_BURN_X: u32 = 548u32
+pub const SPRITE_FURNACE_BURN_Y: u32 = 1_024u32
+pub const SPRITE_FURNACE_BURN_W: u32 = 24u32
+pub const SPRITE_FURNACE_BURN_H: u32 = 16u32
+
+pub const SPRITE_ENCH_SLOT_X: u32 = 528u32
+pub const SPRITE_ENCH_SLOT_Y: u32 = 1_048u32
+pub const SPRITE_ENCH_SLOT_DIS_X: u32 = 528u32
+pub const SPRITE_ENCH_SLOT_DIS_Y: u32 = 1_072u32
+pub const SPRITE_ENCH_SLOT_HI_X: u32 = 528u32
+pub const SPRITE_ENCH_SLOT_HI_Y: u32 = 1_096u32
+pub const SPRITE_ENCH_SLOT_W: u32 = 108u32
+pub const SPRITE_ENCH_SLOT_H: u32 = 19u32
+
+pub const SPRITE_ENCH_LVL1_X: u32 = 648u32
+pub const SPRITE_ENCH_LVL2_X: u32 = 668u32
+pub const SPRITE_ENCH_LVL3_X: u32 = 688u32
+pub const SPRITE_ENCH_LVL_Y: u32 = 1_048u32
+pub const SPRITE_ENCH_LVL_DIS_Y: u32 = 1_072u32
+pub const SPRITE_ENCH_LVL_W: u32 = 16u32
+pub const SPRITE_ENCH_LVL_H: u32 = 16u32
+
+// Phase 12 hostile night mob sheets: real Mojang `enderman.png` + emissive `enderman_eyes.png` (`64x32` each).
+pub const ENTITY_SHEET_ENDERMAN_X: u32 = 720u32
+pub const ENTITY_SHEET_ENDERMAN_Y: u32 = 1_024u32
+pub const ENTITY_SHEET_ENDERMAN_EYES_X: u32 = 784u32
+pub const ENTITY_SHEET_ENDERMAN_EYES_Y: u32 = 1_024u32
+
+// Vanilla 1.21.1 1:1 visual parity sheets in the lower atlas band (`y = 1200..1456`, zero overlap):
+//   - Real Mojang bitmap font `assets/minecraft/textures/font/ascii.png` (`128x128`, 16x16 grid of 8x8 glyphs)
+//   - Real Mojang slim-arm player skin `assets/minecraft/textures/entity/player/slim/alex.png` (`64x64`)
+//   - Separate emissive Ender Dragon eyes sheet `assets/minecraft/textures/entity/enderdragon/dragon_eyes.png` (`256x256`)
+/// A white patch, for what vanilla draws with a colour and no picture: a text display's backdrop and its lines.
+pub const SPRITE_TEXT_BACKDROP_X: u32 = 720u32
+pub const SPRITE_TEXT_BACKDROP_Y: u32 = 3_456u32
+
+/// The font sheets past ASCII, side by side.
+pub const FONT_SHEETS_X: u32 = 0u32
+pub const FONT_SHEETS_Y: u32 = 4_512u32
+
+pub const SPRITE_FONT_ASCII_X: u32 = 0u32
+pub const SPRITE_FONT_ASCII_Y: u32 = 1_200u32
+pub const SPRITE_FONT_ASCII_W: u32 = 128u32
+pub const SPRITE_FONT_ASCII_H: u32 = 128u32
+
+/// `DefaultPlayerSkin`'s eighteen, sixteen to a row: nine slim-armed, then the same names wide.
+pub const DEFAULT_SKINS_Y: u32 = 3_584u32
+pub const DEFAULT_SKIN_NAMES: [str; 9] = ["alex", "ari", "efe", "kai", "makena", "noor", "steve", "sunny", "zuri"]
+
+/// `VillagerProfessionLayer`'s zombie sheets, sixteen to a row: the seven types, the fourteen professions in
+/// `VILLAGER_PROF_*` order, then the five level badges.
+pub const ZOMBIE_VILLAGER_CLOTHES_Y: u32 = 3_712u32
+priv const ZOMBIE_VILLAGER_CLOTHES: [str; 26] = [
+    "type/plains", "type/desert", "type/jungle", "type/savanna", "type/snow", "type/swamp", "type/taiga",
+    "profession/farmer", "profession/librarian", "profession/weaponsmith", "profession/armorer", "profession/toolsmith",
+    "profession/butcher", "profession/cartographer", "profession/cleric", "profession/fisherman", "profession/fletcher",
+    "profession/leatherworker", "profession/mason", "profession/nitwit", "profession/shepherd",
+    "profession_level/stone", "profession_level/iron", "profession_level/gold", "profession_level/emerald", "profession_level/diamond",
+]
+
+pub const ENTITY_SHEET_ALEX_X: u32 = 144u32
+pub const ENTITY_SHEET_ALEX_Y: u32 = 1_200u32
+
+pub const ENTITY_SHEET_DRAGON_EYES_X: u32 = 256u32
+pub const ENTITY_SHEET_DRAGON_EYES_Y: u32 = 1_200u32
+
+@derive(Copy, Eq, Show)
+pub enum AtlasError {
+    ReadFailed
+    ZipFailed
+    DecodeFailed
+    NoJarFound
+}
+
+/// Parsed `.png.mcmeta` animation timing metadata directly from `1.21.1/client.jar`.
+pub struct McmetaAnimation {
+    pub frametime: u32
+    pub interpolate: bool
+    pub seq_frames: Vec<u32>
+    pub seq_times: Vec<u32>
+}
+
+/// One animated block texture tile extracted from a real Mojang vertical strip PNG + `.png.mcmeta`.
+pub struct AnimatedTile {
+    pub tile_id: u32
+    pub name: str
+    pub frames_rgba: Vec<Vec<u8>> // each entry is 16*16*4 = 1024 bytes RGBA8
+    pub seq_frames: Vec<u32>
+    pub seq_times: Vec<u32>
+    pub total_ticks: u32
+    pub interpolate: bool
+    /// Each frame's mip slot, made when the textures load; none for a tile past the blocks', which is never drawn smaller.
+    pub smaller: Vec<Vec<u8>> = []
+    pub shown: Option<TileMoment> = .None
+}
+
+/// Where an animated texture is between two of its frames.
+@derive(Copy, Eq)
+pub struct TileMoment {
+    pub frame: u32
+    pub next: u32
+    pub passed: u32
+    pub time: u32
+}
+
+/// Complete real-Mojang-assets bundle loaded from `1.21.1/client.jar`.
+pub struct LoadedVanillaAssets {
+    pub atlas_img: image.Image
+    pub registry: BakedRegistry
+    pub animated_tiles: Vec<AnimatedTile>
+    pub effects: EffectBook = EffectBook {}
+    /// The terrain's core shaders, for `use_terrain_shaders`.
+    pub terrain: Vec<str> = []
+    pub clouds_bitmap: Vec<u8> // 256x256 alpha mask from `environment/clouds.png` (1 = cloud cell)
+    pub has_real_hud_sprites: bool
+    pub has_real_survival_hud: bool
+    pub has_real_destroy_stages: bool
+    pub has_real_sun: bool
+    pub has_real_moon: bool
+    pub has_real_clouds: bool
+    pub has_real_end_sky: bool
+    pub has_real_dragon_assets: bool
+    pub has_real_weather_textures: bool
+    pub has_real_boss_bar: bool
+    pub has_real_container_guis: bool
+    pub has_real_station_guis: bool
+    pub has_real_enderman: bool
+    pub has_real_chest: bool = false
+    pub has_real_font: bool = false
+    pub has_real_alex: bool = false
+    pub entity_sheets_loaded: u64
+    pub source_label: str
+    pub jar_tiles_loaded: u64
+    pub jar_bytes_len: u64
+}
+
+pub fn jar_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: 65_535u64,
+        max_archive_bytes: 268_435_456u64,
+        max_entry_bytes: 67_108_864u64,
+        max_inflated_bytes: 268_435_456u64,
+        max_inflate_bytes: 268_435_456u64,
+    }
+}
+
+priv fn set_rgba_at(mut pixels: [u8], width: u32, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
+    let idx: u64 = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+    pixels[idx] = r
+    pixels[idx + 1u64] = g
+    pixels[idx + 2u64] = b
+    pixels[idx + 3u64] = a
+}
+
+priv fn mul_u8(a: u8, b: u8) -> u8 {
+    ((a.to_u32() * b.to_u32() + 127u32) / 255u32).to_u8()
+}
+
+/// Decodes a PNG from `archive` using a reused scratch buffer.
+pub fn decode_jar_png_into(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut raw_buf: Vec<u8>,
+    entry_path: str,
+) -> Option<image.Image> {
+    raw_buf.clear()
+    let raw_res = try archive.bytes_into(entry_path, opts, mut scratch, mut raw_buf)
+    let .Ok(_n) = raw_res else {
+        return .None
+    }
+    let img_res = try image.decode(raw_buf.view_of(), image.Caps.default())
+    let .Ok(img) = img_res else {
+        return .None
+    }
+    if img.w == 0u32 || img.h == 0u32 {
+        return .None
+    }
+    .Some(img)
+}
+
+/// Parses a real Mojang `*.png.mcmeta` JSON file (`animation.frametime`, `animation.interpolate`,
+/// `animation.frames` integers or `{index, time}` objects) using zero-copy `std.json.Cursor`.
+pub fn parse_mcmeta_animation(raw: [u8], frame_count: u32) -> Option<McmetaAnimation> {
+    if frame_count <= 1u32 {
+        return .None
+    }
+    let frametime: u32 = 1u32
+    let interpolate = false
+    let seq_frames: Vec<u32> = []
+    let seq_times: Vec<u32> = []
+    let found_anim = false
+
+    let cur = std.json.Cursor.new(raw)
+    loop {
+        let nf = try cur.next_field()
+        let .Ok(opt) = nf else { break }
+        let .Some(fld) = opt else { break }
+        if fld.key_eq("animation") {
+            found_anim = true
+            let acur = fld.value
+            loop {
+                let anf = try acur.next_field()
+                let .Ok(aopt) = anf else { break }
+                let .Some(af) = aopt else { break }
+                if af.key_eq("frametime") {
+                    let ft = try { af.value.as_u64()?.to_u32() } catch { std.json.Bad { .. } => 1u32 }
+                    if ft > 0u32 { frametime = ft }
+                } else if af.key_eq("interpolate") {
+                    interpolate = try { af.value.as_bool()? } catch { std.json.Bad { .. } => false }
+                } else if af.key_eq("frames") {
+                    let fcur = af.value
+                    loop {
+                        let fne = try fcur.next_elem()
+                        let .Ok(fopt) = fne else { break }
+                        let .Some(fe) = fopt else { break }
+                        let .Ok(fk) = try fe.kind() else { continue }
+                        if fk == std.json.Kind.Number {
+                            let fi = try { fe.as_u64()?.to_u32() } catch { std.json.Bad { .. } => 0u32 }
+                            if fi < frame_count {
+                                seq_frames.push(fi)
+                                seq_times.push(0u32) // 0 means inherit `frametime`
+                            }
+                        } else if fk == std.json.Kind.Object {
+                            let fi: u32 = 0u32
+                            let ft: u32 = 0u32
+                            let ocur = fe
+                            loop {
+                                let onf = try ocur.next_field()
+                                let .Ok(oopt) = onf else { break }
+                                let .Some(ofld) = oopt else { break }
+                                if ofld.key_eq("index") {
+                                    fi = try { ofld.value.as_u64()?.to_u32() } catch { std.json.Bad { .. } => 0u32 }
+                                } else if ofld.key_eq("time") {
+                                    ft = try { ofld.value.as_u64()?.to_u32() } catch { std.json.Bad { .. } => 0u32 }
+                                }
+                            }
+                            if fi < frame_count {
+                                seq_frames.push(fi)
+                                seq_times.push(ft)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !found_anim {
+        return .None
+    }
+
+    if seq_frames.len() == 0u64 {
+        for fi in 0u32..frame_count {
+            seq_frames.push(fi)
+            seq_times.push(frametime)
+        }
+    } else {
+        for i in 0u64..seq_times.len() {
+            if seq_times[i] == 0u32 {
+                seq_times[i] = frametime
+            }
+        }
+    }
+
+    .Some(McmetaAnimation { frametime, interpolate, seq_frames, seq_times })
+}
+
+/// Box-downsamples a larger Mojang sprite (e.g. `1024x256` `minecraft.png` -> `256x64`) into `(dst_x, dst_y)`.
+pub fn blit_sprite_box_downsample(mut dst: [u8], dst_x: u32, dst_y: u32, dst_w: u32, dst_h: u32, src: image.Image) {
+    if src.w == 0u32 || src.h == 0u32 || dst_w == 0u32 || dst_h == 0u32 { return }
+    for y in 0u32..dst_h {
+        let sy0 = (y.to_u64() * src.h.to_u64()) / dst_h.to_u64()
+        let sy1_raw = ((y.to_u64() + 1u64) * src.h.to_u64()) / dst_h.to_u64()
+        let sy1 = if sy1_raw > sy0 { sy1_raw } else { sy0 + 1u64 }
+        for x in 0u32..dst_w {
+            let sx0 = (x.to_u64() * src.w.to_u64()) / dst_w.to_u64()
+            let sx1_raw = ((x.to_u64() + 1u64) * src.w.to_u64()) / dst_w.to_u64()
+            let sx1 = if sx1_raw > sx0 { sx1_raw } else { sx0 + 1u64 }
+            let sr: u64 = 0u64
+            let sg: u64 = 0u64
+            let sb: u64 = 0u64
+            let sa: u64 = 0u64
+            let cnt: u64 = 0u64
+            let sy = sy0
+            while sy < sy1 && sy < src.h.to_u64() {
+                let sx = sx0
+                while sx < sx1 && sx < src.w.to_u64() {
+                    let si = (sy * src.w.to_u64() + sx) * 4u64
+                    if si + 3u64 < src.pixels.len() {
+                        sr += src.pixels[si].to_u64()
+                        sg += src.pixels[si + 1u64].to_u64()
+                        sb += src.pixels[si + 2u64].to_u64()
+                        sa += src.pixels[si + 3u64].to_u64()
+                        cnt += 1u64
+                    }
+                    sx += 1u64
+                }
+                sy += 1u64
+            }
+            if cnt > 0u64 {
+                set_rgba_at(
+                    mut dst,
+                    ATLAS_WIDTH,
+                    dst_x + x,
+                    dst_y + y,
+                    (sr / cnt).to_u8(),
+                    (sg / cnt).to_u8(),
+                    (sb / cnt).to_u8(),
+                    (sa / cnt).to_u8(),
+                )
+            }
+        }
+    }
+}
+
+/// Blits an exact rectangular Mojang sprite or entity sheet pixel-for-pixel into `(dst_x, dst_y)`
+/// of the `1024x1024` atlas.
+pub fn blit_sprite_exact(mut dst: [u8], dst_x: u32, dst_y: u32, max_w: u32, max_h: u32, src: image.Image) {
+    let cw = if src.w < max_w { src.w } else { max_w }
+    let ch = if src.h < max_h { src.h } else { max_h }
+    for y in 0u32..ch {
+        for x in 0u32..cw {
+            let si: u64 = (y.to_u64() * src.w.to_u64() + x.to_u64()) * 4u64
+            set_rgba_at(
+                mut dst,
+                ATLAS_WIDTH,
+                dst_x + x,
+                dst_y + y,
+                src.pixels[si],
+                src.pixels[si + 1u64],
+                src.pixels[si + 2u64],
+                src.pixels[si + 3u64],
+            )
+        }
+    }
+}
+
+/// Alpha-composites non-transparent pixels of `src` over `(dst_x, dst_y)` (e.g. `dragon_eyes.png` over `dragon.png`).
+priv fn blit_sprite_overlay_opaque(mut dst: [u8], dst_x: u32, dst_y: u32, max_w: u32, max_h: u32, src: image.Image) {
+    let cw = if src.w < max_w { src.w } else { max_w }
+    let ch = if src.h < max_h { src.h } else { max_h }
+    for y in 0u32..ch {
+        for x in 0u32..cw {
+            let si: u64 = (y.to_u64() * src.w.to_u64() + x.to_u64()) * 4u64
+            let a = src.pixels[si + 3u64]
+            if a > 128u8 {
+                set_rgba_at(
+                    mut dst,
+                    ATLAS_WIDTH,
+                    dst_x + x,
+                    dst_y + y,
+                    src.pixels[si],
+                    src.pixels[si + 1u64],
+                    src.pixels[si + 2u64],
+                    a,
+                )
+            }
+        }
+    }
+}
+
+priv fn blit_subrect_to_tile_1024(
+    mut dst: [u8],
+    tile_id: u32,
+    src: image.Image,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+) {
+    if rx + rw > src.w || ry + rh > src.h || rw == 0u32 || rh == 0u32 {
+        return
+    }
+    let ox = (tile_id % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+    let oy = (tile_id / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+    for ty in 0u32..ATLAS_TILE_PX {
+        let sy = ry + (ty * rh) / ATLAS_TILE_PX
+        for tx in 0u32..ATLAS_TILE_PX {
+            let sx = rx + (tx * rw) / ATLAS_TILE_PX
+            let si: u64 = (sy.to_u64() * src.w.to_u64() + sx.to_u64()) * 4u64
+            set_rgba_at(
+                mut dst,
+                ATLAS_WIDTH,
+                ox + tx,
+                oy + ty,
+                src.pixels[si],
+                src.pixels[si + 1u64],
+                src.pixels[si + 2u64],
+                255u8,
+            )
+        }
+    }
+}
+
+/// Stitches the 5-pixel lid face (`y=14..18`) directly above the 10-pixel base face (`y=33..42`)
+/// from real Mojang `entity/chest/normal.png` (`64x64`) into a `16x16` block-atlas tile.
+priv fn blit_chest_face_to_tile(mut dst: [u8], tile_id: u32, src: image.Image, src_x: u32) {
+    if src_x + 14u32 > src.w || src.h < 43u32 {
+        return
+    }
+    let ox = (tile_id % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+    let oy = (tile_id / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+    for ty in 0u32..ATLAS_TILE_PX {
+        let row15 = (ty * 15u32) / ATLAS_TILE_PX
+        let sy = if row15 < 5u32 { 14u32 + row15 } else { 33u32 + (row15 - 5u32) }
+        for tx in 0u32..ATLAS_TILE_PX {
+            let sx = src_x + (tx * 14u32) / ATLAS_TILE_PX
+            let si: u64 = (sy.to_u64() * src.w.to_u64() + sx.to_u64()) * 4u64
+            set_rgba_at(
+                mut dst,
+                ATLAS_WIDTH,
+                ox + tx,
+                oy + ty,
+                src.pixels[si],
+                src.pixels[si + 1u64],
+                src.pixels[si + 2u64],
+                255u8,
+            )
+        }
+    }
+}
+
+/// Extracts frame `frame_idx` (square `src.w x src.w` slice at `y = frame_idx * src.w`) from a
+/// Mojang block PNG into a `16x16` RGBA8 (`1024` B) buffer, returning `(rgba, has_cut, has_trans)`.
+priv fn extract_block_frame_16x16(
+    src: image.Image,
+    frame_idx: u32,
+) -> (Vec<u8>, bool, bool) {
+    let out: Vec<u8> = Vec.with_capacity(1_024u64)
+    let src_w = src.w
+    let frame_h = if src.h >= src_w { src_w } else { src.h }
+    let y_base = frame_idx * frame_h
+    let has_cut = false
+    let has_trans = false
+
+    for ty in 0u32..ATLAS_TILE_PX {
+        let sy = y_base + (ty * frame_h) / ATLAS_TILE_PX
+        let sy_c = if sy >= src.h { src.h - 1u32 } else { sy }
+        for tx in 0u32..ATLAS_TILE_PX {
+            let sx = (tx * src_w) / ATLAS_TILE_PX
+            let si: u64 = (sy_c.to_u64() * src_w.to_u64() + sx.to_u64()) * 4u64
+            let r = src.pixels[si]
+            let g = src.pixels[si + 1u64]
+            let b = src.pixels[si + 2u64]
+            let a = src.pixels[si + 3u64]
+            if a < 16u8 {
+                has_cut = true
+            } else if a < 245u8 {
+                has_trans = true
+            }
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(a)
+        }
+    }
+    (out, has_cut, has_trans)
+}
+
+priv fn blit_16x16_to_atlas_tile(mut dst: [u8], tile_id: u32, rgba: [u8]) {
+    let ox = (tile_id % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+    let oy = (tile_id / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+    for ty in 0u32..ATLAS_TILE_PX {
+        for tx in 0u32..ATLAS_TILE_PX {
+            let si = (ty.to_u64() * 16u64 + tx.to_u64()) * 4u64
+            set_rgba_at(
+                mut dst,
+                ATLAS_WIDTH,
+                ox + tx,
+                oy + ty,
+                rgba[si],
+                rgba[si + 1u64],
+                rgba[si + 2u64],
+                rgba[si + 3u64],
+            )
+        }
+    }
+}
+
+/// Stateful dynamic atlas packer allocating tiles on demand inside `1024x1024` RGBA8,
+/// extracting `.png.mcmeta` flipbook animations, real biome colormaps, and entity sheets.
+pub struct DynamicAtlasPacker {
+    pub pixels: Vec<u8>
+    pub next_tile: u32
+    pub tile_cache: Map<str, (u32, bool, bool)>
+    pub biomes: BiomeColorTable
+    pub animated_tiles: Vec<AnimatedTile>
+    pub jar_tiles_loaded: u64
+    pub entity_sheets_loaded: u64
+    pub has_real_hud_sprites: bool
+    pub has_real_survival_hud: bool
+    pub has_real_destroy_stages: bool
+    pub has_real_sun: bool
+    pub has_real_moon: bool
+    pub has_real_clouds: bool
+    pub has_real_end_sky: bool
+    pub has_real_dragon_assets: bool
+    pub has_real_weather_textures: bool
+    pub has_real_boss_bar: bool
+    pub has_real_container_guis: bool
+    pub has_real_station_guis: bool
+    pub has_real_enderman: bool
+    pub has_real_chest: bool
+    pub has_real_font: bool
+    pub has_real_alex: bool
+    pub font_advances: Vec<u8>
+    pub fonts: FontBook
+    pub effects: EffectBook = EffectBook {}
+    /// The terrain's core shaders, for `use_terrain_shaders`.
+    pub terrain: Vec<str> = []
+    pub galactic_advances: Vec<u8>
+    pub paintings: Vec<PaintingArt>
+    pub clouds_bitmap: Vec<u8>
+    /// Pictures of the block atlas that have no file of their own.
+    pub recoloured: Vec<Recoloured> = []
+}
+
+pub fn DynamicAtlasPacker.new_from_jar(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+) -> DynamicAtlasPacker {
+    let total: u64 = ATLAS_WIDTH.to_u64() * ATLAS_HEIGHT.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.filled<u8>(total, 0u8)
+
+    // Tile 0: classic magenta/black missing-texture sentinel
+    for ty in 0u32..ATLAS_TILE_PX {
+        for tx in 0u32..ATLAS_TILE_PX {
+            let hi = ((tx / 8u32) ^ (ty / 8u32)) == 0u32
+            let r = if hi { 248u8 } else { 16u8 }
+            let b = if hi { 248u8 } else { 16u8 }
+            set_rgba_at(mut pixels.items.slice_mut(0u64, total), ATLAS_WIDTH, tx, ty, r, 0u8, b, 255u8)
+        }
+    }
+    // Tile 1: wireframe selection outline
+    let out_ox = TILE_OUTLINE * ATLAS_TILE_PX
+    for ty in 0u32..ATLAS_TILE_PX {
+        for tx in 0u32..ATLAS_TILE_PX {
+            set_rgba_at(mut pixels.items.slice_mut(0u64, total), ATLAS_WIDTH, out_ox + tx, ty, 0u8, 0u8, 0u8, 102u8)
+        }
+    }
+
+    // Load real Vanilla biome colormaps (`grass.png` and `foliage.png`) directly from `client.jar`.
+    let gmap_opt = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/colormap/grass.png")
+    let fmap_opt = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/colormap/foliage.png")
+    let biomes = BiomeColorTable.from_colormaps(gmap_opt, fmap_opt)
+
+    let loaded: u64 = 0u64
+    let ent_loaded: u64 = 0u64
+
+    // Load official Mojang 1.21.1 entity skin sheets pixel-for-pixel into the bottom-right atlas region!
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/player/wide/steve.png") is .Some(steve) {
+        blit_subrect_to_tile_1024(mut pixels.items.slice_mut(0u64, total), TILE_PLAYER_HEAD, steve, 8u32, 8u32, 8u32, 8u32)
+        blit_subrect_to_tile_1024(mut pixels.items.slice_mut(0u64, total), TILE_PLAYER_BODY, steve, 20u32, 23u32, 8u32, 9u32)
+        blit_subrect_to_tile_1024(mut pixels.items.slice_mut(0u64, total), TILE_PLAYER_LEGS, steve, 4u32, 20u32, 4u32, 12u32)
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_STEVE_X, ENTITY_SHEET_STEVE_Y, 64u32, 64u32, steve)
+        loaded += 3u64
+        ent_loaded += 1u64
+    }
+    let alex_ok = false
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/player/slim/alex.png") is .Some(alex) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_ALEX_X, ENTITY_SHEET_ALEX_Y, 64u32, 64u32, alex)
+        loaded += 1u64
+        alex_ok = true
+    }
+
+    for i in 0u32..18u32 {
+        let arms = if i < 9u32 { "slim" } else { "wide" }
+        let path = "assets/minecraft/textures/entity/player/${arms}/${DEFAULT_SKIN_NAMES[(i % 9u32).to_u64()]}.png"
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, path) is .Some(skin) {
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), (i % 16u32) * 64u32, DEFAULT_SKINS_Y + (i / 16u32) * 64u32, 64u32, 64u32, skin)
+            loaded += 1u64
+        }
+    }
+
+    for i in 0u32..26u32 {
+        let path = "assets/minecraft/textures/entity/zombie_villager/${ZOMBIE_VILLAGER_CLOTHES[i.to_u64()]}.png"
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, path) is .Some(clothes) {
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), (i % 16u32) * 64u32, ZOMBIE_VILLAGER_CLOTHES_Y + (i / 16u32) * 64u32, 64u32, 64u32, clothes)
+            loaded += 1u64
+        }
+    }
+
+    for (name, x) in [("brown_panda", PANDA_BROWN_X), ("weak_panda", PANDA_WEAK_X)] {
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/panda/${name}.png") is .Some(look) {
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), x, PANDA_RECESSIVE_Y, 64u32, 64u32, look)
+            loaded += 1u64
+        }
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/wither/wither_invulnerable.png") is .Some(look) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), WITHER_SHIELDED_X, WITHER_SHIELDED_Y, 64u32, 64u32, look)
+        loaded += 1u64
+    }
+    for i in 0u32..variant_sheet_count() {
+        let path = "assets/minecraft/textures/entity/${variant_sheet_name(i)}.png"
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, path) is .Some(look) {
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), (i % 16u32) * 64u32, VARIANT_SHEETS_Y + (i / 16u32) * 64u32,
+                if i == 54u32 || i >= 59u32 { 64u32 } else if i >= 41u32 { 32u32 } else if i < 21u32 && i >= 18u32 { 48u32 } else { 64u32 },
+                if i != 54u32 && i < 60u32 && (i >= 41u32 || i < 39u32) { 32u32 } else { 64u32 }, look)
+            loaded += 1u64
+        }
+    }
+
+    // The game's own letters up to 255, each in its place on `ascii.png`; `load_fonts` has every other.
+    let font_ok = false
+    let font_advances: Vec<u8> = Vec.filled<u8>(256u64, 6u8)
+    font_advances[32u64] = 4u8
+    for y in 0u64..4u64 {
+        for x in 0u64..4u64 {
+            set_rgba_at(mut pixels.items.slice_mut(0u64, total), ATLAS_WIDTH, SPRITE_TEXT_BACKDROP_X + x.to_u32(), SPRITE_TEXT_BACKDROP_Y + y.to_u32(), 255u8, 255u8, 255u8, 255u8)
+        }
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/font/ascii.png") is .Some(fimg) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_FONT_ASCII_X, SPRITE_FONT_ASCII_Y, SPRITE_FONT_ASCII_W, SPRITE_FONT_ASCII_H, fimg)
+        if fimg.w >= 128u32 && fimg.h >= 128u32 {
+            for ch in 0u32..256u32 {
+                if ch == 32u32 { continue }
+                let cell_x = (ch & 15u32) * 8u32
+                let cell_y = (ch >> 4u32) * 8u32
+                let max_col: i32 = -1
+                for gx in 0u32..8u32 {
+                    let any_px = for gy in 0u32..8u32 {
+                        let si: u64 = ((cell_y + gy).to_u64() * fimg.w.to_u64() + (cell_x + gx).to_u64()) * 4u64
+                        if fimg.pixels[si + 3u64] > 0u8 {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if any_px {
+                        max_col = gx.to_i32()
+                    }
+                }
+                if max_col >= 0 {
+                    font_advances[ch.to_u64()] = (max_col + 2).to_u8()
+                } else {
+                    font_advances[ch.to_u64()] = 4u8
+                }
+            }
+        }
+        font_ok = true
+        loaded += 1u64
+    }
+    let mob_sheets: Vec<(str, u32, u32, u32, u32)> = [
+        ("assets/minecraft/textures/entity/cow/cow.png", ENTITY_SHEET_COW_X, ENTITY_SHEET_COW_Y, 64u32, 32u32),
+        ("assets/minecraft/textures/entity/pig/pig.png", ENTITY_SHEET_PIG_X, ENTITY_SHEET_PIG_Y, 64u32, 32u32),
+        ("assets/minecraft/textures/entity/sheep/sheep.png", ENTITY_SHEET_SHEEP_X, ENTITY_SHEET_SHEEP_Y, 64u32, 32u32),
+        ("assets/minecraft/textures/entity/sheep/sheep_fur.png", ENTITY_SHEET_SHEEP_FUR_X, ENTITY_SHEET_SHEEP_FUR_Y, 64u32, 32u32),
+        ("assets/minecraft/textures/entity/skeleton/skeleton.png", ENTITY_SHEET_SKELETON_X, ENTITY_SHEET_SKELETON_Y, 64u32, 32u32),
+        ("assets/minecraft/textures/entity/creeper/creeper.png", ENTITY_SHEET_CREEPER_X, ENTITY_SHEET_CREEPER_Y, 64u32, 32u32),
+        ("assets/minecraft/textures/entity/chicken.png", ENTITY_SHEET_CHICKEN_X, ENTITY_SHEET_CHICKEN_Y, 64u32, 32u32),
+        ("assets/minecraft/textures/entity/zombie/zombie.png", ENTITY_SHEET_ZOMBIE_X, ENTITY_SHEET_ZOMBIE_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/villager.png", ENTITY_SHEET_VILLAGER_X, ENTITY_SHEET_VILLAGER_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/type/plains.png", ENTITY_SHEET_VILLAGER_PLAINS_X, ENTITY_SHEET_VILLAGER_PLAINS_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/type/desert.png", ENTITY_SHEET_VILLAGER_DESERT_X, ENTITY_SHEET_VILLAGER_DESERT_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/type/jungle.png", ENTITY_SHEET_VILLAGER_JUNGLE_X, ENTITY_SHEET_VILLAGER_JUNGLE_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/type/savanna.png", ENTITY_SHEET_VILLAGER_SAVANNA_X, ENTITY_SHEET_VILLAGER_SAVANNA_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/type/snow.png", ENTITY_SHEET_VILLAGER_SNOW_X, ENTITY_SHEET_VILLAGER_SNOW_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/type/swamp.png", ENTITY_SHEET_VILLAGER_SWAMP_X, ENTITY_SHEET_VILLAGER_SWAMP_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/type/taiga.png", ENTITY_SHEET_VILLAGER_TAIGA_X, ENTITY_SHEET_VILLAGER_TAIGA_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/profession_level/stone.png", ENTITY_SHEET_VILLAGER_STONE_BADGE_X, ENTITY_SHEET_VILLAGER_STONE_BADGE_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/profession_level/iron.png", ENTITY_SHEET_VILLAGER_IRON_BADGE_X, ENTITY_SHEET_VILLAGER_IRON_BADGE_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/profession_level/gold.png", ENTITY_SHEET_VILLAGER_GOLD_BADGE_X, ENTITY_SHEET_VILLAGER_GOLD_BADGE_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/profession_level/emerald.png", ENTITY_SHEET_VILLAGER_EMERALD_BADGE_X, ENTITY_SHEET_VILLAGER_EMERALD_BADGE_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/profession_level/diamond.png", ENTITY_SHEET_VILLAGER_DIAMOND_BADGE_X, ENTITY_SHEET_VILLAGER_DIAMOND_BADGE_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/profession/farmer.png", ENTITY_SHEET_PROF_FARMER_X, ENTITY_SHEET_PROF_FARMER_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/profession/librarian.png", ENTITY_SHEET_PROF_LIBRARIAN_X, ENTITY_SHEET_PROF_LIBRARIAN_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/profession/weaponsmith.png", ENTITY_SHEET_PROF_WEAPONSMITH_X, ENTITY_SHEET_PROF_WEAPONSMITH_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/profession/armorer.png", ENTITY_SHEET_PROF_ARMORER_X, ENTITY_SHEET_PROF_ARMORER_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/villager/profession/toolsmith.png", ENTITY_SHEET_PROF_TOOLSMITH_X, ENTITY_SHEET_PROF_TOOLSMITH_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/iron_golem/iron_golem.png", ENTITY_SHEET_IRON_GOLEM_X, ENTITY_SHEET_IRON_GOLEM_Y, 128u32, 128u32),
+    ]
+    for mi in 0u64..mob_sheets.len() {
+        let (path, dx, dy, mw, mh) = mob_sheets[mi]
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, path) is .Some(mimg) {
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), dx, dy, mw, mh, mimg)
+            loaded += 1u64
+            ent_loaded += 1u64
+        }
+    }
+    let enderman_ok = false
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/enderman/enderman.png") is .Some(em_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_ENDERMAN_X, ENTITY_SHEET_ENDERMAN_Y, 64u32, 32u32, em_img)
+        loaded += 1u64
+        ent_loaded += 1u64
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/enderman/enderman_eyes.png") is .Some(ee_img) {
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_ENDERMAN_EYES_X, ENTITY_SHEET_ENDERMAN_EYES_Y, 64u32, 32u32, ee_img)
+            loaded += 1u64
+            ent_loaded += 1u64
+            enderman_ok = true
+        }
+    }
+    let paintings: Vec<PaintingArt> = Vec.new()
+    blit_painting_art(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total), mut paintings)
+    blit_nether_entity_sheets(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total), mut loaded, mut ent_loaded); blit_extra_entity_sheets(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total), mut loaded, mut ent_loaded); blit_more_entity_sheets(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total), mut loaded, mut ent_loaded); blit_screen_overlay_textures(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total), mut loaded)
+    blit_block_entity_sheets(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total), mut loaded)
+    blit_map_sheets(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total), mut loaded)
+    blit_projectile_sheets(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total), mut loaded)
+    // Load real Mojang 3D Chest textures straight from `assets/minecraft/textures/entity/chest/normal.png`!
+    let chest_ok = false
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/chest/normal.png") is .Some(ch_tex) {
+        // `ChestRenderer.createSingleBodyLayer` (1.15+/1.21.1 UV layout): outer lid top is `(28, 0)`, not `(14, 0)` (inner lid).
+        blit_subrect_to_tile_1024(mut pixels.items.slice_mut(0u64, total), TILE_CHEST_TOP, ch_tex, 28u32, 0u32, 14u32, 14u32)
+        blit_subrect_to_tile_1024(mut pixels.items.slice_mut(0u64, total), TILE_CHEST_BOTTOM, ch_tex, 14u32, 19u32, 14u32, 14u32)
+        blit_chest_face_to_tile(mut pixels.items.slice_mut(0u64, total), TILE_CHEST_FRONT, ch_tex, 14u32)
+        blit_chest_face_to_tile(mut pixels.items.slice_mut(0u64, total), TILE_CHEST_SIDE, ch_tex, 0u32)
+        blit_subrect_to_tile_1024(mut pixels.items.slice_mut(0u64, total), TILE_CHEST_LATCH, ch_tex, 1u32, 1u32, 2u32, 4u32)
+        loaded += 5u64
+        chest_ok = true
+    }
+
+    // Load real Mojang `block/destroy_stage_0..9.png` mining crack overlays into tiles 5..14.
+    // Mojang stores cracks for multiplicative blend (`a <= 16` = white background, `a > 16` = dark luminance `L`);
+    // converting crack pixels to `(0, 0, 0, 255 - L)` yields exact `DST * (L / 255)` under standard alpha blending!
+    let destroy_ok = true
+    for st in 0u32..10u32 {
+        let dpath = "assets/minecraft/textures/block/destroy_stage_${st}.png"
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, dpath) is .Some(dimg) {
+            let (raw_tile, _hc, _ht) = extract_block_frame_16x16(dimg, 0u32)
+            let conv: Vec<u8> = Vec.with_capacity(1_024u64)
+            for pi in 0u64..256u64 {
+                let off = pi * 4u64
+                let r = raw_tile[off]
+                let a = raw_tile[off + 3u64]
+                if a <= 16u8 {
+                    conv.push(0u8); conv.push(0u8); conv.push(0u8); conv.push(0u8)
+                } else {
+                    let crack_a: u8 = if r >= 255u8 { 0u8 } else { 255u8 - r }
+                    conv.push(0u8); conv.push(0u8); conv.push(0u8); conv.push(crack_a)
+                }
+            }
+            blit_16x16_to_atlas_tile(mut pixels.items.slice_mut(0u64, total), TILE_DESTROY_STAGE_0 + st, conv.view_of())
+            loaded += 1u64
+        } else {
+            destroy_ok = false
+        }
+    }
+
+    // Load real Mojang 16x16 item textures (`tools`, `armor`, `food`, `materials`) for viewmodels & container GUIs.
+    let tool_specs: Vec<(str, u32)> = [
+        ("assets/minecraft/textures/item/iron_pickaxe.png", TILE_ITEM_IRON_PICKAXE),
+        ("assets/minecraft/textures/item/diamond_pickaxe.png", TILE_ITEM_DIAMOND_PICKAXE),
+        ("assets/minecraft/textures/item/iron_sword.png", TILE_ITEM_IRON_SWORD),
+        ("assets/minecraft/textures/item/diamond_sword.png", TILE_ITEM_DIAMOND_SWORD),
+        ("assets/minecraft/textures/item/iron_axe.png", TILE_ITEM_IRON_AXE),
+        ("assets/minecraft/textures/item/iron_shovel.png", TILE_ITEM_IRON_SHOVEL),
+        ("assets/minecraft/textures/item/bow.png", TILE_ITEM_BOW),
+        ("assets/minecraft/textures/item/arrow.png", TILE_ITEM_ARROW),
+        ("assets/minecraft/textures/item/apple.png", TILE_ITEM_APPLE),
+        ("assets/minecraft/textures/item/golden_apple.png", TILE_ITEM_GOLDEN_APPLE),
+        ("assets/minecraft/textures/item/bread.png", TILE_ITEM_BREAD),
+        ("assets/minecraft/textures/item/cooked_beef.png", TILE_ITEM_COOKED_BEEF),
+        ("assets/minecraft/textures/item/stick.png", TILE_ITEM_STICK),
+        ("assets/minecraft/textures/item/coal.png", TILE_ITEM_COAL),
+        ("assets/minecraft/textures/item/iron_ingot.png", TILE_ITEM_IRON_INGOT),
+        ("assets/minecraft/textures/item/gold_ingot.png", TILE_ITEM_GOLD_INGOT),
+        ("assets/minecraft/textures/item/diamond.png", TILE_ITEM_DIAMOND),
+        ("assets/minecraft/textures/item/emerald.png", TILE_ITEM_EMERALD),
+        ("assets/minecraft/textures/item/iron_helmet.png", TILE_ITEM_IRON_HELMET),
+        ("assets/minecraft/textures/item/iron_chestplate.png", TILE_ITEM_IRON_CHESTPLATE),
+        ("assets/minecraft/textures/item/iron_leggings.png", TILE_ITEM_IRON_LEGGINGS),
+        ("assets/minecraft/textures/item/iron_boots.png", TILE_ITEM_IRON_BOOTS),
+        ("assets/minecraft/textures/item/ender_pearl.png", TILE_ITEM_ENDER_PEARL),
+        ("assets/minecraft/textures/item/blaze_rod.png", TILE_ITEM_BLAZE_ROD),
+        ("assets/minecraft/textures/block/torch.png", TILE_ITEM_TORCH),
+        ("assets/minecraft/textures/item/lantern.png", TILE_ITEM_LANTERN),
+        ("assets/minecraft/textures/item/lapis_lazuli.png", TILE_ITEM_LAPIS_LAZULI),
+        ("assets/minecraft/textures/item/raw_iron.png", TILE_ITEM_RAW_IRON),
+        ("assets/minecraft/textures/item/book.png", TILE_ITEM_BOOK),
+        ("assets/minecraft/textures/item/enchanted_book.png", TILE_ITEM_ENCHANTED_BOOK),
+        ("assets/minecraft/textures/item/fishing_rod.png", TILE_ITEM_FISHING_ROD),
+        ("assets/minecraft/textures/item/totem_of_undying.png", TILE_ITEM_TOTEM_OF_UNDYING),
+        ("assets/minecraft/textures/item/crossbow_arrow.png", TILE_ITEM_CROSSBOW),
+        ("assets/minecraft/textures/item/trident.png", TILE_ITEM_TRIDENT),
+        ("assets/minecraft/textures/item/redstone.png", TILE_ITEM_REDSTONE),
+        ("assets/minecraft/textures/item/blaze_powder.png", TILE_ITEM_BLAZE_POWDER),
+        ("assets/minecraft/textures/item/nether_wart.png", TILE_ITEM_NETHER_WART),
+        ("assets/minecraft/textures/item/potion.png", TILE_ITEM_POTION),
+        ("assets/minecraft/textures/item/glass_bottle.png", TILE_ITEM_GLASS_BOTTLE),
+        ("assets/minecraft/textures/item/ender_eye.png", TILE_ITEM_ENDER_EYE),
+        ("assets/minecraft/textures/item/netherite_ingot.png", TILE_ITEM_NETHERITE_INGOT),
+        ("assets/minecraft/textures/item/netherite_sword.png", TILE_ITEM_NETHERITE_SWORD),
+        ("assets/minecraft/textures/item/netherite_pickaxe.png", TILE_ITEM_NETHERITE_PICKAXE),
+        ("assets/minecraft/textures/item/elytra.png", TILE_ITEM_ELYTRA),
+        ("assets/minecraft/textures/item/spyglass.png", TILE_ITEM_SPYGLASS),
+        ("assets/minecraft/textures/item/gunpowder.png", TILE_ITEM_GUNPOWDER),
+        ("assets/minecraft/textures/item/glowstone_dust.png", TILE_ITEM_GLOWSTONE_DUST),
+        ("assets/minecraft/textures/item/sugar.png", TILE_ITEM_SUGAR),
+        ("assets/minecraft/textures/item/spider_eye.png", TILE_ITEM_SPIDER_EYE),
+        ("assets/minecraft/textures/item/magma_cream.png", TILE_ITEM_MAGMA_CREAM),
+        ("assets/minecraft/textures/item/ghast_tear.png", TILE_ITEM_GHAST_TEAR),
+        ("assets/minecraft/textures/item/golden_carrot.png", TILE_ITEM_GOLDEN_CARROT),
+        ("assets/minecraft/textures/item/compass_16.png", TILE_ITEM_COMPASS),
+        ("assets/minecraft/textures/item/paper.png", TILE_ITEM_PAPER),
+        ("assets/minecraft/textures/item/golden_sword.png", TILE_ITEM_GOLDEN_SWORD),
+        ("assets/minecraft/textures/item/golden_axe.png", TILE_ITEM_GOLDEN_AXE),
+        ("assets/minecraft/textures/item/bow_pulling_2.png", TILE_ITEM_BOW_PULLING_2),
+    ]
+    for ti in 0u64..tool_specs.len() {
+        let (tpath, ttile) = tool_specs[ti]
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, tpath) is .Some(timg) {
+            let (fr, _hc, _ht) = extract_block_frame_16x16(timg, 0u32)
+            blit_16x16_to_atlas_tile(mut pixels.items.slice_mut(0u64, total), ttile, fr.view_of())
+            loaded += 1u64
+        }
+    }
+
+    // Load official Mojang 1.21.1 HUD sprites (`hotbar.png`, `hotbar_selection.png`, `crosshair.png`).
+    let hud_ok = true
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/hud/hotbar.png") is .Some(hb) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_HOTBAR_X, SPRITE_HOTBAR_Y, SPRITE_HOTBAR_W, SPRITE_HOTBAR_H, hb)
+        loaded += 1u64
+    } else {
+        hud_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/hud/hotbar_selection.png") is .Some(hs) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_HOTBAR_SEL_X, SPRITE_HOTBAR_SEL_Y, SPRITE_HOTBAR_SEL_W, SPRITE_HOTBAR_SEL_H, hs)
+        loaded += 1u64
+    } else {
+        hud_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/hud/hotbar_offhand_left.png") is .Some(oh) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_HOTBAR_OFFHAND_X, SPRITE_HOTBAR_OFFHAND_Y, SPRITE_HOTBAR_OFFHAND_W, SPRITE_HOTBAR_OFFHAND_H, oh)
+        loaded += 1u64
+    } else {
+        hud_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/hud/crosshair.png") is .Some(ch) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_CROSSHAIR_X, SPRITE_CROSSHAIR_Y, SPRITE_CROSSHAIR_W, SPRITE_CROSSHAIR_H, ch)
+        loaded += 1u64
+    } else {
+        hud_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/title/minecraft.png") is .Some(logo) {
+        blit_sprite_box_downsample(mut pixels.items.slice_mut(0u64, total), SPRITE_MC_LOGO_X, SPRITE_MC_LOGO_Y, SPRITE_MC_LOGO_W, SPRITE_MC_LOGO_H, logo)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/title/edition.png") is .Some(ed) {
+        blit_sprite_box_downsample(mut pixels.items.slice_mut(0u64, total), SPRITE_MC_EDITION_X, SPRITE_MC_EDITION_Y, SPRITE_MC_EDITION_W, SPRITE_MC_EDITION_H, ed)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/widget/button.png") is .Some(btn) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_WIDGET_BTN_X, SPRITE_WIDGET_BTN_Y, SPRITE_WIDGET_BTN_W, SPRITE_WIDGET_BTN_H, btn)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/widget/button_disabled.png") is .Some(btn_d) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_WIDGET_BTN_DIS_X, SPRITE_WIDGET_BTN_DIS_Y, SPRITE_WIDGET_BTN_W, SPRITE_WIDGET_BTN_H, btn_d)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/widget/slider.png") is .Some(sl) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_WIDGET_SLIDER_X, SPRITE_WIDGET_SLIDER_Y, SPRITE_WIDGET_BTN_W, SPRITE_WIDGET_BTN_H, sl)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/widget/slider_handle.png") is .Some(sh) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_WIDGET_SLIDER_HANDLE_X, SPRITE_WIDGET_SLIDER_HANDLE_Y, SPRITE_WIDGET_SLIDER_HANDLE_W, SPRITE_WIDGET_BTN_H, sh)
+        loaded += 1u64
+    }
+
+    // Load authentic Vanilla survival HUD sprites (hearts, hunger drumsticks, armor, air bubbles, XP bar).
+    let survival_hud_ok = true
+    let surv_sprites: Vec<(str, u32, u32, u32, u32)> = [
+        ("assets/minecraft/textures/gui/sprites/hud/experience_bar_background.png", SPRITE_XP_BG_X, SPRITE_XP_BG_Y, SPRITE_XP_BG_W, SPRITE_XP_BG_H),
+        ("assets/minecraft/textures/gui/sprites/hud/experience_bar_progress.png", SPRITE_XP_FILL_X, SPRITE_XP_FILL_Y, SPRITE_XP_FILL_W, SPRITE_XP_FILL_H),
+        ("assets/minecraft/textures/gui/sprites/hud/jump_bar_background.png", SPRITE_JUMP_BG_X, SPRITE_JUMP_BG_Y, SPRITE_XP_BG_W, SPRITE_XP_BG_H),
+        ("assets/minecraft/textures/gui/sprites/hud/jump_bar_progress.png", SPRITE_JUMP_FILL_X, SPRITE_JUMP_FILL_Y, SPRITE_XP_FILL_W, SPRITE_XP_FILL_H),
+        ("assets/minecraft/textures/gui/sprites/hud/heart/vehicle_container.png", SPRITE_HEART_VEHICLE_BG_X, SPRITE_HEART_VEHICLE_Y, SPRITE_HEART_W, SPRITE_HEART_H),
+        ("assets/minecraft/textures/gui/sprites/hud/heart/vehicle_full.png", SPRITE_HEART_VEHICLE_FULL_X, SPRITE_HEART_VEHICLE_Y, SPRITE_HEART_W, SPRITE_HEART_H),
+        ("assets/minecraft/textures/gui/sprites/hud/heart/vehicle_half.png", SPRITE_HEART_VEHICLE_HALF_X, SPRITE_HEART_VEHICLE_Y, SPRITE_HEART_W, SPRITE_HEART_H),
+        ("assets/minecraft/textures/gui/sprites/hud/heart/container.png", SPRITE_HEART_BG_X, SPRITE_HEART_BG_Y, SPRITE_HEART_W, SPRITE_HEART_H),
+        ("assets/minecraft/textures/gui/sprites/hud/heart/full.png", SPRITE_HEART_FULL_X, SPRITE_HEART_FULL_Y, SPRITE_HEART_W, SPRITE_HEART_H),
+        ("assets/minecraft/textures/gui/sprites/hud/heart/half.png", SPRITE_HEART_HALF_X, SPRITE_HEART_HALF_Y, SPRITE_HEART_W, SPRITE_HEART_H),
+        ("assets/minecraft/textures/gui/sprites/hud/food_empty.png", SPRITE_FOOD_BG_X, SPRITE_FOOD_BG_Y, SPRITE_FOOD_W, SPRITE_FOOD_H),
+        ("assets/minecraft/textures/gui/sprites/hud/food_half.png", SPRITE_FOOD_HALF_X, SPRITE_FOOD_HALF_Y, SPRITE_FOOD_W, SPRITE_FOOD_H),
+        ("assets/minecraft/textures/gui/sprites/hud/food_full.png", SPRITE_FOOD_FULL_X, SPRITE_FOOD_FULL_Y, SPRITE_FOOD_W, SPRITE_FOOD_H),
+        ("assets/minecraft/textures/gui/sprites/hud/food_empty_hunger.png", SPRITE_FOOD_HUNGER_BG_X, SPRITE_FOOD_HUNGER_Y, SPRITE_FOOD_W, SPRITE_FOOD_H),
+        ("assets/minecraft/textures/gui/sprites/hud/food_half_hunger.png", SPRITE_FOOD_HUNGER_HALF_X, SPRITE_FOOD_HUNGER_Y, SPRITE_FOOD_W, SPRITE_FOOD_H),
+        ("assets/minecraft/textures/gui/sprites/hud/food_full_hunger.png", SPRITE_FOOD_HUNGER_FULL_X, SPRITE_FOOD_HUNGER_Y, SPRITE_FOOD_W, SPRITE_FOOD_H),
+        ("assets/minecraft/textures/gui/sprites/hud/armor_empty.png", SPRITE_ARMOR_EMPTY_X, SPRITE_ARMOR_EMPTY_Y, SPRITE_ARMOR_W, SPRITE_ARMOR_H),
+        ("assets/minecraft/textures/gui/sprites/hud/armor_half.png", SPRITE_ARMOR_HALF_X, SPRITE_ARMOR_HALF_Y, SPRITE_ARMOR_W, SPRITE_ARMOR_H),
+        ("assets/minecraft/textures/gui/sprites/hud/armor_full.png", SPRITE_ARMOR_FULL_X, SPRITE_ARMOR_FULL_Y, SPRITE_ARMOR_W, SPRITE_ARMOR_H),
+        ("assets/minecraft/textures/gui/sprites/hud/air.png", SPRITE_AIR_X, SPRITE_AIR_Y, SPRITE_AIR_W, SPRITE_AIR_H),
+        ("assets/minecraft/textures/gui/sprites/hud/air_bursting.png", SPRITE_AIR_BURST_X, SPRITE_AIR_BURST_Y, SPRITE_AIR_W, SPRITE_AIR_H),
+    ]
+    for si in 0u64..surv_sprites.len() {
+        let (spath, sx, sy, sw, sh) = surv_sprites[si]
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, spath) is .Some(simg) {
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), sx, sy, sw, sh, simg)
+            loaded += 1u64
+        } else {
+            survival_hud_ok = false
+        }
+    }
+    let extra_hearts: Vec<(str, u32, u32)> = [
+        ("assets/minecraft/textures/gui/sprites/hud/heart/poisoned_full.png", SPRITE_HEART_POISON_FULL_X, SPRITE_HEART_POISON_FULL_Y),
+        ("assets/minecraft/textures/gui/sprites/hud/heart/poisoned_half.png", SPRITE_HEART_POISON_HALF_X, SPRITE_HEART_POISON_HALF_Y),
+        ("assets/minecraft/textures/gui/sprites/hud/heart/withered_full.png", SPRITE_HEART_WITHER_FULL_X, SPRITE_HEART_WITHER_FULL_Y),
+        ("assets/minecraft/textures/gui/sprites/hud/heart/withered_half.png", SPRITE_HEART_WITHER_HALF_X, SPRITE_HEART_WITHER_HALF_Y),
+        ("assets/minecraft/textures/gui/sprites/hud/heart/absorbing_full.png", SPRITE_HEART_ABSORB_FULL_X, SPRITE_HEART_ABSORB_FULL_Y),
+        ("assets/minecraft/textures/gui/sprites/hud/heart/absorbing_half.png", SPRITE_HEART_ABSORB_HALF_X, SPRITE_HEART_ABSORB_HALF_Y),
+    ]
+    let more_hearts = ["container_hardcore", "hardcore_full", "hardcore_half", "poisoned_hardcore_full", "poisoned_hardcore_half", "withered_hardcore_full", "withered_hardcore_half", "absorbing_hardcore_full", "absorbing_hardcore_half", "frozen_full", "frozen_half", "frozen_hardcore_full", "frozen_hardcore_half"]
+    for mhi in 0u64..more_hearts.len() {
+        let path = "assets/minecraft/textures/gui/sprites/hud/heart/${more_hearts[mhi]}.png"
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, path) is .Some(himg) {
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_HEART_MORE_X + mhi.to_u32() * 12u32, SPRITE_HEART_MORE_Y, SPRITE_HEART_W, SPRITE_HEART_H, himg)
+            loaded += 1u64
+        }
+    }
+    for ehi in 0u64..extra_hearts.len() {
+        let (epath, ex, ey) = extra_hearts[ehi]
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, epath) is .Some(eimg) {
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ex, ey, SPRITE_HEART_W, SPRITE_HEART_H, eimg)
+            loaded += 1u64
+        }
+    }
+
+    // Load official Mojang `environment/sun.png` (`32x32`) & `environment/moon_phases.png` (`128x64`).
+    let sun_ok = false
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/environment/sun.png") is .Some(sun_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_SUN_X, SPRITE_SUN_Y, SPRITE_SUN_W, SPRITE_SUN_H, sun_img)
+        sun_ok = true
+        loaded += 1u64
+    }
+    let moon_ok = false
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/environment/moon_phases.png") is .Some(moon_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_MOON_PHASES_X, SPRITE_MOON_PHASES_Y, SPRITE_MOON_PHASES_W, SPRITE_MOON_PHASES_H, moon_img)
+        moon_ok = true
+        loaded += 1u64
+    }
+
+    // Load official Mojang `environment/clouds.png` (`256x256`) into atlas + occupancy bitmap.
+    let clouds_ok = false
+    let clouds_bitmap: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/environment/clouds.png") is .Some(cimg) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_CLOUDS_X, SPRITE_CLOUDS_Y, SPRITE_CLOUDS_W, SPRITE_CLOUDS_H, cimg)
+        let cw = if cimg.w < 256u32 { cimg.w } else { 256u32 }
+        let ch = if cimg.h < 256u32 { cimg.h } else { 256u32 }
+        for cy in 0u32..ch {
+            for cx in 0u32..cw {
+                let si: u64 = (cy.to_u64() * cimg.w.to_u64() + cx.to_u64()) * 4u64
+                if cimg.pixels[si + 3u64] > 128u8 {
+                    clouds_bitmap[cy.to_u64() * 256u64 + cx.to_u64()] = 1u8
+                }
+            }
+        }
+        clouds_ok = true
+        loaded += 1u64
+    }
+
+    // Load official Mojang `environment/end_sky.png` (`128x128`) for The End (`DIM1`) sky dome.
+    let end_sky_ok = false
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/environment/end_sky.png") is .Some(es_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_END_SKY_X, SPRITE_END_SKY_Y, SPRITE_END_SKY_W, SPRITE_END_SKY_H, es_img)
+        end_sky_ok = true
+        loaded += 1u64
+    }
+
+    // Load official Mojang Ender Dragon (`dragon.png` + `dragon_eyes.png`), End Crystal (`end_crystal.png`),
+    // and End Crystal Healing Beam (`end_crystal_beam.png`) directly from `1.21.1/client.jar`.
+    let dragon_ok = true
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/enderdragon/dragon.png") is .Some(dr_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_DRAGON_X, ENTITY_SHEET_DRAGON_Y, ENTITY_SHEET_DRAGON_W, ENTITY_SHEET_DRAGON_H, dr_img)
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/enderdragon/dragon_eyes.png") is .Some(eyes_img) {
+            blit_sprite_overlay_opaque(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_DRAGON_X, ENTITY_SHEET_DRAGON_Y, ENTITY_SHEET_DRAGON_W, ENTITY_SHEET_DRAGON_H, eyes_img)
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_DRAGON_EYES_X, ENTITY_SHEET_DRAGON_EYES_Y, ENTITY_SHEET_DRAGON_W, ENTITY_SHEET_DRAGON_H, eyes_img)
+            loaded += 1u64
+        }
+        loaded += 1u64
+        ent_loaded += 1u64
+    } else {
+        dragon_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/end_crystal/end_crystal.png") is .Some(ec_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_END_CRYSTAL_X, ENTITY_SHEET_END_CRYSTAL_Y, ENTITY_SHEET_END_CRYSTAL_W, ENTITY_SHEET_END_CRYSTAL_H, ec_img)
+        loaded += 1u64
+        ent_loaded += 1u64
+    } else {
+        dragon_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/end_crystal/end_crystal_beam.png") is .Some(bm_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_CRYSTAL_BEAM_X, SPRITE_CRYSTAL_BEAM_Y, SPRITE_CRYSTAL_BEAM_W, SPRITE_CRYSTAL_BEAM_H, bm_img)
+        loaded += 1u64
+    } else {
+        dragon_ok = false
+    }
+
+    // Load official Mojang weather curtain textures (`environment/rain.png`, `environment/snow.png`, `64x256` each).
+    let weather_ok = true
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/environment/rain.png") is .Some(rn_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_RAIN_X, SPRITE_RAIN_Y, SPRITE_RAIN_W, SPRITE_RAIN_H, rn_img)
+        loaded += 1u64
+    } else {
+        weather_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/environment/snow.png") is .Some(sn_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_SNOW_X, SPRITE_SNOW_Y, SPRITE_SNOW_W, SPRITE_SNOW_H, sn_img)
+        loaded += 1u64
+    } else {
+        weather_ok = false
+    }
+
+    // Load official Mojang BossEvent HUD sprites (`boss_bar/purple_*`, `boss_bar/pink_*`, `182x5`).
+    let boss_bar_ok = true
+    let boss_sprites: Vec<(str, u32, u32)> = [
+        ("assets/minecraft/textures/gui/sprites/boss_bar/purple_background.png", SPRITE_BOSS_PURPLE_BG_X, SPRITE_BOSS_PURPLE_BG_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/purple_progress.png", SPRITE_BOSS_PURPLE_FILL_X, SPRITE_BOSS_PURPLE_FILL_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/pink_background.png", SPRITE_BOSS_PINK_BG_X, SPRITE_BOSS_PINK_BG_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/pink_progress.png", SPRITE_BOSS_PINK_FILL_X, SPRITE_BOSS_PINK_FILL_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/red_background.png", SPRITE_BOSS_RED_BG_X, SPRITE_BOSS_RED_BG_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/red_progress.png", SPRITE_BOSS_RED_FILL_X, SPRITE_BOSS_RED_FILL_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/blue_background.png", SPRITE_BOSS_BLUE_BG_X, SPRITE_BOSS_BLUE_BG_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/blue_progress.png", SPRITE_BOSS_BLUE_FILL_X, SPRITE_BOSS_BLUE_FILL_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/green_background.png", SPRITE_BOSS_GREEN_BG_X, SPRITE_BOSS_GREEN_BG_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/green_progress.png", SPRITE_BOSS_GREEN_FILL_X, SPRITE_BOSS_GREEN_FILL_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/yellow_background.png", SPRITE_BOSS_YELLOW_BG_X, SPRITE_BOSS_YELLOW_BG_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/yellow_progress.png", SPRITE_BOSS_YELLOW_FILL_X, SPRITE_BOSS_YELLOW_FILL_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/white_background.png", SPRITE_BOSS_WHITE_BG_X, SPRITE_BOSS_WHITE_BG_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/white_progress.png", SPRITE_BOSS_WHITE_FILL_X, SPRITE_BOSS_WHITE_FILL_Y),
+    ]
+    let notches = ["6", "10", "12", "20"]
+    for ni in 0u64..notches.len() {
+        let parts = ["background", "progress"]
+        for pi in 0u64..parts.len() {
+            let path = "assets/minecraft/textures/gui/sprites/boss_bar/notched_${notches[ni]}_${parts[pi]}.png"
+            if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, path) is .Some(notch) {
+                blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_NOTCH_X + ni.to_u32() * 184u32, SPRITE_NOTCH_Y + pi.to_u32() * 6u32, SPRITE_BOSS_BAR_W, SPRITE_BOSS_BAR_H, notch)
+                loaded += 1u64
+            }
+        }
+    }
+    for bi in 0u64..boss_sprites.len() {
+        let (bpath, bx, by) = boss_sprites[bi]
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, bpath) is .Some(bimg) {
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), bx, by, SPRITE_BOSS_BAR_W, SPRITE_BOSS_BAR_H, bimg)
+            loaded += 1u64
+        } else {
+            boss_bar_ok = false
+        }
+    }
+
+    // Load official Mojang container GUI screens (`inventory.png`, `crafting_table.png`, `generic_54.png`).
+    let container_guis_ok = true
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/container/inventory.png") is .Some(inv_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_GUI_INV_X, SPRITE_GUI_INV_Y, SPRITE_GUI_INV_W, SPRITE_GUI_INV_H, inv_img)
+        loaded += 1u64
+    } else {
+        container_guis_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/container/crafting_table.png") is .Some(cr_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_GUI_CRAFT_X, SPRITE_GUI_CRAFT_Y, SPRITE_GUI_CRAFT_W, SPRITE_GUI_CRAFT_H, cr_img)
+        loaded += 1u64
+    } else {
+        container_guis_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/container/generic_54.png") is .Some(ch_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_GUI_CHEST_X, SPRITE_GUI_CHEST_Y, SPRITE_GUI_CHEST_W, SPRITE_GUI_CHEST_H, ch_img)
+        loaded += 1u64
+    } else {
+        container_guis_ok = false
+    }
+
+    // Load official Mojang Furnace & Enchanting Table GUIs + animated burn/cook & enchantment slot sprites!
+    let station_guis_ok = true
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/container/furnace.png") is .Some(fu_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_GUI_FURNACE_X, SPRITE_GUI_FURNACE_Y, SPRITE_GUI_FURNACE_W, SPRITE_GUI_FURNACE_H, fu_img)
+        loaded += 1u64
+    } else {
+        station_guis_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/container/enchanting_table.png") is .Some(en_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_GUI_ENCHANT_X, SPRITE_GUI_ENCHANT_Y, SPRITE_GUI_ENCHANT_W, SPRITE_GUI_ENCHANT_H, en_img)
+        loaded += 1u64
+    } else {
+        station_guis_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/enchanting_table_book.png") is .Some(bk_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_ENCHANT_BOOK_X, SPRITE_ENCHANT_BOOK_Y, SPRITE_ENCHANT_BOOK_W, SPRITE_ENCHANT_BOOK_H, bk_img)
+        loaded += 1u64
+    }
+    let station_sprites: Vec<(str, u32, u32, u32, u32)> = [
+        ("assets/minecraft/textures/gui/sprites/container/furnace/lit_progress.png", SPRITE_FURNACE_LIT_X, SPRITE_FURNACE_LIT_Y, SPRITE_FURNACE_LIT_W, SPRITE_FURNACE_LIT_H),
+        ("assets/minecraft/textures/gui/sprites/container/furnace/burn_progress.png", SPRITE_FURNACE_BURN_X, SPRITE_FURNACE_BURN_Y, SPRITE_FURNACE_BURN_W, SPRITE_FURNACE_BURN_H),
+        ("assets/minecraft/textures/gui/sprites/container/enchanting_table/enchantment_slot.png", SPRITE_ENCH_SLOT_X, SPRITE_ENCH_SLOT_Y, SPRITE_ENCH_SLOT_W, SPRITE_ENCH_SLOT_H),
+        ("assets/minecraft/textures/gui/sprites/container/enchanting_table/enchantment_slot_disabled.png", SPRITE_ENCH_SLOT_DIS_X, SPRITE_ENCH_SLOT_DIS_Y, SPRITE_ENCH_SLOT_W, SPRITE_ENCH_SLOT_H),
+        ("assets/minecraft/textures/gui/sprites/container/enchanting_table/enchantment_slot_highlighted.png", SPRITE_ENCH_SLOT_HI_X, SPRITE_ENCH_SLOT_HI_Y, SPRITE_ENCH_SLOT_W, SPRITE_ENCH_SLOT_H),
+        ("assets/minecraft/textures/gui/sprites/container/enchanting_table/level_1.png", SPRITE_ENCH_LVL1_X, SPRITE_ENCH_LVL_Y, SPRITE_ENCH_LVL_W, SPRITE_ENCH_LVL_H),
+        ("assets/minecraft/textures/gui/sprites/container/enchanting_table/level_2.png", SPRITE_ENCH_LVL2_X, SPRITE_ENCH_LVL_Y, SPRITE_ENCH_LVL_W, SPRITE_ENCH_LVL_H),
+        ("assets/minecraft/textures/gui/sprites/container/enchanting_table/level_3.png", SPRITE_ENCH_LVL3_X, SPRITE_ENCH_LVL_Y, SPRITE_ENCH_LVL_W, SPRITE_ENCH_LVL_H),
+        ("assets/minecraft/textures/gui/sprites/container/enchanting_table/level_1_disabled.png", SPRITE_ENCH_LVL1_X, SPRITE_ENCH_LVL_DIS_Y, SPRITE_ENCH_LVL_W, SPRITE_ENCH_LVL_H),
+        ("assets/minecraft/textures/gui/sprites/container/enchanting_table/level_2_disabled.png", SPRITE_ENCH_LVL2_X, SPRITE_ENCH_LVL_DIS_Y, SPRITE_ENCH_LVL_W, SPRITE_ENCH_LVL_H),
+        ("assets/minecraft/textures/gui/sprites/container/enchanting_table/level_3_disabled.png", SPRITE_ENCH_LVL3_X, SPRITE_ENCH_LVL_DIS_Y, SPRITE_ENCH_LVL_W, SPRITE_ENCH_LVL_H),
+        ("assets/minecraft/textures/gui/sprites/container/stonecutter/scroller_disabled.png", SPRITE_STONECUTTER_SCROLLER_DIS_X, SPRITE_STONECUTTER_SCROLLER_DIS_Y, 12u32, 15u32),
+        ("assets/minecraft/textures/gui/sprites/container/loom/scroller_disabled.png", SPRITE_LOOM_SCROLLER_DIS_X, SPRITE_LOOM_SCROLLER_DIS_Y, 12u32, 15u32),
+        ("assets/minecraft/textures/gui/sprites/container/loom/banner_slot.png", SPRITE_LOOM_BANNER_SLOT_X, SPRITE_LOOM_BANNER_SLOT_Y, 16u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/container/loom/dye_slot.png", SPRITE_LOOM_DYE_SLOT_X, SPRITE_LOOM_DYE_SLOT_Y, 16u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/container/loom/pattern_slot.png", SPRITE_LOOM_PATTERN_SLOT_X, SPRITE_LOOM_PATTERN_SLOT_Y, 16u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/container/crafter/unpowered_redstone.png", SPRITE_CRAFTER_UNPOWERED_X, SPRITE_CRAFTER_UNPOWERED_Y, 16u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/container/crafter/powered_redstone.png", SPRITE_CRAFTER_POWERED_X, SPRITE_CRAFTER_POWERED_Y, 16u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/container/crafter/disabled_slot.png", SPRITE_CRAFTER_DISABLED_X, SPRITE_CRAFTER_DISABLED_Y, 18u32, 18u32),
+        ("assets/minecraft/textures/gui/sprites/container/brewing_stand/fuel_length.png", SPRITE_BREWING_FUEL_X, SPRITE_BREWING_FUEL_Y, 18u32, 4u32),
+        ("assets/minecraft/textures/gui/sprites/container/brewing_stand/brew_progress.png", SPRITE_BREWING_PROGRESS_X, SPRITE_BREWING_PROGRESS_Y, 9u32, 28u32),
+        ("assets/minecraft/textures/gui/sprites/container/brewing_stand/bubbles.png", SPRITE_BREWING_BUBBLES_X, SPRITE_BREWING_BUBBLES_Y, 12u32, 29u32),
+        ("assets/minecraft/textures/gui/sprites/container/anvil/text_field_disabled.png", SPRITE_ANVIL_TEXT_DIS_X, SPRITE_ANVIL_TEXT_DIS_Y, 110u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/container/cartography_table/map.png", SPRITE_CARTOGRAPHY_MAP_X, SPRITE_CARTOGRAPHY_MAP_Y, 66u32, 66u32),
+    ]
+    for ssi in 0u64..station_sprites.len() {
+        let (spath, sx, sy, sw, sh) = station_sprites[ssi]
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, spath) is .Some(simg) {
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), sx, sy, sw, sh, simg)
+            loaded += 1u64
+        } else {
+            station_guis_ok = false
+        }
+    }
+
+    blit_menu_sprites(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total), mut loaded)
+    blit_pop_ups(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total))
+    // Last: a tail of the dragon's sheet that holds nothing is among its rows.
+    blit_end_portal(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total), mut loaded)
+    let room = LetterRoom {}
+    let fonts = load_fonts(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total), mut room)
+    let effects = load_effects(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total), mut room)
+    let galactic_advances = load_galactic_font(archive, opts, mut scratch, mut png_buf, mut pixels.items.slice_mut(0u64, total))
+    DynamicAtlasPacker {
+        pixels,
+        next_tile: TILE_DYNAMIC_START,
+        tile_cache: Map.new(),
+        biomes,
+        animated_tiles: [],
+        jar_tiles_loaded: loaded,
+        entity_sheets_loaded: ent_loaded,
+        has_real_hud_sprites: hud_ok,
+        has_real_survival_hud: survival_hud_ok,
+        has_real_destroy_stages: destroy_ok,
+        has_real_sun: sun_ok,
+        has_real_moon: moon_ok,
+        has_real_clouds: clouds_ok,
+        has_real_end_sky: end_sky_ok,
+        has_real_dragon_assets: dragon_ok,
+        has_real_weather_textures: weather_ok,
+        has_real_boss_bar: boss_bar_ok,
+        has_real_container_guis: container_guis_ok,
+        has_real_station_guis: station_guis_ok,
+        has_real_enderman: enderman_ok,
+        has_real_chest: chest_ok,
+        has_real_font: font_ok,
+        has_real_alex: alex_ok,
+        font_advances,
+        fonts,
+        effects,
+        terrain: read_terrain_shaders(archive, opts),
+        galactic_advances,
+        paintings,
+        clouds_bitmap,
+        recoloured: load_recoloured(archive, opts, mut scratch, mut png_buf, "blocks"),
+    }
+}
+
+/// Which packed tiles have a pixel that is neither clear nor solid.
+pub fn DynamicAtlasPacker.see_through_tiles(packer: DynamicAtlasPacker) -> Vec<bool> {
+    let tiles = packer.next_tile.to_u64()
+    let out: Vec<bool> = Vec.filled<bool>(tiles, false)
+    for tid in 0u64..tiles {
+        let tx = (tid % ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        let ty = (tid / ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        for at in 0u64..256u64 {
+            let a = packer.pixels[((ty + at / 16u64) * ATLAS_WIDTH.to_u64() + tx + at % 16u64) * 4u64 + 3u64]
+            if a != 0u8 && a != 255u8 { out[tid] = true }
+        }
+    }
+    out
+}
+
+/// Which pixels of every packed tile show at all, a row to a number: a flat item's walls stand on their edges.
+/// @derived net/minecraft/client/renderer/texture/SpriteContents.isTransparent
+pub fn DynamicAtlasPacker.tile_row_masks(packer: DynamicAtlasPacker) -> Vec<u32> {
+    let tile_count = packer.next_tile.to_u64()
+    let row_masks: Vec<u32> = Vec.filled<u32>(tile_count * 16u64, 0u32)
+    for tid in 0u64..tile_count {
+        let tx = (tid % ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        let ty = (tid / ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        for py in 0u64..16u64 {
+            let mask: u32 = 0u32
+            for px in 0u64..16u64 {
+                if packer.pixels[((ty + py) * ATLAS_WIDTH.to_u64() + tx + px) * 4u64 + 3u64] != 0u8 { mask = mask | (1u32 << px.to_u32()) }
+            }
+            row_masks[tid * 16u64 + py] = mask
+        }
+    }
+    row_masks
+}
+
+/// Allocates or reuses a `16x16` tile in the `64x32` dynamic block-atlas region for `(tex_rel_path, alpha_override)`.
+/// Biome tints (grass, oak foliage, water) are applied smoothly per-vertex in the mesher + WGSL shader,
+/// so grayscale textures are stored untinted in the atlas (only `water` gets authentic `188` alpha).
+/// If the PNG is a vertical animation strip with a real `.png.mcmeta` inside `client.jar`, all frames
+/// and `.png.mcmeta` timings are extracted into `packer.animated_tiles` for live GPU ticking!
+pub fn DynamicAtlasPacker.get_or_load_tile(
+    mut packer: DynamicAtlasPacker,
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    tex_rel_path: str,
+) -> (u32, bool, bool) {
+    if tex_rel_path.is_empty() {
+        return (TILE_MISSING, false, false)
+    }
+    let key = tex_rel_path.clone()
+    if packer.tile_cache.lookup(key) is .Some(cached) {
+        return cached
+    }
+    if packer.next_tile >= ATLAS_MAX_TILES {
+        return (TILE_MISSING, false, false)
+    }
+    let entry_path = asset_file("textures", tex_rel_path, ".png")
+    let file = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, entry_path)
+    if file is .None { file = recoloured_picture(packer.recoloured.view_of(), tex_rel_path) }
+    let .Some(img) = file else {
+        packer.tile_cache.insert(move key, (TILE_MISSING, false, false))
+        return (TILE_MISSING, false, false)
+    }
+    let tile_id = packer.next_tile
+    packer.next_tile += 1u32
+    let total = packer.pixels.len()
+
+    let (frame0, has_cut, has_trans) = extract_block_frame_16x16(img, 0u32)
+    blit_16x16_to_atlas_tile(mut packer.pixels.items.slice_mut(0u64, total), tile_id, frame0.view_of())
+    packer.jar_tiles_loaded += 1u64
+
+    // Check for real Mojang `.png.mcmeta` flipbook animation!
+    let frame_count = if img.w > 0u32 { img.h / img.w } else { 1u32 }
+    if frame_count > 1u32 {
+        let mcmeta_path = asset_file("textures", tex_rel_path, ".png.mcmeta")
+        png_buf.clear()
+        if (try archive.bytes_into(mcmeta_path, opts, mut scratch, mut png_buf)) is .Ok(_mn) {
+            if parse_mcmeta_animation(png_buf.view_of(), frame_count) is .Some(anim) {
+                let frames_rgba: Vec<Vec<u8>> = Vec.with_capacity(frame_count.to_u64())
+                frames_rgba.push(move frame0)
+                for fi in 1u32..frame_count {
+                    let (fr, _hc, _ht) = extract_block_frame_16x16(img, fi)
+                    frames_rgba.push(move fr)
+                }
+                let total_ticks: u32 = 0u32
+                for si in 0u64..anim.seq_times.len() {
+                    total_ticks += anim.seq_times[si]
+                }
+                if total_ticks > 0u32 {
+                    packer.animated_tiles.push(AnimatedTile {
+                        tile_id,
+                        name: tex_rel_path.clone(),
+                        frames_rgba,
+                        seq_frames: anim.seq_frames,
+                        seq_times: anim.seq_times,
+                        total_ticks,
+                        interpolate: anim.interpolate,
+                    })
+                }
+            }
+        }
+    }
+
+    let res = (tile_id, has_cut, has_trans)
+    packer.tile_cache.insert(move key, res)
+    res
+}
+
+/// A second tile with the same picture, moving as it does; the tile itself when the atlas is full.
+pub fn DynamicAtlasPacker.copy_tile(mut packer: DynamicAtlasPacker, tile: u32) -> u32 {
+    if packer.next_tile >= ATLAS_MAX_TILES { return tile }
+    let copy = packer.next_tile
+    packer.next_tile += 1u32
+    let total = packer.pixels.len()
+    let pixels: Vec<u8> = Vec.with_capacity(1_024u64)
+    for y in 0u32..16u32 {
+        let row = ((tile / ATLAS_TILES_PER_ROW * ATLAS_TILE_PX + y) * ATLAS_WIDTH + tile % ATLAS_TILES_PER_ROW * ATLAS_TILE_PX).to_u64() * 4u64
+        for b in 0u64..64u64 { pixels.push(packer.pixels[row + b]) }
+    }
+    blit_16x16_to_atlas_tile(mut packer.pixels.items.slice_mut(0u64, total), copy, pixels.view_of())
+    for i in 0u64..packer.animated_tiles.len() {
+        if packer.animated_tiles[i].tile_id != tile { continue }
+        let moving = packer.animated_tiles[i].clone()
+        moving.tile_id = copy
+        packer.animated_tiles.push(move moving)
+        break
+    }
+    copy
+}
+
+/// Added to the tile id of a 32-pixel sprite, held as four 16-pixel quarters in a row (`shaders.blood`).
+pub const TILE_QUARTERED: u32 = 2048u32
+
+/// Loads a 32-pixel animated strip (`water_flow`, `lava_flow`) whole: four tiles side by side in one atlas
+/// row, in reading order, each with its own animation.
+pub fn DynamicAtlasPacker.get_or_load_quartered_tile(
+    mut packer: DynamicAtlasPacker,
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    tex_rel_path: str,
+) -> u32 {
+    let key = tex_rel_path.clone()
+    if packer.tile_cache.lookup(key) is .Some(cached) { return cached.0 }
+    let entry_path = asset_file("textures", tex_rel_path, ".png")
+    let .Some(img) = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, entry_path) else { return TILE_MISSING }
+    if img.w != 32u32 || img.h < 32u32 { return TILE_MISSING }
+    let frame_count = img.h / img.w
+    png_buf.clear()
+    let mcmeta_path = asset_file("textures", tex_rel_path, ".png.mcmeta")
+    let .Ok(_mn) = (try archive.bytes_into(mcmeta_path, opts, mut scratch, mut png_buf)) else { return TILE_MISSING }
+    let .Some(anim) = parse_mcmeta_animation(png_buf.view_of(), frame_count) else { return TILE_MISSING }
+    if packer.next_tile % 64u32 > 60u32 { packer.next_tile += 64u32 - packer.next_tile % 64u32 }
+    if packer.next_tile + 4u32 > ATLAS_MAX_TILES { return TILE_MISSING }
+    let first = packer.next_tile
+    packer.next_tile += 4u32
+    let total = packer.pixels.len()
+    let total_ticks: u32 = 0u32
+    for si in 0u64..anim.seq_times.len() { total_ticks += anim.seq_times[si] }
+    for quarter in 0u32..4u32 {
+        let frames_rgba: Vec<Vec<u8>> = Vec.with_capacity(frame_count.to_u64())
+        for fi in 0u32..frame_count {
+            let out: Vec<u8> = Vec.with_capacity(1_024u64)
+            for y in 0u32..16u32 {
+                let row = fi * 32u32 + (quarter / 2u32) * 16u32 + y
+                let at = (row.to_u64() * 32u64 + ((quarter % 2u32) * 16u32).to_u64()) * 4u64
+                for b in 0u64..64u64 { out.push(img.pixels[at + b]) }
+            }
+            frames_rgba.push(move out)
+        }
+        blit_16x16_to_atlas_tile(mut packer.pixels.items.slice_mut(0u64, total), first + quarter, frames_rgba[0u64].view_of())
+        packer.jar_tiles_loaded += 1u64
+        if total_ticks > 0u32 {
+            packer.animated_tiles.push(AnimatedTile {
+                tile_id: first + quarter,
+                name: tex_rel_path.clone(),
+                frames_rgba,
+                seq_frames: anim.seq_frames.clone(),
+                seq_times: anim.seq_times.clone(),
+                total_ticks,
+                interpolate: anim.interpolate,
+            })
+        }
+    }
+    let id = first | TILE_QUARTERED
+    packer.tile_cache.insert(move key, (id, false, true))
+    id
+}
+
+/// Loads a sub-rectangle `(sx, sy, sw, sh)` of any Mojang PNG (e.g. `entity/skeleton/skeleton`,
+/// `entity/signs/oak`, `entity/bed/red`) into a 16x16 dynamic block atlas tile.
+/// @derived net/minecraft/client/renderer/blockentity/SkullBlockRenderer & BedRenderer & SignRenderer
+pub fn DynamicAtlasPacker.get_or_load_subrect_tile(
+    mut packer: DynamicAtlasPacker,
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    tex_rel_path: str,
+    sx: u32,
+    sy: u32,
+    sw: u32,
+    sh: u32,
+) -> u32 {
+    if tex_rel_path.is_empty() || sw == 0u32 || sh == 0u32 { return TILE_MISSING }
+    let key = "${tex_rel_path}@r${sx}_${sy}_${sw}_${sh}"
+    if packer.tile_cache.lookup(key) is .Some(cached) { return cached.0 }
+    if packer.next_tile >= ATLAS_MAX_TILES { return TILE_MISSING }
+    let entry_path = asset_file("textures", tex_rel_path, ".png")
+    let .Some(img) = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, entry_path) else {
+        packer.tile_cache.insert(move key, (TILE_MISSING, false, false))
+        return TILE_MISSING
+    }
+    let tile_id = packer.next_tile
+    packer.next_tile += 1u32
+    let total = packer.pixels.len()
+    let tile_px: Vec<u8> = Vec.with_capacity(1_024u64)
+    for dy in 0u32..16u32 {
+        let py = sy + (dy * sh) / 16u32
+        let cy = if py < img.h { py } else if img.h > 0u32 { img.h - 1u32 } else { 0u32 }
+        for dx in 0u32..16u32 {
+            let px = sx + (dx * sw) / 16u32
+            let cx = if px < img.w { px } else if img.w > 0u32 { img.w - 1u32 } else { 0u32 }
+            let si = (cy.to_u64() * img.w.to_u64() + cx.to_u64()) * 4u64
+            tile_px.push(img.pixels[si])
+            tile_px.push(img.pixels[si + 1u64])
+            tile_px.push(img.pixels[si + 2u64])
+            tile_px.push(255u8)
+        }
+    }
+    blit_16x16_to_atlas_tile(mut packer.pixels.items.slice_mut(0u64, total), tile_id, tile_px.view_of())
+    packer.jar_tiles_loaded += 1u64
+    packer.tile_cache.insert(move key, (tile_id, false, false))
+    tile_id
+}
+
+/// Where particle sprites sit: a part of the atlas no tile, sheet or overlay uses.
+pub const PARTICLE_SPRITES_X: u32 = 512u32
+pub const PARTICLE_SPRITES_Y: u32 = 2_080u32
+pub const PARTICLE_SPRITES_W: u32 = 512u32
+pub const PARTICLE_SPRITES_H: u32 = 224u32
+
+/// Packs `textures/particle/<name>.png` in shelves, tallest first. An animation strip gives its first frame;
+/// a sprite that does not fit keeps an empty rectangle.
+pub fn DynamicAtlasPacker.pack_sprites(
+    mut packer: DynamicAtlasPacker,
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    names: [str],
+) -> Vec<SpriteRect> {
+    let images: Vec<Option<image.Image>> = []
+    let placed: Vec<SpriteRect> = []
+    for i in 0u64..names.len() {
+        images.push(decode_jar_png_into(archive, opts, mut scratch, mut png_buf, asset_file("textures/particle", names[i], ".png")))
+        placed.push(SpriteRect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 })
+    }
+    let x: u32 = 0u32
+    let y: u32 = 0u32
+    let shelf: u32 = 0u32
+    let total = packer.pixels.len()
+    let tall: u32 = 32u32
+    while tall > 0u32 {
+        for i in 0u64..names.len() {
+            let .Some(img) = images.get_cloned(i).unwrap_or(.None) else { continue }
+            let h = if img.h > img.w { img.w } else { img.h }
+            if h != tall || img.w > PARTICLE_SPRITES_W { continue }
+            if x + img.w > PARTICLE_SPRITES_W {
+                x = 0u32
+                y += shelf
+                shelf = 0u32
+            }
+            if y + h > PARTICLE_SPRITES_H { continue }
+            let (px, py) = (PARTICLE_SPRITES_X + x, PARTICLE_SPRITES_Y + y)
+            blit_sprite_exact(mut packer.pixels.items.slice_mut(0u64, total), px, py, img.w, h, img)
+            placed[i] = SpriteRect { x: px.to_f32(), y: py.to_f32(), w: img.w.to_f32(), h: h.to_f32() }
+            packer.jar_tiles_loaded += 1u64
+            x += img.w
+            if h > shelf { shelf = h }
+        }
+        tall -= 1u32
+    }
+    placed
+}
+
+pub fn DynamicAtlasPacker.into_image(move packer: DynamicAtlasPacker) -> image.Image {
+    image.Image {
+        w: ATLAS_WIDTH,
+        h: ATLAS_HEIGHT,
+        pixels: move packer.pixels,
+    }
+}
+
+/// Where an animation is at tick `mc_tick`: its frame, the one after it, and how many of the frame's ticks have passed
+/// out of how many. A texture that does not blend shows the frame alone.
+/// @derived net/minecraft/client/renderer/texture/SpriteContents$Ticker.tickAndUpload
+pub fn AnimatedTile.sample_at_tick(at: AnimatedTile, mc_tick: u64) -> TileMoment {
+    let still = TileMoment { frame: 0u32, next: 0u32, passed: 0u32, time: 1u32 }
+    if at.total_ticks == 0u32 || at.seq_frames.len() == 0u64 { return still }
+    let left = (mc_tick % at.total_ticks.to_u64()).to_u32()
+    let n = at.seq_frames.len()
+    for i in 0u64..n {
+        let time = at.seq_times[i]
+        if left < time {
+            let frame = at.seq_frames[i]
+            let next = at.seq_frames[(i + 1u64) % n]
+            if !at.interpolate || frame == next { return TileMoment { frame, next: frame, passed: 0u32, time: 1u32 } }
+            return TileMoment { frame, next, passed: left, time }
+        }
+        left -= time
+    }
+    still
+}
+
+/// Two frames of a texture mixed: `passed` of `time` ticks into the first. The first frame's alpha stays.
+/// @derived net/minecraft/client/renderer/texture/SpriteContents$InterpolationData.uploadInterpolatedFrame
+pub fn mix_frames(from: [u8], to: [u8], passed: u32, time: u32, mut out: Vec<u8>) {
+    let kept = 1.0 - passed.to_f64() / time.to_f64()
+    out.clear()
+    for i in 0u64..from.len() {
+        if i % 4u64 == 3u64 { out.push(from[i]) } else { out.push((kept * from[i].to_f64() + (1.0 - kept) * to[i].to_f64()).to_u32().to_u8()) }
+    }
+}
+
+/// Moves every animated texture on to tick `mc_tick` and sends those that changed, with their smaller copies, to the GPU.
+/// Returns how many were sent.
+/// @derived net/minecraft/client/renderer/texture/TextureAtlas.cycleAnimationFrames
+pub fn LoadedVanillaAssets.tick_animations_gpu(mut assets: LoadedVanillaAssets, mc_tick: u64) -> u64
+    needs { WgpuHost }
+{
+    let uploaded: u64 = 0u64
+    let mixed: Vec<u8> = Vec.with_capacity(1_024u64)
+    for i in 0u64..assets.animated_tiles.len() {
+        let now = assets.animated_tiles[i].sample_at_tick(mc_tick)
+        if assets.animated_tiles[i].shown is .Some(before) && before == now { continue }
+        assets.animated_tiles[i].shown = .Some(now)
+        let tile = assets.animated_tiles[i].tile_id
+        let from = now.frame.to_u64()
+        let to = now.next.to_u64()
+        if now.passed == 0u32 {
+            let _ = WgpuHost.update_atlas_tile(tile, assets.animated_tiles[i].frames_rgba[from].view_of())
+            if assets.animated_tiles[i].smaller.len() > from { let _ = WgpuHost.update_atlas_tile(tile + MIP_SLOT_OFFSET, assets.animated_tiles[i].smaller[from].view_of()) }
+        } else {
+            mix_frames(assets.animated_tiles[i].frames_rgba[from].view_of(), assets.animated_tiles[i].frames_rgba[to].view_of(), now.passed, now.time, mut mixed)
+            let _ = WgpuHost.update_atlas_tile(tile, mixed.view_of())
+            if assets.animated_tiles[i].smaller.is_empty() { uploaded += 1u64; continue }
+            mix_frames(assets.animated_tiles[i].smaller[from].view_of(), assets.animated_tiles[i].smaller[to].view_of(), now.passed, now.time, mut mixed)
+            let _ = WgpuHost.update_atlas_tile(tile + MIP_SLOT_OFFSET, mixed.view_of())
+        }
+        uploaded += 1u64
+    }
+    uploaded
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Discovers a real local Minecraft 1.21.1 client JAR from `--assets`, `$MC_ASSETS_JAR`,
+/// MMT game cache (`~/.mmt/game/1.21.1/client.jar`), or standard Vanilla Minecraft launcher paths.
+pub fn discover_mc_1211_jar(explicit_path: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    if !explicit_path.is_empty() && file_exists(explicit_path) {
+        return .Some(explicit_path.clone())
+    }
+    if std.sys.Env.var("MC_ASSETS_JAR") is .Some(env_jar) {
+        if !env_jar.is_empty() && file_exists(env_jar) {
+            return .Some(env_jar)
+        }
+    }
+    let candidates: Vec<str> = []
+    if std.sys.Env.var("USERPROFILE") is .Some(up) {
+        candidates.push("${up}/.mmt/game/1.21.1/client.jar")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        candidates.push("${home}/.mmt/game/1.21.1/client.jar")
+        candidates.push("${home}/.minecraft/versions/1.21.1/1.21.1.jar")
+    }
+    if std.sys.Env.var("APPDATA") is .Some(appdata) {
+        candidates.push("${appdata}/.minecraft/versions/1.21.1/1.21.1.jar")
+    }
+    candidates.push("/srv/t3/.mmt/game/1.21.1/client.jar")
+
+    for i in 0u64..candidates.len() {
+        let p = candidates[i]
+        if file_exists(p) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Loads all real Minecraft 1.21.1 blockstates, block models, animated `.png.mcmeta` strips,
+/// colormaps, entity skin sheets, HUD sprites, sun, clouds, and full dynamic `1024x1024` block
+/// texture atlas straight from a real `1.21.1/client.jar`.
+pub fn load_vanilla_assets_from_jar(explicit_assets_path: str) -> LoadedVanillaAssets
+    needs { std.sys.Env, std.sys.Fs }
+    fails { AtlasError }
+{
+    let .Some(jar_path) = discover_mc_1211_jar(explicit_assets_path) else {
+        fail .NoJarFound
+    }
+    let raw = try {
+        std.sys.Fs.read(jar_path)?
+    } catch {
+        std.sys.IoError { .. } => fail .ReadFailed,
+    }
+    load_vanilla_assets_from_bytes(raw.view_of(), jar_path)?
+}
+
+/// Builds `LoadedVanillaAssets` from raw `client.jar` ZIP bytes (used both by live startup and hermetic unit tests).
+pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> LoadedVanillaAssets
+    fails { AtlasError }
+{
+    let opts = jar_zip_options()
+    let archive = try {
+        zip.Archive.from_bytes_with(jar_bytes, opts)?
+    } catch {
+        _e => fail .ZipFailed,
+    }
+
+    let scratch = zip.DecodeScratch.new()
+    let raw_buf: Vec<u8> = Vec.with_capacity(8_192u64)
+    let png_buf: Vec<u8> = Vec.with_capacity(16_384u64)
+    let packer = DynamicAtlasPacker.new_from_jar(archive, opts, mut scratch, mut png_buf)
+    let reg = build_vanilla_registry_with_packer(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer)
+    reg.worn_trims = load_recoloured(archive, opts, mut scratch, mut png_buf, "armor_trims")
+    let unmipped = reg.sharp_tiles(mut packer)
+    packer.load_conduit(archive, opts, mut scratch, mut png_buf)
+    load_remaining_jar_models_and_anims(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
+    let has_hud = packer.has_real_hud_sprites
+    let has_surv = packer.has_real_survival_hud
+    let has_dest = packer.has_real_destroy_stages
+    let has_sun = packer.has_real_sun
+    let has_moon = packer.has_real_moon
+    let has_clouds = packer.has_real_clouds
+    let has_end_sky = packer.has_real_end_sky
+    let has_dragon = packer.has_real_dragon_assets
+    let has_weather = packer.has_real_weather_textures
+    let has_boss_bar = packer.has_real_boss_bar
+    let has_container_guis = packer.has_real_container_guis
+    let has_station_guis = packer.has_real_station_guis
+    let has_enderman = packer.has_real_enderman
+    let has_chest = packer.has_real_chest
+    let has_font = packer.has_real_font
+    let has_alex = packer.has_real_alex
+    let tiles_loaded = packer.jar_tiles_loaded
+    let ent_loaded = packer.entity_sheets_loaded
+    let clouds_bitmap = std.mem.take(mut packer.clouds_bitmap)
+    let anims = std.mem.take(mut packer.animated_tiles)
+    let effects = std.mem.take(mut packer.effects)
+    let terrain = std.mem.take(mut packer.terrain)
+    let tile_count = packer.next_tile.to_u64()
+    // No picture but a block's has smaller copies.
+    for key in packer.tile_cache.keys_view() {
+        if key.starts_with("block/") { continue }
+        if packer.tile_cache.lookup(key) is .Some(cached) && cached.0.to_u64() < unmipped.len() { unmipped[cached.0.to_u64()] = true }
+    }
+    for tid in 0u64..tile_count {
+        let tx = (tid % ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        let ty = (tid / ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        let tile: Vec<u8> = Vec.with_capacity(1_024u64)
+        for py in 0u64..16u64 {
+            let off = ((ty + py) * ATLAS_WIDTH.to_u64() + tx) * 4u64
+            for b in 0u64..64u64 { tile.push(packer.pixels[off + b]) }
+        }
+        let slot = mip_slot(tile.view_of(), unmipped[tid])
+        let sid = tid + MIP_SLOT_OFFSET.to_u64()
+        let sx = (sid % ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        let sy = (sid / ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        for py in 0u64..16u64 {
+            let off = ((sy + py) * ATLAS_WIDTH.to_u64() + sx) * 4u64
+            for b in 0u64..64u64 { packer.pixels[off + b] = slot[py * 64u64 + b] }
+        }
+    }
+    for i in 0u64..anims.len() {
+        if anims[i].tile_id >= ATLAS_MAX_TILES { continue }
+        let clear = false
+        for f in 0u64..anims[i].frames_rgba.len() { if has_clear_texel(anims[i].frames_rgba[f].view_of()) { clear = true } }
+        let smaller: Vec<Vec<u8>> = Vec.with_capacity(anims[i].frames_rgba.len())
+        for f in 0u64..anims[i].frames_rgba.len() {
+            smaller.push(mip_slot_of(anims[i].frames_rgba[f].view_of(), unmipped[anims[i].tile_id.to_u64()], clear))
+        }
+        anims[i].smaller = move smaller
+    }
+    let atlas_img = packer.into_image()
+    let alpha_len = atlas_img.pixels.len() / 4u64
+    let alpha: Vec<u8> = Vec.with_capacity(alpha_len)
+    for i in 0u64..alpha_len { alpha.push(atlas_img.pixels[i * 4u64 + 3u64]) }
+    reg.atlas_alpha = move alpha
+    reg.atlas_width = atlas_img.w
+    LoadedVanillaAssets {
+        atlas_img,
+        registry: move reg,
+        animated_tiles: move anims,
+        effects: move effects,
+        terrain: move terrain,
+        clouds_bitmap,
+        has_real_hud_sprites: has_hud,
+        has_real_survival_hud: has_surv,
+        has_real_destroy_stages: has_dest,
+        has_real_sun: has_sun,
+        has_real_moon: has_moon,
+        has_real_clouds: has_clouds,
+        has_real_end_sky: has_end_sky,
+        has_real_dragon_assets: has_dragon,
+        has_real_weather_textures: has_weather,
+        has_real_boss_bar: has_boss_bar,
+        has_real_container_guis: has_container_guis,
+        has_real_station_guis: has_station_guis,
+        has_real_enderman: has_enderman,
+        has_real_chest: has_chest,
+        has_real_font: has_font,
+        has_real_alex: has_alex,
+        entity_sheets_loaded: ent_loaded,
+        source_label: source_label.clone(),
+        jar_tiles_loaded: tiles_loaded,
+        jar_bytes_len: jar_bytes.len(),
+    }
+}

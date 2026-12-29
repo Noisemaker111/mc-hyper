@@ -1,0 +1,2293 @@
+/// Standalone MC Hyper pure-Blood 3D Minecraft 1.21.1 client (Phase 5 — 1:1 Real Mojang Assets).
+/// Loads 100% real Mojang `blockstates/*.json`, `models/block/*.json`, dynamic `1024x1024` block
+/// texture atlas, colormaps (`grass.png`, `foliage.png`), HUD sprites (`hotbar.png`,
+/// `hotbar_selection.png`, `crosshair.png`), `sun.png`, and 3D Fancy `clouds.png` directly from
+/// a real local Minecraft `1.21.1/client.jar`, and connects live over MC 1.21.1 (protocol 767)
+/// to stream real `.mca` worlds with 3-pass rendering (Opaque + Cutout + Translucent),
+/// smooth SkyLight/BlockLight + AO, Vanilla sky/sun/clouds/horizon fog, and playable physics/raycast.
+namespace voxel_client
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let msg = "$s\n"
+    let _res = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn ns_to_ms(ns: u64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+priv fn sync_selection_outline(
+    mut world: VoxelWorld,
+    reg: BakedRegistry,
+    hit_opt: Option<RaycastHit>,
+    view: OutlineView,
+    mut last_has: bool,
+) needs { WgpuHost } {
+    if hit_opt is .Some(hit) {
+        let outline = build_outline_mesh(world, reg, hit.bx, hit.by, hit.bz, view)
+        let vb = pack_vertices_bytes(outline.vertices.view_of())
+        let (ib, is_u16) = pack_indices_compact(outline.indices.view_of(), outline.vertices.len())
+        let _ = WgpuHost.upload_mesh_slot(SELECTION_GPU_SLOT, vb.view_of(), ib.view_of(), outline.indices.len().to_u32(), is_u16)
+        last_has = true
+        world.selection_active = true
+    } else {
+        if last_has {
+            let _ = WgpuHost.clear_mesh_slot(SELECTION_GPU_SLOT)
+            last_has = false
+        }
+        world.selection_active = false
+    }
+}
+
+priv fn sync_crack_overlay(mut world: VoxelWorld, reg: BakedRegistry, eye: [f64; 3], mut last: Vec<BlockCrack>) needs { WgpuHost } {
+    let shown = world.shown_cracks(eye)
+    let same = shown.len() == last.len()
+    if same { for i in 0u64..shown.len() { if shown[i] != last[i] { same = false } } }
+    world.crack_active = !shown.is_empty()
+    if same { return }
+    if shown.is_empty() {
+        let _ = WgpuHost.clear_mesh_slot(CRACK_GPU_SLOT)
+    } else {
+        let cm = build_cracks_mesh(world, reg, shown)
+        let vb = pack_vertices_bytes(cm.vertices.view_of())
+        let (ib, is_u16) = pack_indices_compact(cm.indices.view_of(), cm.vertices.len())
+        let _ = WgpuHost.upload_mesh_slot(CRACK_GPU_SLOT, vb.view_of(), ib.view_of(), cm.indices.len().to_u32(), is_u16)
+    }
+    last = move shown
+}
+
+/// Single source of truth for the active held item: matches `container.hotbar_item(selected_slot)`
+/// 1:1 from live server inventory (`ContainerSetContent` / `ContainerSetSlot`) and returns `.None`
+/// when empty or unsynced (never fabricates client-side items).
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderHandsWithItems
+pub fn resolve_held_item_synced(
+    selected_slot: u32,
+    container: ContainerScreenState,
+    reg: BakedRegistry,
+    _slot_tool_tiles: [u32],
+) -> Option<HeldItemKind> {
+    if !container.has_server_inventory {
+        return .None
+    }
+    held_item_kind(container.hotbar_item(selected_slot), reg)
+}
+
+priv fn upload_hand(cam: Camera, mut world: VoxelWorld, reg: BakedRegistry, mut hand: HandMoment, screen_h: f32) -> u64 needs { WgpuHost } {
+    if hand.main.item_id == ITEM_ID_FILLED_MAP { hand.main_map = world.maps.show(hand.main.map) }
+    if hand.off.item_id == ITEM_ID_FILLED_MAP { hand.off_map = world.maps.show(hand.off.map) }
+    let tiles = world.maps.changed_tiles()
+    for i in 0u64..tiles.len() { let _ = WgpuHost.update_atlas_tile(tiles[i].0, tiles[i].1.view_of()) }
+    let (sl, bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+    let vm = build_hand_mesh(cam, hand, vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()), reg)
+    if world.activation is .Some(shown) { emit_item_activation(mut vm, cam, shown, screen_h, reg) }
+    if vm.indices.len() == 0u64 {
+        let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
+        return 0u64
+    }
+    if world.dimension == DIM_NETHER { relight_quads_for_nether(mut vm) }
+    light_as_entities(mut vm)
+    let vb = pack_vertices_bytes(vm.vertices.view_of())
+    let (ib, is_u16) = pack_indices_compact(vm.indices.view_of(), vm.vertices.len())
+    let _ = WgpuHost.upload_mesh_slot(VIEWMODEL_GPU_SLOT, vb.view_of(), ib.view_of(), vm.indices.len().to_u32(), is_u16)
+    vm.indices.len() / 3u64
+}
+
+priv fn parse_open_ui_kind(name: str) -> u8 {
+    if name == "inventory" || name == "inv" { return CONTAINER_PLAYER_INV }
+    if name == "crafting" || name == "crafting_table" { return CONTAINER_CRAFTING_TABLE }
+    if name == "chest" || name == "chest27" { return CONTAINER_CHEST_27 }
+    if name == "large_chest" || name == "chest54" { return CONTAINER_CHEST_54 }
+    if name == "furnace" || name == "blast_furnace" || name == "smoker" { return CONTAINER_FURNACE }
+    if name == "enchanting" || name == "enchant" || name == "enchanting_table" { return CONTAINER_ENCHANTING }
+    CONTAINER_NONE
+}
+
+priv fn parse_ivec3_csv(s: str) -> Option<(i32, i32, i32)> {
+    if s.is_empty() { return .None }
+    let parts = s.split(",")
+    if parts.len() != 3u64 { return .None }
+    let x = try { std.num.parse_i64(parts[0u64])?.to_i32() } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let y = try { std.num.parse_i64(parts[1u64])?.to_i32() } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let z = try { std.num.parse_i64(parts[2u64])?.to_i32() } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some((x, y, z))
+}
+
+/// Finds a dry, non-submerged standing surface Y near `(wx, wz)` (never placing the player underwater/in lava).
+priv fn find_surface_y(world: VoxelWorld, reg: BakedRegistry, wx: i32, hint_y: i32, wz: i32) -> f32 {
+    let y = if world.dimension == DIM_OVERWORLD { 256 } else { hint_y + 24 }
+    let min_y = if world.dimension == DIM_OVERWORLD { 60 } else { hint_y - 48 }
+    while y >= min_y {
+        let blk = world.get_block(wx, y, wz); let a1 = world.get_block(wx, y + 1, wz); let a2 = world.get_block(wx, y + 2, wz)
+        let dry = !reg.is_solid_collider(a1) && !reg.is_solid_collider(a2) && !is_water_state(a1) && !is_water_state(a2) && !is_lava_state(a1) && !is_lava_state(a2)
+        if (reg.is_solid_collider(blk) || is_water_state(blk)) && dry { return (y + 1).to_f32() }
+        y -= 1
+    }
+    hint_y.to_f32()
+}
+
+priv fn parse_vec3_csv(s: str) -> Option<math.Vec3> {
+    if s.is_empty() { return .None }
+    let parts = s.split(",")
+    if parts.len() != 3u64 { return .None }
+    let x = try { std.num.parse_f64(parts[0u64])?.to_f32() } catch { std.Malformed { .. } => return .None }
+    let y = try { std.num.parse_f64(parts[1u64])?.to_f32() } catch { std.Malformed { .. } => return .None }
+    let z = try { std.num.parse_f64(parts[2u64])?.to_f32() } catch { std.Malformed { .. } => return .None }
+    .Some(math.Vec3.new(x, y, z))
+}
+
+priv fn push_draw_lists_3pass(
+    world: VoxelWorld,
+    cam: Camera,
+    mut op_slots: std.bytes.Bytes,
+    mut cut_slots: std.bytes.Bytes,
+    mut tr_slots: std.bytes.Bytes,
+) -> (u64, u32, u32, u32) needs { WgpuHost } {
+    let (vis, oc, cc, tc) = world.cull_visible_slots_3pass(
+        cam.frustum(),
+        cam.position.x,
+        cam.position.z,
+        mut op_slots,
+        mut cut_slots,
+        mut tr_slots,
+    )
+    let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_OPAQUE, op_slots.view_of(), oc)
+    let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_CUTOUT, cut_slots.view_of(), cc)
+    let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_TRANSLUCENT, tr_slots.view_of(), tc)
+
+    (vis, oc, cc, tc)
+}
+
+priv struct HeadlessConfig {
+    host: str
+    port: u16
+    username: str
+    assets_path: str
+    assets_dir: str
+    world_dir: str
+    min_chunks: u64
+    settle_ms: u64
+    eye_csv: str
+    look_csv: str
+    sun_csv: str
+    time_of_day_override: i64
+    selected_slot_in: u32
+    held_tool_name: str
+    crack_stage_in: i32
+    armor_override: i32
+    air_override: i32
+    dim_override_str: str
+    weather_override_str: str
+    join_cmd: str
+    post_join_cmd: str
+    chat_send_msg: str
+    use_block_csv: str
+    enchant_setup: bool
+    furnace_setup: bool
+    furnace_wait_ms: u64
+    click_enchant_row: i32
+    hover_enchant_row: i32
+    wait_respawn: bool
+    open_ui_str: str
+    verify_container_sync: bool
+    input_trace_path: str
+    show_f3: bool
+    demo_edit: bool
+    out_path: str
+    width: u32
+    height: u32
+    bench_frames: u64
+}
+
+/// Connects live over TCP to a multi-chunk MC 1.21.1 server (`mchyper-blood --world <real-vanilla-dir>`
+/// or Vanilla 1.21.1), loads 100% real Mojang blockstates/models/textures/HUD/sun/clouds from `client.jar`,
+/// propagates/applies real SkyLight+BlockLight, renders a 1080p proof PNG with 3-pass WebGPU rendering,
+/// and reports honest geometry, texture, and frame-time measurements.
+priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
+    needs { std.sys.Random, std.sys.Dns, http.Client, http.ClientFetchCtrl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost }
+{
+    let host = cfg.host
+    let port = cfg.port
+    let username = cfg.username
+    let assets_path = cfg.assets_path
+    let assets_dir = cfg.assets_dir
+    let world_dir = cfg.world_dir
+    let min_chunks = cfg.min_chunks
+    let settle_ms = cfg.settle_ms
+    let eye_csv = cfg.eye_csv
+    let look_csv = cfg.look_csv
+    let sun_csv = cfg.sun_csv
+    let time_of_day_override = cfg.time_of_day_override
+    let selected_slot_in = cfg.selected_slot_in
+    let held_tool_name = cfg.held_tool_name
+    let crack_stage_in = cfg.crack_stage_in
+    let armor_override = cfg.armor_override
+    let air_override = cfg.air_override
+    let dim_override_str = cfg.dim_override_str
+    let weather_override_str = cfg.weather_override_str
+    let join_cmd = cfg.join_cmd
+    let post_join_cmd = cfg.post_join_cmd
+    let chat_send_msg = cfg.chat_send_msg
+    let use_block_csv = cfg.use_block_csv
+    let enchant_setup = cfg.enchant_setup
+    let furnace_setup = cfg.furnace_setup
+    let furnace_wait_ms = cfg.furnace_wait_ms
+    let click_enchant_row = cfg.click_enchant_row
+    let hover_enchant_row = cfg.hover_enchant_row
+    let wait_respawn = cfg.wait_respawn
+    let open_ui_str = cfg.open_ui_str
+    let verify_container_sync = cfg.verify_container_sync
+    let input_trace_path = cfg.input_trace_path
+    let show_f3 = cfg.show_f3
+    let demo_edit = cfg.demo_edit
+    let out_path = cfg.out_path
+    let width = cfg.width
+    let height = cfg.height
+    let bench_frames = cfg.bench_frames
+    let t_start = std.sys.Clock.now()
+
+    // 1. Load 100% real Mojang 1.21.1 blockstates, models, dynamic 1024x1024 atlas, HUD sprites, sun, and clouds.
+    let t_atlas0 = std.sys.Clock.now()
+    let assets_res = try load_vanilla_assets_from_jar(assets_path)
+    let assets = match assets_res {
+        .Ok(a) => a,
+        .Err(e) => {
+            write_line("error: failed to load real Minecraft 1.21.1 client.jar ($e); pass --assets <path/to/1.21.1/client.jar>")
+            return 13u8
+        },
+    }
+    let t_atlas1 = std.sys.Clock.now()
+
+    // 2. Initialize WebGPU host & upload real 1024x1024 Mojang atlas BEFORE chunk streaming
+    //    so one-time GPU driver shader-compilation memory doesn't stack on top of 625+ chunks.
+    let .Ok(bk) = try GpuBookkeeper.new(width, height, 1u64) else {
+        write_line("error: failed to initialize pkg/gpu bookkeeper")
+        return 1u8
+    }
+
+    let t_gpu0 = std.sys.Clock.now()
+    if assets.terrain.is_empty() { write_line("warn: the game's terrain shaders cannot be read; the client's own draw the ground") }
+    let init_rc = init_wgpu_renderer_with(width, height, assets.terrain.view_of())
+    if init_rc != 0 {
+        write_line("error: wgpu_host_init failed with code $init_rc")
+        return 2u8
+    }
+    defer {
+        let _sd = WgpuHost.shutdown()
+    }
+    let adapter = query_adapter_name()
+    let t_gpu1 = std.sys.Clock.now()
+
+    let atlas_w = assets.atlas_img.w
+    let atlas_h = assets.atlas_img.h
+    let up_atlas = WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), atlas_w, atlas_h)
+    if up_atlas != 0 {
+        write_line("error: wgpu_host_upload_atlas failed with code $up_atlas")
+        return 3u8
+    }
+    let anim_uploads_total = assets.tick_animations_gpu(0u64)
+    // Stamp atlas content into the frame bookkeeper now and release the 4 MB CPU staging copy.
+    let empty_uni: [u8; 4] = [0u8; 4]
+    bk.stamp_scene(empty_uni, assets.atlas_img.pixels.view_of())
+    assets.atlas_img.pixels = []
+
+    // 3. Connect live over MC 1.21.1 (protocol 767) and stream real Vanilla `.mca` chunks.
+    let t_join0 = std.sys.Clock.now()
+    let conn_res = try McClientConn.join(host, port, username, Account.from_outside())
+    let conn = match conn_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            write_line("error: live MC 1.21.1 connect to $host:$port failed ($e)")
+            return 11u8
+        },
+    }
+    if conn.phase == ClientPhase.Disconnected {
+        write_line("error: $host:$port turned the client away: ${login_said(conn.disconnect_reason, assets.registry.lang_en_us)}")
+        conn.close()
+        return 11u8
+    }
+
+    let world = VoxelWorld.new()
+    world.learn_colliders(assets.registry)
+    let wait_budget_ns: u64 = if min_chunks > 200u64 { 90_000_000_000u64 } else { 25_000_000_000u64 }
+    let deadline_ns = std.sys.Clock.now() + wait_budget_ns
+    let ready_since_ns: u64 = 0u64
+    let settle_ns: u64 = settle_ms * 1_000_000u64
+    let alive = true
+    let join_cmd_sent = false
+
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { break }
+        if !join_cmd.is_empty() && !join_cmd_sent && conn.phase == ClientPhase.Play && conn.got_pos {
+            join_cmd_sent = true
+            let _ = conn.send_chat_command(join_cmd)
+        }
+        let respawn_ok = !wait_respawn || conn.respawn_count > 0u64
+        let is_ready = conn.phase == ClientPhase.Play
+            && respawn_ok
+            && conn.chunks_received >= min_chunks
+            && conn.got_pos
+            && conn.tx.len() == 0u64
+        if is_ready {
+            if ready_since_ns == 0u64 { ready_since_ns = now }
+            if now - ready_since_ns >= settle_ns { break }
+        } else {
+            ready_since_ns = 0u64
+        }
+        let wait_ns = if is_ready { 5_000_000u64 } else { 20_000_000u64 }
+        alive = conn.poll_step(mut world, wait_ns)
+        if !alive { break }
+    }
+
+    if !(conn.phase == ClientPhase.Play && conn.chunks_received >= min_chunks && conn.got_pos) {
+        write_line("error: live join to $host:$port incomplete (chunks=${conn.chunks_received}/${min_chunks}, got_pos=${conn.got_pos}, respawns=${conn.respawn_count})")
+        conn.close()
+        return 11u8
+    }
+
+    // Optional live post-join/post-respawn server command (e.g. `/weather rain`, `/time set 12000`, `/tp 0 66 48`)
+    // Supports `;`-separated multiple commands pumped cleanly in order!
+    if !post_join_cmd.is_empty() && alive {
+        let cmds = post_join_cmd.split(";")
+        for ci in 0u64..cmds.len() {
+            let one_cmd = cmds[ci].trim()
+            if one_cmd.is_empty() { continue }
+            let _ = conn.send_chat_command(one_cmd)
+            let cmd_end = std.sys.Clock.now() + 250_000_000u64
+            while std.sys.Clock.now() < cmd_end {
+                if !conn.poll_step(mut world, 15_000_000u64) { break }
+            }
+        }
+        let tail_end = std.sys.Clock.now() + 450_000_000u64
+        while std.sys.Clock.now() < tail_end {
+            if !conn.poll_step(mut world, 15_000_000u64) { break }
+        }
+    }
+
+    // Optional live Protocol 767 C2S ChatMessage (0x06) / ChatCommand (0x04) loopback test!
+    let chat_loopback_ok = false
+    if !chat_send_msg.is_empty() && alive {
+        let before_chat = conn.chat_messages.len()
+        let _ = conn.send_chat_or_command(chat_send_msg)
+        let chat_end = std.sys.Clock.now() + 450_000_000u64
+        while std.sys.Clock.now() < chat_end {
+            if !conn.poll_step(mut world, 15_000_000u64) { break }
+            if conn.chat_messages.len() > before_chat {
+                chat_loopback_ok = true
+                break
+            }
+        }
+    }
+
+    // Optional live right-click (`UseItemOn 0x38`) on an interactive server block (e.g. Enchanting Table or Furnace)
+    // followed by optional automatic Enchanting or Furnace live smelting (`ContainerClick 0x0E` + `ContainerSetData 0x14`)!
+    let enchant_click_verified = false
+    let furnace_smelt_verified = false
+    if parse_ivec3_csv(use_block_csv) is .Some((ubx, uby, ubz)) && alive {
+        if enchant_setup {
+            // Place Diamond Sword into hotbar slot 0 and Lapis Lazuli into hotbar slot 1 cleanly before opening table
+            let _ = conn.send_set_held_item(0u32)
+            let _ = conn.send_chat_command("give diamond_sword 1")
+            let g1 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < g1 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            let _ = conn.send_set_held_item(1u32)
+            let _ = conn.send_chat_command("give lapis_lazuli 64")
+            let g2 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < g2 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            let _ = conn.send_set_held_item(selected_slot_in)
+        } else if furnace_setup {
+            // Place Raw Iron into hotbar slot 0 and Coal into hotbar slot 1 before right-clicking Furnace!
+            let _ = conn.send_set_held_item(0u32)
+            let _ = conn.send_chat_command("give raw_iron 16")
+            let g1 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < g1 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            let _ = conn.send_set_held_item(1u32)
+            let _ = conn.send_chat_command("give coal 16")
+            let g2 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < g2 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            let _ = conn.send_set_held_item(selected_slot_in)
+        }
+        let _ = conn.send_place_block(ubx, uby, ubz, 1, 0.5f32, 1.0f32, 0.5f32)
+        let u_end = std.sys.Clock.now() + 600_000_000u64
+        while std.sys.Clock.now() < u_end {
+            if !conn.poll_step(mut world, 15_000_000u64) { break }
+            if conn.container.is_open() && conn.container.content_packets_received > 0u64 {
+                if conn.container.kind != CONTAINER_ENCHANTING || conn.container.data_packets_received >= 10u64 {
+                    break
+                }
+            }
+        }
+        if furnace_setup && conn.container.kind == CONTAINER_FURNACE {
+            let wid = conn.container.window_id
+            // Shift-click Raw Iron (`item_id = 810`) into Furnace input slot 0
+            let raw_slot: i16 = -1i16
+            for si in 3u64..conn.container.open_slots.len() {
+                if conn.container.open_slots[si].item_id == 810 && conn.container.open_slots[si].count > 0 {
+                    raw_slot = si.to_i16()
+                    break
+                }
+            }
+            if raw_slot >= 3i16 {
+                let _ = conn.send_container_click(wid, conn.container.state_id, raw_slot, 0u8, 1)
+                let t1 = std.sys.Clock.now() + 250_000_000u64
+                while std.sys.Clock.now() < t1 {
+                    if !conn.poll_step(mut world, 10_000_000u64) { break }
+                }
+            }
+            // Shift-click Coal (`item_id = 803`) into Furnace fuel slot 1
+            let coal_slot: i16 = -1i16
+            for si in 3u64..conn.container.open_slots.len() {
+                if conn.container.open_slots[si].item_id == 803 && conn.container.open_slots[si].count > 0 {
+                    coal_slot = si.to_i16()
+                    break
+                }
+            }
+            if coal_slot >= 3i16 {
+                let _ = conn.send_container_click(wid, conn.container.state_id, coal_slot, 0u8, 1)
+                let t2 = std.sys.Clock.now() + 250_000_000u64
+                while std.sys.Clock.now() < t2 {
+                    if !conn.poll_step(mut world, 10_000_000u64) { break }
+                }
+            }
+            // Poll live Protocol 767 smelting ticks (`ContainerSetData 0x14` + `ContainerSetContent 0x13`)
+            // so the furnace burns coal, finishes smelting at least 1 Iron Ingot if wait >= 10s, and shows live flame + arrow progress!
+            let wait_ns = if furnace_wait_ms > 0u64 { furnace_wait_ms * 1_000_000u64 } else { 14_500_000_000u64 }
+            let smelt_end = std.sys.Clock.now() + wait_ns
+            while std.sys.Clock.now() < smelt_end {
+                if !conn.poll_step(mut world, 20_000_000u64) { break }
+                if conn.container.furnace_burn_time > 0i16 && conn.container.furnace_cook_time >= 100i16 {
+                    let has_ingot = conn.container.open_slots.len() > 2u64 && conn.container.open_slots[2u64].item_id == 811 && conn.container.open_slots[2u64].count > 0
+                    if has_ingot || wait_ns < 11_000_000_000u64 {
+                        break
+                    }
+                }
+            }
+            if conn.container.furnace_burn_time > 0i16 && conn.container.furnace_cook_time > 0i16 && conn.container.data_packets_received > 0u64 {
+                furnace_smelt_verified = true
+            }
+        }
+        if enchant_setup && conn.container.kind == CONTAINER_ENCHANTING {
+            let wid = conn.container.window_id
+            // Shift-click an enchantable sword/pickaxe (`838` diamond_sword, `833` iron_sword, `840` diamond_pickaxe) into slot 0
+            let sw_slot: i16 = -1i16
+            for si in 2u64..conn.container.open_slots.len() {
+                let id = conn.container.open_slots[si].item_id
+                if id == 838 || id == 840 || id == 833 || id == 835 {
+                    sw_slot = si.to_i16()
+                    break
+                }
+            }
+            if sw_slot >= 2i16 {
+                let _ = conn.send_container_click(wid, conn.container.state_id, sw_slot, 0u8, 1)
+                let t1 = std.sys.Clock.now() + 300_000_000u64
+                while std.sys.Clock.now() < t1 {
+                    if !conn.poll_step(mut world, 10_000_000u64) { break }
+                }
+            }
+            // Shift-click Lapis Lazuli (`item_id = 807`) into slot 1
+            let lap_slot: i16 = -1i16
+            for si in 2u64..conn.container.open_slots.len() {
+                if conn.container.open_slots[si].item_id == 807 && conn.container.open_slots[si].count > 0 {
+                    lap_slot = si.to_i16()
+                    break
+                }
+            }
+            if lap_slot >= 2i16 {
+                let _ = conn.send_container_click(wid, conn.container.state_id, lap_slot, 0u8, 1)
+                let t2 = std.sys.Clock.now() + 300_000_000u64
+                while std.sys.Clock.now() < t2 {
+                    if !conn.poll_step(mut world, 10_000_000u64) { break }
+                }
+            }
+            if click_enchant_row >= 0 && click_enchant_row <= 2 {
+                let _ = conn.send_container_button_click(wid, click_enchant_row.to_u8())
+                let t3 = std.sys.Clock.now() + 350_000_000u64
+                while std.sys.Clock.now() < t3 {
+                    if !conn.poll_step(mut world, 10_000_000u64) { break }
+                }
+                if conn.container.open_slots.len() > 0u64 && conn.container.open_slots[0u64].enchanted {
+                    enchant_click_verified = true
+                }
+            }
+        }
+    }
+
+    // Optional live Protocol 767 ContainerClick (0x0E) + ContainerClose (0x0F) + SetContainerSlot/Content round-trip verification!
+    let container_sync_verified = false
+    let container_sync_summary: str = "skipped"
+    if verify_container_sync && alive {
+        // 1. Ensure player has 4 oak logs via `/give oak_log 4` and wait for SetContainerSlot/Content sync
+        let _ = conn.send_chat_command("give oak_log 4")
+        let t_g = std.sys.Clock.now() + 300_000_000u64
+        while std.sys.Clock.now() < t_g {
+            if !conn.poll_step(mut world, 15_000_000u64) { break }
+        }
+        // Locate oak_log (item_id = 132) in player hotbar slots 36..44
+        let log_slot: i16 = -1i16
+        for hs in 36u64..45u64 {
+            if hs < conn.container.player_slots.len() && conn.container.player_slots[hs].item_id == 132 && conn.container.player_slots[hs].count > 0 {
+                log_slot = hs.to_i16()
+                break
+            }
+        }
+        if log_slot >= 36i16 {
+            let before_slots = conn.container.slot_packets_received
+            let before_content = conn.container.content_packets_received
+            // Pick up oak_log stack from hotbar -> carried cursor
+            let _ = conn.send_container_click(0u8, conn.container.state_id, log_slot, 0u8, 0)
+            let t1 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < t1 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            let picked_id = conn.container.carried.item_id
+            // Place 1 oak_log (right-click button=1) into 2x2 craft slot 1
+            let _ = conn.send_container_click(0u8, conn.container.state_id, 1i16, 1u8, 0)
+            let t2 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < t2 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            // Return remaining carried logs back to original hotbar slot
+            let _ = conn.send_container_click(0u8, conn.container.state_id, log_slot, 0u8, 0)
+            let t3 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < t3 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            // Shift-click craft output slot 0 (`4x oak_planks`, item_id = 36) into inventory!
+            let _ = conn.send_container_click(0u8, conn.container.state_id, 0i16, 0u8, 1)
+            let t4 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < t4 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            // Close container cleanly via C2S ContainerClose (0x0F)
+            let _ = conn.send_container_close(0u8)
+            let t5 = std.sys.Clock.now() + 120_000_000u64
+            while std.sys.Clock.now() < t5 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            let planks_found: i32 = 0
+            for ps in 9u64..45u64 {
+                if ps < conn.container.player_slots.len() && conn.container.player_slots[ps].item_id == 36 {
+                    planks_found += conn.container.player_slots[ps].count
+                }
+            }
+            let delta_pkts = (conn.container.slot_packets_received - before_slots) + (conn.container.content_packets_received - before_content)
+            container_sync_verified = picked_id == 132 && planks_found >= 4 && delta_pkts > 0u64
+            container_sync_summary = "picked_item=${picked_id} crafted_oak_planks=${planks_found} sync_pkts=${delta_pkts} ok=${container_sync_verified}"
+        } else {
+            container_sync_summary = "no_oak_log_in_hotbar"
+        }
+    }
+    let t_joined = std.sys.Clock.now()
+
+    let active_dim: u8 = if !dim_override_str.is_empty() {
+        parse_dimension_id(dim_override_str)
+    } else {
+        conn.dimension
+    }
+    world.dimension = active_dim
+
+    // 3. Settle player physics on the real Vanilla terrain.
+    let px_f = conn.player_x.to_f32()
+    let pz_f = conn.player_z.to_f32()
+    let ground_y = find_surface_y(world, assets.registry, floor_f32_to_i32(px_f), floor_f32_to_i32(conn.player_y.to_f32()), floor_f32_to_i32(pz_f))
+    let own = OwnPlayer.new([px_f.to_f64(), ground_y.to_f64() + 1.5, pz_f.to_f64()])
+    for _ in 0u64..40u64 {
+        let afloat = own.mover.in_water
+        own.tick(world, MoveKeys { jump: afloat })
+    }
+    own.mover.gave.clear()
+    let feet = own.feet()
+    let own_eye = own.eye_at(1.0f32)
+
+    let selected_slot: u32 = if conn.combat.has_forced_hotbar { conn.combat.forced_hotbar_slot % HOTBAR_SLOTS } else { selected_slot_in % HOTBAR_SLOTS }
+    let local_broken: u64 = 0u64
+    let local_placed: u64 = 0u64
+    if demo_edit && alive {
+        let eye = own_eye
+        let break_dir = math.Vec3.new(1.5f32, -1.7f32, 2.3f32).normalize_or_zero()
+        if raycast_world(world, assets.registry, eye, break_dir, RAYCAST_REACH_BLOCKS) is .Some(bhit) {
+            let _ = conn.send_start_dig(bhit.bx, bhit.by, bhit.bz, bhit.face_id)
+            let _ = conn.send_finish_dig(bhit.bx, bhit.by, bhit.bz, bhit.face_id)
+            let _ = world.set_block(bhit.bx, bhit.by, bhit.bz, STATE_AIR)
+            local_broken += 1u64
+        }
+        let _ = conn.send_set_held_item(selected_slot)
+        let place_dir = math.Vec3.new(2.2f32, -2.0f32, 1.1f32).normalize_or_zero()
+        if raycast_world(world, assets.registry, eye, place_dir, RAYCAST_REACH_BLOCKS) is .Some(phit) {
+            let tx = phit.bx + phit.nx
+            let ty = phit.by + phit.ny
+            let tz = phit.bz + phit.nz
+            if !player_aabb_intersects_block(feet, tx, ty, tz) {
+                let held_it = conn.container.hotbar_item(selected_slot)
+                if !held_it.is_empty() {
+                    let (_tt, blk_st) = assets.registry.item_visual(held_it.item_id)
+                    if blk_st > 0u16 { let _ = world.set_block(tx, ty, tz, blk_st) }
+                }
+                let _ = conn.send_place_block(phit.bx, phit.by, phit.bz, phit.face_id, phit.cursor_x, phit.cursor_y, phit.cursor_z)
+                local_placed += 1u64
+            }
+        }
+        let pump_end = std.sys.Clock.now() + 140_000_000u64
+        while std.sys.Clock.now() < pump_end {
+            if !conn.poll_step(mut world, 10_000_000u64) { break }
+        }
+    }
+
+    let ack_count = conn.ack_block_changes
+    let pkt_in = conn.packets_in
+    let pkt_out = conn.packets_out
+    let eid = conn.entity_id
+    let comp_th = conn.threshold
+    let regs = conn.registries_received
+    assets.registry.learn_trims(world.registries)
+    let c_recv = conn.chunks_received
+    let s_dec = conn.sections_decoded
+    let solid_b = conn.solid_blocks
+    let conn_ns = conn.connect_ns
+    let wire_biomes_varied = conn.has_varied_wire_biomes
+    let wire_entities_count = world.entities.len()
+    let live_game_mode = conn.game_mode
+    let live_health = conn.health
+    let live_food = conn.food
+    let live_armor = if armor_override >= 0 { armor_override } else if conn.got_armor { conn.armor } else { worn_armor_points(conn.container.player_slots.view_of()) }
+    let live_air = if air_override >= 0 { air_override } else { conn.air }
+    let live_using_item = conn.self_using_item
+    // `speed` as the server says it, for a picture of somebody standing: not sprinting.
+    let live_pace = ViewPace { speed: conn.combat.own_attributes[ATTRIBUTE_MOVEMENT_SPEED.to_u64()].to_f32(), walking: conn.combat.walk_speed, flying: (conn.combat.abilities_flags & 2u8) != 0u8 }
+    if conn.combat.border_updates > 0u64 {
+        world.border = conn.combat.border_now()
+        world.entities_dirty = true
+    }
+    let live_xp_bar = conn.xp_progress
+    let live_xp_lvl = conn.xp_level
+    let (live_hearts, live_mount_hp, live_jump_bar) = vehicle_hud(world, conn.combat.riding_vehicle_eid)
+    let got_hp = conn.got_health
+    let got_xp = conn.got_experience
+    let got_armor = conn.got_armor
+    // A still frame shows a title as it stands once faded in.
+    for _ in 0i32..conn.combat.title_fade_in { conn.combat.tick_titles() }
+    let (live_title, live_subtitle, live_title_alpha) = (conn.combat.title.clone(), conn.combat.subtitle.clone(), conn.combat.title_alpha())
+    let (live_action, live_action_alpha) = (conn.combat.action_bar.clone(), conn.combat.action_bar_alpha())
+    let live_players = tab_entries(conn.player_names_by_uuid, conn.player_status_by_uuid)
+    let live_chat = std.mem.take(mut conn.chat_messages)
+    let live_dead_ticks = conn.combat.dead_ticks
+    let (live_hardcore, live_ticks_frozen) = (conn.hardcore, conn.ticks_frozen)
+    let (live_max_health, live_absorption) = (conn.combat.max_health, conn.absorption)
+    let respawn_cnt = conn.respawn_count
+    let live_self_id = conn.entity_id
+    let live_container = conn.container.clone_snapshot()
+    let live_boss_bar = conn.boss_bar.clone_snapshot(); let live_sidebar = conn.scoreboard.sidebar(); let live_mob_effects = conn.mob_effects
+    let live_rain_level = conn.rain_level
+    let live_thunder_level = conn.thunder_level
+    let live_weather_events = conn.weather_events_received
+    let live_time_of_day = conn.time_of_day; let live_world_age = conn.world_age
+    let got_wire_time = conn.got_time_of_day
+    let force_snow_weather = weather_override_str == "snow"
+    if weather_override_str == "rain" || weather_override_str == "snow" {
+        live_rain_level = 1.0f32
+    } else if weather_override_str == "clear" {
+        live_rain_level = 0.0f32
+        live_thunder_level = 0.0f32
+    }
+    let req_ui = parse_open_ui_kind(open_ui_str)
+    if req_ui != CONTAINER_NONE && !live_container.is_open() {
+        if req_ui == CONTAINER_PLAYER_INV {
+            live_container.open_player_inventory()
+        } else if req_ui == CONTAINER_CRAFTING_TABLE {
+            live_container.open_server_window(1u8, WINDOW_TYPE_CRAFTING_TABLE, "Crafting")
+        } else if req_ui == CONTAINER_CHEST_54 {
+            live_container.open_server_window(1u8, WINDOW_TYPE_GENERIC_9X6, "Large Chest")
+        } else if req_ui == CONTAINER_FURNACE {
+            live_container.open_server_window(1u8, WINDOW_TYPE_FURNACE, "Furnace")
+        } else if req_ui == CONTAINER_ENCHANTING {
+            live_container.open_server_window(1u8, WINDOW_TYPE_ENCHANTMENT, "Enchant")
+        } else {
+            live_container.open_server_window(1u8, WINDOW_TYPE_GENERIC_9X3, "Chest")
+        }
+    }
+    if hover_enchant_row >= 0 && hover_enchant_row <= 2 && live_container.kind == CONTAINER_ENCHANTING {
+        live_container.hovered_enchant_row = hover_enchant_row
+    }
+    let cont_content_pkts = live_container.content_packets_received
+    let cont_slot_pkts = live_container.slot_packets_received
+    let cont_data_pkts = live_container.data_packets_received
+    let cont_open_kind = live_container.kind
+    let furn_burn = live_container.furnace_burn_time
+    let furn_dur = live_container.furnace_burn_duration
+    let furn_cook = live_container.furnace_cook_time
+    let furn_tot = live_container.furnace_cook_total
+    let furn_s0_id = if live_container.open_slots.len() > 0u64 { live_container.open_slots[0u64].item_id } else { 0 }
+    let furn_s0_cnt = if live_container.open_slots.len() > 0u64 { live_container.open_slots[0u64].count } else { 0 }
+    let furn_s1_id = if live_container.open_slots.len() > 1u64 { live_container.open_slots[1u64].item_id } else { 0 }
+    let furn_s1_cnt = if live_container.open_slots.len() > 1u64 { live_container.open_slots[1u64].count } else { 0 }
+    let furn_s2_id = if live_container.open_slots.len() > 2u64 { live_container.open_slots[2u64].item_id } else { 0 }
+    let furn_s2_cnt = if live_container.open_slots.len() > 2u64 { live_container.open_slots[2u64].count } else { 0 }
+    let ench_c0 = live_container.enchant_cost_0
+    let ench_c1 = live_container.enchant_cost_1
+    let ench_c2 = live_container.enchant_cost_2
+    let ench_id0 = live_container.enchant_id_0
+    let ench_id1 = live_container.enchant_id_1
+    let ench_id2 = live_container.enchant_id_2
+    let ench_l0 = live_container.enchant_lvl_0
+    let ench_l1 = live_container.enchant_lvl_1
+    let ench_l2 = live_container.enchant_lvl_2; let live_server_vd = conn.view_distance.to_u32()
+    let live_uuid_hi = conn.player_uuid_hi
+    let live_uuid_lo = conn.player_uuid_lo
+    if !input_trace_path.is_empty() {
+        let trace_cam = if parse_vec3_csv(eye_csv.clone()) is .Some(ev) && parse_vec3_csv(look_csv.clone()) is .Some(lv) {
+            Camera.look_at(ev, lv, width, height)
+        } else {
+            let eye = own_eye
+            Camera.look_at(eye, math.Vec3.new(eye.x - 18.0f32, eye.y - 3.5f32, eye.z - 22.0f32), width, height)
+        }
+        run_input_trace_on_conn(mut conn, world, assets.registry, trace_cam, width, height, selected_slot, input_trace_path)
+    }
+    let live_teams = team_colours(world, conn.scoreboard)
+    conn.close()
+
+    // If `--world-dir` was provided and the wire server sent uniform biomes or no `.mca` entities,
+    // overlay authentic 4x4x4 biomes from `region/*.mca` and real entities from `entities/*.mca`!
+    let (mca_biome_secs, mca_ents) = if !world_dir.is_empty() {
+        world.overlay_real_mca_biomes_and_entities(world_dir, McaOverlayOptions { biomes: !wire_biomes_varied, entities: true })
+    } else {
+        (0u64, 0u64)
+    }
+
+    // 4. Build camera (explicit --eye/--look or natural standing player eye view over real Vanilla terrain).
+    let cam = if parse_vec3_csv(eye_csv) is .Some(ev) && parse_vec3_csv(look_csv) is .Some(lv) {
+        Camera.look_at(ev, lv, width, height)
+    } else {
+        let eye = own_eye
+        let tgt = math.Vec3.new(eye.x - 18.0f32, eye.y - 3.5f32, eye.z - 22.0f32)
+        Camera.look_at(eye, tgt, width, height)
+    }
+    world.set_surface_focus(cam.position.x, cam.position.y, cam.position.z)
+
+    // A client has ticked for a second by the time anyone sees the world: finish server
+    // teleport interpolation and fly projectiles from their spawn velocity.
+    for _ in 0u32..20u32 {
+        step_entity_lerps(mut world, 0.05f32)
+    }
+    // Items were dropped as the place was built, long enough ago to have come to rest.
+    for _ in 0u32..100u32 { step_dropped_items(mut world, assets.registry) }
+    let t_mesh0 = std.sys.Clock.now()
+    world.view_yaw_deg = cam.yaw_deg
+    world.view_pitch_deg = cam.pitch_deg
+    world.sky_darken_levels = sky_darken_levels(active_dim, if time_of_day_override >= 0i64 { time_of_day_override } else { live_time_of_day }, live_rain_level, live_thunder_level)
+    let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+    let held_item_id = live_container.hotbar_item(selected_slot).item_id
+    let is_scoping = live_using_item && held_item_id == ITEM_ID_SPYGLASS
+    // The view as it is once settled: a bow drawn all the way, and whoever died lying down.
+    live_pace.scoping = is_scoping
+    if live_using_item && held_item_id == ITEM_ID_BOW { live_pace.drawn = .Some(20) }
+    let lying: f32 = if got_hp && live_health <= 0.0f32 { 20.0f32 } else { -1.0f32 }
+    let eye_in_fluid = is_water_state(eye_blk) || is_lava_state(eye_blk)
+    cam.fov_y_rad = ViewClock.at_rest(live_pace.width(1.0f32)).degrees(70.0f32, 1.0f32, eye_in_fluid, lying, 1.0f32) * 0.017453292f32
+    cam.hand_fov_rad = view_height(70.0f32, 1.0f32, eye_in_fluid, lying) * 0.017453292f32
+    if lying >= 0.0f32 { cam.blow = .Some(blow_matrix(-1.0f32, HURT_LASTS.to_f32(), 0.0f32, 1.0f32, lying)) }
+    // One still picture: columns this camera does not see are not built.
+    let unseen = world.leave_out_unseen_columns(cam.frustum(), assets.registry)
+    let (chunks_uploaded, sections_meshed) = world.flush_dirty_to_gpu(assets.registry, 0.75f32)
+    let t_mesh1 = std.sys.Clock.now()
+
+    let stats_pre = world.aggregate_stats()
+    if stats_pre.indices == 0u64 && unseen == 0u64 {
+        write_line("error: joined server $host:$port (${c_recv} chunks) but world mesh has 0 triangles")
+        return 12u8
+    }
+
+    let _ = world.keep_clouds(assets.clouds_bitmap.view_of(), cam.position, (live_world_age % 102_400i64).to_f32() * CLOUD_DRIFT_A_TICK)
+    let stats = world.aggregate_stats()
+
+    // Raycast from camera eye for authentic wireframe block selection (and optional live crack stage overlay).
+    let target_hit = raycast_world(world, assets.registry, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
+    let sel_has = false
+    sync_selection_outline(mut world, assets.registry, target_hit, OutlineView.of(cam, width, height), mut sel_has)
+
+    let cracks_up: Vec<BlockCrack> = []
+    if crack_stage_in >= 0 {
+        if target_hit is .Some(th) { world.set_crack(live_self_id, th.bx, th.by, th.bz, crack_stage_in) }
+    }
+    sync_crack_overlay(mut world, assets.registry, [cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()], mut cracks_up)
+
+    // Upload authentic first-person held block / tool viewmodel (rendered in depth-cleared Pass 4.5).
+    let vm_swing: f32 = if world.crack_active { 0.35f32 } else { 0.0f32 }
+    let player_is_slim = upload_player_skin_from_jar(assets_path.clone(), live_uuid_hi, live_uuid_lo)
+    live_container.player_slim = player_is_slim
+    // The death screen keeps the hand (`GameRenderer.renderItemInHand` has no death check).
+    let holder = Holder { id: 1, x: cam.position.x.to_f64(), y: cam.position.y.to_f64() - 1.62, z: cam.position.z.to_f64(), yaw_deg: cam.to_mc_yaw_deg(), dimension: world.dimension, fishing: world.entities.get_view(world.own_bobber) is .Some(_) }
+    for _ in 0u32..100u32 { world.needles.tick(holder, if time_of_day_override >= 0i64 { time_of_day_override } else { live_time_of_day }, (0.0, 0.0, 0.0)) }
+    world.needles.show_all(mut live_container, holder, selected_slot.to_u64())
+    let hand = HandMoment {
+        main: live_container.hotbar_item(selected_slot), off: live_container.off_hand_item(), using: if live_using_item { 1u8 } else { 0u8 }, use_ticks: 20.0f32,
+        main_raised: 1.0f32, off_raised: 1.0f32, swing: vm_swing, slim_arms: player_is_slim,
+    }
+    let vm_tris = upload_hand(cam, mut world, assets.registry, mut hand, height.to_f32())
+
+    // Resolve active dimension + dynamic 24,000-tick day/night sky cycle (SetTime 0x64 or --time-of-day).
+    let effective_tod: i64 = if time_of_day_override >= 0i64 {
+        time_of_day_override
+    } else if got_wire_time {
+        live_time_of_day
+    } else {
+        4_500i64
+    }
+    let eye_bi = world.get_biome_at(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+    let rd_chunks = if live_server_vd >= 2u32 && live_server_vd <= 32u32 { live_server_vd } else { render_dist_chunks_from_loaded(world.loaded_chunks.len()) }
+    world.draw_radius_chunks = rd_chunks.to_i32()
+    // The pictures under water were taken 12 to 15 ticks after the player was put there (`truth-pack/capture.ts`).
+    let moment = SkyMoment { dim: active_dim, biome_kind: eye_bi, time_of_day: effective_tod, rain_level: live_rain_level, thunder_level: live_thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: live_mob_effects, boss_fog: active_dim == DIM_END && live_boss_bar.active, boss_darkens: live_boss_bar.active && (live_boss_bar.flags & 1u8) != 0u8, water_ticks: 16i32, air: .Some(world.air_around(cam.position)) }
+    let frame = frame_sky(cam, moment)
+    if parse_vec3_csv(sun_csv) is .Some(sv) { frame.sun_dir = sv.normalize_or_zero() }
+    frame.atmo.shadow_strength = 0.0f32
+    let op_slots = std.bytes.Bytes.with_capacity(8_192u64); let cut_slots = std.bytes.Bytes.with_capacity(8_192u64); let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots)
+    let uniforms = frame_uniforms(cam, moment, frame, 0.75f32)
+    let empty_pix: [u8; 4] = [0u8; 4]
+    bk.stamp_scene(uniforms.view_of(), empty_pix)
+
+    // Build & upload GPU-instanced weather curtains (`rain.png` / `snow.png`) driven by live `GameEvent` packets.
+    let (weather_bytes, weather_cols, weather_snow_cols) = build_weather_instances(
+        world, assets.registry, cam.position.x, cam.position.y, cam.position.z, live_rain_level, force_snow_weather,
+    )
+    let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, weather_bytes.view_of(), weather_cols)
+
+    // Two seconds of particles around the eye.
+    let particles = ParticleGame.new(1u64)
+    let who = ParticlePlayer {
+        eye: (cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()),
+        feet: (cam.position.x.to_f64(), cam.position.y.to_f64() - 1.62, cam.position.z.to_f64()),
+        rain_level: live_rain_level, thunder_level: live_thunder_level,
+    }
+    for _ in 0u32..40u32 { particles.tick(world, assets.registry, who) }
+    let part_bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    let (pr, pu) = (cam.right(), cam.up())
+    let part_total = particles.frame(mut world, assets.registry, who, 0.0f32, (pr.x, pr.y, pr.z), (pu.x, pu.y, pu.z), mut part_bytes)
+    let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, part_bytes.view_of(), part_total)
+
+    let is_underwater = is_water_state(eye_blk) || live_air < 300
+    let show_surv_hud = mode_can_hurt(live_game_mode) || got_hp || live_armor > 0
+    let chat_count = live_chat.len()
+    let live_nameplates = project_all_entity_nameplates(world, cam, width.to_f32(), height.to_f32())
+    let nameplate_count = live_nameplates.len()
+    let boss_active_log = live_boss_bar.active
+    let boss_title_log = live_boss_bar.title.clone()
+    let boss_hp_log = live_boss_bar.health_frac
+    let feet_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y) - 1, floor_f32_to_i32(cam.position.z))
+    let feet_in_fire = (feet_blk >= 2_360u16 && feet_blk <= 2_872u16) || (eye_blk >= 2_360u16 && eye_blk <= 2_872u16)
+    if !assets_path.is_empty() {
+        if (try std.sys.Fs.read(assets_path)) is .Ok(jar_b) { upload_gui_background(jar_b.view_of(), live_container) }
+    }
+    // Exact Vanilla 1.21.1 `Gui.updateVignetteBrightness` + `LightTexture.getBrightness` from eye-block `(sky_light, block_light)`.
+    // @derived net/minecraft/client/gui/Gui.updateVignetteBrightness & net/minecraft/client/renderer/LightTexture.getBrightness
+    let (vig_sl, vig_bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+    let vig_eff_sl = if active_dim == DIM_OVERWORLD { vig_sl.to_i32() } else { 0 }
+    let vig_max_l = if vig_eff_sl > vig_bl.to_i32() { vig_eff_sl } else { vig_bl.to_i32() }
+    let vig_lf = vig_max_l.to_f32() / 15.0f32
+    let vig_lg = vig_lf / (4.0f32 - 3.0f32 * vig_lf)
+    let vig_amb = if active_dim == DIM_NETHER { 0.1f32 } else { 0.0f32 }
+    let vig_bright = vig_lg * (1.0f32 - vig_amb) + vig_amb
+    let vig_strength = if vig_bright >= 1.0f32 { 0.0f32 } else if vig_bright <= 0.0f32 { 1.0f32 } else { 1.0f32 - vig_bright }
+    let _ = upload_hud_with_world_overlays(move HudState {
+        width,
+        height,
+        selected_slot,
+        fps: 0i64,
+        pos_x: cam.position.x,
+        pos_y: cam.position.y,
+        pos_z: cam.position.z,
+        visible_chunks: vis_chunks,
+        loaded_chunks: world.loaded_chunks.len(),
+        flying: false,
+        sneaking: false,
+        on_ground: own.mover.on_ground,
+        show_f3,
+        show_survival_hud: show_surv_hud,
+        ticks: world.anim_ticks.to_u64(),
+        is_creative: live_game_mode == 1u8,
+        health: live_health,
+        food: live_food,
+        armor: live_armor,
+        air: live_air,
+        underwater: is_underwater,
+        xp_progress: live_xp_bar,
+        xp_level: live_xp_lvl,
+        vehicle_hearts: live_hearts, vehicle_health: live_mount_hp, jump_bar: live_jump_bar,
+        chat_lines: live_chat,
+        dead_ticks: live_dead_ticks,
+        hardcore: live_hardcore, ticks_frozen: live_ticks_frozen,
+        title: live_title, subtitle: live_subtitle, title_alpha: live_title_alpha,
+        action_bar: live_action, action_bar_alpha: live_action_alpha,
+        players: live_players,
+        nameplates: live_nameplates,
+        slot_tool_tiles: [],
+        container: live_container,
+        boss_bar: live_boss_bar,
+        sidebar: live_sidebar,
+        max_health: live_max_health,
+        absorption_hearts: if live_absorption > 0.0f32 { (live_absorption + 0.999f32).to_i64().to_i32() } else if live_mob_effects.has(21) { (if live_mob_effects.absorption_amp >= 0i8 { live_mob_effects.absorption_amp.to_i32() + 1 } else { 1 }) * 4 } else { 0 },
+        target_hit,
+        blocks_broken: local_broken,
+        blocks_placed: local_placed,
+    }, got_hp && live_health <= 0.0f32, eye_blk, feet_in_fire, is_scoping, live_mob_effects.icon_mask, false, false, 1.0f32, vig_strength, assets.registry, water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), HudMesh { vertices: [], indices: [] })
+
+    // Measure honest multi-frame GPU render time (same 3-pass + sky + clouds + HUD workload).
+    let bench_avg_ms: f64 = 0.0
+    if bench_frames > 0u64 {
+        let b_cam = cam
+        let t_b0 = std.sys.Clock.now()
+        for f in 0u64..bench_frames {
+            // Advance real `.png.mcmeta` flipbook textures on the GPU every 2 frames (20 ticks/sec)
+            if (f & 1u64) == 0u64 {
+                anim_uploads_total += assets.tick_animations_gpu(f / 2u64 + 1u64)
+            }
+            b_cam.step(CameraInput {
+                forward: false, backward: false, left: false, right: false,
+                up: false, down: false, mouse_dx: 0.3f32, mouse_dy: 0.0f32, dt_sec: 0.016667f32,
+            })
+            let _ = push_draw_lists_3pass(world, b_cam, mut op_slots, mut cut_slots, mut tr_slots)
+            let b_uni = frame_uniforms(b_cam, moment, frame, 0.75f32)
+            let b_rc = WgpuHost.render_only(b_uni.view_of(), 0u32)
+            if b_rc != 0 {
+                write_line("error: bench render_only failed at frame $f with code $b_rc")
+                return 7u8
+            }
+        }
+        let t_b1 = std.sys.Clock.now()
+        bench_avg_ms = ns_to_ms(t_b1 - t_b0) / bench_frames.to_f64()
+    }
+
+    // Restore exact capture view and render final 1080p PNG!
+    let (final_vis, final_oc, final_cc, final_tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots)
+    let .Ok((_ring_slice, fence)) = try bk.begin_and_submit(uniforms.len()) else {
+        write_line("error: pkg/gpu submit failed")
+        return 5u8
+    }
+
+    let aligned_bpr = bk.readback_layout.aligned_bpr()
+    let total_readback = bk.readback_layout.total_bytes()
+    let bgra_buf: Vec<u8> = Vec.filled<u8>(total_readback, 0u8)
+
+    let t_render0 = std.sys.Clock.now()
+    let effects = ScreenEffects {}
+    effects.show(assets.effects, 0u32, 0.0f32, upload_glowing(glowing_bodies(world, assets.registry, live_teams, 0.0f32)), width, height)
+    let rc = WgpuHost.render_frame(uniforms.view_of(), 0u32, mut bgra_buf.items.slice_mut(0u64, total_readback), aligned_bpr.to_u32())
+    let t_render1 = std.sys.Clock.now()
+    if rc != 0 {
+        write_line("error: wgpu_host_render_frame failed with code $rc")
+        return 6u8
+    }
+    let _completed = bk.complete_frame(fence)
+
+    let t_enc0 = std.sys.Clock.now()
+    let .Ok(out_img) = try unpad_bgra_to_rgba_image(bk.readback_layout, bgra_buf.view_of(), width, height) else {
+        write_line("error: failed to unpad BGRA readback")
+        return 8u8
+    }
+    bgra_buf = []
+    let .Ok(out_png) = try image.png_encode(out_img) else {
+        write_line("error: pkg/image png_encode failed")
+        return 9u8
+    }
+    let t_enc1 = std.sys.Clock.now()
+
+    let out_png_len = out_png.len()
+    let save_ok = try {
+        std.sys.Fs.write(out_path, out_png)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !save_ok {
+        write_line("error: failed to write PNG to $out_path")
+        return 10u8
+    }
+    let t_end = std.sys.Clock.now()
+
+    let total_tris = stats.opaque_tris + stats.cutout_tris + stats.translucent_tris + vm_tris
+    let raw_world_tris = stats.raw_exposed_faces * 2u64
+    let greedy_world_tris = if stats.greedy_quads > world.avatar_quads { (stats.greedy_quads - world.avatar_quads) * 2u64 } else { 0u64 }
+    let greedy_pct: f64 = if raw_world_tris > 0u64 && raw_world_tris >= greedy_world_tris {
+        ((raw_world_tris - greedy_world_tris).to_f64() * 100.0) / raw_world_tris.to_f64()
+    } else {
+        0.0
+    }
+    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 13 Trial Chambers, 3D Chests, Lit Copper Bulbs, Vaults & Live Furnace Smelting)")
+    write_line("  server:        ${host}:${port} user=${username} eid=${eid} dim=${dim_resource_name(active_dim)} respawns=${respawn_cnt} gm=${live_game_mode} compress=${comp_th} regs=${regs} pkt_in=${pkt_in} pkt_out=${pkt_out} acks=${ack_count}")
+    write_line("  adapter:       $adapter (${width}x${height})")
+    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} enderman_tex=${assets.has_real_enderman} chest_3d=${assets.has_real_chest} moon_tex=${assets.has_real_moon} station_guis=${assets.has_real_station_guis} dragon_assets=${assets.has_real_dragon_assets} weather_tex=${assets.has_real_weather_textures} boss_bar_tex=${assets.has_real_boss_bar} survival_hud=${assets.has_real_survival_hud} container_guis=${assets.has_real_container_guis} end_sky=${assets.has_real_end_sky} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
+    write_line("  sky_particles: time_of_day=${effective_tod} (wire_time=${got_wire_time}) sky_light=${frame.light.sky_darken} glow=${frame.atmo.glow_a} stars=${frame.star_brightness} moon_phase=${frame.moon_phase} particles=${part_total} nameplates=${nameplate_count} chat_loopback=${chat_loopback_ok}")
+    write_line("  boss_weather:  boss_bar=${boss_active_log} ('${boss_title_log}' hp=${boss_hp_log}) crystal_beam_tris=${world.beams_tris} rain=${live_rain_level} thunder=${live_thunder_level} weather_events=${live_weather_events} weather_cols=${weather_cols} (snow=${weather_snow_cols})")
+    let dragon_found = false
+    let dragon_x = 0.0f64
+    let dragon_y = 0.0f64
+    let dragon_z = 0.0f64
+    let dragon_yaw = 0.0f32
+    let crystal_cnt: u64 = 0u64
+    let beamed_cnt: u64 = 0u64
+    let ent_keys = world.entities.keys_view()
+    for ei in 0u64..ent_keys.len() {
+        if world.entities.lookup(ent_keys[ei]) is .Some(e) {
+            if e.entity_type == ENTITY_TYPE_ENDER_DRAGON {
+                dragon_found = true
+                dragon_x = e.x
+                dragon_y = e.y
+                dragon_z = e.z
+                dragon_yaw = e.yaw_deg
+            } else if e.entity_type == ENTITY_TYPE_END_CRYSTAL {
+                crystal_cnt += 1u64
+                if (e.beam_flags & 1u8) != 0u8 { beamed_cnt += 1u64 }
+            }
+        }
+    }
+    if dragon_found || crystal_cnt > 0u64 {
+        write_line("  end_entities:  dragon=${dragon_found} pos=(${dragon_x}, ${dragon_y}, ${dragon_z}) yaw=${dragon_yaw} crystals=${crystal_cnt} beamed=${beamed_cnt}")
+    }
+    write_line("  containers:    ui_kind=${cont_open_kind} set_content_pkts=${cont_content_pkts} set_slot_pkts=${cont_slot_pkts} set_data_pkts=${cont_data_pkts} furnace_smelt=${furnace_smelt_verified} (burn=${furn_burn}/${furn_dur} cook=${furn_cook}/${furn_tot} s0=${furn_s0_id}x${furn_s0_cnt} s1=${furn_s1_id}x${furn_s1_cnt} s2=${furn_s2_id}x${furn_s2_cnt}) enchant_offers=[${ench_c0}(${ench_id0}:${ench_l0}), ${ench_c1}(${ench_id1}:${ench_l1}), ${ench_c2}(${ench_id2}:${ench_l2})] enchant_clicked=${enchant_click_verified} click_sync=${container_sync_summary}")
+    write_line("  survival_hud:  hp=${live_health}/20 food=${live_food}/20 armor=${live_armor}/20 air=${live_air}/300 xp_lvl=${live_xp_lvl} xp_bar=${live_xp_bar} (wire_hp=${got_hp} wire_xp=${got_xp} wire_armor=${got_armor}) chat_msgs=${chat_count} crack_active=${world.crack_active} (stage=${crack_stage_in}) viewmodel_tris=${vm_tris}")
+    write_line("  atlas:         ${atlas_w}x${atlas_h} RGBA (source=${assets.source_label})")
+    write_line("  world:         ${world.loaded_chunks.len()} chunks (${chunks_uploaded} uploaded, frustum visible=${final_vis}/${world.loaded_chunks.len()}, slots op=${final_oc} cut=${final_cc} tr=${final_tc}), ${s_dec} sections (${sections_meshed} meshed, ${solid_b} solid blocks)")
+    write_line("  biomes_mobs:   wire_biomes=${wire_biomes_varied} mca_biome_sections=${mca_biome_secs} wire_entities=${wire_entities_count} mca_entities=${mca_ents} total_entities=${world.entities.len()} mob_quads=${world.avatar_quads}")
+    write_line("  lighting:      wire_sky_sections=${world.total_wire_sky_sections} wire_blk_sections=${world.total_wire_block_sections} cross_chunk_bfs_updates=${world.cross_chunk_light_updates} fog=(${frame.fog_start}..${frame.fog_end})")
+    write_line("  geometry:      total_tris=${total_tris} (opaque=${stats.opaque_tris}, cutout=${stats.cutout_tris}, translucent=${stats.translucent_tris}, clouds=${world.clouds_tris}) greedy_reduction=${raw_world_tris}->${greedy_world_tris} (-${greedy_pct}%)")
+    write_line("  camera:        eye=(${cam.position.x}, ${cam.position.y}, ${cam.position.z}) yaw=${cam.yaw_rad()} pitch=${cam.pitch_rad()}")
+    write_line("  timings_ms:    assets=${ns_to_ms(t_atlas1 - t_atlas0)} connect=${ns_to_ms(conn_ns)} join=${ns_to_ms(t_joined - t_join0)} gpu_init=${ns_to_ms(t_gpu1 - t_gpu0)} light_mesh_upload=${ns_to_ms(t_mesh1 - t_mesh0)} render_readback=${ns_to_ms(t_render1 - t_render0)} png_encode=${ns_to_ms(t_enc1 - t_enc0)} total=${ns_to_ms(t_end - t_start)}")
+    if bench_frames > 0u64 {
+        let fps_est = if bench_avg_ms > 0.001 { 1000.0 / bench_avg_ms } else { 0.0 }
+        write_line("  frame_time:    ${bench_avg_ms} ms/frame (${fps_est} FPS) avg over ${bench_frames} frames")
+    }
+    write_line("  output_png:    $out_path (${out_png_len} B)")
+    0u8
+}
+
+priv fn step_hotbar_selection(current: u32, hotbar_key: u32, scroll_delta: i32) -> (u32, bool) {
+    let next = current % HOTBAR_SLOTS
+    if hotbar_key >= 1u32 && hotbar_key <= HOTBAR_SLOTS {
+        let picked = hotbar_key - 1u32
+        return (picked, picked != next)
+    }
+    if scroll_delta != 0 {
+        let idx: i32 = next.to_i32() - scroll_delta
+        let rem: i32 = idx % HOTBAR_SLOTS.to_i32()
+        let wrapped: u32 = if rem < 0 { (rem + HOTBAR_SLOTS.to_i32()).to_u32() } else { rem.to_u32() }
+        return (wrapped, wrapped != next)
+    }
+    (next, false)
+}
+
+/// The screen that is up: the book being written in, or else the menu `name`.
+priv fn screen_widgets(draft: BookDraft, commanding: CommandEdit, editing: AreaEdit, author: str, name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry, video: VideoOptions, turned: Vec<str>) -> Option<Vec<UiWidget>> {
+    if draft.open { return .Some(draft.widgets(author, gui_w, reg)) }
+    if commanding.open { return .Some(command_widgets(commanding, gui_w, gui_h, reg)) }
+    if editing.open { return .Some(area_widgets(editing, gui_w, reg)) }
+    menu_widgets(name, words, gui_w, gui_h, scroll, reg, video, turned)
+}
+
+/// Interactive native Win32 desktop client connected live to a Minecraft 1.21.1 server
+/// with 100% real Mojang 1.21.1 assets, 3-pass rendering, sky/sun/clouds, and real Mojang HUD.
+priv fn run_interactive_window_client(
+    host: str,
+    port: u16,
+    username: str,
+    assets_path: str,
+    show_f3_initial: bool,
+    width: u32,
+    height: u32,
+    mut puppet: Puppet,
+) -> u8 needs { std.sys.Random, std.sys.Dns, http.Client, http.ClientFetchCtrl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost, Win32Host } {
+    if host.is_empty() {
+        write_line("error: --connect <host:port> is required (no synthetic toy worlds)")
+        return 14u8
+    }
+
+    // The player's picked resource packs are laid over the jar, and everything below reads the result.
+    let bare_jar = assets_path.clone()
+    let assets_path = assets_with_packs(assets_path, own_folder())
+    let assets_res = try load_vanilla_assets_from_jar(assets_path)
+    let assets = match assets_res {
+        .Ok(a) => a,
+        .Err(e) => {
+            write_line("error: failed to load real Minecraft 1.21.1 client.jar ($e); pass --assets <path/to/1.21.1/client.jar>")
+            return 13u8
+        },
+    }
+
+    let title_str = "Minecraft 1.21.1 — ${host}:${port}"
+    let title_bytes = std.bytes.of_str(title_str)
+    let win_rc = if puppet.on { 0 } else { Win32Host.open(title_bytes.view_of(), width, height) }
+    if win_rc != 0 {
+        write_line("error: native Win32 desktop window unavailable on this host (code $win_rc); use --headless --out <png>")
+        return 20u8
+    }
+    defer {
+        let _wc = Win32Host.close()
+    }
+
+    if assets.terrain.is_empty() { write_line("warn: the game's terrain shaders cannot be read; the client's own draw the ground") }
+    let init_rc = init_wgpu_renderer_with(width, height, assets.terrain.view_of())
+    if init_rc != 0 {
+        write_line("error: wgpu_host_init failed with code $init_rc")
+        return 2u8
+    }
+    defer {
+        let _sd = WgpuHost.shutdown()
+    }
+
+    let up_atlas = WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h)
+    if up_atlas != 0 {
+        write_line("error: wgpu_host_upload_atlas failed with code $up_atlas")
+        return 3u8
+    }
+    let _ = assets.tick_animations_gpu(0u64)
+
+    let att_rc = if puppet.on { 0 } else { WgpuHost.attach_window_win32(Win32Host.hinstance(), Win32Host.hwnd()) }
+    if att_rc != 0 {
+        write_line("error: wgpu_host_attach_window_win32 failed with code $att_rc")
+        return 21u8
+    }
+
+    let (th, tp) = if host == "__picker__" { match run_multiplayer_picker_screen(assets, width, height) { .Some(hp) => hp, .None => return 0u8 } } else { (host.clone(), port) }; let conn_res = try McClientConn.join(th, tp, username, Account.from_outside())
+    let conn = match conn_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            write_line("error: live connect to $host:$port failed ($e)")
+            return 11u8
+        },
+    }
+
+    let world = VoxelWorld.new(); world.video = VideoOptions.kept()
+    world.learn_colliders(assets.registry)
+    let own = OwnPlayer.new([0.5, 72.0, 0.5])
+    let lives: u64 = 0u64
+    let cam = Camera.look_at(own.eye_at(1.0f32), math.Vec3.new(8.5f32, 72.0f32, 8.5f32), width, height)
+    let placed_from_server = false
+    let selected_slot: u32 = 0u32
+    let held_name_item: i32 = 0
+    let held_name_left: f32 = 0.0f32
+    let show_f3 = show_f3_initial
+    let blocks_broken: u64 = 0u64
+    let blocks_placed: u64 = 0u64
+    let mining = MiningState.new()
+    let chat_input = ChatInputState.new()
+    let sel_has = false
+    let cracks_up: Vec<BlockCrack> = []
+    let anim_time_sec: f32 = 0.0f32
+    let tick_accum_sec: f32 = 0.0f32
+    let needle_ticks: u32 = 0u32
+    // `Gui.vignetteBrightness`: starts full, then follows the light a hundredth a tick.
+    let vignette = 1.0f32
+    let scope_scale = 0.5f32
+    let use_ticks: f32 = 0.0f32
+    let cur_w = width
+    let cur_h = height
+    let display_fps: i64 = 0i64
+    let last_frame_ns = std.sys.Clock.now()
+    let first_frame_ns = last_frame_ns
+    let last_hud_ns = last_frame_ns
+    let frames_in_window: u64 = 0u64
+    let connected = true
+    let op_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let particles = ParticleGame.new(std.sys.Clock.now()); let part_bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    let sounds = SoundPlayer.new(move SoundBook.open(""), std.sys.Clock.now()); let dig_ticks: u32 = 0u32; let soundscape = Soundscape.new(assets_path.clone(), std.sys.Clock.now()); let portal = PortalEffect {}; let followers = EntitySounds {};
+    if sounds.book.is_none() { write_line("no sound: Minecraft's own assets folder was not found") }
+    sounds.ready("weather.rain")
+    let draft = BookDraft.closed()
+    let author: str = username.clone()
+    let settings = settings_kept_in(own_folder()); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}; let commanding = CommandEdit {}; let editing = AreaEdit.new(false, 0, 0, 0); let switcher = GameModeSwitcher {}; let f4_was = false; let credits = WinScreen {}; let credits_ns: u64 = 0u64
+    if connected { let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of())) }
+    let eye_clock = EyeClock {}
+    let trims_told: u64 = 0u64
+    let view_clock = ViewClock {}
+    let screen_effects = ScreenEffects {}
+    let own_look: Option<(f32, f32)> = .None
+    let jar_bytes: Vec<u8> = []
+    if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
+    if assets_path != bare_jar && std.mem.take(mut sounds.book) is .Some(book) { book.lay_over(jar_bytes.view_of()); sounds.book = .Some(move book) }
+    let shown_background = ""
+    let began = std.sys.Clock.now()
+    let asked_for: Vec<u8> = []
+    if (try zip.Archive.from_bytes_with(jar_bytes.view_of(), jar_zip_options())) is .Ok(jar) && (try jar.bytes("assets/minecraft/regional_compliancies.json", jar_zip_options())) is .Ok(file) { asked_for = file }
+    let regional = RegionalNotices.of(asked_for.view_of(), query_country())
+
+    loop {
+        let st = if puppet.on { puppet.next() } else { poll_win32_window() }
+        if own_look is .Some((yaw, pitch)) { cam.yaw_deg = yaw; cam.pitch_deg = pitch; own_look = .None }
+        if !st.open { break }; if leave || (!connected && placed_from_server) { conn.close(); leave = false; paused = false; placed_from_server = false; if run_multiplayer_picker_screen(assets, cur_w, cur_h) is .Some((nh, np)) && (try McClientConn.join(nh, np, username, Account.from_outside())) is .Ok(nc) { conn = nc; connected = true; world = VoxelWorld.new(); world.video = VideoOptions.kept(); world.learn_colliders(assets.registry); let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of())) } else { return 0u8 } }
+        if st.resized && st.width > 0u32 && st.height > 0u32 {
+            let _ = WgpuHost.resize(st.width, st.height); cam.set_viewport(st.width, st.height); cur_w = st.width; cur_h = st.height
+        }
+        if st.toggle_f3 { show_f3 = !show_f3 }
+        // F4 with F3 held opens the game mode switcher or picks its next slot; letting F3 go takes the pick.
+        if st.f4_held && !f4_was && st.f3_held && connected && conn.phase == ClientPhase.Play && !paused && !conn.container.is_open() {
+            if switcher.open { switcher.next() }
+            else if conn.combat.permission >= PERMISSION_GAME_MASTER { switcher.show(conn.game_mode, conn.previous_game_mode); show_f3 = !show_f3 }
+            else { conn.chat_messages.push(ui_lang(assets.registry, "debug.creative_spectator.error")) }
+        }
+        f4_was = st.f4_held
+        if conn.won {
+            conn.won = false
+            credits.show(jar_bytes.view_of(), username, assets.registry)
+            credits_ns = std.sys.Clock.now()
+        }
+        // Rolled to the end or left with Escape, the credits ask to be put back in the world.
+        if credits.open {
+            let at = std.sys.Clock.now()
+            let done = credits.roll((at - credits_ns).to_f32() / 50_000_000.0f32, st.up, st.sprint, (cur_h / (if cur_h >= 960u32 { 3u32 } else { 2u32 })).to_i32())
+            credits_ns = at
+            if done || st.escape_pressed {
+                credits.open = false
+                if connected && conn.phase == ClientPhase.Play { connected = conn.send_respawn_request() }
+            }
+        }
+        if switcher.open {
+            let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
+            switcher.point((st.cursor_x.to_f32() / g_scale).to_i32(), (st.cursor_y.to_f32() / g_scale).to_i32(), (cur_w.to_f32() / g_scale).to_i32(), (cur_h.to_f32() / g_scale).to_i32())
+            if !st.f3_held && switcher.choose(conn.game_mode, conn.combat.permission) is .Some(command) && connected && conn.phase == ClientPhase.Play { connected = conn.send_chat_command(command) }
+        }
+        let chat_bytes = if puppet.on { puppet.typed() } else { poll_win32_chat_bytes() }
+        // A sign being written on takes the keys; Escape closes it and sends what it says.
+        let writing = conn.sign_edit.is_some() || draft.open || commanding.open || editing.open
+        if editing.open {
+            editing.fill(world)
+            if editing.jigsaw { editing.levels = std.f32.floor(jigsaw_share(menu_turned.view_of()) * 20.0f32).to_i32() }
+            let done = editing.type_bytes(chat_bytes.view_of())
+            if done == -1 || st.escape_pressed || (done == 1 && editing.ready()) {
+                if done == 1 && editing.told && connected { connected = conn.send_area_edit(editing, 0) }
+                editing.open = false; paused = false
+            }
+        } else if commanding.open {
+            commanding.fill(world, assets.registry)
+            let done = commanding.type_bytes(chat_bytes.view_of())
+            if done != 0 || st.escape_pressed {
+                if done == 1 && (commanding.cart || commanding.told) && connected { connected = conn.send_command_edit(commanding) }
+                commanding.open = false; paused = false
+            }
+        } else if draft.open {
+            // Escape leaves the book as it was.
+            if draft.type_bytes(chat_bytes.view_of(), assets.registry) || st.escape_pressed { draft.open = false; paused = false }
+        } else if writing {
+            let closed = conn.type_on_sign(chat_bytes.view_of(), assets.registry)
+            if closed || st.escape_pressed {
+                if connected { connected = conn.send_sign_edit() }
+                paused = false
+            }
+        } else if conn.container.kind == CONTAINER_CREATIVE {
+            // The search tab takes the keys; Escape closes the screen.
+            for i in 0u64..chat_bytes.len() {
+                if chat_bytes[i] != 27u8 { type_in_creative(mut conn.container, chat_bytes[i]); continue }
+                conn.container.close()
+                break
+            }
+        } else if conn.container.is_open() && conn.container.recipes.typing {
+            // The book's search box takes the keys; Escape closes the screen as it does otherwise.
+            for i in 0u64..chat_bytes.len() {
+                if chat_bytes[i] != 27u8 { type_in_recipe_book(mut conn.container, chat_bytes[i]); continue }
+                let wid = conn.container.window_id
+                conn.container.close()
+                if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) }
+                break
+            }
+        } else if chat_bytes.len() > 0u64 {
+            // Tab asks the server to finish a command, then goes through what it offered.
+            if chat_input.open && chat_input.text.starts_with("/") && connected && conn.phase == ClientPhase.Play {
+                let tab = false
+                for k in 0u64..chat_bytes.len() { if chat_bytes[k] == 0x09u8 { tab = true } }
+                // Typing since the last Tab makes it a new line to ask about.
+                if chat_input.text != chat_input.shown { chat_input.offered = -1; chat_input.asked = ""; chat_input.shown = "" }
+                if tab && chat_input.asked.is_empty() {
+                    chat_input.asked = chat_input.text.clone()
+                    chat_input.shown = chat_input.text.clone()
+                    connected = conn.ask_completions(chat_input.text.clone())
+                } else if (tab || chat_input.offered < 0) && !chat_input.asked.is_empty() {
+                    chat_input.complete(conn.completions.view_of(), conn.completion_at, conn.completion_over)
+                }
+            }
+            if chat_input.apply_bytes(chat_bytes.view_of()) is .Some(submitted_chat) && connected && conn.phase == ClientPhase.Play {
+                connected = conn.send_chat_or_command(submitted_chat)
+            }
+        }
+        if !chat_input.open && st.toggle_inv {
+            if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
+            else if rides_with_inventory(world, conn.combat.riding_vehicle_eid) {
+                // `LocalPlayer.isServerControlledInventory`: the server opens the mount's window.
+                if connected && conn.phase == ClientPhase.Play { connected = conn.send_player_command(PLAYER_CMD_OPEN_INVENTORY) }
+            }
+            else if conn.game_mode == 1u8 { conn.container.open_creative() } else { conn.container.open_player_inventory() }
+        }
+        // Escape in bed gets up, as it closes `InBedChatScreen`.
+        if st.escape_pressed && !writing && !chat_input.open && world.self_sleeping { if connected && conn.phase == ClientPhase.Play { connected = conn.send_player_command(PLAYER_CMD_STOP_SLEEPING) } }
+        else if st.escape_pressed && !writing && !credits.open { if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } } else if !chat_input.open {
+            // Escape opens the pause menu, steps back through its screens, and closes it.
+            if !paused { paused = true; menu_name = "PauseScreen"; menu_turned.clear(); menu_words.clear() } else {
+                menu_name = menu_parent(menu_name, true)
+                if menu_name.is_empty() { paused = false }
+            }
+            menu_scroll = 0
+        } }
+        if paused && st.scroll_delta != 0 {
+            menu_scroll = menu_scrolled(menu_name, menu_scroll, st.scroll_delta, (cur_h / 2u32).to_i32())
+            if menu_name == "TelemetryInfoScreen" {
+                let most = telemetry_scroll_max((cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), assets.registry)
+                if menu_scroll > most { menu_scroll = most }
+            }
+        }
+        if paused && st.lmb_clicked {
+            let shown = screen_widgets(draft, commanding, editing, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of(), conn.combat.difficulty))
+            if shown is .Some(widgets) {
+                let (action, opens) = menu_click(widgets.view_of(), st.cursor_x / 2, st.cursor_y / 2)
+                focus_press(widgets.view_of(), mut menu_focus, st.cursor_x / 2, st.cursor_y / 2)
+                if action == ACTION_BACK_TO_GAME { paused = false }
+                if action == ACTION_TURN {
+                    if is_world_setup_screen(menu_name) || is_block_editor(menu_name) || is_book_screen(menu_name) || menu_name == "EditServerScreen" || is_report_screen(menu_name) { menu_turned.push(opens.clone()) }
+                    let video = world.video
+                    video.press(opens)
+                    if video != world.video && !video.keep() { write_line("the video settings could not be kept for next time") }
+                    world.set_video(video)
+                    settings_take_video(mut settings, video.lines())
+                    let line = setting_next(settings.view_of(), opens)
+                    if setting_taken(mut settings, video.lines(), line) && !settings_keep_in(own_folder(), [line.clone()]) { write_line("the settings could not be kept for next time") }
+                    if connected { let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of())) }
+                }
+                if action == ACTION_SLIDE { sliding = opens.clone() }
+                if commanding.open && (action == ACTION_TURN || action == ACTION_DONE) {
+                    let (closes, sends) = commanding.press(opens.clone())
+                    if closes {
+                        if sends && connected { connected = conn.send_command_edit(commanding) }
+                        commanding.open = false; paused = false
+                    }
+                }
+                if editing.open && (action == ACTION_TURN || action == ACTION_DONE) {
+                    let (closes, update) = editing.press(opens.clone())
+                    if update >= 0 && editing.told && connected { connected = conn.send_area_edit(editing, update) }
+                    if closes { editing.open = false; paused = false }
+                }
+                // Done saves the book; signing it saves it too.
+                if draft.open {
+                    let signed = action == ACTION_TURN && draft.press(opens.clone())
+                    if action == ACTION_DONE || signed {
+                        if connected { connected = conn.send_edit_book(draft) }
+                        draft.open = false; paused = false
+                    }
+                }
+                // The statistics screen asks for its figures as it opens.
+                if action == ACTION_OPEN && opens == "StatsScreen" && connected { connected = conn.send_stats_request() }
+                if action == ACTION_OPEN { menu_name = opens; menu_scroll = 0 }
+                if action == ACTION_DONE && is_sign_screen(menu_name) {
+                    if connected { connected = conn.send_sign_edit() }
+                }
+                if action == ACTION_DONE && !editing.open { menu_name = menu_parent(menu_name, true); menu_scroll = 0; if menu_name.is_empty() { paused = false } }
+                if action == ACTION_DISCONNECT { leave = true }
+            }
+        }
+        if !paused || !(st.lmb_held || st.lmb_clicked) { sliding = "" }
+        if !sliding.is_empty() && menu_widgets(menu_name, [], (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of(), conn.combat.difficulty)) is .Some(widgets) {
+            if slider_at(widgets.view_of(), sliding, st.cursor_x / 2) is .Some(at) && is_block_editor(menu_name) {
+                let moved = "levels=${(at * 1000.0f32 + 0.5f32).to_i32()}"
+                if menu_turned.len() == 0u64 || menu_turned[menu_turned.len() - 1u64] != moved { menu_turned.push(moved) }
+            } else if slider_at(widgets.view_of(), sliding, st.cursor_x / 2) is .Some(at) {
+                let video = world.video
+                video.slide(sliding, at)
+                if video != world.video {
+                    if !video.keep() { write_line("the video settings could not be kept for next time") }
+                    world.set_video(video)
+                    settings_take_video(mut settings, video.lines())
+                }
+                let line = setting_slid(sliding, at)
+                if setting_taken(mut settings, video.lines(), line) && !settings_keep_in(own_folder(), [line.clone()]) { write_line("the settings could not be kept for next time") }
+                if connected { let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of())) }
+            }
+        }
+        let (next_slot, slot_changed) = if conn.container.is_open() { (selected_slot, false) } else { step_hotbar_selection(selected_slot, st.hotbar_key, st.scroll_delta) }
+        selected_slot = next_slot
+        if slot_changed && connected && conn.phase == ClientPhase.Play { connected = conn.send_set_held_item(selected_slot) }
+
+        if connected {
+            let wait_ns: u64 = if world.loaded_chunks.len() == 0u64 { 5_000_000u64 } else { 0u64 }
+            connected = conn.poll_step(mut world, wait_ns)
+            if !connected && conn.transfer.take() is .Some((next, next_port)) {
+                // Sent on to another server, with the cookies this one gave.
+                if (try McClientConn.follow(next, next_port, username, Account.from_outside(), move conn.cookies.clone())) is .Ok(nc) { conn.close(); conn = nc; connected = conn.phase != ClientPhase.Disconnected; world = VoxelWorld.new(); world.video = VideoOptions.kept(); world.learn_colliders(assets.registry); let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of())) }
+            }
+            if !conn.sign_screen().is_empty() && !(paused && is_sign_screen(menu_name)) {
+                paused = true; menu_name = conn.sign_screen(); menu_turned.clear(); menu_scroll = 0
+            }
+            if is_sign_screen(menu_name) { menu_words = conn.sign_words() }
+            if paused && menu_name == "StatsScreen" && conn.combat.stats_arrived { menu_name = "StatsGeneral"; menu_scroll = 0 }
+            if paused && is_stats_list(menu_name) {
+                menu_words = stats_words(conn.combat.stats)
+                let most = stats_scroll_max(menu_name, menu_words.view_of(), (cur_h / 2u32).to_i32(), assets.registry)
+                if menu_scroll > most { menu_scroll = most }
+            }
+            if conn.open_book_hand >= 0 {
+                menu_words = conn.container.book_at(if conn.open_book_hand == 1 { 45 } else { 36 + selected_slot.to_i32() })
+                conn.open_book_hand = -1
+                paused = true; menu_name = "BookViewScreen"; menu_turned.clear(); menu_scroll = 0
+            }
+            if conn.pos_synced_from_server {
+                conn.pos_synced_from_server = false
+                own.put(conn.player_x, conn.player_y, conn.player_z, conn.move_kept)
+                cam.yaw_deg = conn.player_yaw
+                cam.pitch_deg = conn.player_pitch
+                cam.position = own.eye_at(1.0f32)
+                if !placed_from_server {
+                    let _ = conn.send_set_held_item(selected_slot)
+                    placed_from_server = true
+                }
+            }
+            if conn.respawn_count != lives { lives = conn.respawn_count; conn.combat.watches = 0; let at = own.mover.at; own.start_over(at) }
+            own.obey(mut conn)
+            conn.eye_height = own.mover.eye_height()
+            if conn.turned_by_server {
+                conn.turned_by_server = false
+                cam.yaw_deg = conn.player_yaw
+                cam.pitch_deg = conn.player_pitch
+            }
+            if conn.combat.has_forced_hotbar { selected_slot = conn.combat.forced_hotbar_slot; conn.combat.has_forced_hotbar = false }
+        }
+        let now = if puppet.on { first_frame_ns + puppet.ticks * 50_000_000u64 } else { std.sys.Clock.now() }; let mc_tick = (now - last_hud_ns) / 50_000_000u64 + frames_in_window
+        let _ = assets.tick_animations_gpu(mc_tick)
+        let raw_dt = if puppet.on { 0.05 } else { ns_to_ms(now - last_frame_ns) / 1000.0 }
+        last_frame_ns = now
+        conn.combat.step_border(raw_dt * 1000.0)
+        world.border = conn.combat.border_now()
+        world.clock_ms = ((now / 1_000_000u64) % 3_000u64).to_i64().to_i32()
+        let dt = if raw_dt > 0.05 { 0.05f32 } else if raw_dt < 0.0001 { 0.0001f32 } else { raw_dt.to_f32() }
+        // `Gui.tick`: a newly held item shows its name for 40 ticks, fading over the last 10.
+        let held_now = conn.container.hotbar_item(selected_slot).item_id
+        if held_now != held_name_item { held_name_item = held_now; held_name_left = 2.0f32 } else if held_name_left > 0.0f32 { held_name_left -= dt }
+        let held_name_alpha = if held_name_left >= 0.5f32 { 1.0f32 } else if held_name_left > 0.0f32 { held_name_left / 0.5f32 } else { 0.0f32 }
+        anim_time_sec += dt
+        world.items_bob_apart = true; step_entity_lerps(mut world, dt)
+        ease_axolotls(mut world, anim_time_sec * 20.0f32)
+        // Ten ticks at most are caught up with after a stall.
+        tick_accum_sec += if raw_dt > 0.5 { 0.5f32 } else { raw_dt.to_f32() }
+        let ui_open = conn.container.is_open() || chat_input.open || paused || switcher.open || credits.open
+        let (fov_option, fov_effects) = (setting_view_degrees(settings.view_of()), setting_number(settings.view_of(), "fovEffectScale", 1.0f32))
+        let used_item = if use_key.held == 2u8 { conn.container.off_hand_item().item_id } else { conn.container.hotbar_item(selected_slot).item_id }
+        let in_use = conn.self_using_item || use_key.held != 0u8
+        let scoping = in_use && used_item == ITEM_ID_SPYGLASS
+        let auto_jump = (setting_value(settings.view_of(), "autoJump") ?? "false") == "true"
+        let sense: Option<f64> = try std.num.parse_f64(setting_value(settings.view_of(), "mouseSensitivity") ?? "0.5")
+        cam.mouse_sensitivity = (sense ?? 0.5).to_f32()
+        let given: Vec<SoundCue> = []
+        if trims_told != conn.registries_received { trims_told = conn.registries_received; assets.registry.learn_trims(world.registries); world.trims_new = true }
+        let ticked = 0u32
+        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; ticked += 1u32
+            let speed = conn.combat.own_attributes[ATTRIBUTE_MOVEMENT_SPEED.to_u64()] * (if own.mover.sped { 1.3 } else { 1.0 })
+            let pace = ViewPace { speed: speed.to_f32(), walking: conn.combat.walk_speed, flying: own.mover.flying, drawn: if in_use && used_item == ITEM_ID_BOW { .Some(use_ticks.to_i32()) } else { .None }, scoping }
+            view_clock.tick(if world.watched != 0 { 1.0f32 } else { pace.width(fov_effects) })
+            conn.combat.tick_titles(); conn.mob_effects.tick(); conn.combat.tick_chat(conn.chat_messages.view_of()); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; world.tick_cracks(); needle_ticks += 1u32
+            if connected { connected = tick_own(mut own, mut world, assets.registry, mut particles.engine, mut conn, mut followers, mut given, st, mut cam, selected_slot, ui_open, auto_jump) }
+            tick_own_rockets(mut own, mut world, assets.registry, mut particles.engine)
+            vignette += (vignette_strength_at(world, cam.position) - vignette) * 0.01f32
+            let ears = Ears { x: cam.position.x.to_f64(), y: cam.position.y.to_f64(), z: cam.position.z.to_f64(), right: cam.right(), up: cam.up(), ahead: cam.forward() }
+            soundscape.tick(mut sounds, world, assets.registry.particle_art.facts, ears, Hearer { feet: own.feet(), eye: own.eye_at(1.0f32), game_mode: conn.game_mode, boss_music: conn.boss_bar.active && (conn.boss_bar.flags & 2u8) != 0u8 })
+            let in_portal = own.mover.near_portal()
+            // A portal shuts whatever screen is open over it.
+            if in_portal && !paused {
+                chat_input.open = false
+                if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
+            }
+            portal.was = portal.intensity
+            portal.intensity = own.mover.spin
+            let swirl: Vec<SoundCue> = []
+            let v = own.mover.v
+            followers.tick(mut world, Rider { vehicle: conn.combat.riding_vehicle_eid, underwater: own.mover.under_water, gliding: own.mover.gliding, rush: (v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64]).to_f32() }, mut swirl)
+            while (try swirl.pop()) is .Ok(cue) { world.sounds.push(move cue) }
+        }
+        while (try given.pop()) is .Ok(cue) { world.sounds.push(move cue) }
+        if conn.container.kind == CONTAINER_DYNAMIC {
+            let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
+            refresh_mount(mut conn.container, world, assets.registry, (st.cursor_x.to_f32() / g_scale).to_i32(), (st.cursor_y.to_f32() / g_scale).to_i32(), (cur_w.to_f32() / g_scale).to_i32(), (cur_h.to_f32() / g_scale).to_i32())
+        }
+        if conn.container.kind == CONTAINER_CREATIVE {
+            let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
+            let (at_x, at_y) = ((st.cursor_x.to_f32() / g_scale).to_i32(), (st.cursor_y.to_f32() / g_scale).to_i32())
+            refresh_creative(mut conn.container, assets.registry, at_x, at_y)
+            if st.scroll_delta != 0 { scroll_creative(mut conn.container, st.scroll_delta) }
+            if st.lmb_clicked || st.rmb_clicked {
+                let asks = click_creative(mut conn.container, at_x, at_y, (cur_w.to_f32() / g_scale).to_i32(), (cur_h.to_f32() / g_scale).to_i32(), st.down, st.rmb_clicked)
+                if connected && asks.len() > 0u64 { connected = conn.send_creative(asks.view_of()) }
+                refresh_creative(mut conn.container, assets.registry, at_x, at_y)
+            }
+        } else if conn.container.is_open() {
+            let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
+            let hov = container_hit_test_slot(conn.container, cur_w.to_f32(), cur_h.to_f32(), g_scale, st.cursor_x.to_f32(), st.cursor_y.to_f32())
+            conn.container.hovered_slot = hov
+            let hov_erow = container_hit_test_enchant_row(conn.container, cur_w.to_f32(), cur_h.to_f32(), g_scale, st.cursor_x.to_f32(), st.cursor_y.to_f32())
+            conn.container.hovered_enchant_row = hov_erow
+            let (book_w, book_h) = ((cur_w.to_f32() / g_scale).to_i32(), (cur_h.to_f32() / g_scale).to_i32())
+            let (at_x, at_y) = ((st.cursor_x.to_f32() / g_scale).to_i32(), (st.cursor_y.to_f32() / g_scale).to_i32())
+            refresh_recipe_book(mut conn.container, conn.shelf, book_w, book_h, at_x, at_y)
+            let book_took = false
+            if st.lmb_clicked {
+                match click_recipe_book(mut conn.container, mut conn.shelf, at_x, at_y, book_w, book_h) {
+                    .Elsewhere => {}
+                    .Kept => { book_took = true }
+                    .Settings(book, open, filtering) => { book_took = true; if connected { connected = conn.send_recipe_book_settings(book, open, filtering) } }
+                    .Place(recipe) => { book_took = true; if connected { connected = conn.send_place_recipe(conn.container.window_id, recipe, st.down) } }
+                }
+            }
+            let click_mode: i32 = if st.down { 1 } else { 0 } // Shift+click quick-move
+            if book_took {
+            } else if st.lmb_clicked && hov_erow >= 0 && connected && conn.phase == ClientPhase.Play {
+                connected = conn.send_container_button_click(conn.container.window_id, hov_erow.to_u8())
+            } else if st.lmb_clicked && conn.container.title == "__beacon__" && hov < 0 {
+                let left = ((cur_w / 2u32).to_i32() - OVERLAY_BEACON_W.to_i32()) / 2
+                let top = ((cur_h / 2u32).to_i32() - OVERLAY_BEACON_H.to_i32()) / 2
+                let did = beacon_click(mut conn.container, st.cursor_x / 2 - left, st.cursor_y / 2 - top)
+                if did > 0u8 && connected && conn.phase == ClientPhase.Play {
+                    // The powers go as effect ids, -1 for none.
+                    if did == 1u8 { connected = conn.send_set_beacon(conn.container.beacon_primary.to_i32() - 1, conn.container.beacon_secondary.to_i32() - 1) }
+                    let wid = conn.container.window_id
+                    conn.container.close()
+                    if connected { connected = conn.send_container_close(wid) }
+                }
+            } else if st.lmb_clicked && conn.container.title == "__lectern__" {
+                let widgets = lectern_widgets(conn.container, (cur_w / 2u32).to_i32(), assets.registry)
+                let (action, opens) = menu_click(widgets.view_of(), st.cursor_x / 2, st.cursor_y / 2)
+                let wid = conn.container.window_id
+                if connected && conn.phase == ClientPhase.Play {
+                    if action == ACTION_DONE { conn.container.close(); connected = conn.send_container_close(wid) }
+                    else if action == ACTION_TURN { connected = conn.send_container_button_click(wid, if opens == "prev" { 1u8 } else if opens == "next" { 2u8 } else { 3u8 }) }
+                }
+            } else if hov >= 0 && connected && conn.phase == ClientPhase.Play && st.hotbar_key > 0u32 && st.hotbar_key <= 9u32 {
+                connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), (st.hotbar_key - 1u32).to_u8(), 2)
+            } else if hov >= 0 && connected && conn.phase == ClientPhase.Play && st.drop_pressed && conn.container.carried.is_empty() {
+                connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), if st.sprint { 1u8 } else { 0u8 }, 4)
+            } else if st.lmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
+                connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 0u8, click_mode)
+            } else if st.rmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
+                connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 1u8, click_mode)
+            }
+        } else if !chat_input.open && !paused {
+            conn.container.recipes.typing = false; conn.container.recipes.button_focused = false
+            // `MouseHandler.turnPlayer`: a spyglass turns an eighth as fast.
+            let steadied: f32 = if scoping { 0.125f32 } else { 1.0f32 }
+            cam.step(CameraInput { forward: false, backward: false, left: false, right: false, up: false, down: false, mouse_dx: st.mouse_dx.to_f32() * steadied, mouse_dy: st.mouse_dy.to_f32() * steadied, dt_sec: 0.0f32 })
+            own.hold_view(mut cam)
+        }
+        let part = tick_accum_sec * 20.0f32
+        world.blocks_part = if connected { .Some(part) } else { .None }
+        own.follow_turn(mut cam, part)
+        cam.position = own.eye_at(part)
+        let (stride, swing) = own.stride(part)
+        cam.stride = stride
+        cam.swing = if (setting_value(settings.view_of(), "bobView") ?? "true") == "true" { swing } else { 0.0f32 }
+        // Spectating somebody: this player's own look is kept for the next frame.
+        let watching: Option<RemoteEntity> = if conn.combat.watches == conn.entity_id { .None } else { world.entities.lookup(conn.combat.watches) }
+        let watched = if watching is .Some(e) { e.entity_id } else { 0 }
+        if watched != world.watched { world.watched = watched; world.entities_dirty = true }
+        let through: u32 = if watching is .Some(e) { eyes_of(e.entity_type) } else { 0u32 }
+        if watching is .Some(e) { own_look = .Some((cam.yaw_deg, cam.pitch_deg)); cam.look_out_of(e) }
+        let seen_from = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+        let in_fluid = is_water_state(seen_from) || is_lava_state(seen_from)
+        let lying: f32 = if conn.combat.player_dead { conn.combat.dead_ticks.to_f32() + part } else { -1.0f32 }
+        cam.fov_y_rad = view_clock.degrees(fov_option, fov_effects, in_fluid, lying, part) * 0.017453292f32
+        cam.hand_fov_rad = view_height(70.0f32, fov_effects, in_fluid, lying) * 0.017453292f32
+        let blow_left = conn.combat.hurt_left.to_f32() - part
+        cam.blow = if watched != 0 { .None } else if lying >= 0.0f32 || blow_left >= 0.0f32 { .Some(blow_matrix(blow_left, HURT_LASTS.to_f32(), conn.combat.hurt_yaw_deg, setting_number(settings.view_of(), "damageTiltStrength", 1.0f32), lying)) } else { .None }
+        // Nausea and portals swim the view as far as the options let them, and what nausea may not swim it tints.
+        let queasy = conn.mob_effects.has(EFFECT_NAUSEA)
+        let swirl = portal.at(part)
+        let distortion = setting_number(settings.view_of(), "screenEffectScale", 1.0f32)
+        let swims = swirl * distortion * distortion
+        cam.swim = if swims > 0.0f32 { .Some(swim_matrix(swims, view_clock.ticks.to_f32() + part, queasy)) } else { .None }
+
+        let eye: [f64; 3] = [own.mover.at[0u64], own.mover.at[1u64] + own.mover.eye_height().to_f64(), own.mover.at[2u64]]
+        let reach = if conn.game_mode == 1u8 { 5.0 } else { 4.5 }
+        let hit_opt = pick_seen(world, eye, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg(), reach)
+        let ent_max_d = match hit_opt { .Some(h) => if h.dist < ENTITY_REACH_BLOCKS { h.dist } else { ENTITY_REACH_BLOCKS }, .None => ENTITY_REACH_BLOCKS }
+        let ent_hit = raycast_entities(world, cam.position, cam.forward(), ent_max_d, conn.entity_id)
+        let is_creative = conn.game_mode == 1u8
+        mining.animate(dt)
+        if !ui_open {
+            if st.drop_pressed && connected && conn.phase == ClientPhase.Play { connected = conn.send_inventory_action(if st.sprint { 3 } else { 4 }) }
+            if st.swap_offhand && connected && conn.phase == ClientPhase.Play { connected = conn.send_inventory_action(6) }
+            if conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32) {
+                // `DeathScreen`: only a click on Respawn, once its buttons are live, comes back.
+                let on = death_button_at(cur_w.to_f32(), cur_h.to_f32(), if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }, st.cursor_x.to_f32(), st.cursor_y.to_f32())
+                if on == 0 && st.lmb_clicked && conn.combat.dead_ticks >= 20u32 && connected && conn.phase == ClientPhase.Play {
+                    conn.combat.player_dead = false; connected = conn.send_respawn_request()
+                }
+            } else if st.lmb_clicked && ent_hit is .Some(eh) {
+                mining.trigger_swing()
+                if connected && conn.phase == ClientPhase.Play { connected = conn.send_attack_entity(eh.entity_id, own.mover.keys.sneak) }
+            } else if st.rmb_clicked && ent_hit is .Some(_) {
+                // The use key below says it: nothing is dug meanwhile.
+            } else {
+                // A swing at nothing holds digging off for half a second, until the button is let go.
+                if !st.lmb_held { mining.missed = 0u32 }
+                if st.lmb_clicked && st.captured && mining.missed == 0u32 {
+                    mining.pressed = true
+                    if hit_opt.is_none() && mode_has_miss_time(conn.game_mode) { mining.missed = 10u32 }
+                }
+                for _ in 0u32..ticked {
+                    let held_id = conn.container.hotbar_item(selected_slot)
+                    let per_tick = match hit_opt { .Some(h) => dig_per_tick(world.get_block(h.bx, h.by, h.bz), if held_id.is_empty() { 0 } else { held_id.item_id }, conn.combat.own_attributes, conn.combat.mining_speed_mult(), is_water_state(world.get_block(eye[0u64].to_i64().to_i32(), eye[1u64].to_i64().to_i32(), eye[2u64].to_i64().to_i32())), own.mover.on_ground), .None => 0.0f32 }
+                    let acts: Vec<MiningAction> = []
+                    mining.step_dig(st.lmb_held && st.captured && mining.missed == 0u32, hit_opt, per_tick, is_creative, held_id, mut acts)
+                    if mining.missed > 0u32 { mining.missed -= 1u32 }
+                    for i in 0u64..acts.len() {
+                        let live = connected && conn.phase == ClientPhase.Play
+                        match acts[i] {
+                            MiningAction.StartDig { bx, by, bz } => { predict_attack(mut world, bx, by, bz) },
+                            MiningAction.CreativeDig { bx, by, bz } => {
+                                // A sword and its like swing without breaking; the server is still told.
+                                if may_break(item_name_of(held_id), true) {
+                                    particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
+                                    world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
+                                    predict_break(mut world, bx, by, bz); blocks_broken += 1u64
+                                }
+                            },
+                            MiningAction.FinishDig { bx, by, bz } => {
+                                particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
+                                world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
+                                predict_break(mut world, bx, by, bz); blocks_broken += 1u64
+                            },
+                            MiningAction.Broke { bx, by, bz } => {
+                                particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
+                                world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
+                                predict_break(mut world, bx, by, bz); blocks_broken += 1u64
+                            },
+                            MiningAction.AbortDig { .. } | MiningAction.Swing | MiningAction.Idle => {},
+                        }
+                        if live { connected = say_dig(mut conn, acts[i]) }
+                    }
+                }
+            }
+
+            if st.rmb_clicked && ent_hit.is_none() && conn.container.hotbar_item(selected_slot).item_id == ITEM_ID_WRITABLE_BOOK {
+                if hit_opt is .Some(hit) && is_interactive_container_block(hit.state_id) {} else {
+                    let written = conn.container.book_at(36 + selected_slot.to_i32())
+                    draft = BookDraft.of(selected_slot.to_i32(), written.view_of())
+                    paused = true; menu_name = "BookEditScreen"; menu_turned.clear(); menu_scroll = 0
+                }
+            }
+            let in_hand = conn.container.hotbar_item(selected_slot)
+            let in_hand_name = if use_key.held == 2u8 { item_name_of(conn.container.off_hand_item()) } else { item_name_of(in_hand) }
+            if use_key.presses(st.rmb_clicked, st.rmb_held && st.captured, dt * 20.0f32, in_hand_name) && !mining.active {
+                let aim = UseAim {
+                    block: hit_opt, entity: match ent_hit { .Some(e) => .Some((e.entity_id, e.entity_type)), .None => .None },
+                    entity_at: match ent_hit { .Some(e) => hit_on(world, e, cam.position, cam.forward()), .None => [0.0f32, 0.0f32, 0.0f32] },
+                    sneaking: own.mover.keys.sneak, gliding: own.mover.gliding, yaw: cam.to_mc_yaw_deg(), pitch: cam.to_mc_pitch_deg(), feet: own.feet(),
+                }
+                let used = conn.start_use(mut world, selected_slot, aim)
+                if used.commands is .Some(opened) {
+                    // What an earlier opening left is not what the server holds now.
+                    if !opened.cart { let _ = world.block_entities.remove(mc_pack_block_pos_1211(opened.x, opened.y, opened.z)) }
+                    let cart = opened.cart
+                    commanding = opened
+                    paused = true; menu_name = if cart { "MinecartCommandBlockEditScreen" } else { "CommandBlockEditScreen" }; menu_turned.clear(); menu_scroll = 0
+                }
+                if used.area is .Some(opened) {
+                    let _ = world.block_entities.remove(mc_pack_block_pos_1211(opened.x, opened.y, opened.z))
+                    let jigsaw = opened.jigsaw
+                    editing = opened
+                    paused = true; menu_name = if jigsaw { "JigsawBlockEditScreen" } else { "StructureBlockEditScreen" }; menu_turned.clear(); menu_scroll = 0
+                }
+                if used.swing { mining.trigger_swing() }
+                if used.held != 0u8 { use_key.held = used.held; use_key.ticks = 0.0f32; use_key.taken = item_name_of(if used.held == 2u8 { conn.container.off_hand_item() } else { conn.container.hotbar_item(selected_slot) }) }
+                if used.placed is .Some(put) { blocks_placed += 1u64; world.sounds.push(block_place_cue(put.state.to_u16(), put.pos.x, put.pos.y, put.pos.z)) }
+            }
+        }
+        if use_key.held != 0u8 && (!st.rmb_held || ui_open) {
+            use_key.held = 0u8
+            if connected && conn.phase == ClientPhase.Play { connected = conn.send_release_use_item() }
+        }
+
+        if world.has_item_entities() || world.entity_texts.len() > 0u64 || world.displays.len() > 0u64 { world.entities_dirty = true }
+        let rode = own.ease_mount(mut world, part)
+        if world.dirty_chunks.len() > 0u64 || world.entities_dirty {
+            world.set_surface_focus(cam.position.x, cam.position.y, cam.position.z)
+            world.view_yaw_deg = cam.yaw_deg
+            // The fishing lines hang from where the rod is this frame.
+            let held = world.line_points.len()
+            world.line_points.clear()
+            world.line_eye = cam.position
+            fishing_line_points(world, conn.entity_id, cam, fov_option, mining.swing_progress, conn.container.hotbar_item(selected_slot).item_id == ITEM_ID_ROD_HELD.to_u32().to_u64().to_i32(), mut world.line_points)
+            if held > 0u64 || world.line_points.len() > 0u64 { world.entities_dirty = true }
+            world.view_pitch_deg = cam.pitch_deg
+            world.sky_darken_levels = sky_darken_levels(world.dimension, conn.time_of_day, conn.rain_level, conn.thunder_level)
+            let (_up, _secs) = world.flush_dirty_to_gpu(assets.registry, anim_time_sec)
+        }
+        if rode is .Some(e) { world.entities.insert(e.entity_id, e) }
+
+        let target_after = raycast_world(world, assets.registry, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
+        sync_selection_outline(mut world, assets.registry, target_after, OutlineView.of(cam, cur_w, cur_h), mut sel_has)
+        world.set_crack(conn.entity_id, mining.bx, mining.by, mining.bz, if mining.active { mining.stage } else { -1 })
+        sync_crack_overlay(mut world, assets.registry, [cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()], mut cracks_up)
+
+        let active_using_item = conn.self_using_item || use_key.held != 0u8
+        use_ticks = if active_using_item { use_ticks + dt * 20.0f32 } else { 0.0f32 }
+        let holder = Holder { id: conn.entity_id, x: own.mover.at[0u64], y: own.mover.at[1u64], z: own.mover.at[2u64], yaw_deg: cam.to_mc_yaw_deg(), dimension: world.dimension, fishing: world.entities.get_view(world.own_bobber) is .Some(_) }
+        for _ in 0u32..needle_ticks {
+            let luck = (particles.engine.random.double(), particles.engine.random.double(), particles.engine.random.double())
+            world.needles.tick(holder, conn.time_of_day, luck)
+        }
+        needle_ticks = 0u32
+        let hand = HandMoment {
+            main: world.needles.shown(conn.container.hotbar_item(selected_slot), holder, holder.id + SEED_RIGHT_HAND), off: world.needles.shown(conn.container.off_hand_item(), holder, holder.id + SEED_LEFT_HAND), using: if use_key.held != 0u8 { use_key.held } else if active_using_item { 1u8 } else { 0u8 }, use_ticks,
+            main_raised: 1.0f32, off_raised: 1.0f32, swing: mining.swing_progress, slim_arms: conn.container.player_slim,
+        }
+        // `GameRenderer.renderItemInHand`: a spectator has no hand.
+        if conn.game_mode == 3u8 { let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT) } else { let _ = upload_hand(cam, mut world, assets.registry, mut hand, cur_h.to_f32()) }
+
+        let eye_bi = world.get_biome_at(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+        let rd_chunks = if conn.view_distance >= 2u8 && conn.view_distance <= 32u8 { conn.view_distance.to_u32() } else { render_dist_chunks_from_loaded(world.loaded_chunks.len()) }
+        world.draw_radius_chunks = rd_chunks.to_i32()
+        let cloud_drift = world.cloud_drift()
+        let cloud_shift = world.keep_clouds(assets.clouds_bitmap.view_of(), cam.position, cloud_drift)
+
+        if now - last_fx_ns >= 50_000_000u64 {
+            last_fx_ns = now; let (w_bytes, w_cols, _w_snow) = build_weather_instances(world, assets.registry, cam.position.x, cam.position.y, cam.position.z, conn.rain_level, false, world.video.fancy()); let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, w_bytes.view_of(), w_cols)
+            // `ParticleEngine.crack`: a chip a tick off the face being mined.
+            if mining.active && dig_ticks % 4u32 == 0u32 { world.sounds.push(block_dig_cue(world.get_block(mining.bx, mining.by, mining.bz), mining.bx, mining.by, mining.bz)) }
+            dig_ticks = if mining.active { dig_ticks + 1u32 } else { 0u32 }
+            if mining.active { particles.engine.crack_block(world, assets.registry, mining.bx, mining.by, mining.bz, mining.face_id.to_u32()) }
+        }
+        let feet = own.feet()
+        let who = ParticlePlayer {
+            eye: (cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()),
+            feet: (feet.x.to_f64(), feet.y.to_f64(), feet.z.to_f64()),
+            rain_level: conn.rain_level, thunder_level: conn.thunder_level,
+        }
+        let (pr, pu) = (cam.right(), cam.up())
+        let heard: Vec<SoundCue> = []
+        for i in 0u64..world.level_events.len() { if jukebox_stop(world.level_events[i]) is .Some(quiet) { heard.push(move quiet) }; level_event_cues(world.level_events[i], world, assets.registry.particle_art.facts, (cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()), mut sounds.dice, mut heard) }
+        while (try heard.pop()) is .Ok(cue) { world.sounds.push(move cue) }
+        let part_count = particles.frame(mut world, assets.registry, who, dt, (pr.x, pr.y, pr.z), (pu.x, pu.y, pu.z), mut part_bytes)
+        let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, part_bytes.view_of(), part_count)
+
+        let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots)
+        if chat_input.open && st.scroll_delta != 0 { chat_scroll = if st.scroll_delta > 0 { chat_scroll + 1u64 } else if chat_scroll > 0u64 { chat_scroll - 1u64 } else { 0u64 } } else if !chat_input.open { chat_scroll = 0u64 }
+        let chat_copy = slice_chat_history_window(conn.chat_messages.view_of(), chat_scroll, 12u64)
+        let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+        let feet_blk = world.get_block(floor_f32_to_i32(own.feet().x), floor_f32_to_i32(own.feet().y), floor_f32_to_i32(own.feet().z))
+        let feet_in_fire = (feet_blk >= 2_360u16 && feet_blk <= 2_872u16) || is_lava_state(feet_blk)
+        let is_uw = is_water_state(eye_blk) || conn.air < 300
+        let win_nameplates = project_all_entity_nameplates(world, cam, cur_w.to_f32(), cur_h.to_f32())
+        let (vig_sl, vig_bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+        let vig_amb = if world.dimension == DIM_NETHER { 0.1f32 } else { 0.0f32 }
+        let hud = hud_state_from_play(conn, world, cur_w, cur_h, selected_slot)
+        world.needles.show_all(mut hud.container, holder, selected_slot.to_u64())
+        hud.fps = display_fps
+        hud.held_name_alpha = held_name_alpha
+        hud.pos_x = feet.x; hud.pos_y = feet.y; hud.pos_z = feet.z
+        hud.visible_chunks = vis_chunks
+        hud.flying = own.mover.flying; hud.sneaking = own.mover.crouching; hud.on_ground = own.mover.on_ground
+        hud.show_f3 = show_f3
+        hud.underwater = is_uw
+        hud.jump_scale = own.mover.charged
+        hud.chat_lines = chat_copy
+        if chat_scroll > 0u64 { hud.chat_ages = [] }
+        hud.chat_input_open = chat_input.open
+        hud.chat_input_text = chat_input.text.clone()
+        hud.nameplates = win_nameplates
+        hud.cursor_x = st.cursor_x.to_f32()
+        hud.cursor_y = st.cursor_y.to_f32()
+        hud.target_hit = target_after
+        hud.blocks_broken = blocks_broken; hud.blocks_placed = blocks_placed
+        if conn.container.kind == CONTAINER_DYNAMIC && conn.container.dynamic_tex_path != shown_background {
+            shown_background = conn.container.dynamic_tex_path.clone()
+            upload_gui_background(jar_bytes.view_of(), conn.container)
+        }
+        // A screen takes the cursor from the world, and a sign the keys as well.
+        let wanted: i32 = if conn.sign_edit.is_some() || draft.open || commanding.open || editing.open || (conn.container.kind == CONTAINER_CREATIVE && conn.container.creative.tab == 6u64) || (conn.container.is_open() && conn.container.recipes.typing) { 2 } else if paused || switcher.open || credits.open || conn.container.is_open() || conn.combat.player_dead { 1 } else { 0 }
+        if wanted != window_mode { window_mode = wanted; set_win32_mode(wanted) }
+        // A screen newly shown has nothing focused.
+        if !paused || menu_name != focused_screen { menu_focus = UiFocus {}; focused_screen = menu_name.clone() }
+        let menu_mesh = HudMesh { vertices: [], indices: [] }
+        let blur = 0.0f32
+        if paused {
+            let shown = screen_widgets(draft, commanding, editing, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of(), conn.combat.difficulty))
+            if shown is .Some(widgets) {
+                focus_show(mut widgets, menu_focus)
+                if blurs_behind(menu_name, widgets.view_of()) { blur = setting_number(settings.view_of(), "menuBackgroundBlurriness", 5.0f32) }
+                draw_menu(mut menu_mesh, menu_name, widgets.view_of(), cur_w, cur_h, st.cursor_x / 2, st.cursor_y / 2, true, assets.registry, now / 1_000_000u64)
+            }
+        }
+        push_game_mode_switcher(mut menu_mesh, switcher, cur_w, cur_h, if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }, assets.registry)
+        push_win_ground(mut menu_mesh, credits, cur_w, cur_h)
+        push_win_screen(mut menu_mesh, credits, cur_w, cur_h, if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }, now / 1_000_000u64, assets.registry)
+        regional.at(((now - began) / 60_000_000_000u64).to_i64(), mut conn.pop_ups, assets.registry)
+        conn.pop_ups.draw(mut menu_mesh, cur_w, cur_h, if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }, (now / 1_000_000u64).to_i64(), setting_number(settings.view_of(), "notificationDisplayTime", 1.0f32).to_f64(), mut world.sounds, assets.registry)
+        // Nausea tints the view instead of showing the portal.
+        hud.sleep_ticks = eye_clock.sleep_ticks
+        hud.portal_intensity = if queasy { 0.0f32 } else { swirl }
+        hud.nausea = if queasy { swirl * (1.0f32 - distortion) } else { 0.0f32 }
+        // `Gui.renderCameraOverlays`: ease `scopeScale` toward `1.125` by `0.5 * deltaTicks` while scoping.
+        scope_scale = if scoping { scope_scale + 0.5f32 * (dt * 20.0f32) * (1.125f32 - scope_scale) } else { 0.5f32 }
+        hud.scope_scale = scope_scale
+        let under = upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, scoping, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, if world.video.fancy() { vignette } else { 0.0f32 }, assets.registry, water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
+
+        eye_clock.advance(now, is_water_state(eye_blk))
+        let bolts: Vec<i32> = []
+        for id in world.entities.keys_view() {
+            if world.entities.get_view(id) is .Some(e) && e.entity_type == ENTITY_TYPE_LIGHTNING_BOLT { bolts.push(id) }
+        }
+        eye_clock.see_lightning(now, bolts.view_of())
+        world.bolts = eye_clock.forks()
+        eye_clock.lie_and_darken(conn.boss_bar.active && (conn.boss_bar.flags & 1u8) != 0u8, world.self_sleeping)
+        while (try eye_clock.struck.pop()) is .Ok(id) {
+            let .Some(e) = world.entities.get_view(id) else { continue }
+            let (x, y, z) = (e.x, e.y, e.z)
+            let (a, b) = (particles.engine.random.float(), particles.engine.random.float())
+            world.sounds.push(SoundCue { name: "entity.lightning_bolt.thunder", source: SOUND_WEATHER, x, y, z, volume: 10_000.0f32, pitch: 0.8f32 + a * 0.2f32 })
+            world.sounds.push(SoundCue { name: "entity.lightning_bolt.impact", source: SOUND_WEATHER, x, y, z, volume: 2.0f32, pitch: 0.5f32 + b * 0.2f32 })
+        }
+        for i in 0u64..particles.rain_sounds.len() { world.sounds.push(rain_cue(particles.rain_sounds[i])) }
+        while (try particles.engine.sounds.pop()) is .Ok(cue) { world.sounds.push(move cue) }
+        sounds.self_id = conn.entity_id
+        sounds.frame(mut world, Ears { x: cam.position.x.to_f64(), y: cam.position.y.to_f64(), z: cam.position.z.to_f64(), right: cam.right(), up: cam.up(), ahead: cam.forward() })
+        let moment = SkyMoment { dim: world.dimension, biome_kind: eye_bi, time_of_day: if conn.got_time_of_day { conn.time_of_day } else { 4_500i64 }, rain_level: conn.rain_level, thunder_level: conn.thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: conn.mob_effects, boss_fog: conn.boss_bar.active && world.dimension == DIM_END, boss_darkens: conn.boss_bar.active && (conn.boss_bar.flags & 1u8) != 0u8, water_ticks: eye_clock.water_ticks, player_age: (eye_clock.age).to_f32(), flicker: eye_clock.flicker, air: .Some(world.air_around(cam.position)), water_fog: eye_clock.water_colour(now, eye_bi, is_water_state(eye_blk)), flash: eye_clock.flash, darkened: eye_clock.darkened }
+        let frame = frame_sky(cam, moment)
+        frame.cloud_shift = cloud_shift
+        frame.atmo.shadow_strength = 0.0f32
+        let uni = frame_uniforms(cam, moment, frame, anim_time_sec)
+        let glowing = upload_glowing(glowing_bodies(world, assets.registry, team_colours(world, conn.scoreboard), anim_time_sec))
+        screen_effects.show(assets.effects, through, blur, glowing, cur_w, cur_h)
+        let prc = if puppet.on { 0 } else { WgpuHost.present_window(uni.view_of(), under) }
+        if prc != 0 { write_line("error: present_window failed ($prc)"); conn.close(); return 22u8 }
+        if puppet.on {
+            let screen = if paused { menu_name.clone() } else if conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32) { "DeathScreen" } else if chat_input.open { "ChatScreen" } else if conn.container.is_open() { vanilla_screen_of(conn.container) } else if world.self_sleeping { "InBedChatScreen" } else { "" }
+            let feet = own.mover.at
+            write_line("@{\"pos\":[${feet[0u64]},${feet[1u64]},${feet[2u64]}],\"look\":[${cam.to_mc_yaw_deg()},${cam.to_mc_pitch_deg()}],\"ground\":${own.mover.on_ground},\"health\":${conn.health},\"food\":${conn.food},\"slot\":${selected_slot},\"screen\":\"${screen}\"}")
+        }
+        frames_in_window += 1u64
+        if now - last_hud_ns >= 500_000_000u64 {
+            let elapsed_sec = ns_to_ms(now - last_hud_ns) / 1000.0
+            display_fps = if elapsed_sec > 0.0 { (frames_in_window.to_f64() / elapsed_sec).to_i64() } else { 0i64 }
+            frames_in_window = 0u64
+            last_hud_ns = now
+        }
+    }
+
+    conn.close()
+    0u8
+}
+
+/// The lines a screen is drawn with: what was turned on it for the screens that hold that, the kept settings for the rest.
+priv fn shown_turned(name: str, turned: [str], settings: [str], difficulty: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let held = if is_world_setup_screen(name) || is_block_editor(name) || is_book_screen(name) || is_report_screen(name) { turned } else { settings }
+    for i in 0u64..held.len() { out.push(held[i].clone()) }
+    if name == "OnlineOptionsScreen" { out.push("${SERVER_DIFFICULTY}${difficulty}") }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), WgpuHost, Win32Host } {
+        let args = std.os.args()
+        if maybe_run_headless_screen(args.view_of()) is .Some(scr_rc) { return scr_rc }
+        let out_path: str = "vanilla-121-phase9-1080p.png"
+        let assets_path: str = ""
+        let assets_dir: str = ""
+        let world_dir: str = ""
+        let width: u32 = 1920u32
+        let height: u32 = 1080u32
+        let width_set = false
+        let height_set = false
+        let bench_frames: u64 = 30u64
+        let connect_host: str = ""
+        let connect_port: u16 = 25565u16
+        let username: str = "BloodClient"
+        let min_chunks: u64 = 81u64
+        let settle_ms: u64 = 350u64
+        let eye_csv: str = ""
+        let look_csv: str = ""
+        let sun_csv: str = ""
+        let time_of_day_override: i64 = -1i64
+        let selected_slot: u32 = 0u32
+        let held_tool_name: str = ""
+        let crack_stage_in: i32 = -1
+        let bench_cpu_frames: u64 = 0u64
+        let armor_override: i32 = -1
+        let air_override: i32 = -1
+        let dim_override_str: str = ""
+        let weather_override_str: str = ""
+        let join_cmd: str = ""
+        let post_join_cmd: str = ""
+        let chat_send_msg: str = ""
+        let use_block_csv: str = ""
+        let enchant_setup = false
+        let furnace_setup = false
+        let furnace_wait_ms: u64 = 14_500u64
+        let click_enchant_row: i32 = -1
+        let hover_enchant_row: i32 = -1
+        let wait_respawn = false
+        let open_ui_str: str = ""
+        let verify_container_sync = false
+        let input_trace_path: str = ""
+        let verify_audio_only = false
+        let show_f3 = false
+        let demo_edit = false
+        let window_mode = false
+        let puppeted = false
+        let force_headless = false
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--window" {
+                window_mode = true
+                i += 1u64
+            } else if a == "--puppet" {
+                puppeted = true
+                window_mode = true
+                i += 1u64
+            } else if a == "--headless" {
+                force_headless = true
+                i += 1u64
+            } else if a == "--f3" {
+                show_f3 = true
+                i += 1u64
+                i += 1u64
+            } else if a == "--demo-edit" {
+                demo_edit = true
+                i += 1u64
+            } else if a == "--wait-respawn" {
+                wait_respawn = true
+                i += 1u64
+            } else if a == "--verify-container-sync" {
+                verify_container_sync = true
+                i += 1u64
+            } else if a == "--verify-audio" {
+                verify_audio_only = true
+                i += 1u64
+            } else if a == "--dimension" && i + 1u64 < args.len() {
+                dim_override_str = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--weather" && i + 1u64 < args.len() {
+                weather_override_str = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--join-cmd" && i + 1u64 < args.len() {
+                join_cmd = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--cmd" && i + 1u64 < args.len() {
+                post_join_cmd = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--chat" && i + 1u64 < args.len() {
+                chat_send_msg = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--time-of-day" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+                time_of_day_override = parsed
+                i += 2u64
+            } else if a == "--use-block" && i + 1u64 < args.len() {
+                use_block_csv = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--enchant-setup" {
+                enchant_setup = true
+                i += 1u64
+            } else if a == "--furnace-setup" {
+                furnace_setup = true
+                i += 1u64
+            } else if a == "--furnace-wait-ms" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 14_500u64, std.Overflow { .. } => 14_500u64 }
+                furnace_wait_ms = parsed
+                i += 2u64
+            } else if a == "--click-enchant" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+                click_enchant_row = parsed.to_i32()
+                i += 2u64
+            } else if a == "--hover-enchant" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+                hover_enchant_row = parsed.to_i32()
+                i += 2u64
+            } else if a == "--input-trace" && i + 1u64 < args.len() {
+                input_trace_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--open-ui" && i + 1u64 < args.len() {
+                open_ui_str = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--assets-dir" && i + 1u64 < args.len() {
+                assets_dir = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--assets" && i + 1u64 < args.len() {
+                assets_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--world-dir" && i + 1u64 < args.len() {
+                world_dir = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--out" && i + 1u64 < args.len() {
+                out_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--eye" && i + 1u64 < args.len() {
+                eye_csv = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--look" && i + 1u64 < args.len() {
+                look_csv = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--sun" && i + 1u64 < args.len() {
+                sun_csv = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--armor" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+                armor_override = parsed.to_i32()
+                i += 2u64
+            } else if a == "--air" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+                air_override = parsed.to_i32()
+                i += 2u64
+            } else if a == "--width" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 1920u64, std.Overflow { .. } => 1920u64 }
+                width = parsed.to_u32()
+                width_set = true
+                i += 2u64
+            } else if a == "--height" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 1080u64, std.Overflow { .. } => 1080u64 }
+                height = parsed.to_u32()
+                height_set = true
+                i += 2u64
+            } else if a == "--bench" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 30u64, std.Overflow { .. } => 30u64 }
+                bench_frames = parsed
+                i += 2u64
+            } else if a == "--connect" && i + 1u64 < args.len() {
+                let target = args[i + 1u64]
+                let parts = target.split(":")
+                if parts.len() == 2u64 {
+                    connect_host = parts[0u64].clone()
+                    let parsed = try { std.num.parse_u64(parts[1u64])? } catch { std.Malformed { .. } => 25565u64, std.Overflow { .. } => 25565u64 }
+                    connect_port = parsed.to_u16()
+                } else {
+                    connect_host = target.clone()
+                }
+                i += 2u64
+            } else if a == "--host" && i + 1u64 < args.len() {
+                connect_host = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--port" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 25565u64, std.Overflow { .. } => 25565u64 }
+                connect_port = parsed.to_u16()
+                i += 2u64
+            } else if a == "--user" && i + 1u64 < args.len() {
+                username = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--chunks" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 81u64, std.Overflow { .. } => 81u64 }
+                min_chunks = if parsed == 0u64 { 1u64 } else { parsed }
+                i += 2u64
+            } else if a == "--settle-ms" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 350u64, std.Overflow { .. } => 350u64 }
+                settle_ms = parsed
+                i += 2u64
+            } else if a == "--slot" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 2u64, std.Overflow { .. } => 2u64 }
+                selected_slot = (parsed % HOTBAR_SLOTS.to_u64()).to_u32()
+                i += 2u64
+            } else if a == "--held-tool" && i + 1u64 < args.len() {
+                held_tool_name = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--bench-cpu" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                bench_cpu_frames = parsed
+                i += 2u64
+            } else if a == "--crack-stage" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+                crack_stage_in = parsed.to_i32()
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+
+        if bench_cpu_frames > 0u64 {
+            return run_cpu_frame_bench(assets_path, bench_cpu_frames)
+        }
+        if verify_audio_only && connect_host.is_empty() {
+            let .Some(arep) = verify_local_mojang_ogg_sounds(assets_dir) else {
+                write_line("error: no local Minecraft assets index found for --verify-audio")
+                return 15u8
+            }
+            write_line("MC Hyper Silent Ogg Vorbis Audio Verification (${arep.entries.len()} real Mojang .ogg sounds from ${arep.index_file}):")
+            for ai in 0u64..arep.entries.len() {
+                let e = arep.entries[ai]
+                write_line("  [${ai}] ${e.sound_key} (${e.ogg_bytes} B) -> ${e.stats.sample_rate}Hz ${e.stats.channels}ch ${e.stats.decoded_frames} frames (${e.stats.duration_ms}ms) peak=${e.stats.peak_abs} rms_x10k=${e.stats.rms_x10000} fnv=${e.stats.pcm_fnv1a}")
+            }
+            return if arep.entries.len() > 0u64 { 0u8 } else { 15u8 }
+        }
+        if connect_host.is_empty() && !force_headless { connect_host = "__picker__"; window_mode = true }
+        else if connect_host.is_empty() { write_line("usage: blood-client --connect <host:port>"); return 14u8 }
+        if window_mode && !force_headless {
+            let win_w = if width_set { width } else { 1280u32 }
+            let win_h = if height_set { height } else { 720u32 }
+            let puppet = if puppeted { Puppet.on_stdin() } else { Puppet.off() }
+            run_interactive_window_client(connect_host, connect_port, username, assets_path, show_f3, win_w, win_h, mut puppet)
+        } else {
+            run_live_headless_client(HeadlessConfig {
+                host: connect_host,
+                port: connect_port,
+                username,
+                assets_path,
+                assets_dir,
+                world_dir,
+                min_chunks,
+                settle_ms,
+                eye_csv,
+                look_csv,
+                sun_csv,
+                time_of_day_override,
+                selected_slot_in: selected_slot,
+                held_tool_name,
+                crack_stage_in,
+                armor_override,
+                air_override,
+                dim_override_str,
+                weather_override_str,
+                join_cmd,
+                post_join_cmd,
+                chat_send_msg,
+                use_block_csv,
+                enchant_setup,
+                furnace_setup,
+                furnace_wait_ms,
+                click_enchant_row,
+                hover_enchant_row,
+                wait_respawn,
+                open_ui_str,
+                verify_container_sync,
+                input_trace_path,
+                show_f3,
+                demo_edit,
+                out_path,
+                width,
+                height,
+                bench_frames,
+            })
+        }
+    }
+}
+
+/// Benchmarks the real per-frame CPU hot path (25x25=625 chunks / 15,000 sections, 256 mobs,
+/// 64 block entities, frustum culling, entity meshing + GPU vertex packing, and 1080p survival HUD)
+/// using real Mojang 1.21.1 `client.jar` assets. Prints per-stage timings and a deterministic checksum.
+priv fn run_cpu_frame_bench(assets_path: str, frames: u64) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Ok(assets) = try load_vanilla_assets_from_jar(assets_path) else {
+        write_line("error: assets load failed")
+        return 2u8
+    }
+    let world = VoxelWorld.new()
+    world.draw_radius_chunks = 12
+    world.dimension = DIM_OVERWORLD
+    // Populate 25x25 = 625 chunks (rd=12) with 16 sections each (10,000 sections) + realistic palette variety.
+    for cx in -12i32..13i32 {
+        for cz in -12i32..13i32 {
+            world.loaded_chunks.insert(ChunkColKey { cx, cz })
+            let col_idx = ((cx + 12) * 25 + (cz + 12)).to_u32()
+            upsert_slot_bounds(mut world, ChunkSlotBounds {
+                opaque_slot: col_idx * 3u32, cutout_slot: col_idx * 3u32 + 1u32, translucent_slot: col_idx * 3u32 + 2u32,
+                min_x: (cx * 16).to_f32(), min_y: -64.0f32, min_z: (cz * 16).to_f32(),
+                max_x: (cx * 16 + 16).to_f32(), max_y: 128.0f32, max_z: (cz * 16 + 16).to_f32(),
+                has_opaque: true, has_cutout: true, has_translucent: (col_idx % 3u32) == 0u32,
+            })
+            for sy in -4i32..8i32 {
+                let sec = Chunk.new_empty()
+                if sy < 4 { sec.fill_block = 1u16 }
+                if sy == 4 {
+                    // Surface section with grass/dirt/stone palette (realistic non-uniform section).
+                    sec.set(0i64, 0i64, 0i64, 9u16)
+                    sec.set(1i64, 0i64, 0i64, 10u16)
+                    sec.set(2i64, 0i64, 0i64, 1u16)
+                    if (cx + cz) % 4 == 0 && cx >= -4 && cx <= 4 && cz >= -4 && cz <= 4 {
+                        // Real chest block entity on surface.
+                        sec.set(4i64, 1i64, 4i64, 2_774u16)
+                    }
+                }
+                world.sections.insert(SectionKey { cx, sy, cz }, move sec)
+            }
+        }
+    }
+    // Populate 256 realistic mobs (matching PERF.md 256-mob scene: zombies, skeletons, creepers, cows, pigs, villagers).
+    let mob_types: [i32; 6] = [ENTITY_TYPE_ZOMBIE, ENTITY_TYPE_SKELETON, ENTITY_TYPE_CREEPER, ENTITY_TYPE_COW, ENTITY_TYPE_PIG, ENTITY_TYPE_VILLAGER]
+    for ei in 0i32..256i32 {
+        let row = ei / 16
+        let col = ei % 16
+        let ent = RemoteEntity {
+            entity_id: ei + 100,
+            entity_type: mob_types[(ei % 6).to_i64().to_u64()],
+            x: (col * 3 - 24).to_f64() + 0.5,
+            y: 65.0,
+            z: (row * 3 - 24).to_f64() + 0.5,
+            yaw_deg: (ei * 17 % 360).to_f32(),
+            pitch_deg: 0.0f32,
+            head_yaw_deg: (ei * 17 % 360).to_f32(),
+            walk_phase: (ei % 10).to_f32() * 0.3f32,
+            item_state: 0u16,
+            villager_prof: (ei % 5).to_u8(),
+        }
+        world.entities.insert(ent.entity_id, ent)
+    }
+    world.refresh_special_sections(assets.registry)
+
+    let cam = Camera.look_at(math.Vec3.new(0.0f32, 72.0f32, 0.0f32), math.Vec3.new(18.0f32, 65.0f32, 22.0f32), 1920u32, 1080u32)
+    let op_slots = std.bytes.Bytes.with_capacity(4096u64)
+    let cut_slots = std.bytes.Bytes.with_capacity(4096u64)
+    let tr_slots = std.bytes.Bytes.with_capacity(4096u64)
+
+    let ent_ns: u64 = 0u64
+    let pack_ns: u64 = 0u64
+    let cull_ns: u64 = 0u64
+    let hud_ns: u64 = 0u64
+    let checksum: u64 = 0u64
+
+    let t_all0 = std.sys.Clock.now()
+    for f in 0u64..frames {
+        world.game_time = f.to_i64()
+        let anim_t = f.to_f32() * 0.05f32
+        cam.step(CameraInput { forward: false, backward: false, left: false, right: false, up: false, down: false, mouse_dx: 0.3f32, mouse_dy: 0.0f32, dt_sec: 0.016667f32 })
+
+        let t0 = std.sys.Clock.now()
+        let em = build_entity_meshes(world, assets.registry, anim_t)
+        let t1 = std.sys.Clock.now()
+        let vb = pack_vertices_bytes(em.solid.vertices.view_of())
+        let (ib, _) = pack_indices_compact(em.solid.indices.view_of(), em.solid.vertices.len())
+        let t2 = std.sys.Clock.now()
+        let (vis, oc, cc, tc) = world.cull_visible_slots_3pass(cam.frustum(), cam.position.x, cam.position.z, mut op_slots, mut cut_slots, mut tr_slots)
+        let t3 = std.sys.Clock.now()
+        let hst = HudState {
+            width: 1920u32, height: 1080u32, selected_slot: 0u32, fps: 120i64,
+            pos_x: cam.position.x, pos_y: cam.position.y, pos_z: cam.position.z,
+            visible_chunks: vis, loaded_chunks: 625u64, flying: false, sneaking: false, on_ground: true,
+            show_f3: false, show_survival_hud: true, health: 20.0f32, food: 20, armor: 8, air: 300,
+            underwater: false, xp_progress: 0.5f32, xp_level: 12, chat_lines: [],
+            slot_tool_tiles: [], container: ContainerScreenState.new(),
+            target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+        }
+        let hmesh = build_hud_with_world_overlays(move hst, false, 0u16, false, false, 0u64, false, false, 1.0f32, 0.0f32, assets.registry, water_view(15u8, 0u8, 0u8, 0.0f32, cam.yaw_deg, cam.pitch_deg))
+        let t4 = std.sys.Clock.now()
+
+        ent_ns += t1 - t0
+        pack_ns += t2 - t1
+        cull_ns += t3 - t2
+        hud_ns += t4 - t3
+        checksum = checksum ^ (em.solid.vertices.len() * 131u64 + em.see_through.vertices.len() * 31u64 + vb.len() + ib.len() + oc.to_u64() + cc.to_u64() + tc.to_u64() + hmesh.vertices.len())
+    }
+    let t_all1 = std.sys.Clock.now()
+    let total_ms = ns_to_ms(t_all1 - t_all0)
+    let per_frame_ms = total_ms / frames.to_f64()
+    let fps = 1000.0 / per_frame_ms
+    write_line("bench_cpu frames=${frames} total_ms=${total_ms} ms_per_frame=${per_frame_ms} cpu_fps=${fps} ent_ms=${ns_to_ms(ent_ns) / frames.to_f64()} pack_ms=${ns_to_ms(pack_ns) / frames.to_f64()} cull_ms=${ns_to_ms(cull_ns) / frames.to_f64()} hud_ms=${ns_to_ms(hud_ns) / frames.to_f64()} checksum=${checksum}")
+    0u8
+}
+
+/// Where the look lands on an entity, from that entity's position.
+priv fn hit_on(world: VoxelWorld, hit: EntityRaycastHit, eye: math.Vec3, ahead: math.Vec3) -> [f32; 3] {
+    let .Some(e) = world.entities.lookup(hit.entity_id) else { return [0.0f32, 0.0f32, 0.0f32] }
+    [(eye.x.to_f64() + (ahead.x * hit.dist).to_f64() - e.x).to_f32(), (eye.y.to_f64() + (ahead.y * hit.dist).to_f64() - e.y).to_f32(), (eye.z.to_f64() + (ahead.z * hit.dist).to_f64() - e.z).to_f32()]
+}
