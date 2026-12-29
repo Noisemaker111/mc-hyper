@@ -211,7 +211,11 @@ public final class Agent {
             || name.startsWith("org/objectweb/asm/") || name.startsWith("org/spongepowered/asm/")
             || name.startsWith("com/llamalad7/mixinextras/") || name.startsWith("org/apache/logging/")
             || name.startsWith("org/slf4j/") || name.startsWith("com/google/gson/")
-            || name.startsWith("com/electronwill/nightconfig/")) return null;
+            || name.startsWith("com/google/common/") || name.startsWith("com/electronwill/nightconfig/")
+            || name.startsWith("it/unimi/dsi/fastutil/") || name.startsWith("com/mojang/datafixers/")
+            || name.startsWith("com/mojang/brigadier/") || name.startsWith("com/fasterxml/jackson/")
+            || name.startsWith("org/yaml/") || name.startsWith("org/jline/")
+            || name.startsWith("joptsimple/") || name.startsWith("org/lwjgl/")) return null;
         try {
             mchyper.patch.VersionAdapter.observe(name);
             if (!dump.isEmpty() && (dump.contains(name) || dump.contains("all") || dump.contains("wanted") && wanted(name, bytes))) dumpClass(loader, name, bytes);

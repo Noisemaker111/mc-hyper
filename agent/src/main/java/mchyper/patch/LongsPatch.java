@@ -19,11 +19,8 @@ public final class LongsPatch extends FamilyPatch implements Opcodes {
         try {
             ClassNode c = Hooks.node(in);
             for (String[] p : SHAPES) {
-                String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
-                if (!why.isEmpty()) {
-                    MethodNode m = Hooks.method(c, p[0], p[1]);
-                    if (m == null || !Structural.hasNoMixin(c, m)) throw new Exception(why);
-                }
+                String why = Hooks.verified(loader, in, name, p[0], p[1], p[2]);
+                if (!why.isEmpty()) throw new Exception(why);
             }
             instead(Hooks.method(c, SHAPES[0][0], SHAPES[0][1]));
             AroundPatch.define(c, "HyperLongs", null);
