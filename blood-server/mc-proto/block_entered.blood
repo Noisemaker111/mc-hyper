@@ -17,6 +17,7 @@ pub struct Standing {
     wide: f64
     high: f64
     /// Its place in the pool of mobs, or among the players.
+    orb: Option<u64> = .None
     drop: Option<u64> = .None
     shot: Option<u64> = .None
     mob: Option<u64> = .None
@@ -66,7 +67,12 @@ priv fn other_bodies(host: WorldHost) -> Vec<Standing> {
         b.shot = .Some(i)
         all.push(b)
     }
-    for o in host.mech.orbs.view_of() { all.push(lifeless_body(o.dim, ENTITY_TYPE_EXPERIENCE_ORB, [o.x, o.y, o.z])) }
+    for i in 0u64..host.mech.orbs.len() {
+        let o = host.mech.orbs[i]
+        let b = lifeless_body(o.dim, ENTITY_TYPE_EXPERIENCE_ORB, [o.x, o.y, o.z])
+        b.orb = .Some(i)
+        all.push(b)
+    }
     for t in host.mech.primed_tnt.view_of() { if t.active { all.push(lifeless_body(DIM_OVERWORLD, ENTITY_TYPE_TNT, [t.x, t.y, t.z])) } }
     for f in host.mech.falling.view_of() { all.push(lifeless_body(f.dim, ENTITY_TYPE_FALLING_BLOCK, [f.x, f.y, f.z])) }
     for c in host.mech.minecarts.view_of() { if c.active { all.push(lifeless_body(DIM_OVERWORLD, ENTITY_TYPE_MINECART, [c.x, c.y, c.z])) } }
@@ -82,7 +88,7 @@ pub fn note_people(slots: Vec<SessionSlot>, mut host: WorldHost) {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.game_mode == 3 || slots[si].conn.is_dead { continue }
         host.mech.people.push(Standing {
             dim: slots[si].conn.dimension, kind: ENTITY_TYPE_PLAYER, x: slots[si].conn.x, y: slots[si].conn.y, z: slots[si].conn.z, wide: 0.6,
-            high: if slots[si].conn.sneaking { 1.5 } else { 1.8 }, player: .Some(si), living: true, grounded: slots[si].conn.on_ground,
+            high: if slots[si].conn.gliding { 0.6 } else if slots[si].conn.sneaking { 1.5 } else { 1.8 }, player: .Some(si), living: true, grounded: slots[si].conn.on_ground,
         })
     }
 }
@@ -305,6 +311,7 @@ pub fn body_enters(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing
         }
     }
     match name {
+        "nether_portal" | "end_portal" | "end_gateway" => enter_portal(mut slots, mut host, b, pos, state),
         "hopper" => if b.drop is .Some(di) { hopper_contact(mut host, pos, state, di) },
         "fire" | "soul_fire" => touch_flame(mut slots, mut host, b, if name == "soul_fire" { 2.0f32 } else { 1.0f32 }),
         "cactus" => block_hurts(mut slots, mut host, b, 1.0f32, DAMAGE_TYPE_CACTUS, "was pricked to death"),
@@ -337,6 +344,7 @@ priv fn feels_bodies(state: u32) -> bool {
     let kind: u16 = update_kind(state)
     if kind == ACTS_PLATE || kind == ACTS_WEIGHTED || kind == ACTS_TRIPWIRE || kind == ACTS_BUTTON || kind == ACTS_DETECTOR || kind == ACTS_BIG_DRIPLEAF || kind == ACTS_FROGSPAWN { return true }
     match short_name(state) {
+        "nether_portal" | "end_portal" | "end_gateway" => true,
         "fire" | "soul_fire" | "cactus" | "bubble_column" | "hopper" => true,
         "honey_block" | "water_cauldron" | "powder_snow_cauldron" | "lava_cauldron" | "cobweb" | "powder_snow" => true,
         "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop" | "pitcher_crop" | "lily_pad" | "wither_rose" | "sweet_berry_bush" | "campfire" | "soul_campfire" => true,

@@ -32,15 +32,19 @@ fn gateway_tick(mut host: WorldHost, i: u64, pos: mc_world.BlockPos, state: u32)
     true
 }
 
-/// Find a full landing surface. Arrival skips the gateway's own column
-/// and bedrock. Choosing the site of the return gateway allows both.
-/// @derived net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.findTallestBlock
-fn gateway_ground(mut host: WorldHost, dim: u8, middle: mc_world.BlockPos, radius: i32, building: bool) -> mc_world.BlockPos needs { std.sys.Fs } {
+priv fn load_gateway_area(mut host: WorldHost, dim: u8, middle: mc_world.BlockPos, radius: i32) needs { std.sys.Fs } {
     let low = off(middle, 0 - radius, 0, 0 - radius).chunk_pos()
     let high = off(middle, radius, 0, radius).chunk_pos()
     for cx in low.x..=high.x { for cz in low.z..=high.z {
         let _ = host.ensure_chunk_loaded_in_dim(dim, mc_world.ChunkPos { x: cx, z: cz })
     } }
+}
+
+/// Find a full landing surface. Arrival skips the gateway's own column
+/// and bedrock. Choosing the site of the return gateway allows both.
+/// @derived net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.findTallestBlock
+fn gateway_ground(mut host: WorldHost, dim: u8, middle: mc_world.BlockPos, radius: i32, building: bool) -> mc_world.BlockPos needs { std.sys.Fs } {
+    load_gateway_area(mut host, dim, middle, radius)
     let best = middle
     let height = dim_min_y(dim)
     for dx in (0 - radius)..=radius {
@@ -116,7 +120,7 @@ priv fn outer_gateway(mut host: WorldHost, entry: mc_world.BlockPos) -> Option<m
     let base = island_footing(host, entity_chunk(x, z), blocks.view_of())
     let at = base ?? mc_world.BlockPos { x: floor_f64_i32(x + 0.5), y: 75, z: floor_f64_i32(z + 0.5) }
     if base.is_none() {
-        let _ = gateway_ground(mut host, DIM_END, at, 8, true)
+        load_gateway_area(mut host, DIM_END, at, 8)
         host.swap_dim(DIM_END)
         let saved = host.dice
         host.dice = JavaRandom.from_long(((at.x.to_i64() & 67108863i64) << 38i64) | ((at.z.to_i64() & 67108863i64) << 12i64) | (at.y.to_i64() & 4095i64))
@@ -126,6 +130,7 @@ priv fn outer_gateway(mut host: WorldHost, entry: mc_world.BlockPos) -> Option<m
         if placed != .Some(true) { return .None }
     }
     let gate = off(gateway_ground(mut host, DIM_END, at, 16, true), 0, 10, 0)
+    load_gateway_area(mut host, DIM_END, gate, 1)
     host.swap_dim(DIM_END)
     let made = place_feature(mut host, "end_gateway_delayed", gate)
     if made == .Some(true) {
