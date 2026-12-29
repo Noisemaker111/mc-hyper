@@ -57,6 +57,7 @@ public final class HyperFill implements Terrain.Fills {
         final LongBuffer raw = rawB.asLongBuffer();
         final IntBuffer kinds = kindsB.asIntBuffer(), tops = topsB.asIntBuffer(), marks = marksB.asIntBuffer();
         final BlockState[] states = new BlockState[128];
+        final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
     }
 
     private static final ThreadLocal<Room> ROOMS = ThreadLocal.withInitial(Room::new);
@@ -74,7 +75,7 @@ public final class HyperFill implements Terrain.Fills {
         int base = chunk.getSectionIndex(t.minY);
         for (int s = 0; s < t.rows / 16; s++) if (r.kinds.get(s * ROW) != 0) section(r, s, chunk.getSection(base + s));
         for (int h = 0; h < 2; h++) heights(t, r, h, chunk.getOrCreateHeightmapUnprimed(MAPS[h]));
-        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos pos = r.pos;
         for (int i = 0; i < marks; i++) chunk.markPosForPostprocessing(place(t, chunk, r.marks.get(i), pos));
         return true;
     }

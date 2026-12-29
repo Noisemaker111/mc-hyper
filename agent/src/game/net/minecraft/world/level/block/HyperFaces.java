@@ -19,18 +19,23 @@ final class HyperFaces {
         }
     };
 
-    private final WorldGenRegion level;
-    private final BlockPos from;
-    private final MultifaceSpreader.SpreadConfig rule;
+    private static final ThreadLocal<HyperFaces> POOL = ThreadLocal.withInitial(HyperFaces::new);
+
+    private WorldGenRegion level;
+    private BlockPos from;
+    private MultifaceSpreader.SpreadConfig rule;
     /** 0: the rule answers itself, 1: the game's own rule, 2: that of sculk veins. */
-    private final int kind;
-    private final MultifaceBlock block;
-    private final boolean check;
+    private int kind;
+    private MultifaceBlock block;
+    private boolean check;
+    private boolean busy;
     private final BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
     /** Of the 27 places around the block: 0 not looked at yet, 1 nothing may grow there, 2 it may. Forgotten whenever something was placed. */
-    private byte[] room = new byte[27];
+    private final byte[] room = new byte[27];
 
-    private HyperFaces(WorldGenRegion level, BlockPos from, MultifaceSpreader.SpreadConfig rule) {
+    private HyperFaces() {}
+
+    private void reset(WorldGenRegion level, BlockPos from, MultifaceSpreader.SpreadConfig rule) {
         this.level = level;
         this.from = from;
         this.rule = rule;
@@ -40,23 +45,35 @@ final class HyperFaces {
         check = Lands.FACES.sample();
         if (kind == 0) Lands.FACES.fallback(); else Lands.FACES.count();
         if (check) Lands.FACES.verified();
+        java.util.Arrays.fill(room, (byte) 0);
     }
 
     /** How many faces it grew on, or -1 when the game does it. */
     static long spread(MultifaceSpreader s, BlockState state, LevelAccessor in, BlockPos pos, boolean later) {
         if (!Lands.FACES.on() || in.getClass() != WorldGenRegion.class || s.getClass() != MultifaceSpreader.class) return -1;
         MultifaceSpreader.SpreadConfig rule = s.config;
-        HyperFaces h = new HyperFaces((WorldGenRegion) in, pos.immutable(), rule);
-        long n = 0;
-        for (Direction side : ALL) if (rule.canSpreadFrom(state, side)) for (Direction to : ALL) {
-            if (to.getAxis() == side.getAxis() || !rule.isOtherBlockValidAsSource(state) && (!rule.hasFace(state, side) || rule.hasFace(state, to))) continue;
-            for (MultifaceSpreader.SpreadType t : rule.getSpreadTypes()) if (h.can(t, to, side)) {
-                if (s.spreadToFace(in, t.getSpreadPos(pos, to, side), later).isPresent()) n++;
-                h.room = new byte[27];
-                break;
+        HyperFaces pooled = POOL.get();
+        HyperFaces h = pooled.busy ? new HyperFaces() : pooled;
+        h.busy = true;
+        try {
+            h.reset((WorldGenRegion) in, pos.immutable(), rule);
+            long n = 0;
+            for (Direction side : ALL) if (rule.canSpreadFrom(state, side)) for (Direction to : ALL) {
+                if (to.getAxis() == side.getAxis() || !rule.isOtherBlockValidAsSource(state) && (!rule.hasFace(state, side) || rule.hasFace(state, to))) continue;
+                for (MultifaceSpreader.SpreadType t : rule.getSpreadTypes()) if (h.can(t, to, side)) {
+                    if (s.spreadToFace(in, t.getSpreadPos(pos, to, side), later).isPresent()) n++;
+                    java.util.Arrays.fill(h.room, (byte) 0);
+                    break;
+                }
             }
+            return n;
+        } finally {
+            h.level = null;
+            h.from = null;
+            h.rule = null;
+            h.block = null;
+            h.busy = false;
         }
-        return n;
     }
 
     private boolean can(MultifaceSpreader.SpreadType t, Direction to, Direction side) {
