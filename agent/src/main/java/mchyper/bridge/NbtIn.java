@@ -28,17 +28,28 @@ class NbtIn implements DataInput {
         }
     }
 
-    private final byte[] b;
-    private final ByteBuffer view;
-    private final int end;
+    private byte[] b;
+    private int end;
     private final Names names;
     int at;
+    boolean busy;
 
     NbtIn(byte[] bytes, int length, Names names) {
         b = bytes;
-        view = ByteBuffer.wrap(bytes);
         end = length;
         this.names = names;
+    }
+
+    void reset(byte[] bytes, int length) {
+        b = bytes;
+        end = length;
+        at = 0;
+        busy = true;
+    }
+
+    void release() {
+        b = null;
+        busy = false;
     }
 
     /** Where the next {@code n} bytes start; past the content is DataInputStream's EOFException. */
@@ -55,11 +66,18 @@ class NbtIn implements DataInput {
     @Override public byte readByte() throws IOException { return b[take(1)]; }
     @Override public int readUnsignedByte() throws IOException { return b[take(1)] & 0xFF; }
     @Override public boolean readBoolean() throws IOException { return b[take(1)] != 0; }
-    @Override public short readShort() throws IOException { return view.getShort(take(2)); }
-    @Override public int readUnsignedShort() throws IOException { return view.getShort(take(2)) & 0xFFFF; }
-    @Override public char readChar() throws IOException { return view.getChar(take(2)); }
-    @Override public int readInt() throws IOException { return view.getInt(take(4)); }
-    @Override public long readLong() throws IOException { return view.getLong(take(8)); }
+    @Override public short readShort() throws IOException { int p = take(2); return (short) (((b[p] & 0xFF) << 8) | (b[p + 1] & 0xFF)); }
+    @Override public int readUnsignedShort() throws IOException { int p = take(2); return ((b[p] & 0xFF) << 8) | (b[p + 1] & 0xFF); }
+    @Override public char readChar() throws IOException { int p = take(2); return (char) (((b[p] & 0xFF) << 8) | (b[p + 1] & 0xFF)); }
+    @Override public int readInt() throws IOException {
+        int p = take(4);
+        return ((b[p] & 0xFF) << 24) | ((b[p + 1] & 0xFF) << 16) | ((b[p + 2] & 0xFF) << 8) | (b[p + 3] & 0xFF);
+    }
+    @Override public long readLong() throws IOException {
+        int p = take(8);
+        return ((b[p] & 0xFFL) << 56) | ((b[p + 1] & 0xFFL) << 48) | ((b[p + 2] & 0xFFL) << 40) | ((b[p + 3] & 0xFFL) << 32)
+            | ((b[p + 4] & 0xFFL) << 24) | ((b[p + 5] & 0xFFL) << 16) | ((b[p + 6] & 0xFFL) << 8) | (b[p + 7] & 0xFFL);
+    }
     @Override public float readFloat() throws IOException { return Float.intBitsToFloat(readInt()); }
     @Override public double readDouble() throws IOException { return Double.longBitsToDouble(readLong()); }
 
@@ -84,7 +102,7 @@ class NbtIn implements DataInput {
 
     @Override public String readUTF() throws IOException {
         // Not through the read methods: the checked form counts each of those against the stock stream.
-        int start = at, n = view.getShort(take(2)) & 0xFFFF;
+        int start = at, p0 = take(2), n = ((b[p0] & 0xFF) << 8) | (b[p0 + 1] & 0xFF);
         int p = at, hash = 0;
         if (n <= end - p) {
             int i = 0;
