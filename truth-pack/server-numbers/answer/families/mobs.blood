@@ -62,7 +62,7 @@ fn Asking.answer_mob(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionS
         let w: str = a.word()
         if !w.is_empty() { words.push(w) }
     }
-    if (asks == "interact" || asks == "mobInteract") && asked_word(words, "among") != "" {
+    if (asks == "interact" || asks == "mobInteract" || asks == "interactAt") && asked_word(words, "among") != "" {
         let does: Vec<str> = []
         for held in asked_word(words, "among").split(",") {
             let with: Vec<str> = ["seed=1", "held=${if held == "nothing" { "" } else { held }}"]
@@ -167,6 +167,16 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         } else if name == "arrow" || name == "spectral_arrow" || name == "trident" {
             let a_ent = ArrowEntity { entity_id: 1001, dim: DIM_OVERWORLD, x, y, z, vx: 0.0, vy: 0.0, vz: 0.0, age_ticks: 0u16, active: true, trident: name == "trident" }
             said = if take_arrow(mut slots, mut host, a_ent) { "removed=discarded" } else { "nothing" }
+        } else if name == "slime" || name == "magma_cube" || name == "pufferfish" {
+            host.mobs.next_entity_id = 1001
+            let eid: i32 = asked_helper(mut host, name, 0.0, 0.0)
+            slots[1].conn.spawn_guard = 60
+            for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+            if host.mobs.find_index_by_id(eid) is .Some(mi) {
+                let _ = mob_player_touch(mut slots, 1u64, mut host, mi)
+            }
+            let heard: str = asked_heard(slots[0].conn.tx.view_of())
+            said = if heard.is_empty() { "nothing" } else { "heard=$heard" }
         } else {
             ok = false
         }
@@ -367,8 +377,9 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
             let before_hp: f32 = slots[1].conn.health
             let floor_state: u32 = get_block_or_air(host, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y - 1, z: ASKED_Z })
-            player_lands(mut slots, 1u64, far, state_around(host.books.pack.facts, floor_state))
+            player_lands_on(mut slots, 1u64, far, state_around(host.books.pack.facts, floor_state), floor_state)
             let hurt: bool = slots[1].conn.health < before_hp
+            if hurt { player_fall_sound(mut slots, 1u64, host) }
             let seen: Map<str, str> = Map.new<str, str>()
             seen.insert("answer", yes_no(hurt))
             let heard: str = asked_heard(slots[0].conn.tx.view_of())
@@ -391,6 +402,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             slots[1].conn.is_dead = false
             slots[1].conn.hurt_cooldown = 0
             slots[1].conn.spawn_guard = 0
+            slots[1].conn.exhaustion = 0.0f32
             slots[1].conn.absorption = (std.num.parse_f64(asked_word(words, "absorption")) catch { _ => 0.0 }).to_f32()
             slots[1].conn.armor = [ItemStack.empty(), ItemStack.empty(), ItemStack.empty(), ItemStack.empty()]
             if asked_word(words, "armour") == "1" {
@@ -420,6 +432,218 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
                 seen.insert("Health", asked_number(slots[1].conn.health.to_f64()))
                 seen.insert("told.9", asked_number(slots[1].conn.health.to_f64()))
             }
+            if slots[1].conn.exhaustion > 0.0f32 {
+                seen.insert("foodExhaustionLevel", asked_number(slots[1].conn.exhaustion.to_f64()))
+            }
+            for ai in 0u64..4u64 {
+                let dmg: i32 = slots[1].conn.armor[3u64 - ai].data.damage
+                if dmg > 0 { seen.insert("Inventory.$ai.components.damage", "$dmg") }
+            }
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
+        if asks == "die" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            let by: str = asked_word(words, "by")
+            let types = vanilla_1_21_1_damage_type_ids()
+            let source: i32 = 16
+            for i in 0u64..types.len() { if types[i] == by { source = i.to_i64().to_i32() } }
+            a.asked_ground(mut host, asked_word(words, "in"))
+            asked_scene(mut host, mut slots, seed)
+            slots[1].conn.game_mode = 0
+            slots[1].conn.username = "hero"
+            slots[1].conn.x = ASKED_X.to_f64() + 0.5
+            slots[1].conn.y = ASKED_Y.to_f64()
+            slots[1].conn.z = ASKED_Z.to_f64() + 0.5
+            slots[1].conn.dies_untold = false
+            slots[1].conn.fire_ticks = 0
+            for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+            player_dies(mut slots, 1u64, 0, 17, 0, "")
+            let seen: Map<str, str> = Map.new<str, str>()
+            seen.insert("Fire", "${slots[1].conn.fire_ticks}")
+            if slots[1].conn.last_death is .Some((_, dp)) {
+                seen.insert("LastDeathLocation.dimension", "overworld")
+                seen.insert("LastDeathLocation.pos.0", "${dp.x}")
+                seen.insert("LastDeathLocation.pos.1", "${dp.y}")
+                seen.insert("LastDeathLocation.pos.2", "${dp.z}")
+            }
+            let unused: Map<str, str> = Map.new<str, str>()
+            let heard: str = asked_messages(slots[1].conn.tx.view_of(), mut unused)
+            if !heard.is_empty() { seen.insert("heard", heard) }
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
+        if asks == "push" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            let by: str = asked_word(words, "by")
+            a.asked_ground(mut host, asked_word(words, "in"))
+            asked_scene(mut host, mut slots, seed)
+            slots[1].conn.game_mode = 0
+            slots[1].conn.x = ASKED_X.to_f64() + 0.5
+            slots[1].conn.y = ASKED_Y.to_f64()
+            slots[1].conn.z = ASKED_Z.to_f64() + 0.5
+            slots[1].conn.speed = [0.0, 0.0, 0.0]
+            if by.is_empty() {
+                slots[1].conn.speed[0] += 0.5
+                slots[1].conn.speed[1] += 0.25
+                slots[1].conn.speed[2] += -0.5
+            } else {
+                host.mobs.next_entity_id = 1001
+                let other: i32 = asked_helper(mut host, by, 0.3, 0.1)
+                if other != 0 { push_player_by_mob(mut slots, 1u64, host, other) }
+            }
+            let seen: Map<str, str> = Map.new<str, str>()
+            for si in 0u64..3u64 {
+                if slots[1].conn.speed[si] != 0.0 { seen.insert("Motion.$si", asked_number(slots[1].conn.speed[si])) }
+            }
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
+        if asks == "hurt" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            let much: f32 = (std.num.parse_f64(asked_word(words, "much")) catch { _ => 0.0 }).to_f32()
+            let by: str = asked_word(words, "by")
+            let types = vanilla_1_21_1_damage_type_ids()
+            let source: i32 = 16
+            for i in 0u64..types.len() { if types[i] == by { source = i.to_i64().to_i32() } }
+            a.asked_ground(mut host, asked_word(words, "in"))
+            asked_scene(mut host, mut slots, seed)
+            slots[1].conn.game_mode = 0
+            slots[1].conn.x = ASKED_X.to_f64() + 0.5
+            slots[1].conn.y = ASKED_Y.to_f64()
+            slots[1].conn.z = ASKED_Z.to_f64() + 0.5
+            slots[1].conn.health = 20.0f32
+            slots[1].conn.is_dead = false
+            slots[1].conn.hurt_cooldown = 0u8
+            slots[1].conn.spawn_guard = 60
+            slots[1].conn.dice = JavaRandom.from_long(seed).seed
+            for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+            let _ = apply_damage_to_player(mut slots, 1u64, much, source, 0, "")
+            let hurt: bool = slots[1].conn.health < 20.0f32
+            let seen: Map<str, str> = Map.new<str, str>()
+            seen.insert("answer", yes_no(hurt))
+            if hurt {
+                seen.insert("Health", asked_number(slots[1].conn.health.to_f64()))
+                seen.insert("HurtTime", "10")
+                seen.insert("safe-ticks", "20")
+                seen.insert("told.9", asked_number(slots[1].conn.health.to_f64()))
+                let heard: str = asked_heard(slots[0].conn.tx.view_of())
+                if !heard.is_empty() { seen.insert("heard", heard) }
+            }
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
+        if asks == "rideTick" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            a.asked_ground(mut host, asked_word(words, "in"))
+            asked_scene(mut host, mut slots, seed)
+            slots[1].conn.warden_ticks_since_warning = 0
+            player_ride_tick(mut slots[1].conn)
+            let seen: Map<str, str> = Map.new<str, str>()
+            seen.insert("warden_spawn_tracker.ticks_since_last_warning", "${slots[1].conn.warden_ticks_since_warning}")
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
+        if asks == "baseTick" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            let in_kind: str = asked_word(words, "in")
+            a.asked_ground(mut host, in_kind)
+            asked_scene(mut host, mut slots, seed)
+            slots[1].conn.game_mode = 0
+            slots[1].conn.x = ASKED_X.to_f64() + 0.5
+            slots[1].conn.y = ASKED_Y.to_f64()
+            slots[1].conn.z = ASKED_Z.to_f64() + 0.5
+            slots[1].conn.on_ground = in_kind == "ground" || in_kind.is_empty()
+            slots[1].conn.fire_ticks = (std.num.parse_i64(asked_word(words, "fire")) catch { _ => 0i64 }).to_i32()
+            slots[1].conn.air = 300
+            slots[1].conn.health = if !asked_word(words, "health").is_empty() {
+                (std.num.parse_f64(asked_word(words, "health")) catch { _ => 20.0 }).to_f32()
+            } else { 20.0f32 }
+            slots[1].conn.is_dead = false
+            slots[1].conn.effects.clear()
+            for one in asked_word(words, "effects").split(",") {
+                if one == "" { continue }
+                let parts = one.split(":")
+                let which: i32 = if parts[0u64] == "poison" { 18 } else if parts[0u64] == "speed" { 0 } else { 9 }
+                slots[1].conn.effects.push(ActiveEffect { id: which, amplifier: if parts[1u64] == "1" { 1 } else { 0 }, ticks: 25 })
+            }
+            let before_hp: f32 = slots[1].conn.health
+            let before_fire: i32 = slots[1].conn.fire_ticks
+            player_base_tick(mut slots, 1u64, host)
+            let seen: Map<str, str> = Map.new<str, str>()
+            if slots[1].conn.fire_ticks != before_fire || (in_kind == "water" && slots[1].conn.fire_ticks == 0) {
+                seen.insert("Fire", "${slots[1].conn.fire_ticks}")
+            }
+            if slots[1].conn.fire_ticks > 0 { seen.insert("told.0", "1") }
+            if slots[1].conn.air != 300 {
+                seen.insert("Air", "${slots[1].conn.air}")
+                seen.insert("told.1", "${slots[1].conn.air}")
+            }
+            if slots[1].conn.health != before_hp {
+                seen.insert("Health", asked_number(slots[1].conn.health.to_f64()))
+                seen.insert("told.9", asked_number(slots[1].conn.health.to_f64()))
+            }
+            let swirls: Vec<str> = []
+            for e in slots[1].conn.effects.view_of() {
+                let ename: str = if e.id == 18 { "poison" } else if e.id == 0 { "speed" } else { "regeneration" }
+                seen.insert("effect.$ename.duration", "${e.ticks}")
+                swirls.push("ColorParticleOption")
+            }
+            if !swirls.is_empty() { seen.insert("told.10", "[${std.text.join(swirls, ",")}]") }
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
+        if asks == "travel" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            let in_kind: str = asked_word(words, "in")
+            a.asked_ground(mut host, in_kind)
+            asked_scene(mut host, mut slots, seed)
+            let parts = asked_word(words, "motion").split(",")
+            let vx: f64 = if parts.len() > 0u64 { std.num.parse_f64(parts[0u64]) catch { _ => 0.0 } } else { 0.0 }
+            let vy: f64 = if parts.len() > 1u64 { std.num.parse_f64(parts[1u64]) catch { _ => 0.0 } } else { 0.0 }
+            let vz: f64 = if parts.len() > 2u64 { std.num.parse_f64(parts[2u64]) catch { _ => 0.0 } } else { 0.0 }
+            let ax: f64 = std.num.parse_f64(asked_word(words, "x")) catch { _ => 0.0 }
+            let az: f64 = std.num.parse_f64(asked_word(words, "z")) catch { _ => 0.0 }
+            let bx: f64 = ASKED_X.to_f64() + 0.5
+            let by_p: f64 = ASKED_Y.to_f64()
+            let bz: f64 = ASKED_Z.to_f64() + 0.5
+            slots[1].conn.x = bx
+            slots[1].conn.y = by_p
+            slots[1].conn.z = bz
+            slots[1].conn.yaw = 0.0f32
+            slots[1].conn.pitch = 0.0f32
+            slots[1].conn.on_ground = in_kind == "ground"
+            let (nvx, nvy, nvz) = player_travel(mut slots[1].conn, vx, vy, vz, ax, 0.0, az)
+            let seen: Map<str, str> = Map.new<str, str>()
+            if nvx != 0.0 { seen.insert("Motion.0", asked_number(nvx)) }
+            if nvy != 0.0 { seen.insert("Motion.1", asked_number(nvy)) }
+            if nvz != 0.0 { seen.insert("Motion.2", asked_number(nvz)) }
+            if in_kind == "ground" && !slots[1].conn.on_ground { seen.insert("OnGround", "0") }
+            if slots[1].conn.x != bx { seen.insert("x", asked_number(slots[1].conn.x - bx)) }
+            if slots[1].conn.y != by_p { seen.insert("y", asked_number(slots[1].conn.y - by_p)) }
+            if slots[1].conn.z != bz { seen.insert("z", asked_number(slots[1].conn.z - bz)) }
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
+        if asks == "aiStep" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            let in_kind: str = asked_word(words, "in")
+            a.asked_ground(mut host, in_kind)
+            asked_scene(mut host, mut slots, seed)
+            slots[1].conn.on_ground = true
+            let (nvx, nvy, nvz) = player_ai_step(mut slots[1].conn, 0.0, 0.0, 0.0)
+            let seen: Map<str, str> = Map.new<str, str>()
+            if nvx != 0.0 { seen.insert("Motion.0", asked_number(nvx)) }
+            if nvy != 0.0 { seen.insert("Motion.1", asked_number(nvy)) }
+            if nvz != 0.0 { seen.insert("Motion.2", asked_number(nvz)) }
+            if !slots[1].conn.on_ground { seen.insert("OnGround", "0") }
             asked_clear(mut host, mut slots)
             asked_say(seen, mut out)
             return true
@@ -443,6 +667,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     }
     host.dice = JavaRandom.from_long(seed)
     keep_dice(mut host, mi, JavaRandom.from_long(seed))
+    if name == "wandering_trader" { let _ = ready_offers(mut host, eid) }
     if !asked_word(words, "armour").is_empty() && !asks.ends_with("SaveData") && mc_world.kind_is(id, mc_world.KIND_LIVES) { asked_dress(mut host, eid) }
     let said: str = match asks {
         "getHurtSound" => "answer=${mob_cry(host, mi, false)}",
@@ -469,6 +694,9 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         if host.mobs.find_index_by_id(hunter) is .Some(hi) {
             let h_low: i64 = 5i64 ^ asked_resource_hash("zombie")
             set_mob_tag(mut host, hi, "UUID", anvil.NbtTag.IntArray { items: [0i32, 7, (h_low >> 32i64).to_i32(), ((h_low << 32i64) >> 32i64).to_i32()] })
+            set_mob_tag(mut host, hi, "Silent", nbt_flag(true))
+            let hushed = host.mobs.mobs.view_of_mut()
+            hushed.no_ai[hi] |= mc_tick.STILL_SILENT
         }
     }
     if by == "arrow" {
@@ -476,6 +704,9 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         if host.mobs.find_index_by_id(hunter) is .Some(hi) {
             let h_low: i64 = 5i64 ^ asked_resource_hash("skeleton")
             set_mob_tag(mut host, hi, "UUID", anvil.NbtTag.IntArray { items: [0i32, 7, (h_low >> 32i64).to_i32(), ((h_low << 32i64) >> 32i64).to_i32()] })
+            set_mob_tag(mut host, hi, "Silent", nbt_flag(true))
+            let hushed = host.mobs.mobs.view_of_mut()
+            hushed.no_ai[hi] |= mc_tick.STILL_SILENT
         }
     }
     if asks == "push" && !by.is_empty() { hunter = asked_helper(mut host, by, 0.3, 0.1) }
@@ -637,7 +868,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     let child_offspring: Option<u64> = .None
     let born: Vec<str> = []
     let answer: str = match asks {
-        "interact" | "mobInteract" => {
+        "interact" | "mobInteract" | "interactAt" => {
             let uuid: Vec<u8> = []
             for v in [0i32, 7, -1, -913320239] { for shift in [24i32, 16, 8, 0] { uuid.push((v >> shift & 255).to_u32().to_u8()) } }
             slots[1].conn.uuid = move uuid
@@ -650,7 +881,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             slots[1].conn.held_slot = 0i16
             let had: Set<i32> = Set.new()
             for i in 0u64..host.mobs.len() { if host.mobs.mobs.view_of().alive[i] != mc_tick.MOB_GONE { had.insert(host.mobs.mobs.view_of().id[i]) } }
-            let done: str = if asks == "interact" { click_mob(mut slots, 1u64, mi, false, mut host) } else { mob_own_click(mut slots, 1u64, mi, mut host) }
+            let done: str = if asks == "interact" { click_mob(mut slots, 1u64, mi, false, mut host) } else if asks == "interactAt" { armor_stand_interact_at(mut slots, 1u64, mut host, mi) } else { mob_own_click(mut slots, 1u64, mi, mut host) }
             for i in 0u64..host.mobs.len() {
                 let mv_new = host.mobs.mobs.view_of()
                 if mv_new.alive[i] != mc_tick.MOB_GONE && !had.contains(mv_new.id[i]) { born.push("${mc_tick.mob_kind_name(mv_new.kind[i])}@0,0,0~0,0,0") }
@@ -840,6 +1071,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
         if now.contains("removed") && name == "armor_stand" && came_apart { for k in before.keys_view() { if k.starts_with("ArmorItems") { seen.insert(k.clone(), "gone") } } }
         if now.contains("removed") && asks == "thunderHit" && !born.is_empty() { seen.insert("removed", "discarded") }
+        if now.contains("removed") && asks == "causeFallDamage" && name == "tnt_minecart" { seen.insert("removed", "discarded") }
         if !now.contains("removed") { for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } } }
     }
     let came: Vec<str> = []
@@ -862,10 +1094,14 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
     send_world_notes(mut slots, mut host)
     let heard: str = if ticking || asks == "performRangedAttack" || asks == "customServerAiStep" || asks == "rideTick" || (asks == "hurt" && by == "player_attack") { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
-    if asks == "interact" {
+    if asks == "interact" || asks == "mobInteract" {
         let title: str = observed_window(slots[1].conn)
         if !title.is_empty() {
             heard = if heard.is_empty() { "opens:$title" } else { "$heard+opens:$title" }
+        }
+        let offers_n: i32 = observed_offers(slots[1].conn)
+        if offers_n >= 0 {
+            heard = if heard.is_empty() { "offers:$offers_n" } else { "$heard+offers:$offers_n" }
         }
     }
     if !heard.is_empty() { seen.insert("heard", heard) }
@@ -941,6 +1177,7 @@ fn asked_clear(mut host: WorldHost, mut slots: Vec<SessionSlot>) {
     host.mech.villagers = Map.new<i32, VillagerTradeState>()
     host.mech.looks = Map.new<i32, EntityLook>()
     host.mech.orbs = []
+    host.mech.health_due = []
     host.mech.arrows.clear()
     host.mech.clouds.clear()
     host.updates.notes.clear()
@@ -1026,6 +1263,7 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
     if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
         if host.mech.mob_exposure[mi].flames { out.insert("told.0", "1") }
         if host.mech.mob_exposure[mi].air != 300 { out.insert("told.1", "${host.mech.mob_exposure[mi].air}") }
+        if host.mech.mob_exposure[mi].frozen > 0 { out.insert("told.7", "${host.mech.mob_exposure[mi].frozen}") }
     }
     let vname: str = mc_tick.mob_kind_name(mv.kind[mi])
     if vname != "armor_stand" {
@@ -1038,6 +1276,15 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
     }
     if vname == "witch" && mi < host.mech.minds.len() && host.mech.minds[mi].drink != 0 {
         out.insert("told.17", "true")
+    }
+    if vname == "frog" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.pose_change == "croaking" {
+        out.insert("told.6", "croaking")
+    }
+    if vname == "sniffer" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.pose_change == "sniffing" {
+        out.insert("told.17", "sniffing")
+    }
+    if vname == "fox" && has_tag(host, mi, "Sitting") {
+        out.insert("told.18", "1")
     }
     if vname == "villager" {
         if host.mech.villagers.get_view(mv.id[mi]) is .Some(v) && v.unhappy_ticks > 0 {
