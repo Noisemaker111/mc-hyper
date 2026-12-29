@@ -1952,11 +1952,93 @@ pub fn push_window_slots(
             push_slot_cooldown(mut verts, mut inds, sw, sh, gui_scale, dx + 8.0f32 * gui_scale, dy + 8.0f32 * gui_scale, item.item_id, cooldowns)
         }
         // `AbstractContainerScreen.renderSlotHighlight` (bc 0..24): `0x80FFFFFF` (`-2130706433`).
-        if eff_hov >= 0 && eff_hov.to_u64() == si {
+        let is_dragged = false
+        for di in 0u64..st.drag_slots.len() {
+            if st.drag_slots[di] == si { is_dragged = true; break }
+        }
+        if (eff_hov >= 0 && eff_hov.to_u64() == si) || is_dragged {
             push_solid_rect(mut verts, mut inds, sw, sh, dx, dy, 16.0f32 * gui_scale, 16.0f32 * gui_scale, 1.0f32, 1.0f32, 1.0f32, 128.0f32 / 255.0f32)
         }
     }
     push_recipe_book(mut verts, mut inds, sw, sh, gui_scale, st, panel_x, panel_y, reg)
+}
+
+/// Interactive mouse drag-split (`CLICK_MODE_QUICK_CRAFT`, mode `5`) state machine for containers.
+/// Emits `(slot, button, mode)` clicks matching Vanilla `AbstractContainerScreen` LMB even-split & RMB 1-per-slot drag.
+/// @derived net/minecraft/client/gui/screens/inventory/AbstractContainerScreen.mouseDragged
+pub struct ContainerDragState {
+    pub armed: bool = false
+    pub dragging: bool = false
+    pub right_btn: bool = false
+    pub start_slot: i32 = -1
+    pub shift_held: bool = false
+}
+
+pub fn ContainerDragState.reset(mut d: ContainerDragState) {
+    d.armed = false
+    d.dragging = false
+    d.right_btn = false
+    d.start_slot = -1
+    d.shift_held = false
+}
+
+/// Steps container mouse drag-split for one frame and returns `(slot, button, mode)` clicks to send.
+pub fn ContainerDragState.step(
+    mut d: ContainerDragState,
+    carried_empty: bool,
+    hov: i32,
+    lmb_clicked: bool,
+    rmb_clicked: bool,
+    lmb_held: bool,
+    rmb_held: bool,
+    shift_held: bool,
+    drag_slots: [u64],
+) -> Vec<(i16, u8, i32)> {
+    let out: Vec<(i16, u8, i32)> = []
+    if !d.armed {
+        if !carried_empty && hov >= 0 && (lmb_clicked || rmb_clicked) {
+            d.armed = true
+            d.dragging = false
+            d.right_btn = rmb_clicked
+            d.start_slot = hov
+            d.shift_held = shift_held
+        }
+        return out
+    }
+    let still_held = if d.right_btn { rmb_held } else { lmb_held }
+    if still_held {
+        if hov >= 0 {
+            if !d.dragging && hov != d.start_slot {
+                d.dragging = true
+                let start_btn: u8 = if d.right_btn { 4u8 } else { 0u8 }
+                let add_btn: u8 = if d.right_btn { 5u8 } else { 1u8 }
+                out.push((-999i16, start_btn, 5))
+                out.push((d.start_slot.to_i16(), add_btn, 5))
+                out.push((hov.to_i16(), add_btn, 5))
+            } else if d.dragging {
+                let seen = false
+                for i in 0u64..drag_slots.len() {
+                    if drag_slots[i] == hov.to_u64() { seen = true; break }
+                }
+                if !seen {
+                    let add_btn: u8 = if d.right_btn { 5u8 } else { 1u8 }
+                    out.push((hov.to_i16(), add_btn, 5))
+                }
+            }
+        }
+        return out
+    }
+    // Mouse button released: finalize quick-craft drag or fall back to normal single click.
+    if d.dragging {
+        let end_btn: u8 = if d.right_btn { 6u8 } else { 2u8 }
+        out.push((-999i16, end_btn, 5))
+    } else if d.start_slot >= 0 {
+        let btn: u8 = if d.right_btn { 1u8 } else { 0u8 }
+        let mode: i32 = if d.shift_held { 1 } else { 0 }
+        out.push((d.start_slot.to_i16(), btn, mode))
+    }
+    d.reset()
+    out
 }
 
 /// The name in the anvil's field, the item's own until it is typed over, with its cursor, and what the work costs.

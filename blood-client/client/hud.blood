@@ -316,6 +316,11 @@ pub struct HudState {
     pub target_hit: Option<RaycastHit>
     pub blocks_broken: u64
     pub blocks_placed: u64
+    /// Optional F3 debug telemetry (defaulted so existing callers stay compatible).
+    pub yaw_deg: f32 = 0.0f32
+    pub pitch_deg: f32 = 0.0f32
+    pub entity_count: u64 = 0u64
+    pub biome_name: str = "minecraft:plains"
 }
 
 priv fn px_to_ndc_x(px: f32, width: f32) -> f32 {
@@ -1183,24 +1188,68 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         push_mc_text(mut vertices, mut indices, sw, sh, in_x + 2.0f32 * gui_scale, in_y + 2.0f32 * gui_scale, gui_scale, prompt_txt, 224.0f32 / 255.0f32, 224.0f32 / 255.0f32, 224.0f32 / 255.0f32, 1.0f32, true, reg)
     }
 
-    // 7. Optional Vanilla-style translucent grey F3 text (OFF by default!).
+    // 7. Optional Vanilla-style translucent grey F3 Debug Overlay (OFF by default!).
+    // @derived net/minecraft/client/gui/components/DebugScreenOverlay
     if state.show_f3 {
+        let bx = floor_f32_to_i32(state.pos_x)
+        let by = floor_f32_to_i32(state.pos_y)
+        let bz = floor_f32_to_i32(state.pos_z)
+        let cx = bx >> 4
+        let cy = by >> 4
+        let cz = bz >> 4
+        let lx = bx & 15
+        let ly = by & 15
+        let lz = bz & 15
+        let yw = state.yaw_deg
+        let norm_yaw = yw - ((yw + 180.0f32) / 360.0f32).floor() * 360.0f32
+        let (dir_name, axis_name) = if norm_yaw >= -45.0f32 && norm_yaw < 45.0f32 {
+            ("south", "Towards positive Z")
+        } else if norm_yaw >= 45.0f32 && norm_yaw < 135.0f32 {
+            ("west", "Towards negative X")
+        } else if norm_yaw >= -135.0f32 && norm_yaw < -45.0f32 {
+            ("east", "Towards positive X")
+        } else {
+            ("north", "Towards negative Z")
+        }
         let x_txt = format_coord_1dp(state.pos_x)
         let y_txt = format_coord_1dp(state.pos_y)
         let z_txt = format_coord_1dp(state.pos_z)
-        let line1 = "Minecraft 1.21.1 (${state.fps} fps)"
-        let line2 = "XYZ: ${x_txt} / ${y_txt} / ${z_txt}"
-        let line3 = "C: ${state.visible_chunks}/${state.loaded_chunks}"
+        let yaw_txt = format_coord_1dp(norm_yaw)
+        let pitch_txt = format_coord_1dp(state.pitch_deg)
+        let biome_lbl = if state.biome_name.is_empty() { "minecraft:plains" } else { state.biome_name }
+
+        let left_lines: [str; 8] = [
+            "Minecraft 1.21.1 (${state.fps} fps)",
+            "C: ${state.visible_chunks}/${state.loaded_chunks}",
+            "E: ${state.entity_count}",
+            "XYZ: ${x_txt} / ${y_txt} / ${z_txt}",
+            "Block: ${bx} ${by} ${bz} [${lx} ${ly} ${lz}]",
+            "Chunk: ${cx} ${cy} ${cz}",
+            "Facing: ${dir_name} (${axis_name}) (${yaw_txt} / ${pitch_txt})",
+            "Biome: ${biome_lbl}",
+        ]
+        let right_lines: [str; 3] = [
+            "Blood 0.0.19 (native x86_64)",
+            "Mem: ${state.loaded_chunks} chunks / ${state.entity_count} entities",
+            "Display: ${state.width}x${state.height} (wgpu)",
+        ]
 
         let f3_s = gui_scale * 0.75f32
         let lh = 9.0f32 * f3_s
-        let lines: [str; 3] = [line1, line2, line3]
-        for li in 0u64..3u64 {
-            let txt = lines[li]
+        for li in 0u64..8u64 {
+            let txt = left_lines[li]
             let bw = mc_text_width(txt, f3_s, reg) + 4.0f32 * f3_s
-            let ly = 2.0f32 * f3_s + li.to_f32() * lh
-            push_solid_rect(mut vertices, mut indices, sw, sh, 2.0f32 * f3_s, ly, bw, lh, 0.314f32, 0.314f32, 0.314f32, 0.56f32)
-            push_mc_text(mut vertices, mut indices, sw, sh, 4.0f32 * f3_s, ly + 0.5f32 * f3_s, f3_s, txt, 0.878f32, 0.878f32, 0.878f32, 1.0f32, false, reg)
+            let ly_px = 2.0f32 * f3_s + li.to_f32() * lh
+            push_solid_rect(mut vertices, mut indices, sw, sh, 2.0f32 * f3_s, ly_px, bw, lh, 0.314f32, 0.314f32, 0.314f32, 0.56f32)
+            push_mc_text(mut vertices, mut indices, sw, sh, 4.0f32 * f3_s, ly_px + 0.5f32 * f3_s, f3_s, txt, 0.878f32, 0.878f32, 0.878f32, 1.0f32, false, reg)
+        }
+        for ri in 0u64..3u64 {
+            let txt = right_lines[ri]
+            let bw = mc_text_width(txt, f3_s, reg) + 4.0f32 * f3_s
+            let rx = sw - bw - 2.0f32 * f3_s
+            let ry_px = 2.0f32 * f3_s + ri.to_f32() * lh
+            push_solid_rect(mut vertices, mut indices, sw, sh, rx, ry_px, bw, lh, 0.314f32, 0.314f32, 0.314f32, 0.56f32)
+            push_mc_text(mut vertices, mut indices, sw, sh, rx + 2.0f32 * f3_s, ry_px + 0.5f32 * f3_s, f3_s, txt, 0.878f32, 0.878f32, 0.878f32, 1.0f32, false, reg)
         }
     }
 

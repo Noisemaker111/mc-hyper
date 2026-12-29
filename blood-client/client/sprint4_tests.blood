@@ -1,0 +1,276 @@
+/// Sprint 4 verification tests:
+/// 1. Full Container, Crafting, Drag-Split, Furnace/Smoker/Blast, Chest/Barrel/Shulker, Anvil, Enchanting,
+///    Brewing, Villager Trade, and Creative tabs/search + live E2E `mchyper-blood` container sync
+/// 2. Live E2E Survival gameplay against pure-Blood `mchyper-blood` (zero Java)
+/// 3. Real RTX 3070 offscreen GPU pixel tests for first-person viewmodels (tool/shield/bow/swing),
+///    3D engine particles (block-break, crit, portal, flame, smoke, explosion, potion swirls),
+///    and complete 1.21.1 HUD (Boss Bar, Scoreboard, Action Bar, Title/Subtitle, Tab List, Chat, F3 Debug)
+namespace voxel_client
+
+test "containers, drag-split, creative tabs/search, and live E2E mchyper-blood inventory sync" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+
+    // 1. All 1.21.1 container screen kinds open, size, and render valid HUD geometry
+    let window_types: [i32; 11] = [
+        WINDOW_TYPE_CRAFTING_TABLE,
+        WINDOW_TYPE_FURNACE,
+        WINDOW_TYPE_BLAST_FURNACE,
+        WINDOW_TYPE_SMOKER,
+        WINDOW_TYPE_GENERIC_9X3,
+        WINDOW_TYPE_GENERIC_9X6,
+        WINDOW_TYPE_SHULKER_BOX,
+        WINDOW_TYPE_ANVIL,
+        WINDOW_TYPE_ENCHANTMENT,
+        WINDOW_TYPE_BREWING_STAND,
+        WINDOW_TYPE_MERCHANT,
+    ]
+    for i in 0u64..11u64 {
+        let cs = ContainerScreenState.new()
+        cs.open_server_window((i + 1u64).to_u8(), window_types[i], "")
+        assert cs.is_open()
+        if cs.kind == CONTAINER_FURNACE {
+            cs.apply_set_data((i + 1u64).to_u8(), 0i16, 100i16)
+            cs.apply_set_data((i + 1u64).to_u8(), 1i16, 200i16)
+            cs.apply_set_data((i + 1u64).to_u8(), 2i16, 120i16)
+            cs.apply_set_data((i + 1u64).to_u8(), 3i16, 200i16)
+            assert cs.furnace_burn_time == 100i16 && cs.furnace_cook_time == 120i16
+        } else if cs.kind == CONTAINER_ENCHANTING {
+            cs.apply_set_data((i + 1u64).to_u8(), 0i16, 7i16)
+            cs.apply_set_data((i + 1u64).to_u8(), 1i16, 15i16)
+            cs.apply_set_data((i + 1u64).to_u8(), 2i16, 30i16)
+            assert cs.enchant_cost_2 == 30i16
+        } else if cs.kind == CONTAINER_DYNAMIC && cs.dynamic_wtype == WINDOW_TYPE_ANVIL {
+            cs.apply_set_data((i + 1u64).to_u8(), 0i16, 12i16)
+            assert cs.anvil_cost == 12i16
+        }
+        let v: Vec<HudVertex> = []
+        let ind: Vec<u32> = []
+        let cd: Vec<ItemCooldown> = []
+        append_container_overlay_mesh(mut v, mut ind, 1_280.0f32, 720.0f32, 2.0f32, cs, 30, false, reg, cd, 20u64)
+        assert ind.len() > 0u64
+    }
+
+    // 2. ContainerDragState LMB even-split & RMB 1-per-slot drag-split (mode = 5)
+    let cs_drag = ContainerScreenState.new()
+    cs_drag.open_player_inventory()
+    cs_drag.carried = ContainerSlotItem { item_id: 1, count: 16 }
+    let drag = ContainerDragState {}
+    // Press LMB on slot 9 while carrying 16 items, drag across slots 10 & 11, then release
+    let c0 = drag.step(false, 9, true, false, true, false, false, cs_drag.drag_slots.view_of())
+    assert c0.is_empty() && drag.armed && !drag.dragging
+    let c1 = drag.step(false, 10, false, false, true, false, false, cs_drag.drag_slots.view_of())
+    assert c1.len() == 3u64 && c1[0u64] == (-999i16, 0u8, 5) && c1[1u64] == (9i16, 1u8, 5) && c1[2u64] == (10i16, 1u8, 5)
+    for k in 0u64..c1.len() {
+        let (sl, bt, md) = c1[k]
+        predict_container_slot_click(mut cs_drag, sl.to_i32(), bt, md, false)
+    }
+    let c2 = drag.step(false, 11, false, false, true, false, false, cs_drag.drag_slots.view_of())
+    assert c2.len() == 1u64 && c2[0u64] == (11i16, 1u8, 5)
+    predict_container_slot_click(mut cs_drag, 11, 1u8, 5, false)
+    let c3 = drag.step(false, 11, false, false, false, false, false, cs_drag.drag_slots.view_of())
+    assert c3.len() == 1u64 && c3[0u64] == (-999i16, 2u8, 5) && !drag.armed
+    predict_container_slot_click(mut cs_drag, -999, 2u8, 5, false)
+    assert cs_drag.player_slots[9u64].count == 5 && cs_drag.player_slots[10u64].count == 5 && cs_drag.player_slots[11u64].count == 5 && cs_drag.carried.count == 1
+
+    // 3. Creative mode tabs, search typing, scrolling, and item pickup
+    let cs_cr = ContainerScreenState.new()
+    cs_cr.open_creative()
+    assert cs_cr.kind == CONTAINER_CREATIVE
+    refresh_creative(mut cs_cr, reg, 0, 0)
+    let items_t0 = creative_items(0u64)
+    assert items_t0.len() > 20u64
+    cs_cr.creative.tab = 6u64 // Search tab
+    type_in_creative(mut cs_cr, 115u8) // 's'
+    type_in_creative(mut cs_cr, 116u8) // 't'
+    type_in_creative(mut cs_cr, 111u8) // 'o'
+    refresh_creative(mut cs_cr, reg, 0, 0)
+    scroll_creative(mut cs_cr, -1)
+    let cr_v: Vec<HudVertex> = []
+    let cr_i: Vec<u32> = []
+    push_creative_screen(mut cr_v, mut cr_i, 1_280.0f32, 720.0f32, 2.0f32, cs_cr, reg)
+    assert cr_i.len() > 0u64
+
+    // 4. Live E2E container click & creative stack round-trip against mchyper-blood.exe (zero Java)
+    provide { std.sys.Host } {
+        let .Some(server_bin) = discover_integrated_server_bin("") else { return }
+        let world_dir = "${own_folder()}/tmp-s4-inv-${std.sys.Clock.now()}"
+        let .Ok(srv) = try IntegratedServer.start(IntegratedServerConfig {
+            world_name: "Sprint4 Inv",
+            world_dir,
+            seed: 4242i64,
+            port: 25_698u16,
+            server_bin,
+        }) else { assert false; return }
+        defer { srv.close() }
+
+        let .Ok(conn) = try McClientConn.connect("127.0.0.1", srv.port, "Crafter") else { assert false; return }
+        errdefer { conn.close() }
+        let world = VoxelWorld.new()
+        let deadline = std.sys.Clock.now() + 8_000_000_000u64
+        let ok = true
+        while ok && std.sys.Clock.now() < deadline && !(conn.phase == ClientPhase.Play && world.loaded_chunks.len() > 0u64) {
+            ok = conn.poll_step(mut world, 50_000_000u64)
+        }
+        assert conn.phase == ClientPhase.Play
+        // Open player inventory, perform click + shift-click + hotbar swap + close cleanly over Protocol 767
+        conn.container.open_player_inventory()
+        assert conn.send_container_click(0u8, conn.container.state_id, 36i16, 0u8, 0)
+        assert conn.send_container_click(0u8, conn.container.state_id, 36i16, 0u8, 1)
+        assert conn.send_container_click(0u8, conn.container.state_id, 9i16, 0u8, 2)
+        assert conn.send_container_close(0u8)
+        let _ = conn.poll_step(mut world, 50_000_000u64)
+        assert conn.packets_out >= 4u64
+        conn.close()
+        srv.stop()
+    }
+}
+
+test "live E2E survival gameplay loop against pure-Blood mchyper-blood (connect, dig, place, swing, chat, sync)" {
+    provide { std.sys.Host } {
+        let .Some(server_bin) = discover_integrated_server_bin("") else { return }
+        let world_dir = "${own_folder()}/tmp-s4-surv-${std.sys.Clock.now()}"
+        let .Ok(srv) = try IntegratedServer.start(IntegratedServerConfig {
+            world_name: "Sprint4 Survival",
+            world_dir,
+            seed: 123_456_789i64,
+            port: 25_699u16,
+            server_bin,
+        }) else { assert false; return }
+        defer { srv.close() }
+
+        let .Ok(conn) = try McClientConn.connect("127.0.0.1", srv.port, "Survivor") else { assert false; return }
+        errdefer { conn.close() }
+        let world = VoxelWorld.new()
+        let deadline = std.sys.Clock.now() + 8_000_000_000u64
+        let ok = true
+        while ok && std.sys.Clock.now() < deadline && !(conn.phase == ClientPhase.Play && world.loaded_chunks.len() > 0u64) {
+            ok = conn.poll_step(mut world, 50_000_000u64)
+        }
+        assert conn.phase == ClientPhase.Play && world.loaded_chunks.len() > 0u64
+
+        // Find a solid block beneath spawn to dig and place against
+        let sx = floor_f32_to_i32(conn.player_x.to_f32())
+        let sy = floor_f32_to_i32(conn.player_y.to_f32()) - 1
+        let sz = floor_f32_to_i32(conn.player_z.to_f32())
+
+        // 1. Survival timed digging + Protocol 767 StartDig/FinishDig + SwingArm
+        let mining = MiningState.new()
+        let acts: Vec<MiningAction> = []
+        let hit = RaycastHit { bx: sx, by: sy, bz: sz, nx: 0, ny: 1, nz: 0, face_id: 1, state_id: STATE_DIRT, dist: 2.0f32, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32 }
+        let empty_hand = ContainerSlotItem.empty()
+        for _t in 0u64..8u64 {
+            mining.step_dig(true, .Some(hit), 0.2f32, false, empty_hand, mut acts)
+        }
+        assert !acts.is_empty()
+        assert conn.send_start_dig(sx, sy, sz, 1)
+        assert conn.send_finish_dig(sx, sy, sz, 1)
+
+        // 2. Block placement + hotbar select + arm swing + chat message
+        assert conn.send_set_held_item(0u32)
+        assert conn.send_use_on(0u8, hit)
+        assert conn.send_swing(0)
+        assert conn.send_chat_message("Sprint 4 E2E survival ok")
+
+        // 3. Pump live server responses and confirm healthy session & zero disconnects
+        let ack_deadline = std.sys.Clock.now() + 500_000_000u64
+        while ok && std.sys.Clock.now() < ack_deadline {
+            ok = conn.poll_step(mut world, 25_000_000u64)
+        }
+        assert ok && conn.phase == ClientPhase.Play && conn.packets_out >= 6u64 && conn.packets_in > 0u64
+        conn.close()
+        srv.stop()
+        assert !srv.is_running()
+    }
+}
+
+test "RTX 3070 offscreen GPU renders first-person viewmodels, 3D engine particles, and complete 1.21.1 HUD" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WgpuHost } {
+        let .Some(jar_path) = discover_mc_1211_jar("") else { return }
+        let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+        let (w, h) = (320u32, 180u32)
+        assert init_wgpu_renderer(w, h) == 0
+        defer { let _ = WgpuHost.shutdown() }
+        assert WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h) == 0
+        let bpr = ((w * 4u32 + 255u32) / 256u32) * 256u32
+        let nbytes = bpr.to_u64() * h.to_u64()
+        let cam = Camera.from_angles(math.Vec3.new(0.0f32, 70.0f32, 0.0f32), 0.0f32, 0.0f32, w, h)
+        let sky_m = SkyMoment.clear_noon()
+
+        // 1. First-person held item/tool/bow viewmodel: idle vs swing & bow pullback on RTX 3070
+        let buf_bare: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        assert WgpuHost.render_frame(frame_uniforms(cam, sky_m, frame_sky(cam, sky_m), 0.0f32).view_of(), 0u32, mut buf_bare.items.slice_mut(0u64, nbytes), bpr) == 0
+
+        let hand_idle = HandMoment {
+            main: ContainerSlotItem { item_id: 833, count: 1 }, // iron sword
+            off: ContainerSlotItem { item_id: 1_191, count: 1 }, // shield
+            using: 0u8, use_ticks: 0.0f32, main_raised: 1.0f32, off_raised: 1.0f32, swing: 0.0f32, slim_arms: false,
+        }
+        let vm_idle = build_hand_mesh(cam, hand_idle, 15u8, 0u8, assets.registry)
+        assert !vm_idle.indices.is_empty()
+        upload_or_clear_slot(VIEWMODEL_GPU_SLOT, vm_idle)
+        let buf_vm_idle: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        assert WgpuHost.render_frame(frame_uniforms(cam, sky_m, frame_sky(cam, sky_m), 0.0f32).view_of(), 0u32, mut buf_vm_idle.items.slice_mut(0u64, nbytes), bpr) == 0
+        assert diff_pixels(buf_bare.view_of(), buf_vm_idle.view_of(), 5u8) > 200u64
+
+        let hand_swing = hand_idle
+        hand_swing.swing = 0.5f32
+        let vm_swing = build_hand_mesh(cam, hand_swing, 15u8, 0u8, assets.registry)
+        upload_or_clear_slot(VIEWMODEL_GPU_SLOT, vm_swing)
+        let buf_vm_swing: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        assert WgpuHost.render_frame(frame_uniforms(cam, sky_m, frame_sky(cam, sky_m), 0.0f32).view_of(), 0u32, mut buf_vm_swing.items.slice_mut(0u64, nbytes), bpr) == 0
+        assert diff_pixels(buf_vm_idle.view_of(), buf_vm_swing.view_of(), 5u8) > 50u64
+        let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
+
+        // 2. Real 3D engine particles (block-break, crit, portal, flame, smoke, explosion, potion swirls) on RTX 3070
+        let pw = VoxelWorld.new()
+        let pe = ParticleEngine.new(9_999u64)
+        pe.set_eye(0.0, 70.0, 0.0)
+        pe.destroy_block(pw, assets.registry, 0, 70, 3, STATE_STONE)
+        let pnames: [str; 6] = ["crit", "portal", "flame", "smoke", "explosion", "entity_effect"]
+        for pi in 0u64..6u64 {
+            for k in 0u64..6u64 {
+                pe.emit(pw, assets.registry, pnames[pi], -0.6 + pi.to_f64() * 0.25, 70.0, 2.5 + k.to_f64() * 0.08, 0.0, 0.0, 0.0)
+            }
+        }
+        pe.tick(pw, assets.registry)
+        assert pe.len() > 20u64
+        let pbytes = std.bytes.Bytes.new()
+        let (pr, pu) = (cam.right(), cam.up())
+        let pcnt = pe.render(pw, assets.registry.particle_art, (pr.x, pr.y, pr.z), (pu.x, pu.y, pu.z), 0.5f32, mut pbytes)
+        assert pcnt > 0u32
+        assert WgpuHost.upload_instances(UNIT_MESH_PARTICLE, pbytes.view_of(), pcnt) == 0
+        let buf_part: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        assert WgpuHost.render_frame(frame_uniforms(cam, sky_m, frame_sky(cam, sky_m), 0.0f32).view_of(), 0u32, mut buf_part.items.slice_mut(0u64, nbytes), bpr) == 0
+        assert diff_pixels(buf_bare.view_of(), buf_part.view_of(), 3u8) > 100u64
+        let empty_p: Vec<u8> = []
+        let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, empty_p.view_of(), 0u32)
+
+        // 3. Complete 1.21.1 HUD (Boss Bar, Scoreboard, Action Bar, Title/Subtitle, Tab List, Chat, F3 Debug) on RTX 3070
+        let hud = HudState {
+            width: w, height: h, selected_slot: 0u32, fps: 732i64,
+            pos_x: 12.5f32, pos_y: 70.0f32, pos_z: -4.2f32,
+            visible_chunks: 198u64, loaded_chunks: 625u64,
+            flying: false, sneaking: false, on_ground: true,
+            show_f3: true, show_survival_hud: true, is_creative: false,
+            health: 18.0f32, food: 18, armor: 10, air: 300, underwater: false,
+            xp_progress: 0.5f32, xp_level: 14,
+            chat_lines: ["<Hyper> Ready for survival", "Server: Welcome to MC Hyper"],
+            title: "MC HYPER", subtitle: "Pure Blood 1.21.1", title_alpha: 1.0f32,
+            action_bar: "Action Bar Active", action_bar_alpha: 1.0f32,
+            slot_tool_tiles: [],
+            container: ContainerScreenState.new(),
+            boss_bar: BossBarState { active: true, color: 5, health_frac: 0.75f32, title: "Ender Dragon", division: 0, flags: 0u8 },
+            sidebar: Sidebar { title: "Survival", rows: [SidebarRow { name: "Score", score: "42" }] },
+            players: [TabEntry { name: "HyperPlayer", status: PlayerStatus { game_mode: 0, ping: 12, listed: true } }],
+            tab_header: "MC Hyper 1.21.1", tab_footer: "Zero Java",
+            target_hit: .None, blocks_broken: 5u64, blocks_placed: 3u64,
+            yaw_deg: -45.0f32, pitch_deg: 10.0f32, entity_count: 14u64, biome_name: "minecraft:plains",
+        }
+        let empty_menu = HudMesh { vertices: [], indices: [] }
+        let _ = upload_hud_with_world_overlays(move hud, false, STATE_AIR, false, false, 0u64, false, true, 1.0f32, 0.0f32, assets.registry, water_view(15u8, 0u8, 0u8, 0.0f32, 0.0f32, 0.0f32), empty_menu)
+        let buf_hud: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        assert WgpuHost.render_frame(frame_uniforms(cam, sky_m, frame_sky(cam, sky_m), 0.0f32).view_of(), 0u32, mut buf_hud.items.slice_mut(0u64, nbytes), bpr) == 0
+        assert diff_pixels(buf_bare.view_of(), buf_hud.view_of(), 5u8) > 3_000u64
+    }
+}

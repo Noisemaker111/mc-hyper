@@ -1207,7 +1207,7 @@ priv fn run_interactive_window_client(
     sounds.ready("weather.rain")
     let draft = BookDraft.closed()
     let author: str = username.clone()
-    let settings = settings_kept_in(own_folder()); sounds.volumes = SoundVolumes.from_settings(settings.view_of()); let integrated = IntegratedServer.none(); defer { integrated.close() }; let auth = AuthSession.new(discover_msa_client_id("")); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}; let commanding = CommandEdit {}; let editing = AreaEdit.new(false, 0, 0, 0); let switcher = GameModeSwitcher {}; let f4_was = false; let credits = WinScreen {}; let credits_ns: u64 = 0u64
+    let settings = settings_kept_in(own_folder()); sounds.volumes = SoundVolumes.from_settings(settings.view_of()); let integrated = IntegratedServer.none(); defer { integrated.close() }; let auth = AuthSession.new(discover_msa_client_id("")); let drag = ContainerDragState {}; let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}; let commanding = CommandEdit {}; let editing = AreaEdit.new(false, 0, 0, 0); let switcher = GameModeSwitcher {}; let f4_was = false; let credits = WinScreen {}; let credits_ns: u64 = 0u64
     if connected { let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of())) }
     let eye_clock = EyeClock {}
     let trims_told: u64 = 0u64
@@ -1599,12 +1599,19 @@ priv fn run_interactive_window_client(
                 connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), (st.hotbar_key - 1u32).to_u8(), 2)
             } else if hov >= 0 && connected && conn.phase == ClientPhase.Play && st.drop_pressed && conn.container.carried.is_empty() {
                 connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), if st.sprint { 1u8 } else { 0u8 }, 4)
+            } else if connected && conn.phase == ClientPhase.Play && (!conn.container.carried.is_empty() || drag.armed) {
+                let dclicks = drag.step(conn.container.carried.is_empty(), hov, st.lmb_clicked, st.rmb_clicked, st.lmb_held, st.rmb_held, st.down, conn.container.drag_slots.view_of())
+                for di in 0u64..dclicks.len() {
+                    let (ds, db, dm) = dclicks[di]
+                    if connected { connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, ds, db, dm) }
+                }
             } else if st.lmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
                 connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 0u8, click_mode)
             } else if st.rmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
                 connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 1u8, click_mode)
             }
         } else if !chat_input.open && !paused {
+            drag.reset()
             conn.container.recipes.typing = false; conn.container.recipes.button_focused = false
             // `MouseHandler.turnPlayer`: a spyglass turns an eighth as fast.
             let steadied: f32 = if scoping { 0.125f32 } else { 1.0f32 }
@@ -1832,6 +1839,9 @@ priv fn run_interactive_window_client(
         hud.cursor_y = st.cursor_y.to_f32()
         hud.target_hit = target_after
         hud.blocks_broken = blocks_broken; hud.blocks_placed = blocks_placed
+        hud.yaw_deg = cam.to_mc_yaw_deg(); hud.pitch_deg = cam.to_mc_pitch_deg()
+        hud.entity_count = world.entities.len()
+        hud.biome_name = if world.dimension == DIM_NETHER { "minecraft:nether_wastes" } else if world.dimension == DIM_END { "minecraft:the_end" } else { "minecraft:plains" }
         if conn.container.kind == CONTAINER_DYNAMIC && conn.container.dynamic_tex_path != shown_background {
             shown_background = conn.container.dynamic_tex_path.clone()
             upload_gui_background(jar_bytes.view_of(), conn.container)
