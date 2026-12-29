@@ -1,0 +1,133 @@
+/// JFR 2.1 with Minecraft's server tick event. Only the consumer needs a JDK.
+namespace mc_proto
+
+struct Flight {
+    started: i64 = 0i64
+    elapsed: u64 = 0u64
+    last: u64 = 0u64
+    average: u64 = 0u64
+    events: Vec<(u64,u64)> = []
+}
+
+/// @derived net/minecraft/util/profiling/jfr/event/ServerTickTimeEvent
+fn Flight.sample(mut f: Flight, interval: u64, average: f64) {
+    f.elapsed += interval
+    f.average = average.to_u64()
+    if f.elapsed - f.last >= 1_000_000_000u64 {
+        f.events.push((f.elapsed, f.average))
+        f.last = f.elapsed
+    }
+}
+
+/// JFR metadata is a tree of elements with interned names, attributes and values.
+struct FlightSchema {
+    strings: Vec<str> = []
+    tree: std.bytes.Bytes
+}
+
+priv fn FlightSchema.word(mut schema: FlightSchema, word: str) {
+    for i in 0u64..schema.strings.len() {
+        if schema.strings[i] == word { write_varint(mut schema.tree, i.to_i32()); return }
+    }
+    write_varint(mut schema.tree, schema.strings.len().to_i32())
+    schema.strings.push(word.clone())
+}
+
+priv fn FlightSchema.element(mut schema: FlightSchema, tag: str, attributes: [(str,str)], children: i32) {
+    schema.word(tag)
+    write_varint(mut schema.tree, attributes.len().to_i32())
+    for (name, value) in attributes {
+        schema.word(name)
+        schema.word(value)
+    }
+    write_varint(mut schema.tree, children)
+}
+
+priv fn flight_metadata() -> Vec<u8> {
+    let s = FlightSchema { tree: std.bytes.Bytes.new() }
+    s.element("root", [], 2)
+    s.element("metadata", [], 5)
+    s.element("class", [("id","10"), ("name","long")], 0)
+    s.element("class", [("id","13"), ("name","java.lang.String")], 0)
+    for (id, name) in [("11","jdk.jfr.Timestamp"), ("12","jdk.jfr.Timespan")] {
+        s.element("class", [("id",id.clone()), ("name",name.clone()), ("superType","java.lang.annotation.Annotation")], 1)
+        s.element("field", [("name","value"), ("class","13")], 0)
+    }
+    s.element("class", [("id","100"), ("name","minecraft.ServerTickTime"), ("superType","jdk.jfr.Event")], 2)
+    s.element("field", [("name","startTime"), ("class","10")], 1)
+    s.element("annotation", [("class","11"), ("value","TICKS")], 0)
+    s.element("field", [("name","averageTickDurationNanos"), ("class","10")], 1)
+    s.element("annotation", [("class","12"), ("value","NANOSECONDS")], 0)
+    s.element("region", [("locale","en_US"), ("gmtOffset","0"), ("dst","0")], 0)
+    let data = std.bytes.Bytes.new()
+    // Metadata event, start ticks, duration, metadata id.
+    data.push_bytes([0u8,0u8,0u8,1u8])
+    write_varint(mut data, s.strings.len().to_i32())
+    for value in s.strings.view_of() {
+        data.push_byte(3u8) // UTF-8
+        write_string(mut data, value)
+    }
+    data.push_bytes(s.tree.view_of())
+    std.bytes.Bytes.into_vec(move data)
+}
+
+priv fn flight_record(mut records: std.bytes.Bytes, body: [u8]) {
+    // The record length counts its own variable-width prefix.
+    let size = body.len() + 1u64
+    let limit = 128u64
+    while size >= limit { size += 1u64; limit <<= 7u64 }
+    write_varint(mut records, size.to_i32())
+    records.push_bytes(body)
+}
+
+fn Flight.encode(f: Flight) -> Vec<u8> {
+    let records = std.bytes.Bytes.new()
+    flight_record(mut records, flight_metadata().view_of())
+    let event = std.bytes.Bytes.new()
+    for (at, average) in f.events.view_of() {
+        event.clear()
+        write_varint(mut event, 100)
+        write_varlong(mut event, at.to_i64())
+        write_varlong(mut event, average.to_i64())
+        flight_record(mut records, event.view_of())
+    }
+    let header = 68u64
+    let checkpoint = header + records.len()
+    // Final checkpoint. Primitive event fields require no constant pools.
+    flight_record(mut records, [1u8,0u8,0u8,0u8,1u8,0u8])
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([70u8,76u8,82u8,0u8])
+    out.push_u16_be(2u16)
+    out.push_u16_be(1u16)
+    out.push_u64_be(header + records.len())
+    out.push_u64_be(checkpoint)
+    out.push_u64_be(header)
+    out.push_u64_be(f.started.to_u64())
+    out.push_u64_be(f.elapsed)
+    out.push_u64_be(0u64)
+    out.push_u64_be(1_000_000_000u64)
+    out.push_u32_be(3u32) // compressed integers, final chunk
+    out.push_bytes(records.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/server/commands/JfrCommand
+fn flight_command(start: bool, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if start {
+        if host.profiling.flight.is_some() { return refused("commands.jfr.start.failed", []) }
+        host.profiling.flight = .Some(Flight { started: std.time.wall_ns() })
+        host.command_value = .Some(1)
+        return worded("commands.jfr.started", [])
+    }
+    let .Some(f) = std.mem.replace(mut host.profiling.flight, .None) else {
+        return refused("commands.jfr.dump.failed", ["Not currently profiling"])
+    }
+    if f.last < f.elapsed { f.events.push((f.elapsed, f.average)) }
+    let file = "server-1.21.1-${recording_time()}.jfr"
+    if !save_report(host.admin_dir, "debug", file, f.encode().view_of()) {
+        host.profiling.flight = .Some(move f)
+        return refused("commands.jfr.dump.failed", ["Cannot write debug/$file"])
+    }
+    host.command_value = .Some(1)
+    worded("commands.jfr.stopped", ["debug/$file"])
+}

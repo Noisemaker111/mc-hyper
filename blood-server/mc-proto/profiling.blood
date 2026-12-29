@@ -3,6 +3,7 @@ namespace mc_proto
 
 pub struct Profiling {
     debug: Option<ProfileWindow> = .None
+    flight: Option<Flight> = .None
     perf: Option<ProfileWindow> = .None
     requester: Option<str> = .None
     samples: Vec<(u64,u64,u64,u64)> = []
@@ -75,6 +76,12 @@ priv fn finish_perf(mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Cloc
 
 /// @derived net/minecraft/util/profiling/metrics/profiling/ActiveMetricsRecorder.endTick
 fn profile_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>, interval: u64, work: u64, plugins: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if host.profiling.flight.is_some() {
+        if std.mem.replace(mut host.profiling.flight, .None) is .Some(recording) {
+            recording.sample(interval, host.tick_rate.average)
+            host.profiling.flight = .Some(move recording)
+        }
+    }
     let mobs = host.metrics.last_mob_tick_ns
     if host.profiling.debug is .Some(window) {
         window.tick(interval, work, plugins, mobs)
@@ -101,6 +108,7 @@ fn profile_command(asker: Asker, words: [str], slots: Vec<SessionSlot>, mut host
     let kind = words[0]
     if words.len() != 2u64 || words[1] != "start" && words[1] != "stop" { return unknown_command(joined(words,0u64)) }
     host.command_value = .Some(0)
+    if kind == "jfr" { return flight_command(words[1] == "start", mut host) }
     let debug = kind == "debug"
     if words[1] == "start" {
         if debug {
