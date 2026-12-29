@@ -24,6 +24,8 @@ pub struct Walk {
     pub wanted: [f64; 3] = [0.0; 3]
     /// How hard the legs push forward this tick, which is also the mob's speed.
     pub forward: f32 = 0.0f32
+    /// Vertical push for `FlyingMoveControl`.
+    pub up: f32 = 0.0f32
     /// The block the path was asked to.
     pub target: [i32; 3] = [0; 3]
 }
@@ -404,6 +406,49 @@ pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
     let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
     let yaw: f32 = mv.yaw[mi]
     let grounded: bool = mv.on_ground[mi] != 0u8
+    let mob_name: str = mc_tick.mob_kind_name(kind)
+    // @derived net/minecraft/world/entity/ai/control/FlyingMoveControl.tick
+    if mob_name == "allay" || mob_name == "bee" || mob_name == "parrot" || mob_name == "wither" {
+        let hovers: bool = mob_name != "parrot"
+        if w.op != MOVE_TO {
+            if !hovers && has_tag(host, mi, "NoGravity") {
+                let eid: i32 = mv.id[mi]
+                set_mob_tag(mut host, mi, "NoGravity", nbt_flag(false))
+                host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
+            }
+            w.forward = 0.0f32
+            w.up = 0.0f32
+            return false
+        }
+        w.op = MOVE_WAITS
+        if !has_tag(host, mi, "NoGravity") {
+            let eid: i32 = mv.id[mi]
+            set_mob_tag(mut host, mi, "NoGravity", nbt_flag(true))
+            host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
+        }
+        let (dx, dy, dz): (f64, f64, f64) = (w.wanted[0u64] - x, w.wanted[1u64] - y, w.wanted[2u64] - z)
+        if dx * dx + dy * dy + dz * dz < 2.5000003e-7 {
+            w.forward = 0.0f32
+            w.up = 0.0f32
+            return false
+        }
+        let wanted: f32 = (game_atan2(dz, dx) * 57.2957763671875).to_f32() - 90.0f32
+        let turned: f32 = turned_towards(yaw, wanted, 90.0f32)
+        if turned < 0.0f32 { turned += 360.0f32 } else if turned > 360.0f32 { turned -= 360.0f32 }
+        let turn = host.mobs.mobs.view_of_mut()
+        turn.yaw[mi] = turned
+        let fly_base: f64 = if grounded { walking_speed(mut host, mi) } else { mob_attribute(mut host, mi, ATTR_FLYING_SPEED) }
+        let fly_speed: f32 = (w.pace * fly_base * w.speed_factor).to_f32()
+        w.forward = fly_speed
+        let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        if std.f64.abs(dy) > 1.0e-5 || std.f64.abs(flat) > 1.0e-5 {
+            w.up = if dy > 0.0 { fly_speed } else { 0.0f32 - fly_speed }
+        } else {
+            w.up = 0.0f32
+        }
+        return false
+    }
+    w.up = 0.0f32
     if w.op == MOVE_JUMPS {
         w.forward = speed
         if grounded { w.op = MOVE_WAITS }
@@ -451,8 +496,9 @@ pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
 pub fn walk_push(host: WorldHost, mi: u64) -> Option<([f64; 3], f32)> {
     if mi >= host.mech.minds.len() || host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { return .None }
     let forward: f32 = host.mech.minds[mi].walk.forward
-    if forward == 0.0f32 { return .None }
+    let up: f32 = host.mech.minds[mi].walk.up
+    if forward == 0.0f32 && up == 0.0f32 { return .None }
     let turn: f32 = host.mobs.mobs.view_of().yaw[mi] * (std.f64.PI.to_f32() / 180.0f32)
     let ahead: f64 = (forward * 0.98f32).to_f64()
-    .Some(([0.0 - ahead * std.f32.to_f64(game_sin(turn)), 0.0, ahead * std.f32.to_f64(game_cos(turn))], forward))
+    .Some(([0.0 - ahead * std.f32.to_f64(game_sin(turn)), (up * 0.98f32).to_f64(), ahead * std.f32.to_f64(game_cos(turn))], forward))
 }

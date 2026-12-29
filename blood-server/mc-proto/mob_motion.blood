@@ -254,10 +254,10 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
             } else { v[1u64] * 0.5 - 0.02 }
         } else if goes != WALKS {
             v[1u64] * keep
+        } else if has_tag(host, mi, "NoGravity") {
+            v[1u64] * (if name == "bee" || name == "parrot" || name == "allay" || name == "wither" { keep } else { 0.9800000190734863 })
         } else if name == "bee" || name == "parrot" {
             (v[1u64] - 0.08) * keep
-        } else if has_tag(host, mi, "NoGravity") {
-            v[1u64] * 0.9800000190734863
         } else {
             (v[1u64] - 0.08) * 0.9800000190734863
         }
@@ -485,6 +485,37 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let id: i32 = host.mobs.mobs.view_of().id[mi]
         if host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_LIVING { hurt_mob(mut slots, mut host, mi, id, 6.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_CRAMMING, 0, 0, .None) }
     }
+}
+
+/// Runs `LivingEntity.pushEntities` cramming check for a single mob slot.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.pushEntities
+pub fn jostle_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, target_mi: u64) {
+    let most: i32 = host.rules.number("maxEntityCramming").to_i64().to_i32()
+    if most <= 0 || target_mi >= host.mobs.len() { return }
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[target_mi] != mc_tick.MOB_LIVING { return }
+    let half: f64 = mob_width(mv.kind[target_mi]) / 2.0
+    let box_t: Box = box_at(mv.x[target_mi], mv.y[target_mi], mv.z[target_mi], half, mob_height(mv.kind[target_mi]))
+    let crowd: i32 = 0
+    for i in 0u64..host.mobs.len() {
+        if i == target_mi || mv.alive[i] != mc_tick.MOB_LIVING { continue }
+        let oh: f64 = mob_width(mv.kind[i]) / 2.0
+        let ob: Box = box_at(mv.x[i], mv.y[i], mv.z[i], oh, mob_height(mv.kind[i]))
+        if overlaps(box_t, ob) { crowd += 1 }
+    }
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.is_dead || slots[si].conn.game_mode == 3 { continue }
+        let pb: Box = box_at(slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 0.3, 1.8)
+        if overlaps(box_t, pb) { crowd += 1 }
+    }
+    if crowd < most { return }
+    let dice = mob_dice(host, target_mi)
+    let squeezed: bool = java_next_int(mut dice, 4) == 0
+    keep_dice(mut host, target_mi, dice)
+    if !squeezed { return }
+    let id: i32 = host.mobs.mobs.view_of().id[target_mi]
+    hurt_mob(mut slots, mut host, target_mi, id, 6.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_CRAMMING, 0, 0, .None)
 }
 
 /// One body gives way.
