@@ -103,6 +103,8 @@ pub fn bat_hangs(host: WorldHost, mi: u64) -> bool {
 /// @derived net/minecraft/world/entity/ambient/Bat.setResting
 priv fn bat_lets_go(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     set_mob_tag(mut host, mi, "BatFlags", anvil.NbtTag.Byte { v: 0i8 })
+    let mv_b = host.mobs.mobs.view_of()
+    host.mech.looks.insert(mv_b.id[mi], look_from_tags(mv_b.kind[mi], mob_tags(host, mi), mut host.books))
     let out = std.bytes.Bytes.with_capacity(10u64)
     write_varint(mut out, host.mobs.mobs.view_of().id[mi])
     out.push_byte(16u8)
@@ -390,8 +392,46 @@ priv fn armadillo_state(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
     if state == "rolling" { mv.in_love[mi] = 0u16 }
     if state == "rolling" || state == "idle" {
         mob_says(mut slots, mut host, mi, if state == "rolling" { "entity.armadillo.roll" } else { "entity.armadillo.unroll_finish" })
+    } else if (state == "scared" || state == "unrolling") && mv.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
+        let sname: str = if state == "scared" { "entity.armadillo.land" } else { "entity.armadillo.unroll_start" }
+        play_named(mut slots, DIM_OVERWORLD, sname, SOURCE_NEUTRAL, mv.x[mi], mv.y[mi], mv.z[mi], 1.0f32, 1.0f32, 0)
     }
     set_mob_tag(mut host, mi, "state", anvil.NbtTag.String { v: state.clone() })
     host.mech.looks.insert(id, look_from_tags(kind, mob_tags(host, mi), mut host.books))
     show_animal(mut slots, host, mi, 17u8, 28, place_of("idle rolling scared unrolling", state).to_u8())
+}
+
+/// @derived net/minecraft/world/entity/monster/Slime.playerTouch
+/// @derived net/minecraft/world/entity/monster/MagmaCube.isDealsDamage
+/// @derived net/minecraft/world/entity/animal/Pufferfish.playerTouch
+pub fn mob_player_touch(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, mi: u64) -> bool {
+    if si >= slots.len() || mi >= host.mobs.len() { return false }
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return false }
+    let id = mv.id[mi]
+    let name = mc_tick.mob_kind_name(mv.kind[mi])
+    if slots[si].conn.game_mode == 1 || slots[si].conn.game_mode == 3 || slots[si].conn.spawn_guard > 0 { return false }
+    if name == "pufferfish" {
+        let puff: i32 = (pd_int(mob_tags(host, mi), "PuffState") ?? 0i64).to_i32()
+        if puff <= 0 || host.rules.difficulty == DIFFICULTY_PEACEFUL { return false }
+        let dmg: f32 = (1 + puff).to_f32()
+        if apply_damage_to_player(mut slots, si, dmg, DAMAGE_TYPE_MOB_ATTACK, id, "was stung by a pufferfish") {
+            mob_says(mut slots, mut host, mi, "entity.puffer_fish.sting")
+            return true
+        }
+        return false
+    }
+    if name == "slime" || name == "magma_cube" {
+        let size: i32 = cube_size(host, id)
+        if name == "slime" && size <= 1 { return false }
+        if host.rules.difficulty == DIFFICULTY_PEACEFUL { return false }
+        let reach: f64 = 0.6 * size.to_f64()
+        let dx = mv.x[mi] - slots[si].conn.x
+        let dy = mv.y[mi] - slots[si].conn.y
+        let dz = mv.z[mi] - slots[si].conn.z
+        if dx * dx + dy * dy + dz * dz >= reach * reach { return false }
+        let dmg: f32 = size.to_f32()
+        return apply_damage_to_player(mut slots, si, dmg, DAMAGE_TYPE_MOB_ATTACK, id, "was slain")
+    }
+    false
 }

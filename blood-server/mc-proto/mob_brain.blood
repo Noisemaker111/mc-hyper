@@ -212,7 +212,15 @@ priv fn behavior_built(action: str) -> bool {
         "GoToPotentialJobSite" | "ResetProfession" | "AssignProfessionFromJobSite" | "LookAndFollowTradingPlayerSink" | "ShowTradesToPlayer" |
         "CopyMemoryWithExpiry" | "MeleeAttack" | "StopBeingAngryIfTargetDead" | "StartCelebratingIfTargetDead" |
         "GoToWantedItem" | "StayCloseToTarget" | "GoAndGiveItemsToTarget" | "StartAdmiringItemIfSeen" | "StopAdmiringIfItemTooFarAway" | "StopAdmiringIfTiredOfTryingToReachItem" |
-        "CountDownCooldownTicks" | "LookAtTargetSink" | "MoveToTargetSink" | "Swim" | "DoNothing" | "AnimalMakeLove" | "AnimalPanic" | "FollowTemptation" |
+        "CountDownCooldownTicks" | "LookAtTargetSink" | "MoveToTargetSink" | "Swim" | "DoNothing" | "AnimalMakeLove" | "AnimalPanic" | "CamelPanic" | "FollowTemptation" |
+        "InteractWithDoor" | "TriggerGate" | "TryFindLand" | "TryFindWater" | "ValidatePlayDead" | "PlayDead" | "LongJumpMidJump" | "SetRoarTarget" |
+        "StopHoldingItemIfNoLongerAdmiring" | "RememberIfHoglinWasKilled" | "DismountOrSkipMounting" | "ForceUnmount" |
+        "Mount" | "CrossbowAttack" | "Shoot" | "Slide" | "LongJump" | "ShootWhenStuck" | "SlideToTargetSink" |
+        "ShootTongue" | "TryFindLandNearWater" | "TryLaySpawnOnWaterNearLand" | "LongJumpToPreferredBlock" |
+        "RamTarget" | "PrepareRamNearestTarget" | "LongJumpToRandomPos" |
+        "FinishedDigging" | "Searching" | "FeelingHappy" | "Digging" | "Scenting" | "Sniffing" |
+        "SetWardenLookTarget" | "WardenAi" | "TryToSniff" | "GoToTargetLocation" | "Roar" | "SonicBoom" | "Emerging" |
+        "VillageBoundRandomStroll" | "RandomSitting" | "Croak" | "BehaviorBuilder" |
         "RunOne" | "GateBehavior" | "SetEntityLookTargetSometimes" | "SetEntityLookTarget" | "SetLookAndInteract" | "InteractWith" |
         "StartAttacking" | "StopAttackingIfTargetInvalid" | "SetWalkTargetFromAttackTargetIfTargetOutOfReach" | "SetWalkTargetAwayFrom" |
         "SetWalkTargetFromLookTarget" | "RandomStroll" | "BabyFollowAdult" | "BecomePassive" | "EraseMemoryIf" | "UpdateActivityFromSchedule" | "SetWalkTargetFromBlockMemory" | "ValidateNearbyPoi" => true,
@@ -275,6 +283,10 @@ priv fn sense_brain(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind)
     }
     if m.brain.registered.contains("visible_mobs") {
         m.brain.known.insert("visible_mobs", Recollection { entity: nearby(slots, host, mi, "", 256.0, false) })
+    }
+    if m.brain.registered.contains("hurt_by") {
+        if frightened(host, Goal {}, mi) { m.brain.known.insert("hurt_by", Recollection { value: mv.harm[mi].to_i64() }) }
+        else { let _ = m.brain.known.remove("hurt_by") }
     }
     if m.brain.registered.contains("tempting_player") {
         let near = 0
@@ -512,6 +524,165 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             if key == "attack_target" { m.target = 0 }
             forget(mut host, mi, mut m.brain, key)
         },
+        "InteractWithDoor" => {
+            if !m.brain.known.contains("path") { return false }
+            return false
+        },
+        "TriggerGate" => return true,
+        "TryFindLand" => {
+            if mob_fluid_height(host, mi, FLUID_WATER_KIND) <= 0.0 || m.brain.known.contains("walk_target") { return false }
+            return false
+        },
+        "TryFindWater" => {
+            if mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 || m.brain.known.contains("walk_target") { return false }
+            if water_near(host, mi, 6) is .Some(to) {
+                remember_walk(mut m.brain, Recollection { at: to }, 1.0, 0)
+                return true
+            }
+            return false
+        },
+        "ValidatePlayDead" => {
+            let left = recall(m.brain, "play_dead_ticks").value
+            if left <= 0i64 {
+                forget(mut host, mi, mut m.brain, "play_dead_ticks")
+                forget(mut host, mi, mut m.brain, "hurt_by_entity")
+                return true
+            }
+            remember_number(mut host, mi, mut m.brain, "play_dead_ticks", left - 1i64, 0i64)
+            return true
+        },
+        "SetRoarTarget" => {
+            let target = recall(m.brain, "nearest_attackable")
+            if target.entity == 0 { return false }
+            m.brain.known.insert("roar_target", target)
+            let _ = m.brain.known.remove("cant_reach_walk_target_since")
+            return true
+        },
+        "StopHoldingItemIfNoLongerAdmiring" => {
+            if m.brain.known.contains("admiring_item") { return false }
+            let off = read_slot(mob_gear_in(mob_tags(host, mi), 1u64), mut host.books)
+            if off.is_empty() || off.item_id == (item_id_1211("shield") ?? -1) { return false }
+            return true
+        },
+        "RememberIfHoglinWasKilled" => {
+            let target = recall(m.brain, "attack_target").entity
+            if host.mobs.find_index_by_id(target) is .Some(ti) && host.mobs.mobs.view_of().alive[ti] != mc_tick.MOB_LIVING && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[ti]) == "hoglin" {
+                remember_number(mut host, mi, mut m.brain, "hunted_recently", 1i64, 600i64)
+                return true
+            }
+            return false
+        },
+        "DismountOrSkipMounting" | "ForceUnmount" => {
+            if mob_vehicle(host, m.id) == 0 { return false }
+            return true
+        },
+        "Mount" => {
+            if mob_vehicle(host, m.id) != 0 { return false }
+            let target = recall(m.brain, "ride_target")
+            if target.entity == 0 { return false }
+            return false
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.triggerIf
+        "BehaviorBuilder" => {
+            let a0: str = if n.args.is_empty() { "" } else { n.args[0] }
+            if (kind == "hoglin" || kind == "zoglin") && n.activity == "fight" {
+                let want_baby: bool = a0 == "15"
+                if young != want_baby { return false }
+                if !m.brain.known.contains("attack_target") || m.brain.known.contains("attack_cooling_down") { return false }
+                let who = recall(m.brain, "attack_target")
+                let .Some(t) = sighted_again(slots, host, who.entity) else { return false }
+                if !reaches_body(host, mi, t) || !aim_sees(host, mi, m.eyes, t) { return false }
+                m.brain.known.insert("look_target", who)
+                m.strike = who.entity
+                remember_number(mut host, mi, mut m.brain, "attack_cooling_down", 1i64, if want_baby { 15i64 } else { 40i64 })
+                return true
+            }
+            if kind == "hoglin" && n.activity == "idle" && a0 == "false" {
+                if !m.brain.known.contains("avoid_target") {
+                    let pig = nearby(slots, host, mi, "piglin", 64.0, false)
+                    if pig == 0 { return false }
+                    remember_number(mut host, mi, mut m.brain, "avoid_target", pig.to_i64(), 100i64)
+                    return true
+                }
+                return false
+            }
+            if kind == "piglin" && n.activity == "ride" {
+                return mob_vehicle(host, m.id) != 0
+            }
+            if kind == "piglin" && n.activity == "celebrate" {
+                return m.brain.known.contains("celebrate_location")
+            }
+            if kind == "piglin" && n.activity == "fight" && a0 == "5" {
+                if !is_crossbow(read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books)) { return false }
+                let who = recall(m.brain, "attack_target")
+                let .Some(t) = sighted_again(slots, host, who.entity) else { return false }
+                if far_apart(from, [t.x, t.y, t.z]) >= 25.0 { return false }
+                m.brain.known.insert("look_target", who)
+                return true
+            }
+            if kind == "piglin" && n.activity == "idle" {
+                if young || m.brain.known.contains("hunted_recently") || m.brain.known.contains("angry_at") { return false }
+                let hog = nearby(slots, host, mi, "hoglin", 256.0, false)
+                if hog == 0 { return false }
+                let id = mob_uuid_words(host, hog)
+                m.brain.known.insert("angry_at", Recollection { entity: hog, until: m.brain.now + 600i64 })
+                brain_remember(mut host, mi, "minecraft:angry_at", anvil.NbtTag.IntArray { items: move id }, 600i64)
+                let hunt_ttl: i64 = (600 + java_next_int(mut host.dice, 1201)).to_i64()
+                remember_number(mut host, mi, mut m.brain, "hunted_recently", 1i64, hunt_ttl)
+                return true
+            }
+            if kind == "villager" && n.activity == "raid" {
+                let raid = nearby_raid(host, feet_of(host, mi), 9216)
+                let .Some(ri) = raid else { return false }
+                if a0.is_empty() {
+                    return host.mech.raids[ri].status == "victory"
+                } else {
+                    if host.mech.raids[ri].status != "ongoing" || m.brain.known.contains("walk_target") { return false }
+                    let at = feet_of(host, mi)
+                    remember_walk(mut m.brain, Recollection { at: [at.x.to_f64() + 0.5, at.y.to_f64(), at.z.to_f64() + 0.5] }, 0.7, 1)
+                    return true
+                }
+            }
+            return false
+        },
+        "TryFindLandNearWater" => {
+            if mob_fluid_height(host, mi, FLUID_WATER_KIND) <= 0.0 || m.brain.known.contains("walk_target") { return false }
+            return false
+        },
+        "TryLaySpawnOnWaterNearLand" => {
+            if !m.brain.known.contains("is_pregnant") || host.mobs.mobs.view_of().on_ground[mi] == 0u8 { return false }
+            return false
+        },
+        "SetWardenLookTarget" => {
+            let at = if m.brain.known.contains("roar_target") { recall(m.brain, "roar_target") } else { recall(m.brain, "disturbance_location") }
+            if at.entity == 0 && at.at == [0.0; 3] { return false }
+            m.brain.known.insert("look_target", at)
+            return true
+        },
+        "WardenAi" => {
+            if !m.brain.known.contains("dig_cooldown") { return false }
+            remember_number(mut host, mi, mut m.brain, "dig_cooldown", 1i64, 1200i64)
+            return true
+        },
+        "TryToSniff" => {
+            if m.brain.known.contains("sniff_cooldown") || !m.brain.known.contains("nearest_attackable") { return false }
+            remember_number(mut host, mi, mut m.brain, "is_sniffing", 1i64, 0i64)
+            return true
+        },
+        "GoToTargetLocation" => {
+            let target = recall(m.brain, "disturbance_location")
+            if target.at == [0.0; 3] { return false }
+            remember_walk(mut m.brain, target, behavior_arg(n, 1u64), behavior_arg(n, 0u64).to_i32())
+            return true
+        },
+        "VillageBoundRandomStroll" => {
+            let .Some(who) = walker_of(mut host, mi) else { return false }
+            let dice = mob_dice(host, mi)
+            let found = random_place(mut host, mut dice, mi, who, 10, 7, true)
+            keep_dice(mut host, mi, dice)
+            if found is .Some(to) { remember_walk(mut m.brain, Recollection { at: to }, behavior_arg(n, 0u64), 0) }
+            return true
+        },
         "BabyFollowAdult" => {
             if !young { return false }
             let target = recall(m.brain, "nearest_visible_adult")
@@ -668,12 +839,14 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
             if host.mobs.mobs.view_of().on_ground[mi] == 0u8 { return false }
             if !curled(host, mi) { m.brain.pose_change = "rolling" }
         },
-        "ArmadilloPanic" | "AnimalPanic" => {
+        "ArmadilloPanic" | "AnimalPanic" | "CamelPanic" => {
             if n.action == "ArmadilloPanic" {
                 if !scares(host.mobs.mobs.view_of().harm[mi]) { return false }
                 if curled(host, mi) { m.brain.pose_change = "idle" }
+                if !frightened(host, Goal {}, mi) { return false }
+            } else {
+                if !m.brain.known.contains("hurt_by") && !(m.alone && frightened(host, Goal {}, mi)) { return false }
             }
-            if !frightened(host, Goal {}, mi) { return false }
             remember_number(mut host, mi, mut m.brain, "is_panicking", 1i64, 0i64)
             let _ = m.brain.known.remove("walk_target")
         },
@@ -686,6 +859,74 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
                 return false
             }
             m.brain.known.insert("path", Recollection { at: to })
+        },
+        "PlayDead" => {
+            if mob_fluid_height(host, mi, FLUID_WATER_KIND) <= 0.0 { return false }
+            if !m.brain.known.contains("play_dead_ticks") { return false }
+        },
+        "LongJumpMidJump" => {
+            let mv = host.mobs.mobs.view_of()
+            if mv.on_ground[mi] != 0u8 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 { return false }
+        },
+        "CrossbowAttack" => {
+            if !m.brain.known.contains("attack_target") || !is_crossbow(read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books)) { return false }
+        },
+        "Shoot" | "Slide" | "LongJump" | "ShootWhenStuck" => {
+            if !m.brain.known.contains("attack_target") { return false }
+            if n.action == "Shoot" && m.brain.known.contains("breeze_shoot_cooldown") { return false }
+            if n.action == "LongJump" && (m.brain.known.contains("breeze_jump_cooldown") || host.mobs.mobs.view_of().on_ground[mi] == 0u8) { return false }
+            if n.action == "ShootWhenStuck" && !m.brain.known.contains("breeze_leaving_water") { return false }
+        },
+        "SlideToTargetSink" => {
+            let target = recall(m.brain, "walk_target")
+            let .Some(to) = tracked(slots, host, target, false) else { return false }
+            if walk_reached(host, mi, to, target.close) || !walk_within(mut host, mut m.walk, mi, to, target.speed, 0) {
+                let _ = m.brain.known.remove("walk_target")
+                return false
+            }
+            m.brain.known.insert("path", Recollection { at: to })
+            m.brain.pose_change = "sliding"
+        },
+        "ShootTongue" => {
+            if !m.brain.known.contains("attack_target") { return false }
+        },
+        "LongJumpToPreferredBlock" | "LongJumpToRandomPos" => {
+            if m.brain.known.contains("long_jump_cooling_down") || host.mobs.mobs.view_of().on_ground[mi] == 0u8 { return false }
+            return false
+        },
+        "RamTarget" => {
+            if !m.brain.known.contains("ram_target") || m.brain.known.contains("ram_cooldown_ticks") { return false }
+        },
+        "PrepareRamNearestTarget" => {
+            if m.brain.known.contains("ram_cooldown_ticks") || !m.brain.known.contains("visible_mobs") { return false }
+            return false
+        },
+        "FinishedDigging" | "Searching" | "FeelingHappy" | "Digging" | "Scenting" | "Sniffing" => {
+            if n.action == "Digging" && m.brain.kind == "warden" {
+                if m.brain.known.contains("dig_cooldown") || m.brain.known.contains("attack_target") { return false }
+            } else if n.action == "Scenting" || n.action == "Sniffing" {
+                if host.mobs.mobs.view_of().age[mi] < 0 || host.mobs.mobs.view_of().on_ground[mi] == 0u8 || m.riding || mob_vehicle(host, m.id) != 0 { return false }
+                m.brain.pose_change = "sniffing"
+            } else {
+                return false
+            }
+        },
+        "Croak" => {
+            if m.riding || mob_vehicle(host, m.id) != 0 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 || mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0 { return false }
+            m.brain.pose_change = "croaking"
+        },
+        "Roar" => {
+            if !m.brain.known.contains("roar_target") { return false }
+        },
+        "SonicBoom" => {
+            if !m.brain.known.contains("attack_target") || m.brain.known.contains("sonic_boom_cooldown") { return false }
+        },
+        "Emerging" => {
+            if !m.brain.known.contains("is_emerging") { return false }
+        },
+        "RandomSitting" => {
+            if host.mobs.mobs.view_of().on_ground[mi] == 0u8 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 { return false }
+            return false
         },
         "CountDownCooldownTicks" | "LookAtTargetSink" | "DoNothing" => {},
         _ => return false,
@@ -790,7 +1031,7 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             let tilt = m.max_pitch
             look_at(mut m, to[0], to[1], to[2], rate, tilt)
         },
-        "MoveToTargetSink" => {
+        "MoveToTargetSink" | "SlideToTargetSink" => {
             if walk_done(m.walk) || !m.brain.known.contains("walk_target") { return false }
             let target = recall(m.brain, "walk_target")
             let .Some(to) = tracked(slots, host, target, false) else { return false }
@@ -814,7 +1055,7 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             else if state == "scared" && left < 30i64 { m.brain.pose_change = "unrolling" }
             else if state == "unrolling" && left > 30i64 { m.brain.pose_change = "scared" }
         },
-        "ArmadilloPanic" | "AnimalPanic" => {
+        "ArmadilloPanic" | "AnimalPanic" | "CamelPanic" => {
             if walk_done(m.walk) {
                 let dice = mob_dice(host, mi)
                 if takes_fright(mut host, mut m, Goal {}, mut dice, mi) {
@@ -850,6 +1091,7 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
 
 priv fn end_behavior(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
     match n.action {
+        "SlideToTargetSink" => if m.brain.known.contains("attack_target") { remember_number(mut host, mi, mut m.brain, "breeze_shoot", 1i64, 60i64) },
         "SleepInBed" => {
             m.brain.bed_change = -1
             n.until = m.brain.now + 40i64
@@ -862,12 +1104,12 @@ priv fn end_behavior(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior)
         "GoToPotentialJobSite" => forget(mut host, mi, mut m.brain, "potential_job_site"),
         "CountDownCooldownTicks" => forget(mut host, mi, mut m.brain, n.args[0]),
         "LookAtTargetSink" => forget(mut host, mi, mut m.brain, "look_target"),
-        "MoveToTargetSink" => {
+        "MoveToTargetSink" | "SlideToTargetSink" => {
             walk_stop(mut m.walk)
             let _ = m.brain.known.remove("walk_target")
             let _ = m.brain.known.remove("path")
         },
-        "ArmadilloPanic" | "AnimalPanic" => forget(mut host, mi, mut m.brain, "is_panicking"),
+        "ArmadilloPanic" | "AnimalPanic" | "CamelPanic" => forget(mut host, mi, mut m.brain, "is_panicking"),
         "FollowTemptation" | "AnimalMakeLove" => {
             if n.action == "FollowTemptation" {
                 remember_number(mut host, mi, mut m.brain, "temptation_cooldown_ticks", 100i64, 0i64)
@@ -983,6 +1225,19 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             m.brain.pose_ticks = 0
         }
         shed_scute(mut slots, mut host, mi)
+    }
+    if kind == "breeze" && m.brain.pose_change == "sliding" {
+        m.brain.pose_change = ""
+        let mv_bz = host.mobs.mobs.view_of()
+        if mv_bz.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
+            play_named(mut slots, DIM_OVERWORLD, "entity.breeze.slide", SOURCE_HOSTILE, mv_bz.x[mi], mv_bz.y[mi], mv_bz.z[mi], 1.0f32, 1.0f32, 0)
+        }
+    }
+    if kind == "sniffer" && m.brain.pose_change == "sniffing" {
+        let mv_s = host.mobs.mobs.view_of()
+        if mv_s.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
+            play_named(mut slots, DIM_OVERWORLD, "entity.sniffer.sniffing", SOURCE_NEUTRAL, mv_s.x[mi], mv_s.y[mi], mv_s.z[mi], 1.0f32, 1.0f32, 0)
+        }
     }
     if m.brain.bed_change != 0 { village_sleep(mut slots, mut host, mi, mut m.brain) }
     if m.brain.gift is .Some(to) {

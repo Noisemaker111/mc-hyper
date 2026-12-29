@@ -100,8 +100,8 @@ pub fn apply_damage_to_player(
     if spared || slots[target_idx].conn.is_dead || damage <= 0.0f32 {
         return false
     }
-    // A fall still hurts where PvP is on.
-    let guarded: bool = slots[target_idx].conn.spawn_guard > 0 && (source_type_id != DAMAGE_TYPE_FALL || slots[target_idx].conn.pvp_off)
+    // Spawn protection stops all damage except the void and `/kill`.
+    let guarded: bool = slots[target_idx].conn.spawn_guard > 0
         && source_type_id != DAMAGE_TYPE_OUT_OF_WORLD && source_type_id != DAMAGE_TYPE_GENERIC_KILL
     if guarded { return false }
     // With PvP off nothing another player does lands, and friends hurt each other only where their team lets them.
@@ -200,7 +200,7 @@ pub fn take_damage(
             let hurt = encode_hurt_animation(target_eid, slots[target_idx].conn.struck_way)
             send_packet(mut slots[target_idx].conn, S2C_HURT_ANIMATION, hurt.view_of())
         }
-        player_cries(mut slots, target_idx, source_type_id, next_hp <= 0.0f32)
+        if source_type_id != DAMAGE_TYPE_FALL { player_cries(mut slots, target_idx, source_type_id, next_hp <= 0.0f32) }
     }
 
     let hp_pkt = encode_set_health(
@@ -220,7 +220,7 @@ pub fn take_damage(
 /// A player dies where they stand: it is remembered, counted and told.
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.die
-fn player_dies(mut slots: Vec<SessionSlot>, si: u64, killer: i32, kind: i32, attacker: i32, reason: str) {
+pub fn player_dies(mut slots: Vec<SessionSlot>, si: u64, killer: i32, kind: i32, attacker: i32, reason: str) {
     slots[si].conn.is_dead = true
     slots[si].conn.fire_ticks = 0
     slots[si].conn.death_loot_due = true
@@ -686,8 +686,8 @@ priv fn strike_player_in_reach(mut slots: Vec<SessionSlot>, mut host: WorldHost,
                 shove(mut slots[best_si].conn, 0.5 * harder.to_f64(), 0.0 - std.f64.sin(yaw), std.f64.cos(yaw))
             }
             blow_follows(mut slots, mut host, b, weapon)
+            mob_landed(mut slots, mut host, mi)
         }
-        mob_landed(mut slots, mut host, mi)
     }
 }
 

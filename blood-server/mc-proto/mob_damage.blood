@@ -415,7 +415,7 @@ pub fn mob_custom_server_ai_step(mut slots: Vec<SessionSlot>, mut host: WorldHos
     let (kind, x, y, z): (u8, f64, f64, f64) = (mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
     let name: str = mc_tick.mob_kind_name(kind)
     match name {
-        "armadillo" | "camel" => step_brain(mut slots, mut host, mi),
+        "armadillo" | "camel" | "frog" | "sniffer" => step_brain(mut slots, mut host, mi),
         "hoglin" | "piglin" | "piglin_brute" => {
             let tags = mob_tags(host, mi)
             if !tag_is_on(tags, "IsImmuneToZombification") {
@@ -463,15 +463,15 @@ pub fn mob_ride_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, 
     }
     let start = brain_feet(host, mi)
     let bounces = name == "slime" || name == "magma_cube"
-    if bounces {
-        while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
-        let mv = host.mobs.mobs.view_of()
-        if host.mech.minds[mi].id != mv.id[mi] { host.mech.minds[mi] = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], start[0], start[2]) }
-        host.mech.minds[mi].slime.riding = true
-    }
+    while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+    let mv_r = host.mobs.mobs.view_of()
+    if host.mech.minds[mi].id != mv_r.id[mi] { host.mech.minds[mi] = new_mind(mv_r.id[mi], mv_r.kind[mi], mv_r.yaw[mi], start[0], start[2]) }
+    host.mech.minds[mi].riding = true
+    if bounces { host.mech.minds[mi].slime.riding = true }
     // The passenger ticks at its old position. Moving it to the seat is a teleport and
     // cannot add the difference between the two attachment points to its fall.
     step_entity_tick(mut slots, mut host, mi)
+    host.mech.minds[mi].riding = false
     if bounces { host.mech.minds[mi].slime.riding = false }
     let attach: f64 = if name == "spider" { 0.3125 } else { vehicle_attachment_y(name) }
     let seat = vehicle_y + 0.1875 - attach

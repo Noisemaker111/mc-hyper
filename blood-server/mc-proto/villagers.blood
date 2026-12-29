@@ -43,6 +43,8 @@ pub struct VillagerTradeState {
     pub last_fade: i64 = 0i64
     pub last_gossip: i64 = 0i64
     pub last_restock: i64 = 0i64
+    /// True for a wandering trader (serializes `Offers` without `VillagerData`).
+    pub is_trader: bool = false
     pub last_check: i64 = 0i64
     pub restocks: i32 = 0
     /// What it has eaten.
@@ -215,8 +217,9 @@ fn add_offers(mut v: VillagerTradeState, mut r: JavaRandom) {
     while added < 2 && !rows.is_empty() {
         let at: u64 = java_next_int(mut r, rows.len().to_i64().to_i32()).to_u64()
         let row = rows[at].split("|")
-        rows[at] = rows[rows.len() - 1u64].clone()
-        let _ = try rows.pop()
+        let keep: Vec<str> = []
+        for ri in 0u64..rows.len() { if ri != at { keep.push(rows[ri].clone()) } }
+        rows = move keep
         if roll_trade_row(row, v.kind, mut r) is .Some(offer) {
             v.trades.push(offer)
             added += 1
@@ -228,15 +231,53 @@ fn add_offers(mut v: VillagerTradeState, mut r: JavaRandom) {
 /// offer.
 ///
 /// @derived net/minecraft/world/entity/npc/AbstractVillager.getOffers
+/// @derived net/minecraft/world/entity/npc/WanderingTrader.updateTrades
 pub fn ready_offers(mut host: WorldHost, villager_eid: i32) -> bool {
+    let is_trader: bool = if host.mobs.find_index_by_id(villager_eid) is .Some(mi) {
+        mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "wandering_trader"
+    } else { false }
     let v: VillagerTradeState = host.mech.villagers.remove(villager_eid) ?? VillagerTradeState.new()
+    if is_trader { v.is_trader = true }
     if v.trades.is_empty() {
-        let r = world_random(mut host.mech)
-        add_offers(mut v, mut r)
+        if is_trader {
+            add_wandering_trader_offers(mut v)
+        } else {
+            let r = world_random(mut host.mech)
+            add_offers(mut v, mut r)
+        }
     }
     let any: bool = !v.trades.is_empty()
     host.mech.villagers.insert(villager_eid, move v)
     any
+}
+
+/// @derived net/minecraft/world/entity/npc/VillagerTrades.EXPERIMENTAL_WANDERING_TRADER_TRADES
+priv fn add_wandering_trader_offers(mut v: VillagerTradeState) {
+    let emerald: i32 = item_id_1211("emerald") ?? 0
+    let pairs: [(str, i32, str, i32, i32); 9] = [
+        ("baked_potato", 4, "emerald", 1, 1),
+        ("hay_block", 1, "emerald", 1, 1),
+        ("emerald", 3, "podzol", 3, 6),
+        ("emerald", 1, "birch_log", 8, 4),
+        ("emerald", 5, "birch_sapling", 1, 8),
+        ("emerald", 1, "green_dye", 3, 12),
+        ("emerald", 1, "lily_pad", 5, 2),
+        ("emerald", 1, "allium", 1, 12),
+        ("emerald", 1, "lime_dye", 3, 12),
+    ]
+    for p in pairs {
+        let a_id: i32 = if p.0 == "emerald" { emerald } else { item_id_1211(p.0) ?? emerald }
+        let o_id: i32 = if p.2 == "emerald" { emerald } else { item_id_1211(p.2) ?? emerald }
+        v.trades.push(MerchantTrade {
+            cost_a: ItemStack { item_id: a_id, count: p.1 },
+            cost_b: ItemStack.empty(),
+            output: ItemStack { item_id: o_id, count: p.3 },
+            uses: 0,
+            max_uses: p.4,
+            xp: 1,
+            price_multiplier: 0.05f32,
+        })
+    }
 }
 
 /// The experience a villager needs to leave `level`.
@@ -448,22 +489,24 @@ priv fn stack_tag(item: ItemStack, books: BookStore) -> anvil.NbtTag {
 
 /// @derived net/minecraft/world/entity/npc/Villager.addAdditionalSaveData
 pub fn push_villager_tags(mut out: anvil.NbtCompound, v: VillagerTradeState, books: BookStore) {
-    let data = anvil.NbtCompound.with_capacity(3u64)
-    data.push("type", anvil.NbtTag.String { v: "minecraft:${registry_word(VILLAGER_TYPES_1211, v.kind)}" })
-    data.push("profession", anvil.NbtTag.String { v: "minecraft:${villager_job_name(v.job)}" })
-    data.push("level", anvil.NbtTag.Int { v: v.level })
-    out.push("VillagerData", anvil.NbtTag.Compound { compound: move data })
-    out.push("Xp", anvil.NbtTag.Int { v: v.xp })
-    out.push("FoodLevel", anvil.NbtTag.Byte { v: v.food.to_i8() })
-    out.push("LastRestock", anvil.NbtTag.Long { v: v.last_restock })
-    out.push("LastGossipDecay", anvil.NbtTag.Long { v: v.last_fade })
-    out.push("RestocksToday", anvil.NbtTag.Int { v: v.restocks })
-    let said: Vec<anvil.NbtTag> = []
-    for g in v.gossips.view_of() {
-        let who: Vec<i32> = [g.about[0u64], g.about[1u64], g.about[2u64], g.about[3u64]]
-        said.push(nbt_group([("Target", anvil.NbtTag.IntArray { items: move who }), ("Type", nbt_word(gossip_name(g.kind))), ("Value", anvil.NbtTag.Int { v: g.value })]))
+    if !v.is_trader {
+        let data = anvil.NbtCompound.with_capacity(3u64)
+        data.push("type", anvil.NbtTag.String { v: "minecraft:${registry_word(VILLAGER_TYPES_1211, v.kind)}" })
+        data.push("profession", anvil.NbtTag.String { v: "minecraft:${villager_job_name(v.job)}" })
+        data.push("level", anvil.NbtTag.Int { v: v.level })
+        out.push("VillagerData", anvil.NbtTag.Compound { compound: move data })
+        out.push("Xp", anvil.NbtTag.Int { v: v.xp })
+        out.push("FoodLevel", anvil.NbtTag.Byte { v: v.food.to_i8() })
+        out.push("LastRestock", anvil.NbtTag.Long { v: v.last_restock })
+        out.push("LastGossipDecay", anvil.NbtTag.Long { v: v.last_fade })
+        out.push("RestocksToday", anvil.NbtTag.Int { v: v.restocks })
+        let said: Vec<anvil.NbtTag> = []
+        for g in v.gossips.view_of() {
+            let who: Vec<i32> = [g.about[0u64], g.about[1u64], g.about[2u64], g.about[3u64]]
+            said.push(nbt_group([("Target", anvil.NbtTag.IntArray { items: move who }), ("Type", nbt_word(gossip_name(g.kind))), ("Value", anvil.NbtTag.Int { v: g.value })]))
+        }
+        out.push("Gossips", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move said) })
     }
-    out.push("Gossips", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move said) })
     if v.trades.is_empty() { return }
     let rows: Vec<anvil.NbtTag> = []
     for i in 0u64..v.trades.len() {
@@ -494,7 +537,14 @@ pub fn read_mob_nature(tags: anvil.NbtCompound, eid: i32, mut mobs: mc_tick.MobP
     let carried: Vec<ActiveEffect> = []
     read_effects(tags, books.pack.effects.view_of(), mut carried)
     for c in carried.view_of() { mech.mob_effects.push(MobEffect { mob_id: eid, e: c }) }
-    if mobs.mobs.view_of().kind[mi] == mc_tick.MOB_KIND_VILLAGER { mech.villagers.insert(eid, villager_from_tags(tags, mut books)) }
+    let mkind = mobs.mobs.view_of().kind[mi]
+    if mkind == mc_tick.MOB_KIND_VILLAGER { mech.villagers.insert(eid, villager_from_tags(tags, mut books)) }
+    else if mc_tick.mob_kind_name(mkind) == "wandering_trader" {
+        let wt = villager_from_tags(tags, mut books)
+        wt.is_trader = true
+        if wt.trades.is_empty() { add_wandering_trader_offers(mut wt) }
+        mech.villagers.insert(eid, move wt)
+    }
     read_animal(tags, mut mobs, mi)
     let scale: f32 = mob_speed_scale(mech.mob_effects.view_of(), eid)
     let mv = mobs.mobs.view_of_mut()

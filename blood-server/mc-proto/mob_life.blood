@@ -50,7 +50,13 @@ pub fn player_cries(mut slots: Vec<SessionSlot>, si: u64, source: i32, died: boo
     let y: f64 = slots[si].conn.y
     let z: f64 = slots[si].conn.z
     let own: i32 = slots[si].conn.entity_id
-    play_named(mut slots, dim, name, SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, own)
+    let pitch: f32 = if slots[si].conn.dice != 0u64 {
+        let rng = JavaRandom { seed: slots[si].conn.dice }
+        let p: f32 = (next_float(mut rng) - next_float(mut rng)) * 0.2f32 + 1.0f32
+        slots[si].conn.dice = rng.seed
+        p
+    } else { 1.0f32 }
+    play_named(mut slots, dim, name, SOURCE_PLAYERS, x, y, z, 1.0f32, pitch, own)
 }
 
 /// A mob dies: it topples (pose, index 6), its last cry having been heard, and lies there.
@@ -270,7 +276,6 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         mv.way_z[mi] = 0.0
         mv.ai_timer[mi] = 0u16
     }
-    jostle(mut slots, mut host)
     step_animals(mut slots, mut host)
     if host.begun_in < VERSIONED_SINCE { say_attributes_again(mut slots, host) }
     step_idle_voices(mut slots, mut host)
@@ -334,7 +339,7 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             send_to_mob_watchers(mut slots, mi, S2C_UPDATE_ATTRIBUTES, speed.view_of())
         }
         if brain_fights && !shown && mi < host.mech.minds.len() && host.mech.minds[mi].brain.active.contains("fight") {
-            mob_says(mut slots, mut host, mi, if species == "hoglin" { "entity.hoglin.retreat" } else { "entity.${species}.angry" })
+            host.mech.minds[mi].fight_voice = true
         }
         // @derived net/minecraft/world/entity/monster/piglin/PiglinBruteAi.maybePlayActivitySound
         if species == "piglin_brute" && next_float(mut host.dice).to_f64() < 0.0125 && brain_fights {

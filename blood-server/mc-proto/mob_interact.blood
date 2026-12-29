@@ -476,6 +476,7 @@ priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) ->
         "allay" => allay_click(mut slots, c, mut host),
         "piglin" => piglin_click(mut slots, c, mut host),
         "villager" => villager_click(mut slots, c, mut host),
+        "wandering_trader" => wandering_trader_click(mut slots, c, mut host),
         "item_frame" | "glow_item_frame" => frame_click(mut slots, c, mut host),
         "leash_knot" => knot_click(mut slots, c, mut host),
         "interaction" => {
@@ -937,6 +938,29 @@ priv fn step_admiring(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
     }
 }
 
+/// @derived net/minecraft/world/entity/decoration/ArmorStand.interactAt
+pub fn armor_stand_interact_at(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, mi: u64) -> str {
+    if si >= slots.len() || mi >= host.mobs.len() { return CLICK_PASS }
+    if slots[si].conn.game_mode == 3 { return CLICK_PASS }
+    let slot_i: u64 = std.num.clamp(slots[si].conn.held_slot.to_i64(), 0i64, 8i64).to_u64()
+    let held: ItemStack = slots[si].conn.hotbar[slot_i]
+    if held.is_empty() { return CLICK_PASS }
+    let name: str = item_name_1211(held.item_id)
+    if name == "name_tag" { return CLICK_PASS }
+    let aslot: i32 = if name.ends_with("_boots") { 2 }
+        else if name.ends_with("_leggings") { 3 }
+        else if name.ends_with("_chestplate") || name == "elytra" { 4 }
+        else if name.ends_with("_helmet") || name == "carved_pumpkin" || name.ends_with("_head") || name.ends_with("_skull") { 5 }
+        else { -1 }
+    if aslot >= 0 {
+        let tags = mob_tags(host, mi)
+        set_gear(mut tags, aslot.to_u64(), stack_tag(ItemStack { item_id: held.item_id, count: 1, data: held.data }, host.books))
+        be_as_tagged(mut host, mi, move tags)
+        return CLICK_SUCCESS
+    }
+    CLICK_FAIL
+}
+
 /// A villager with nothing to sell shakes its head; one that has wares is left to the trading screen.
 ///
 /// @derived net/minecraft/world/entity/npc/Villager.mobInteract
@@ -956,6 +980,13 @@ priv fn villager_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHos
     send_in_dim(mut slots, DIM_OVERWORLD, S2C_SET_ENTITY_DATA, out.view_of())
     click_sound(mut slots, c, "entity.villager.no", SOURCE_NEUTRAL, 1.0f32, voice_pitch(mut host, c))
     CLICK_CONSUME
+}
+
+/// @derived net/minecraft/world/entity/npc/WanderingTrader.mobInteract
+priv fn wandering_trader_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) -> str {
+    if c.item == "wandering_trader_spawn_egg" { return CLICK_PASS }
+    if open_villager_trading(mut slots, c.si, c.eid, mut host) { return CLICK_CONSUME }
+    CLICK_PASS
 }
 
 /// Puts what is in hand in an empty frame, or turns what a full one holds.
