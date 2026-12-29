@@ -23,12 +23,7 @@ priv fn spawn_command(asker: Asker, words: [str], mut slots: Vec<SessionSlot>, m
     let facing = java_float(angle.to_f64())
     if shared {
         if asker.dim != DIM_OVERWORLD { return worded("commands.setworldspawn.failure.not_overworld", []) }
-        host.spawn_x = pos.x.to_f64() + 0.5
-        host.spawn_y = pos.y.to_f64()
-        host.spawn_z = pos.z.to_f64() + 0.5
-        host.spawn_angle = angle
-        host.spawn_changed = true
-        for si in players_in_play(slots).view_of() { send_spawn_point(mut slots[si].conn, host) }
+        change_spawn(mut host, mut slots, pos, angle)
         host.command_value = .Some(1)
         return worded("commands.setworldspawn.success", ["${pos.x}", "${pos.y}", "${pos.z}", facing])
     }
@@ -44,4 +39,14 @@ priv fn spawn_command(asker: Asker, words: [str], mut slots: Vec<SessionSlot>, m
     }
     host.command_value = .Some(targets.len().to_i32())
     told_each(slots, targets.view_of(), "commands.spawnpoint.success", ["${pos.x}", "${pos.y}", "${pos.z}", facing, dim_resource_name(asker.dim), "%"])
+}
+
+/// @derived net/minecraft/server/level/ServerLevel.setDefaultSpawnPos
+fn change_spawn(mut host: WorldHost, mut slots: Vec<SessionSlot>, pos: mc_world.BlockPos, angle: f32) {
+    host.spawn_x = pos.x.to_f64() + 0.5
+    host.spawn_y = pos.y.to_f64()
+    host.spawn_z = pos.z.to_f64() + 0.5
+    host.spawn_angle = angle
+    host.spawn_changed = true
+    for si in players_in_play(slots).view_of() { send_spawn_point(mut slots[si].conn, host) }
 }
