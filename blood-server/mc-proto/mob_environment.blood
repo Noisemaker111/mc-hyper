@@ -235,6 +235,7 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         let y: f64 = mv.y[mi]
         let z: f64 = mv.z[mi]
         let grounded: bool = mv.on_ground[mi] != 0u8
+        let no_ai: u8 = mv.no_ai[mi]
         while host.mech.mob_exposure.len() <= mi {
             host.mech.mob_exposure.push(MobExposure { mob_id: 0, fire_ticks: 0, fallen: 0.0f32, last_y: 0.0 })
         }
@@ -288,7 +289,19 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         e.doused = wet || proof
         e.previous_eyes_wet = e.eyes_wet
         e.eyes_wet = under_water(host, DIM_OVERWORLD, x, y + mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)) * age_scale(host, mi), z)
-        let drowning: bool = if !dying { mob_breathes(mut slots, mut host, mi, eid, kind, mut e, e.eyes_wet) } else { false }
+        let drowning: bool = if !dying {
+            if mc_tick.mob_kind_name(kind) == "axolotl" && no_ai & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { false }
+            else { mob_breathes(mut slots, mut host, mi, eid, kind, mut e, e.eyes_wet) }
+        } else if lives_in_water(kind) && e.air < most_air(kind) {
+            e.air = most_air(kind)
+            let out = std.bytes.Bytes.with_capacity(12u64)
+            write_varint(mut out, eid)
+            say_int(mut out, 1u8, e.air, -1000)
+            out.push_byte(0xffu8)
+            send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+            if mi < host.mech.mob_seen.len() { host.mech.mob_seen[mi].impulse = true }
+            false
+        } else { false }
         host.mech.mob_exposure[mi] = e
 
         let lit: bool = e.flames
