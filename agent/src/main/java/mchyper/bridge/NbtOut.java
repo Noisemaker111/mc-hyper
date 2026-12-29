@@ -9,7 +9,6 @@ import java.util.Arrays;
 
 class NbtOut implements DataOutput {
     byte[] b = new byte[1 << 16];
-    private ByteBuffer view = ByteBuffer.wrap(b);
     int n;
     boolean busy;
 
@@ -24,16 +23,12 @@ class NbtOut implements DataOutput {
     private void grow(int need) {
         if (need < 0) throw new OutOfMemoryError("NBT larger than 2 GB");
         b = Arrays.copyOf(b, (int) Math.min(Integer.MAX_VALUE - 8L, Math.max(need, b.length * 2L)));
-        view = ByteBuffer.wrap(b);
     }
 
     /** Forgets the content; an array grown past {@code keep} is dropped. */
     void reset(int keep) {
         n = 0;
-        if (b.length > keep) {
-            b = new byte[1 << 16];
-            view = ByteBuffer.wrap(b);
-        }
+        if (b.length > keep) b = new byte[1 << 16];
     }
 
     // The array is taken before it is named: growing replaces it.
@@ -45,10 +40,17 @@ class NbtOut implements DataOutput {
     @Override public void write(int v) throws IOException { put(v); }
     @Override public void writeBoolean(boolean v) throws IOException { put(v ? 1 : 0); }
     @Override public void writeByte(int v) throws IOException { put(v); }
-    @Override public void writeShort(int v) throws IOException { int p = take(2); view.putShort(p, (short) v); }
-    @Override public void writeChar(int v) throws IOException { int p = take(2); view.putChar(p, (char) v); }
-    @Override public void writeInt(int v) throws IOException { int p = take(4); view.putInt(p, v); }
-    @Override public void writeLong(long v) throws IOException { int p = take(8); view.putLong(p, v); }
+    @Override public void writeShort(int v) throws IOException { int p = take(2); b[p] = (byte) (v >>> 8); b[p + 1] = (byte) v; }
+    @Override public void writeChar(int v) throws IOException { int p = take(2); b[p] = (byte) (v >>> 8); b[p + 1] = (byte) v; }
+    @Override public void writeInt(int v) throws IOException {
+        int p = take(4);
+        b[p] = (byte) (v >>> 24); b[p + 1] = (byte) (v >>> 16); b[p + 2] = (byte) (v >>> 8); b[p + 3] = (byte) v;
+    }
+    @Override public void writeLong(long v) throws IOException {
+        int p = take(8);
+        b[p] = (byte) (v >>> 56); b[p + 1] = (byte) (v >>> 48); b[p + 2] = (byte) (v >>> 40); b[p + 3] = (byte) (v >>> 32);
+        b[p + 4] = (byte) (v >>> 24); b[p + 5] = (byte) (v >>> 16); b[p + 6] = (byte) (v >>> 8); b[p + 7] = (byte) v;
+    }
     @Override public void writeFloat(float v) throws IOException { writeInt(Float.floatToIntBits(v)); }
     @Override public void writeDouble(double v) throws IOException { writeLong(Double.doubleToLongBits(v)); }
     @Override public void write(byte[] from) throws IOException { write(from, 0, from.length); }
