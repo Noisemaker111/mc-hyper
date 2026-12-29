@@ -2,7 +2,7 @@
 namespace mc_proto
 
 /// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.canEatGrass
-priv fn is_grazer(name: str) -> bool { name == "horse" || name == "donkey" || name == "mule" || name == "skeleton_horse" || name == "zombie_horse" }
+priv fn is_grazer(name: str) -> bool { name == "camel" || name == "horse" || name == "donkey" || name == "mule" || name == "skeleton_horse" || name == "zombie_horse" }
 
 /// A horse's tail takes its turn at the dice ahead of its goals.
 ///
@@ -135,6 +135,9 @@ fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let name: str = mc_tick.mob_kind_name(mv.kind[mi])
     if name == "trader_llama" { trader_llama_wait(mut slots, mut host, mi); return }
     if mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
+    if name == "armadillo" { shed_scute(mut slots, mut host, mi); return }
+    if name == "villager" { villager_gossip_clock(mut host, mi); return }
+    if name == "allay" && mv.lived[mi] % 10u32 == 0u32 { mob_heals(mut host, mi, 1.0f32); return }
     if name == "bee" && !has_tag(host, mi, "HasNectar") { mob_custom_server_ai_step(mut slots, mut host, mi); return }
     if name == "blaze" && mv.on_ground[mi] == 0u8 && mv.vy[mi] < 0.0 {
         let floating = host.mobs.mobs.view_of_mut()
@@ -162,6 +165,12 @@ fn species_controls(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: 
     let mv = host.mobs.mobs.view_of()
     let kind: u8 = mv.kind[mi]
     let name: str = mc_tick.mob_kind_name(kind)
+    // @derived net/minecraft/world/entity/ai/control/SmoothSwimmingMoveControl.tick
+    if (name == "frog" || name == "tadpole") && mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 {
+        let up = host.mobs.mobs.view_of_mut()
+        up.vy[mi] += 0.005
+        return
+    }
     if name == "strider" {
         let cold: bool = !mc_world.is_lava_state(mob_block(host, mv.x[mi], mv.y[mi] - 0.2, mv.z[mi])) && mob_fluid_height(host, mi, FLUID_LAVA_KIND) == 0.0
         if cold != m.cold { m.changed_pose = true }

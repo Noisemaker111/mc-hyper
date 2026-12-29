@@ -321,7 +321,10 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
                 show_mob_arrows(mut slots, mi, eid, mv.arrows[mi].to_i32())
             }
         }
-        let up: bool = hunting && (kind != mc_tick.MOB_KIND_ZOMBIE || raised >= 5u16 && mv.attack_cooldown[mi] < 10u8)
+        let species = mc_tick.mob_kind_name(kind)
+        let brain_fights = mi < host.mech.minds.len() && host.mech.minds[mi].id == eid && host.mech.minds[mi].brain.known.contains("attack_target")
+            && (species == "piglin" || species == "piglin_brute" || species == "hoglin" || species == "zoglin")
+        let up: bool = brain_fights || hunting && (kind != mc_tick.MOB_KIND_ZOMBIE || raised >= 5u16 && mv.attack_cooldown[mi] < 10u8)
         let shown: bool = mv.aggressive[mi] != 0u8
         let starts: bool = raised == 1u16
         mv.raised[mi] = raised
@@ -330,6 +333,13 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if told && kind < mc_tick.MOB_KIND_OTHERS {
             let speed = mob_attributes_packet(host, mi)
             send_to_mob_watchers(mut slots, mi, S2C_UPDATE_ATTRIBUTES, speed.view_of())
+        }
+        if brain_fights && !shown && mi < host.mech.minds.len() && host.mech.minds[mi].brain.active.contains("fight") {
+            mob_says(mut slots, mut host, mi, if species == "hoglin" { "entity.hoglin.retreat" } else { "entity.${species}.angry" })
+        }
+        // @derived net/minecraft/world/entity/monster/piglin/PiglinBruteAi.maybePlayActivitySound
+        if species == "piglin_brute" && next_float(mut host.dice).to_f64() < 0.0125 && brain_fights {
+            mob_says(mut slots, mut host, mi, "entity.piglin_brute.angry")
         }
         if up != shown || starts { show_aggressive(mut slots, host, mi, eid, up) }
         mob_footfall(mut slots, mut host, mi)

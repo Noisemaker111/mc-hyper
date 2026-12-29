@@ -1,0 +1,74 @@
+namespace mc_proto
+
+test "registered brain memories are required, count down through zero and then disappear" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let eid = host.put_mob(mc_tick.parse_mob_kind("goat") ?? 0u8, 4.5, 200.0, 4.5, 0)
+        let mi = host.mobs.find_index_by_id(eid) ?? 999u64
+        assert keep_one_behavior(mut host, mi, 4, "core", "CountDownCooldownTicks")
+        step_brain(mut slots, mut host, mi)
+        assert !mind_runs(host, mi)
+        brain_remember_int(mut host, mi, "temptation_cooldown_ticks", 3i64)
+        for i in 0i64..3i64 {
+            step_brain(mut slots, mut host, mi)
+            assert mind_runs(host, mi)
+            assert recall(host.mech.minds[mi].brain, "temptation_cooldown_ticks").value == 2i64 - i
+        }
+        assert memories(host, mi).contains("minecraft:temptation_cooldown_ticks")
+        step_brain(mut slots, mut host, mi)
+        assert mind_runs(host, mi)
+        assert !memories(host, mi).contains("minecraft:temptation_cooldown_ticks")
+        step_brain(mut slots, mut host, mi)
+        assert !mind_runs(host, mi)
+        host.release()
+    }
+}
+
+test "registered brain gate honors missing memories and the look sink turns toward the block center" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let eid = host.put_mob(mc_tick.parse_mob_kind("goat") ?? 0u8, 4.5, 200.0, 4.5, 0)
+        let mi = host.mobs.find_index_by_id(eid) ?? 999u64
+        assert keep_one_behavior(mut host, mi, 3, "idle", "RunOne")
+        assert host.mech.minds[mi].brain.nodes.len() == 4u64
+        step_brain(mut slots, mut host, mi)
+        assert mind_runs(host, mi)
+        assert keep_one_behavior(mut host, mi, 2, "core", "LookAtTargetSink")
+        brain_remember_pos(mut host, mi, "look_target", 8, 200, 8)
+        for _ in 0..10 {
+            step_brain(mut slots, mut host, mi)
+            step_minds(slots.view_of(), mut host)
+            assert mind_runs(host, mi)
+        }
+        assert host.mech.minds[mi].head == (game_atan2(4.0, 4.0) * 57.2957763671875).to_f32() - 90.0f32
+        assert !memories(host, mi).contains("minecraft:look_target")
+        host.release()
+    }
+}
+
+test "registered live brain selects a fight and gives it up when the player leaves" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.game_mode = 0
+        slots[0].conn.entity_id = 70245
+        slots[0].conn.x = 4.5
+        slots[0].conn.z = 7.5
+        slots[0].conn.y = 200.0
+        host.rules.difficulty = DIFFICULTY_EASY
+        let eid = host.put_mob(mc_tick.parse_mob_kind("zoglin") ?? 0u8, 4.5, 200.0, 4.5, 0)
+        let mi = host.mobs.find_index_by_id(eid) ?? 999u64
+        step_brain(mut slots, mut host, mi)
+        assert mob_target(host, mi) == 70245
+        assert host.mech.minds[mi].brain.active.contains("fight")
+        slots[0].active = false
+        step_brain(mut slots, mut host, mi)
+        assert mob_target(host, mi) == 0
+        assert host.mech.minds[mi].brain.active.contains("idle")
+        host.release()
+    }
+}

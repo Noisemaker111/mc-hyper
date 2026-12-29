@@ -299,3 +299,19 @@ pub fn villager_wronged(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
         host.mech.villagers.insert(id, move w)
     }
 }
+
+/// @derived net/minecraft/world/entity/npc/Villager.maybeDecayGossip
+priv fn villager_gossip_clock(mut host: WorldHost, mi: u64) {
+    // Villager.customServerAiStep rolls the one-in-a-hundred raid check even outside a raid.
+    let _ = mob_roll(mut host, mi, 100)
+    let id = host.mobs.mobs.view_of().id[mi]
+    if host.mech.villagers.remove(id) is .Some(v) {
+        v.fade(host.world_age)
+        host.mech.villagers.insert(id, move v)
+    } else {
+        let last = tag_said(host, mi, "LastGossipDecay")
+        if last == 0i64 || host.world_age - last >= 24000i64 {
+            set_mob_tag(mut host, mi, "LastGossipDecay", anvil.NbtTag.Long { v: host.world_age })
+        }
+    }
+}
