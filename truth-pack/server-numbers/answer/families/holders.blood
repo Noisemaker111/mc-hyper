@@ -3,6 +3,7 @@ namespace mc_proto
 
 fn Asking.route_holders(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     if !thing.starts_with("block-entity/") && !thing.starts_with("block-entity-tick/") { return false }
+    if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
     let words: Vec<str> = []
     while a.more() { words.push(a.word()) }
     let ticks: i64 = level_whole(asked_word(words, "ticks"))
@@ -44,6 +45,7 @@ fn Asking.route_holders(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
 /// What so many ticks of the block at `at` do to it, to whoever stands `near` blocks off and to the world.
 fn Asking.answer_holder_ticks(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, at: mc_world.BlockPos, kind: BlockEntityKind, ticks: i64, seed: i64, near: f64) needs { std.sys.Fs } {
     asked_scene(mut host, mut slots, seed)
+    asked_block_player(mut slots, seed)
     slots[1].conn.x = ASKED_X.to_f64() + 0.5 + near
     slots[1].conn.z = ASKED_Z.to_f64() + 0.5
     host.set_day_time(6000i64)
@@ -67,7 +69,7 @@ fn Asking.answer_holder_ticks(mut a: Asking, mut host: WorldHost, mut slots: Vec
     if !born.is_empty() { seen.insert("came", born.clone()) }
     host.updates.changed = []
     send_world_notes(mut slots, mut host)
-    let heard = asked_heard(slots[0].conn.tx.view_of())
+    let heard = heard_at_block(slots[0].conn.tx.view_of())
     if !heard.is_empty() { seen.insert("heard", heard.clone()) }
     asked_difference(before, asked_wearing(slots[1].conn, mut host.books), mut seen)
     let diff = std.bytes.Bytes.new()

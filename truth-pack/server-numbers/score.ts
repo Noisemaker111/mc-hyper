@@ -11,7 +11,7 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -94,27 +94,56 @@ function same(ours: string | undefined, vanilla: string): boolean {
 
 /** One family: vanilla's answers beside ours, by the thing asked about. A server that stops half way gets the rest wrong. */
 async function judge(binary: string, jar: string, family: string, out: Map<string, Result>) {
+  const askedGz = readFileSync(join(RECORDED, `${family}.asked.gz`)), saidGz = readFileSync(join(RECORDED, `${family}.said.gz`));
+  const jarStat = statSync(jar), cacheDir = join(DIR, "family-scores");
+  const cacheKey = sha(binary.split(/[\\/]/).at(-1) ?? binary, "\0", family, "\0", askedGz, "\0", saidGz, "\0", `${jarStat.size}:${jarStat.mtimeMs}`);
+  const cacheFile = join(cacheDir, `${cacheKey}.json`);
+  const merge = (entries: [string, Result][]) => {
+    for (const [thing, r] of entries) {
+      let t = out.get(thing);
+      if (!t) out.set(thing, (t = { right: 0, wrong: 0, first: [] }));
+      t.right += r.right;
+      t.wrong += r.wrong;
+      if (r.stirred) t.stirred = true;
+      for (const w of r.first) if (t.first.length < 200) t.first.push(w);
+    }
+  };
+  if (!process.env.NUMBERS_NO_CACHE && existsSync(cacheFile)) {
+    try {
+      merge(JSON.parse(readFileSync(cacheFile, "utf8")) as [string, Result][]);
+      return;
+    } catch { /* corrupt cache entry; recompute */ }
+  }
   const asked = join(DIR, `${family}.asked`), said = join(DIR, `${family}.ours`);
-  const questions = gunzipSync(readFileSync(join(RECORDED, `${family}.asked.gz`)));
+  const questions = gunzipSync(askedGz);
   writeFileSync(asked, questions);
   rmSync(said, { force: true });
   const r = await run([binary, jar, asked, said], DIR, 120_000);
   if (r.code !== 0) console.error(`${family}: our server gave no answers (${r.code ?? "out of time"}) ${r.text.slice(-400)}`);
-  const ours = existsSync(said) ? readFileSync(said, "utf8").split("\n") : [], vanilla = gunzipSync(readFileSync(join(RECORDED, `${family}.said.gz`))).toString().split("\n");
+  const ours = existsSync(said) ? readFileSync(said, "utf8").split("\n") : [], vanilla = gunzipSync(saidGz).toString().split("\n");
+  const local = new Map<string, Result>();
   let scene = "", n = 0;
   for (const line of questions.toString().split("\n")) {
     if (line[0] === "S") scene = line.slice(2);
     if (line[0] !== "Q") continue;
-    const end = line.indexOf(" ", 2), asked = line.slice(2, end < 0 ? undefined : end).replaceAll("~", " "); // a space of a name is written so
+    const end = line.indexOf(" ", 2), qAsked = line.slice(2, end < 0 ? undefined : end).replaceAll("~", " "); // a space of a name is written so
     // One question may run several things on the list, with `+` between them; a brew has a `+` of its own.
-    for (const thing of asked.split(/\+(?=[\w-]+\/)/)) {
-      let t = out.get(thing);
-      if (!t) out.set(thing, (t = { right: 0, wrong: 0, first: [] }));
+    for (const thing of qAsked.split(/\+(?=[\w-]+\/)/)) {
+      let t = local.get(thing);
+      if (!t) local.set(thing, (t = { right: 0, wrong: 0, first: [] }));
       if (vanilla[n]) t.stirred = true;
       if (same(ours[n], vanilla[n]!)) t.right++;
       else if (++t.wrong <= 200) t.first.push({ scene, asked: end < 0 ? "" : line.slice(end + 1), vanilla: vanilla[n]!, ours: ours[n] ?? "no answer" });
     }
     n++;
+  }
+  const entries = [...local.entries()];
+  merge(entries);
+  if (r.code === 0 && !process.env.NUMBERS_NO_CACHE) {
+    mkdirSync(cacheDir, { recursive: true });
+    const tmp = `${cacheFile}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(entries));
+    renameSync(tmp, cacheFile);
   }
 }
 

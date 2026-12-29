@@ -17,11 +17,11 @@ import { judge } from "./judge.ts";
 import { game } from "./network.ts";
 
 const argv = process.argv.slice(2), after = (flag: string) => (argv.indexOf(flag) < 0 ? undefined : argv[argv.indexOf(flag) + 1]!);
-const out = after("--out"), join_ = after("--join"), keep = after("--keep");
-const work = join(ROOT, ".runs", "atm10-score"), server = join(work, "mchyper-blood");
+const out = after("--out"), join_ = after("--join"), keep = after("--keep"), bin = after("--bin");
+const work = join(ROOT, ".runs", "atm10-score"), server = bin ?? join(work, "mchyper-blood");
 mkdirSync(work, { recursive: true });
 const must = (args: string[], cwd: string) => { if (spawnSync(args[0]!, args.slice(1), { cwd, stdio: "inherit" }).status !== 0) throw new Error(`${args.join(" ")} failed`); };
-if (!join_) {
+if (!join_ && !bin) {
   must(["blood", "pkg", "fetch"], ROOT);
   must(["blood", "build", "mchyper_blood.main", "--dev", "--opt", "1", "--symbols", "-o", server], join(ROOT, "blood-server", "app"));
 }

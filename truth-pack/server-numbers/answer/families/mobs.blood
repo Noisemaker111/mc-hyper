@@ -123,6 +123,22 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         out.push_str("answer=${player_cry(source, asks == "getDeathSound")}")
         return true
     }
+    if name == "player" && asks == "handleEntityEvent" {
+        let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+        let ev: i32 = (std.num.parse_i64(asked_word(words, "event")) catch { _ => 0i64 }).to_i32()
+        asked_scene(mut host, mut slots, seed)
+        for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+        let dice = JavaRandom.from_long(seed)
+        player_handle_entity_event(mut slots, 1u64, mut dice, ev)
+        let seen: Map<str, str> = Map.new<str, str>()
+        let sent: Vec<u8> = slots[0u64].conn.tx.view_of().to_vec()
+        let unused: Map<str, str> = Map.new()
+        let heard: str = asked_messages(sent.view_of(), mut unused)
+        if !heard.is_empty() { seen.insert("heard", heard) }
+        asked_clear(mut host, mut slots)
+        asked_say(seen, mut out)
+        return true
+    }
     let .Some(kind) = mc_tick.parse_mob_kind(name) else { return false }
     let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
     a.asked_ground(mut host, asked_word(words, "in"))
@@ -346,6 +362,19 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
                 mv_dead.alive[mi] = mc_tick.MOB_DYING
             }
             mob_leaves(mut slots, mut host, mi, hit, ItemStack.empty(), asks != "die" && asked_word(words, "hunted") == "1")
+            ""
+        },
+        "handleEntityEvent" => {
+            let ev: i32 = (std.num.parse_i64(asked_word(words, "event")) catch { _ => 0i64 }).to_i32()
+            mob_handle_entity_event(mut slots, mut host, mi, ev)
+            ""
+        },
+        "rideTick" => {
+            mob_ride_tick(mut slots, mut host, mi, ASKED_Y.to_f64())
+            ""
+        },
+        "customServerAiStep" => {
+            mob_custom_server_ai_step(mut slots, mut host, mi)
             ""
         },
         "causeFallDamage" => yes_no(mob_lands(mut slots, mut host, mi, far, 0u16)),
