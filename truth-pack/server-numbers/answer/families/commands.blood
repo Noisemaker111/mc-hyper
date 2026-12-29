@@ -34,6 +34,11 @@ priv fn asked_command_packet(id: i32) -> str {
     if id == S2C_SET_DISPLAY_OBJECTIVE { return "set_display_objective" }
     if id == S2C_SET_PLAYER_TEAM { return "set_player_team" }
     if id == S2C_INITIALIZE_BORDER { return "initialize_border" }
+    if id == 0x4d { return "set_border_center" }
+    if id == 0x4e { return "set_border_lerp_size" }
+    if id == 0x4f { return "set_border_size" }
+    if id == 0x50 { return "set_border_warning_delay" }
+    if id == 0x51 { return "set_border_warning_distance" }
     if id == S2C_TICKING_STATE { return "ticking_state" }
     if id == S2C_TICKING_STEP { return "ticking_step" }
     if id == S2C_PLAYER_ABILITIES { return "player_abilities" }
@@ -124,6 +129,17 @@ priv fn asked_command_world(host: WorldHost) -> Map<str, str> {
     world.insert("world.time", "${host.full_day_time()}")
     let difficulties = ["peaceful", "easy", "normal", "hard"]
     world.insert("world.difficulty", difficulties[host.rules.difficulty.to_u64()].clone())
+    world.insert("world.home", "${floor_f64_i32(host.spawn_x)},${host.spawn_y.to_i32()},${floor_f64_i32(host.spawn_z)},${asked_number(host.spawn_angle.to_f64())}")
+    let bounds = anvil.NbtCompound.new()
+    host.border.save(mut bounds)
+    asked_flat("world.border", bounds, mut world)
+    world.insert("world.ticks", "${asked_number(host.tick_rate.hz.to_f64())},${if host.tick_rate.frozen { "frozen" } else { "running" }},${host.tick_rate.steps}${if host.tick_rate.sprint > 0 { ",sprinting" } else { "" }}")
+    let kept: Vec<str> = []
+    for n in host.forced.sorted(DIM_OVERWORLD).view_of() {
+        let cp = long_chunk(n)
+        kept.push("${cp.x},${cp.z}")
+    }
+    if !kept.is_empty() { world.insert("world.kept", std.text.join(kept, "+")) }
     world.insert("world.dice.salt", "${host.loot.salt}")
     world.insert("world.dice.include_world_seed", if host.loot.by_world { "1" } else { "0" })
     world.insert("world.dice.include_sequence_id", if host.loot.by_name { "1" } else { "0" })
@@ -225,7 +241,7 @@ priv fn asked_command_tags(conn: ConnState, mut host: WorldHost, other: Option<i
     level_body(conn, mut out)
     out.insert("Rotation.1", asked_number(conn.pitch.to_f64()))
     let saved = player_tags(conn, anvil.NbtCompound.new(), mut host.books)
-    for name in ["XpLevel", "XpP", "XpTotal", "Score", "playerGameType", "abilities", "recipeBook"] {
+    for name in ["XpLevel", "XpP", "XpTotal", "Score", "playerGameType", "abilities", "recipeBook", "SpawnX", "SpawnY", "SpawnZ", "SpawnAngle", "SpawnDimension", "SpawnForced"] {
         if saved.get_view(name) is .Some(t) { asked_flat_one(name.clone(), t, mut out) }
     }
     for p in conn.progress.view_of() {
@@ -308,6 +324,12 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     host.functions = Functions {}
     host.scores = ScoreBoard {}
     host.bars = anvil.NbtCompound.new()
+    host.forced = ForcedChunks {}
+    host.border = WorldBorder {}
+    host.spawn_x = 0.5
+    host.spawn_y = 100.0
+    host.spawn_z = 0.5
+    host.spawn_angle = 0.0f32
     host.rules = GameRules.new()
     host.rules.difficulty = DIFFICULTY_NORMAL
     host.set_day_time(6000i64)
