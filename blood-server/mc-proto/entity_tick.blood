@@ -43,10 +43,6 @@ pub fn step_entity_ai(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
         if turns_in_overworld(kind) { turning_mobs(mut slots, mut host, mi, stop) }
         think_mobs(slots.view_of(), mut host, mi, stop)
         finish_minds(mut slots, mut host, mi, stop)
-        if kind == "phantom" && mi < host.mech.minds.len() {
-            let mv_p = host.mobs.mobs.view_of_mut()
-            mv_p.pitch[mi] = host.mech.minds[mi].swimming_pitch
-        }
     }
     let _ = move_mob_range(mut host, slots.view_of(), mi, stop)
     water_hurts(mut slots, mut host, mi)
@@ -200,9 +196,9 @@ priv fn lifeless_base_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi:
     let e: MobExposure = if held.mob_id == eid { held } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: y, air: MOB_AIR } }
     let first_tick: bool = !e.sampled
     e.fluid_depth = mob_fluid_height(host, mi, FLUID_WATER_KIND)
-    let wet: bool = e.fluid_depth > 0.0
+    let wet: bool = e.fluid_depth > 0.0 || (kind == "lightning_bolt" && state_around(host.books.pack.facts, mob_block(host, x, y, z)) & FACT_WATER != 0u16)
     e.lava_depth = mob_fluid_height(host, mi, FLUID_LAVA_KIND)
-    let lava: bool = e.sampled && e.lava_depth > 0.0
+    let lava: bool = e.sampled && (e.lava_depth > 0.0 || (kind == "lightning_bolt" && is_block(mob_block(host, x, y, z), "lava")))
     e.sampled = true
     let cart: bool = kind.contains("minecart")
     let immune: bool = mc_world.entity_is(mc_tick.mob_kind_entity_type(mkind), "i")
@@ -398,6 +394,29 @@ priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
             mv2.vy[mi] = 0.20000000298023224 * 0.9800000190734863
             mv2.vz[mi] = lz * 0.9800000190734863
             mv2.on_ground[mi] = 0u8
+        } else {
+            let (evx, raw_vy, evz): (f64, f64, f64) = {
+                let mv2 = host.mobs.mobs.view_of()
+                (mv2.vx[mi], mv2.vy[mi] - 0.03, mv2.vz[mi])
+            }
+            let body: Box = box_at(x, y, z, mob_width(mkind) / 2.0, mob_height(mkind))
+            let got: [f64; 3] = moved_among(host, DIM_OVERWORLD, body, [evx, raw_vy, evz], grounded)
+            let lands: bool = got[1u64] != raw_vy && raw_vy < 0.0
+            let (nx, ny, nz): (f64, f64, f64) = (x + got[0u64], y + got[1u64], z + got[2u64])
+            let drag: f64 = if lands { ground_friction(host, mob_block(host, nx, ny - 0.500001, nz)) * 0.98 } else { 0.98 }
+            let mv2 = host.mobs.mobs.view_of_mut()
+            mv2.x[mi] = nx
+            mv2.y[mi] = ny
+            mv2.z[mi] = nz
+            mv2.vx[mi] = evx * drag
+            mv2.vy[mi] = if lands { 0.0 } else { raw_vy * 0.98 }
+            mv2.vz[mi] = evz * drag
+            mv2.on_ground[mi] = if lands { 1u8 } else { 0u8 }
+            if lands {
+                host.mech.mob_exposure[mi].fallen = 0.0f32
+            } else if got[1u64] < 0.0 {
+                host.mech.mob_exposure[mi].fallen -= got[1u64].to_f32()
+            }
         }
         return
     }
@@ -520,6 +539,7 @@ priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
     let (wet, lava, _) = lifeless_base_tick(mut slots, mut host, mi, kind)
     if host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_GONE {
         if boat && lava { let mv_dead = host.mobs.mobs.view_of_mut(); mv_dead.vy[mi] = -0.04 }
+        if kind == "tnt_minecart" && lava { let mv_dead = host.mobs.mobs.view_of_mut(); mv_dead.fuse_ticks[mi] = 0u16 }
         return
     }
 
