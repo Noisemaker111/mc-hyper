@@ -1,0 +1,27 @@
+namespace mc_proto
+
+test "completion follows permissions, redirects and the block and item registries" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = .Play
+        slots[0].conn.username = "Alex"
+        let host = WorldHost.generate(0, 1u64)
+        host.local_only = false
+        assert !lossy(complete_command(slots, 0u64, host, 2, "/gi").view_of()).contains("give")
+        host.local_only = true
+        let input = std.bytes.Bytes.new()
+        write_varint(mut input, 12)
+        write_string(mut input, "/execute run give Alex diamond_sw")
+        let actions: Vec<ClientAction> = []
+        let received = try handle_play(mut slots[0].conn, C2S_COMMAND_SUGGESTION, input.view_of(), mut actions, mut host)
+        assert received is .Ok(_) && actions.len() == 1u64
+        dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+        assert lossy(slots[0].conn.tx.view_of()).contains("minecraft:diamond_sword")
+        let users = complete_command(slots, 0u64, host, 1, "/give Al")
+        assert users[1] == 6u8 && users[2] == 2u8 && lossy(users.view_of()).contains("Alex")
+        assert lossy(complete_command(slots, 0u64, host, 1, "/setblock ~ ~ ~ cherry_pl").view_of()).contains("minecraft:cherry_planks")
+        assert lossy(complete_command(slots, 0u64, host, 1, "/gamemode sp").view_of()).contains("spectator")
+        host.release()
+    }
+}

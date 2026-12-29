@@ -346,6 +346,11 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     } else if packet_id == C2S_CONTAINER_CLOSE {
         let (wid, _end) = read_u8(payload, 0u64)?
         actions.push(ClientAction.ContainerClose { window_id: wid })
+    } else if packet_id == C2S_COMMAND_SUGGESTION {
+        let (id, at) = read_varint(payload, 0u64)?
+        let (line, end) = read_string(payload, at)?
+        if end != payload.len() { fail WireError.InvalidLength }
+        actions.push(ClientAction.Complete { id, line })
     } else if packet_id == C2S_CHAT_COMMAND {
         let (cmd, _end) = read_string(payload, 0u64)?
         actions.push(ClientAction.ChatCommand { cmd })
@@ -682,6 +687,10 @@ pub fn dispatch_client_actions(
             ClientAction.CheckPortal => {
                 if plugins_hear(host, PLUGIN_EVENT_MOVE) { plugin_move(mut host, mut slots, actor_idx) }
                 check_player_portal_entry(mut slots, actor_idx, mut host)
+            },
+            ClientAction.Complete { id, line } => {
+                let packet = complete_command(slots, actor_idx, host, id, line)
+                send_packet(mut slots[actor_idx].conn, S2C_COMMAND_SUGGESTIONS, packet.view_of())
             },
             ClientAction.ChatCommand { cmd } => {
                 if handle_slash_command(mut slots, actor_idx, cmd, mut host) {
@@ -1431,7 +1440,7 @@ pub fn step_server_tick(
 /// its mods add (`pack_enter`).
 ///
 /// @derived net/minecraft/commands/Commands.sendCommands
-fn send_command_tree(mut conn: ConnState, host: WorldHost) {
+priv fn extra_commands(host: WorldHost) -> Vec<ModRegisteredCommand> {
     let mod_cmds = host.mods.api.collect_commands()
     if !host.plugins.plugins.is_empty() {
         let labels = host.plugins.command_labels()
@@ -1448,6 +1457,11 @@ fn send_command_tree(mut conn: ConnState, host: WorldHost) {
             })
         }
     }
+    mod_cmds
+}
+
+fn send_command_tree(mut conn: ConnState, host: WorldHost) {
+    let mod_cmds = extra_commands(host)
     // A pack's own list holds what its mods add (`pack_enter`).
     if !host.pack.runs() {
         let cmd_tree = encode_commands_packet(host.is_operator(conn), mod_cmds.view_of())

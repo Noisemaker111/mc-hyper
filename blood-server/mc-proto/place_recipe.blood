@@ -419,10 +419,7 @@ pub fn recipe_clicked(mut slots: Vec<SessionSlot>, si: u64, window: u8, name: st
     let done = place_recipe(mut table, mut slots[si].conn.hotbar, mut slots[si].conn.offhand, held, ingredients.view_of(), shape, there, all, creative, host.books.recipes)
     for item in done.dropped.view_of() { slots[si].conn.overflow.push(item) }
     if done.shadow {
-        let out = std.bytes.Bytes.with_capacity(name.len() + 4u64)
-        out.push_byte(window)
-        write_string(mut out, name)
-        send_packet(mut slots[si].conn, S2C_PLACE_GHOST_RECIPE, out.view_of())
+        send_packet(mut slots[si].conn, S2C_PLACE_GHOST_RECIPE, ghost_recipe(window, name).view_of())
     }
     if cooks {
         store_furnace_slots(mut slots, si, table.slots.view_of(), mut host)
@@ -431,4 +428,12 @@ pub fn recipe_clicked(mut slots: Vec<SessionSlot>, si: u64, window: u8, name: st
     for i in 0u64..side * side { slots[si].conn.craft_grid[i] = table.slots[1u64 + i] }
     ask_table_craft(mut slots[si].conn, window, mut host)
     sync_container_window(mut slots[si].conn, window, false, host.books)
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundPlaceGhostRecipePacket
+fn ghost_recipe(window: u8, name: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 4u64)
+    out.push_byte(window)
+    write_string(mut out, name)
+    std.bytes.Bytes.into_vec(move out)
 }

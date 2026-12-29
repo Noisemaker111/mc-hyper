@@ -7,6 +7,8 @@ priv struct UsageNode {
     executable: bool
     redirect: Option<u64>
     width: u64
+    parser: i32
+    registry: str
 }
 
 /// @derived net/minecraft/network/protocol/game/ClientboundCommandsPacket.readNode
@@ -35,6 +37,8 @@ priv fn usage_nodes(buf: [u8], level: u8) -> Vec<UsageNode> fails { WireError } 
         }
         let word = ""
         let width = 1u64
+        let argument = -1
+        let registry = ""
         if flags & 3u8 != 0u8 {
             let (name, next) = read_string(buf, at)?
             word = name.clone()
@@ -44,6 +48,7 @@ priv fn usage_nodes(buf: [u8], level: u8) -> Vec<UsageNode> fails { WireError } 
             word = "<$word>"
             let (parser, start) = read_varint(buf, at)?
             at = start
+            argument = parser
             if parser >= 1 && parser <= 4 {
                 if at >= buf.len() { fail WireError.Truncated }
                 let limits = buf[at]
@@ -58,7 +63,8 @@ priv fn usage_nodes(buf: [u8], level: u8) -> Vec<UsageNode> fails { WireError } 
             } else if parser == 6 || parser == 30 { at += 1u64 }
             else if parser == 42 { at += 4u64 }
             else if parser >= 43 && parser <= 46 {
-                let (_, next) = read_string(buf, at)?
+                let (key, next) = read_string(buf, at)?
+                registry = move key
                 at = next
             }
             if parser == 8 || parser == 10 { width = 3u64 }
@@ -69,7 +75,7 @@ priv fn usage_nodes(buf: [u8], level: u8) -> Vec<UsageNode> fails { WireError } 
                 at = next
             }
         }
-        nodes.push(UsageNode { word, children, executable: flags & 4u8 != 0u8, redirect, width })
+        nodes.push(UsageNode { word, children, executable: flags & 4u8 != 0u8, redirect, width, parser: argument, registry })
     }
     let (root, end) = read_varint(buf, at)?
     if root != 0 || end != buf.len() || nodes.is_empty() { fail WireError.InvalidData }
@@ -114,8 +120,23 @@ fn help_command(asker: Asker, t: [str], slots: Vec<SessionSlot>, mut host: World
     let packet = encode_commands_packet(level >= 2u8, [])
     host.command_value = .Some(0)
     let .Ok(nodes) = try usage_nodes(packet.view_of(), level) else { return cannot("Cannot read command tree") }
+    let (at, word) = usage_path(nodes.view_of(), t, 1u64)
+    if word == 1u64 && t.len() > 1u64 { return refused("commands.help.failed", []) }
+    let prefix = if word == 1u64 { "/" } else { "/${joined(t[1u64..word], 0u64)} " }
+    let reply = ""
+    for child in nodes[at].children.view_of() {
+        let usage = usage_line(nodes.view_of(), child, nodes[at].executable)
+        reply = also(reply, "$prefix$usage")
+    }
+    host.command_value = .Some(nodes[at].children.len().to_i32())
+    reply
+}
+
+/// Follow literals first, then consume the argument's full width, including
+/// coordinates. Redirects can lead back to the root, as in execute run.
+priv fn usage_path(nodes: [UsageNode], t: [str], start: u64) -> (u64, u64) {
     let at = 0u64
-    let word = 1u64
+    let word = start
     while word < t.len() {
         if nodes[at].redirect is .Some(to) { at = to }
         let chosen: Option<u64> = .None
@@ -129,13 +150,5 @@ fn help_command(asker: Asker, t: [str], slots: Vec<SessionSlot>, mut host: World
         at = next
         word = if width == 0u64 { t.len() } else { word + width }
     }
-    if word == 1u64 && t.len() > 1u64 { return refused("commands.help.failed", []) }
-    let prefix = if word == 1u64 { "/" } else { "/${joined(t[1u64..word], 0u64)} " }
-    let reply = ""
-    for child in nodes[at].children.view_of() {
-        let usage = usage_line(nodes.view_of(), child, nodes[at].executable)
-        reply = also(reply, "$prefix$usage")
-    }
-    host.command_value = .Some(nodes[at].children.len().to_i32())
-    reply
+    (at, word)
 }
