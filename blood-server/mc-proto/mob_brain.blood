@@ -718,12 +718,16 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             let dice = mob_dice(host, mi)
             let found: Option<[f64; 3]> = .None
             if away {
-                if n.args[0] == "false" && m.brain.known.contains("walk_target") { return false }
                 let .Some(to) = tracked(slots, host, recall(m.brain, required_value(n)), false) else { return false }
                 let max = behavior_arg(n, 1u64)
                 if far_apart(from, to) >= max * max { return false }
+                if m.brain.known.contains("walk_target") {
+                    if n.args[0] == "false" { return false }
+                    let cur = recall(m.brain, "walk_target").at
+                    if (cur[0] - from[0]) * (to[0] - from[0]) + (cur[2] - from[2]) * (to[2] - from[2]) < 0.0 { return false }
+                }
                 for _ in 0..10 {
-                    found = place_towards(mut host, mut dice, mi, who, 16, 7, false, .Some((from[0] - to[0], from[2] - to[2])))
+                    found = place_towards(mut host, mut dice, mi, who, 16, 7, true, .Some((from[0] - to[0], from[2] - to[2])))
                     if found.is_some() { break }
                 }
             } else if who.swims {
@@ -907,9 +911,15 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         "FinishedDigging" | "Searching" | "FeelingHappy" | "Digging" | "Scenting" | "Sniffing" => {
             if n.action == "Digging" && m.brain.kind == "warden" {
                 if m.brain.known.contains("dig_cooldown") || m.brain.known.contains("attack_target") { return false }
+                m.brain.pose_change = "digging"
             } else if n.action == "Scenting" || n.action == "Sniffing" {
-                if host.mobs.mobs.view_of().age[mi] < 0 || host.mobs.mobs.view_of().on_ground[mi] == 0u8 || m.riding || mob_vehicle(host, m.id) != 0 { return false }
-                m.brain.pose_change = "sniffing"
+                if m.brain.kind == "warden" {
+                    if !m.brain.known.contains("is_sniffing") { return false }
+                    m.brain.pose_change = "sniffing"
+                } else {
+                    if host.mobs.mobs.view_of().age[mi] < 0 || host.mobs.mobs.view_of().on_ground[mi] == 0u8 || m.riding || mob_vehicle(host, m.id) != 0 { return false }
+                    m.brain.pose_change = "sniffing"
+                }
             } else {
                 return false
             }
@@ -926,6 +936,7 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         },
         "Emerging" => {
             if !m.brain.known.contains("is_emerging") { return false }
+            m.brain.pose_change = "emerging"
         },
         "RandomSitting" => {
             if host.mobs.mobs.view_of().on_ground[mi] == 0u8 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 { return false }
@@ -1240,6 +1251,13 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
         let mv_s = host.mobs.mobs.view_of()
         if mv_s.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
             play_named(mut slots, DIM_OVERWORLD, "entity.sniffer.sniffing", SOURCE_NEUTRAL, mv_s.x[mi], mv_s.y[mi], mv_s.z[mi], 1.0f32, 1.0f32, 0)
+        }
+    }
+    if kind == "warden" && (m.brain.pose_change == "digging" || m.brain.pose_change == "emerging" || m.brain.pose_change == "sniffing") && m.brain.now == 1i64 {
+        let mv_w = host.mobs.mobs.view_of()
+        if mv_w.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
+            let wsnd: str = if m.brain.pose_change == "digging" { "entity.warden.dig" } else if m.brain.pose_change == "emerging" { "entity.warden.emerge" } else { "entity.warden.sniff" }
+            play_named(mut slots, DIM_OVERWORLD, wsnd, SOURCE_HOSTILE, mv_w.x[mi], mv_w.y[mi], mv_w.z[mi], 5.0f32, 1.0f32, 0)
         }
     }
     if m.brain.bed_change != 0 { village_sleep(mut slots, mut host, mi, mut m.brain) }

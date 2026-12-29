@@ -617,8 +617,14 @@ pub fn push_by_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
 /// @derived net/minecraft/world/entity/LivingEntity.aiStep
 pub fn move_active_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
     for mi in 0u64..host.mobs.len() {
-        let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] == mc_tick.MOB_LIVING && mc_tick.mob_kind_name(mv.kind[mi]) == "vex" && mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
+        let (living, is_vex, eid): (bool, bool, i32) = {
+            let mv = host.mobs.mobs.view_of()
+            (mv.alive[mi] == mc_tick.MOB_LIVING && mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8, mc_tick.mob_kind_name(mv.kind[mi]) == "vex", mv.id[mi])
+        }
+        if living {
+            water_hurts(mut slots, mut host, mi)
+        }
+        if living && is_vex && mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid {
             host.mech.mob_exposure[mi].no_physics = true
         }
     }
@@ -628,7 +634,6 @@ pub fn move_active_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64
         if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { continue }
         if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].no_physics = false }
         let kind = mc_tick.mob_kind_name(mv.kind[mi])
-        water_hurts(mut slots, mut host, mi)
         if kind == "snow_golem" { snow_trail(mut slots, mut host, mi) }
         after_travel(mut slots, mut host, mi)
     }
