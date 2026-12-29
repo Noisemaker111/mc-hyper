@@ -224,7 +224,7 @@ async function prepareDir(spec: TargetSpec, dir: string, port: number, jar?: str
   return { java, launch: launchArgs(dir, loader), modCount };
 }
 
-async function runOnce(name: string, spec: TargetSpec, mode: "stock" | "dropin", jar?: string): Promise<{ run: SideRun; modCount: number }> {
+async function runOnce(name: string, spec: TargetSpec, mode: "stock" | "dropin", jar?: string, gameplay = false): Promise<{ run: SideRun; modCount: number }> {
   const dir = mkdtempSync(join(tmpdir(), `mchyper-matrix-${name}-${mode}-`));
   const port = await freePort();
   try {
@@ -238,6 +238,29 @@ async function runOnce(name: string, spec: TargetSpec, mode: "stock" | "dropin",
     let doneMs: number | null = null;
     let stopSent = false;
     let error: string | undefined;
+
+    const sendCmd = (cmd: string) => {
+      proc.stdin.write(cmd + "\n");
+      proc.stdin.flush();
+    };
+
+    const runGameplayThenStop = async () => {
+      const is112 = name === "forge-1.12.2";
+      // Warmed gameplay workload: force-load & generate 13x13 chunks (1.20+/1.21+), boost random ticks,
+      // spawn a crowd of ticking mobs, let the server tick for 20s, flush full chunk saves to disk, then stop.
+      sendCmd("gamerule randomTickSpeed 20");
+      if (!is112) {
+        sendCmd("forceload add -96 -96 96 96");
+        for (let i = 0; i < 40; i++) sendCmd(`summon zombie ${(i % 8) * 3 - 12} 90 ${Math.floor(i / 8) * 3 - 8}`);
+      } else {
+        sendCmd("fill -16 70 -16 16 76 16 minecraft:stone");
+        for (let i = 0; i < 40; i++) sendCmd(`summon minecraft:zombie ${(i % 8) * 3 - 12} 90 ${Math.floor(i / 8) * 3 - 8}`);
+      }
+      await Bun.sleep(20000);
+      sendCmd("save-all flush");
+      await Bun.sleep(4000);
+      sendCmd("stop");
+    };
 
     const drain = async (stream: ReadableStream<Uint8Array>) => {
       const reader = stream.getReader();
@@ -253,8 +276,8 @@ async function runOnce(name: string, spec: TargetSpec, mode: "stock" | "dropin",
           doneMs = Math.round(performance.now() - t0);
           if (!stopSent) {
             stopSent = true;
-            proc.stdin.write("stop\n");
-            proc.stdin.flush();
+            if (gameplay) void runGameplayThenStop();
+            else sendCmd("stop");
           }
         }
       }
@@ -438,8 +461,8 @@ if (cmd === "speed") {
   for (let i = 0; i < n; i++) {
     const first = i % 2 === 0 ? "stock" : "dropin";
     const second = first === "stock" ? "dropin" : "stock";
-    const r1 = await runOnce(targetName!, spec, first, jarPath);
-    const r2 = await runOnce(targetName!, spec, second, jarPath);
+    const r1 = await runOnce(targetName!, spec, first, jarPath, true);
+    const r2 = await runOnce(targetName!, spec, second, jarPath, true);
     modCount = r1.modCount;
     const stock = first === "stock" ? r1.run : r2.run;
     const dropin = first === "dropin" ? r1.run : r2.run;
