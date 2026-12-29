@@ -1,0 +1,68 @@
+/// What the exact block under a body adds to the ordinary landing rules.
+namespace mc_proto
+
+priv const DAMAGE_TYPE_STALAGMITE: i32 = 36
+
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.fallOn
+fn landing_on(state: u32, ground: u16) -> mc_rules.Landing {
+    if is_block(state, "pointed_dripstone") && shape_prop(state, "vertical_direction") == "up" && shape_prop(state, "thickness") == "tip" { return .Spike }
+    landing_surface(ground)
+}
+
+/// @derived net/minecraft/world/level/block/SlimeBlock.stepOn
+fn step_on_slime(mut velocity: [f64; 3], careful: bool) {
+    let speed = std.f64.abs(velocity[1])
+    if speed >= 0.1 || careful { return }
+    let factor = 0.4 + speed * 0.2
+    velocity[0] *= factor
+    velocity[2] *= factor
+}
+
+/// @derived net/minecraft/world/level/block/MagmaBlock.stepOn
+fn step_on_magma(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing, careful: bool) {
+    if careful || !b.living { return }
+    if b.player is .Some(si) {
+        if host.rules.is_on("fireDamage") { player_on_magma(mut slots, si) }
+    } else { block_hurts(mut slots, mut host, b, 1.0f32, DAMAGE_TYPE_HOT_FLOOR, "discovered the floor was lava") }
+}
+
+priv fn player_on_magma(mut slots: Vec<SessionSlot>, si: u64) {
+    if !slots[si].conn.sneaking && !frost_walker(slots[si].conn) && effect_level(slots[si].conn, EFFECT_FIRE_RESISTANCE) == 0 {
+        harm(mut slots, si, 1.0f32, DAMAGE_TYPE_HOT_FLOOR, "discovered the floor was lava")
+    }
+}
+
+/// @derived net/minecraft/world/level/block/HoneyBlock.fallOn
+priv fn hit_honey(mut slots: Vec<SessionSlot>, dim: u8, id: i32, x: f64, y: f64, z: f64, source: i32, silent: bool, skip: i32) {
+    if !silent { play_named(mut slots, dim, "block.honey_block.slide", source, x, y, z, 1.0f32, 1.0f32, skip) }
+    let dust = encode_entity_event(id, 54u8)
+    for i in players_in_play(slots).view_of() {
+        if slots[i].conn.dimension == dim { send_packet(mut slots[i].conn, S2C_ENTITY_EVENT, dust.view_of()) }
+    }
+}
+
+test "a standing dripstone tip hurts through the environment tick and slime slows a low bounce" {
+    let host = WorldHost.generate(0, 1u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.game_mode = 0
+    slots[0].conn.spawn_guard = 0
+    slots[0].conn.fall_teleport = slots[0].conn.teleport_id
+    slots[0].conn.x = 4.5
+    slots[0].conn.y = 201.0
+    slots[0].conn.z = 4.5
+    let tip = shape_with(shape_with(block_named("pointed_dripstone"), "vertical_direction", "up"), "thickness", "tip")
+    let _ = try host.set_block(mc_world.BlockPos { x: 4, y: 200, z: 4 }, tip)
+    slots[0].conn.landed_fall = 4.0f32
+    step_environment(mut slots, host)
+    assert slots[0].conn.health == 14.0f32
+    assert landing_on(shape_with(tip, "vertical_direction", "down"), 0u16) == .Hard
+    assert landing_on(shape_with(tip, "thickness", "tip_merge"), 0u16) == .Hard
+    let v: [f64; 3] = [1.0, -0.05, -1.0]
+    step_on_slime(mut v, true)
+    assert v[0] == 1.0
+    step_on_slime(mut v, false)
+    assert std.f64.abs(v[0] - 0.41) < 0.000001 && v[1] == -0.05 && v[2] == -v[0]
+    host.release()
+}

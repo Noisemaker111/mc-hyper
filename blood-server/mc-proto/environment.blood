@@ -108,16 +108,16 @@ priv fn inside(host: WorldHost, conn: ConnState) -> u16 {
 /// The block a standing player rests on: under their middle, or under a corner at an edge.
 ///
 /// @derived net/minecraft/world/entity/Entity.getOnPos
-priv fn underfoot(host: WorldHost, conn: ConnState) -> u16 {
+priv fn underfoot(host: WorldHost, conn: ConnState) -> u32 {
     let y: f64 = conn.y - 0.2
     let offsets: [(f64, f64); 5] = [(0.0, 0.0), (-0.29, -0.29), (-0.29, 0.29), (0.29, -0.29), (0.29, 0.29)]
     for i in 0u64..5u64 {
         let (dx, dz) = offsets[i]
         let at = mc_world.BlockPos { x: floor_f64_i32(conn.x + dx), y: floor_f64_i32(y), z: floor_f64_i32(conn.z + dz) }
         let state: u32 = host.get_block_in_dim(conn.dimension, at) catch { _ => mc_world.AIR_STATE }
-        if state != mc_world.AIR_STATE { return state_around(host.books.pack.facts, state) }
+        if state != mc_world.AIR_STATE { return state }
     }
-    0u16
+    mc_world.AIR_STATE
 }
 
 /// Frost Walker boots stand on magma unharmed.
@@ -152,8 +152,8 @@ pub fn on_climbable(host: WorldHost, conn: ConnState) -> bool { conn.game_mode !
 /// slime takes it all from a player who is not sneaking.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.calculateFallDamage
-priv fn fall_damage(conn: ConnState, distance: f32, ground: u16) -> i32 {
-    let (fallen, softness) = mc_rules.landing_impact(landing_surface(ground), distance, conn.sneaking)
+priv fn fall_damage(conn: ConnState, distance: f32, surface: mc_rules.Landing) -> i32 {
+    let (fallen, softness) = mc_rules.landing_impact(surface, distance, conn.sneaking)
     let past: f32 = (fallen - 3.0f32 - effect_level(conn, EFFECT_JUMP_BOOST).to_f32()) * softness
     if past <= 0.0f32 { return 0 }
     let whole: i32 = floor_f64_i32(past.to_f64())
@@ -237,14 +237,30 @@ priv fn harm(mut slots: Vec<SessionSlot>, si: u64, amount: f32, kind: i32, death
 /// A fall can be heard by nearby players even if spawn protection absorbs the hit.
 /// @derived net/minecraft/world/entity/player/Player.causeFallDamage
 pub fn player_lands(mut slots: Vec<SessionSlot>, si: u64, landed: f32, floor: u16) {
-    let lost = fall_damage(slots[si].conn, landed, floor)
-    if lost <= 0 { return }
-    forget_caught(mut slots[si].conn)
-    let sound = if lost > 4 { "entity.player.big_fall" } else { "entity.player.small_fall" }
+    player_lands_on(mut slots, si, landed, floor, mc_world.AIR_STATE)
+}
+
+/// @derived net/minecraft/world/level/block/PowderSnowBlock.fallOn
+/// @derived net/minecraft/world/level/block/HoneyBlock.fallOn
+fn player_lands_on(mut slots: Vec<SessionSlot>, si: u64, landed: f32, floor: u16, state: u32) {
     let (dim, x, y, z, id) = (slots[si].conn.dimension, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, slots[si].conn.entity_id)
-    play_named(mut slots, dim, sound, SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, id)
-    let how = if landed > 5.0f32 { "fell from a high place" } else { "hit the ground too hard" }
-    harm(mut slots, si, lost.to_f32(), DAMAGE_TYPE_FALL, how)
+    let honey = is_block(state, "honey_block")
+    let powder = is_block(state, "powder_snow")
+    if honey { hit_honey(mut slots, dim, id, x, y, z, SOURCE_PLAYERS, false, id) }
+    let surface = landing_on(state, floor)
+    let lost = fall_damage(slots[si].conn, landed, surface)
+    if (if powder { landed < 4.0f32 } else { lost <= 0 }) { return }
+    let big = if powder { landed >= 7.0f32 } else { lost > 4 }
+    play_named(mut slots, dim, if big { "entity.player.big_fall" } else { "entity.player.small_fall" }, SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, id)
+    if powder { return }
+    forget_caught(mut slots[si].conn)
+    if surface == .Spike {
+        harm(mut slots, si, lost.to_f32(), DAMAGE_TYPE_STALAGMITE, "was impaled on a stalagmite")
+    } else {
+        let how = if landed > 5.0f32 { "fell from a high place" } else { "hit the ground too hard" }
+        harm(mut slots, si, lost.to_f32(), DAMAGE_TYPE_FALL, how)
+    }
+    if honey { play_named(mut slots, dim, "block.honey_block.fall", SOURCE_PLAYERS, x, y, z, 0.5f32, 0.75f32, id) }
 }
 
 /// One tick of the world acting on every player.
@@ -291,7 +307,7 @@ pub fn step_environment(mut slots: Vec<SessionSlot>, host: WorldHost) {
         } else if fell > 0.0f32 && falls {
             if fell >= 2.0f32 { count(mut slots[si].conn, "fall_one_cm", (fell.to_f64() * 100.0 + 0.5).floor().to_i64().to_i32()) }
             let floor = underfoot(host, slots[si].conn)
-            player_lands(mut slots, si, landed, floor)
+            player_lands_on(mut slots, si, landed, state_around(host.books.pack.facts, floor), floor)
         }
 
         let swimming: bool = is_swimming(host, slots[si].conn)
@@ -315,9 +331,8 @@ pub fn step_environment(mut slots: Vec<SessionSlot>, host: WorldHost) {
             let heat: f32 = if (body & FACT_SOUL_CAMPFIRE) != 0u16 { 2.0f32 } else { 1.0f32 }
             harm(mut slots, si, heat, DAMAGE_TYPE_CAMPFIRE, "went up in flames")
         }
-        if slots[si].conn.on_ground && !slots[si].conn.sneaking && !frost_walker(slots[si].conn)
-            && (underfoot(host, slots[si].conn) & FACT_MAGMA) != 0u16 {
-            harm(mut slots, si, 1.0f32, DAMAGE_TYPE_HOT_FLOOR, "discovered the floor was lava")
+        if slots[si].conn.on_ground && (state_around(host.books.pack.facts, underfoot(host, slots[si].conn)) & FACT_MAGMA) != 0u16 {
+            player_on_magma(mut slots, si)
         }
     }
 }
