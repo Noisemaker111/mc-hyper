@@ -84,6 +84,17 @@ fn out_of_face(kind: BlockEntityKind, slot: u64, item: i32, face: u64) -> bool {
     }
 }
 
+/// @derived net/minecraft/world/Container.setItem
+fn write_container_slot(mut host: WorldHost, at: u64, n: u64, stack: ItemStack) {
+    host.block_entities.entries[at].set_slot(n, stack, host.books.recipes)
+    host.block_entities.entries[at].dirty_save = true
+    match host.block_entities.entries[at].kind {
+        .Bookshelf => shelf_changed(mut host, at, n),
+        .Jukebox => disc_changed(mut host, at),
+        _ => {},
+    }
+}
+
 /// Walk in face order, including an earlier empty slot before a later partial stack.
 /// @derived net/minecraft/world/level/block/entity/HopperBlockEntity.addItem
 fn insert_at_block(mut host: WorldHost, at: u64, stack: ItemStack, face: u64) -> bool {
@@ -97,10 +108,7 @@ fn insert_at_block(mut host: WorldHost, at: u64, stack: ItemStack, face: u64) ->
         let old = host.block_entities.entries[at].slots[n]
         if !old.is_empty() && (!same_item(old, one) || old.count >= std.num.min(old.limit(), container_limit(kind))) { continue }
         one.count = if old.is_empty() { 1 } else { old.count + 1 }
-        host.block_entities.entries[at].set_slot(n, one, host.books.recipes)
-        host.block_entities.entries[at].dirty_save = true
-        if kind == .Jukebox { disc_changed(mut host, at) }
-        if kind == .Bookshelf { shelf_changed(mut host, at, n) }
+        write_container_slot(mut host, at, n, one)
         return true
     }
     false

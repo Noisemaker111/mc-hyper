@@ -58,7 +58,19 @@ priv fn eject_disc(mut host: WorldHost, pos: mc_world.BlockPos) {
     if item.is_empty() { return }
     host.block_entities.entries[i].slots[0] = ItemStack.empty()
     disc_changed(mut host, i)
+    drop_disc(mut host, pos, item, true)
+}
+
+/// The click sends the drop now. When the whole block goes, its caller sends all drops together.
+priv fn drop_disc(mut host: WorldHost, pos: mc_world.BlockPos, item: ItemStack, tell: bool) {
+    if item.is_empty() { return }
     let offset = [0.0f64; 3]
-    for n in 0u64..3u64 { offset[n] = (next_float(mut host.dice) - 0.5f32).to_f64() * 0.7 }
-    note_drop(mut host, item, pos.x.to_f64() + 0.5 + offset[0], pos.y.to_f64() + 1.01 + offset[1], pos.z.to_f64() + 0.5 + offset[2])
+    for n in 0u64..3u64 { offset[n] = ((next_float(mut host.dice) - 0.5f32) * 0.7f32).to_f64() }
+    let x = pos.x.to_f64() + 0.5 + offset[0]
+    let y = pos.y.to_f64() + 1.01 + offset[1]
+    let z = pos.z.to_f64() + 0.5 + offset[2]
+    if tell { note_drop(mut host, item, x, y, z); return }
+    host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, item, x, y, z)
+    let _ = host.drops.last_in(host.tick_sched.dim)
+    host.entities_dirty = true
 }
