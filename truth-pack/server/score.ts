@@ -336,7 +336,7 @@ async function playEach(binary: string, stock: string, from: string, plays: Play
       wake();
       next();
     });
-    if (i > 1 && i >= workers - 2) played.then(next); else next();
+    if (i > 0 && i >= workers - 1) played.then(next); else next();
   })));
 }
 
