@@ -54,6 +54,7 @@ priv fn asked_command_packet(id: i32) -> str {
     if id == S2C_SOUND { return "sound" }
     if id == S2C_DAMAGE_EVENT { return "damage_event" }
     if id == S2C_CONTAINER_SET_SLOT { return "container_set_slot" }
+    if id == S2C_SET_CAMERA { return "set_camera" }
     ""
 }
 
@@ -123,7 +124,7 @@ fn asked_messages(sent: [u8], mut seen: Map<str, str>) -> str {
 
 priv fn asked_line(text: str) -> str { text.replace("%20", " ").replace("%3B", ";").replace("%25", "%") }
 
-priv fn asked_command_world(host: WorldHost) -> Map<str, str> {
+priv fn asked_command_world(host: WorldHost, slots: Vec<SessionSlot> = []) -> Map<str, str> {
     let world: Map<str, str> = Map.new()
     world.insert("world.age", "${host.world_age}")
     world.insert("world.time", "${host.full_day_time()}")
@@ -159,9 +160,20 @@ priv fn asked_command_world(host: WorldHost) -> Map<str, str> {
     let rt = host.random_ticks
     world.insert("world.weather", "clear:${rt.clear_weather_ticks},rain:${rt.rain_ticks},${yes_no(host.weather_rain)},thunder:${rt.thunder_ticks},${yes_no(host.weather_thunder)}")
     // AskCommands.world follows every entity tagged as the additional teleport target.
+    let mv_w = host.mobs.mobs.view_of()
     for i in 0u64..host.mobs.len() {
-        if !read_command_tags(mob_tags(host, i)).contains("pig") { continue }
+        if mv_w.alive[i] == mc_tick.MOB_GONE || !read_command_tags(mob_tags(host, i)).contains("pig") { continue }
         let state = asked_state(host, i)
+        let pig_id = mv_w.id[i]
+        let carried = passengers(slots, host, pig_id)
+        if !carried.is_empty() {
+            let all = everything(slots, host)
+            let names: Vec<str> = []
+            for pid in carried.view_of() {
+                if picked_by_id(all.view_of(), slots, pid) is .Some(p) { names.push(p.kind.clone()) }
+            }
+            if !names.is_empty() { state.insert("carries", std.text.join(names, ",")) }
+        }
         for key in state.keys_view() { world.insert("world.pig.$key", state.lookup(key) ?? "") }
     }
     asked_board(host.scores, mut world)
@@ -237,9 +249,18 @@ fn Asking.clear_command_scene(mut a: Asking, mut host: WorldHost, mut slots: Vec
 }
 
 /// Watch.start keeps the same second entity even if the command takes its tag away.
-priv fn asked_command_tags(conn: ConnState, mut host: WorldHost, other: Option<i32>, mut out: Map<str, str>) {
+priv fn asked_command_tags(conn: ConnState, slots: Vec<SessionSlot>, mut host: WorldHost, other: Option<i32>, mut out: Map<str, str>) {
     level_body(conn, mut out)
     out.insert("Rotation.1", asked_number(conn.pitch.to_f64()))
+    out.insert("Fire", "${conn.fire_ticks}")
+    out.insert("HurtTime", "${conn.hurt_cooldown}")
+    if conn.hurt_cooldown > 0 { out.insert("safe-ticks", "${conn.hurt_cooldown + 10}") }
+    out.insert("told.9", asked_number(conn.health.to_f64()))
+    if root_vehicle(conn, host) is .Some(rv) { asked_flat_one("RootVehicle", rv, mut out) }
+    let all = everything(slots, host)
+    if conn.seated_on != 0 && picked_by_id(all.view_of(), slots, conn.seated_on) is .Some(v) {
+        out.insert("rides", v.kind.clone())
+    }
     let saved = player_tags(conn, anvil.NbtCompound.new(), mut host.books)
     for name in ["XpLevel", "XpP", "XpTotal", "Score", "playerGameType", "abilities", "recipeBook", "SpawnX", "SpawnY", "SpawnZ", "SpawnAngle", "SpawnDimension", "SpawnForced"] {
         if saved.get_view(name) is .Some(t) { asked_flat_one(name.clone(), t, mut out) }
@@ -284,9 +305,15 @@ priv fn asked_command_tags(conn: ConnState, mut host: WorldHost, other: Option<i
     let tags_tag = anvil.NbtCompound.new()
     write_command_tags(mut tags_tag, conn.command_tags.view_of())
     if tags_tag.get_view("Tags") is .Some(tags) { asked_flat_one("Tags", tags, mut out) }
-    if other is .Some(id) && host.mobs.find_index_by_id(id) is .Some(mi) {
+    if other is .Some(id) && host.mobs.find_body_by_id(id) is .Some(mi) {
         let state = asked_state(host, mi)
         if host.mech.swirls_due.contains(id) { let _ = state.remove("told.10") }
+        let veh = mob_vehicle(host, id)
+        if veh != 0 && picked_by_id(all.view_of(), slots, veh) is .Some(v) { state.insert("rides", v.kind.clone()) }
+        let mv_o = host.mobs.mobs.view_of()
+        let hb = mv_o.hurt_by[mi]
+        if hb == conn.entity_id { state.insert("hurt-by", "player") }
+        else if hb != 0 && host.mobs.find_body_by_id(hb) is .Some(by) { state.insert("hurt-by", mc_tick.mob_kind_name(mv_o.kind[by])) }
         for key in state.keys_view() { out.insert("other.$key", state.lookup(key) ?? "") }
     }
 }
@@ -306,6 +333,9 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     slots[0].active = false
     // Watch.count resets the counter to 1000 before making the first player.
     slots[1].conn.entity_id = 1001
+    host.mobs.next_entity_id = 1002
+    host.mech.riders.clear()
+    host.mech.minds.clear()
     // This player has never received a join teleport.
     slots[1].conn.teleport_id = 0
     slots[1].conn.username = "hero"
@@ -348,6 +378,29 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
         // The in-memory world already has active ground around the player.
         if setup.is_empty() || setup == "~loaded" { continue }
         let setup_line = asked_line(setup)
+        if setup_line.starts_with("~bind ") {
+            let what = setup_line[6u64..setup_line.len()].clone()
+            let mv_b = host.mobs.mobs.view_of()
+            for mi in 0u64..host.mobs.len() {
+                if mv_b.alive[mi] == mc_tick.MOB_GONE || !read_command_tags(mob_tags(host, mi)).contains("one") { continue }
+                let uid = uuid_ints(slots[1].conn.uuid.view_of())
+                if what == "owner" {
+                    set_mob_tag(mut host, mi, "Owner", anvil.NbtTag.IntArray { items: move uid })
+                } else if what == "leasher" {
+                    let tie = anvil.NbtCompound.with_capacity(1u64)
+                    tie.push("UUID", anvil.NbtTag.IntArray { items: move uid })
+                    set_mob_tag(mut host, mi, "leash", anvil.NbtTag.Compound { compound: move tie })
+                } else {
+                    let id_b = mv_b.id[mi]
+                    let has_mind = false
+                    for m in host.mech.minds.view_of() { if m.id == id_b { has_mind = true; break } }
+                    if !has_mind { host.mech.minds.push(new_mind(id_b, mv_b.kind[mi], mv_b.yaw[mi], mv_b.x[mi], mv_b.z[mi])) }
+                    set_mob_target(mut host, mi, slots[1].conn.entity_id)
+                }
+                break
+            }
+            continue
+        }
         if setup_line.starts_with("~function ") {
             let parts = setup_line[10u64..setup_line.len()].clone().split("|")
             if parts.is_empty() || !host.functions.define(parts[0u64], parts[1u64..parts.len()]) {
@@ -371,26 +424,38 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     host.loot.sequences = Map.new()
     slots[1].conn.tx.clear()
     let old = host.rules.values.clone()
-    let world = asked_command_world(host)
+    let world = asked_command_world(host, slots)
     let holders = command_holders(mut host)
     let before = asked_wearing(slots[1].conn, mut host.books)
     let other: Option<i32> = .None
+    let mv_k = host.mobs.mobs.view_of()
     for i in 0u64..host.mobs.len() {
-        if read_command_tags(mob_tags(host, i)).contains("foe") { other = .Some(host.mobs.mobs.view_of().id[i]) }
+        if mv_k.alive[i] != mc_tick.MOB_GONE && read_command_tags(mob_tags(host, i)).contains("foe") { other = .Some(mv_k.id[i]) }
     }
-    asked_command_tags(slots[1].conn, mut host, other, mut before)
+    asked_command_tags(slots[1].conn, slots, mut host, other, mut before)
     let known: Set<i32> = Set.new()
     for d in host.drops.items.view_of() { let _ = known.insert(d.entity_id) }
     for o in host.mech.orbs.view_of() { let _ = known.insert(o.entity_id) }
-    for i in 0u64..host.mobs.len() { let _ = known.insert(host.mobs.mobs.view_of().id[i]) }
-    let (reply, _) = execute_admin_command(.Some(1u64), line, cfg, mut slots, mut host)
+    for i in 0u64..host.mobs.len() { if mv_k.alive[i] != mc_tick.MOB_GONE { let _ = known.insert(mv_k.id[i]) } }
+    let (reply, _) = if asked_word(words, "as") == "one" {
+        let base_asker = Asker { who: .Some(1u64), dim: slots[1].conn.dimension, x: slots[1].conn.x, y: slots[1].conn.y, z: slots[1].conn.z, look: [slots[1].conn.yaw, slots[1].conn.pitch] }
+        match one_entity(base_asker, "@e[tag=one,limit=1]", slots, host) {
+            .Ok(p) => {
+                let (pdim, px, py, pz, plook) = (p.dim, p.x, p.y, p.z, p.look)
+                run_command(Asker { entity: .Some(p), dim: pdim, x: px, y: py, z: pz, look: plook }, line, cfg, mut slots, mut host)
+            },
+            .Err(err) => (err, false),
+        }
+    } else {
+        execute_admin_command(.Some(1u64), line, cfg, mut slots, mut host)
+    }
     // A plain refusal from cannot() means that the server lacks the operation. Keep a
     // translated failure from refused() as an answer, for example a genuinely missing target.
     if is_unknown(reply) || is_refused(reply) && reply != FAILED_RETURN && !reply.starts_with("$REFUSED_MARK$WORDED_MARK") { a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
     tell_answer(mut slots[1].conn, reply)
     let seen: Map<str, str> = Map.new<str, str>()
     if host.command_value is .Some(value) { seen.insert("gives", if is_refused(reply) { "no:$value" } else { "$value" }) }
-    asked_difference(world, asked_command_world(host), mut seen)
+    asked_difference(world, asked_command_world(host, slots), mut seen)
     asked_difference(holders, command_holders(mut host), mut seen)
     let born = command_born(host, known)
     if !born.is_empty() { seen.insert("came", born.clone()) }
@@ -400,7 +465,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
         if old[i] != host.rules.values[i] { seen.insert("world.rule.${host.rules.names[i]}", host.rules.values[i].clone()) }
     }
     let now = asked_wearing(slots[1].conn, mut host.books)
-    asked_command_tags(slots[1].conn, mut host, other, mut now)
+    asked_command_tags(slots[1].conn, slots, mut host, other, mut now)
     asked_difference(before, now, mut seen)
     slots[0].active = true
     send_world_notes(mut slots, mut host)
