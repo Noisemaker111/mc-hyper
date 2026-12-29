@@ -815,6 +815,8 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     }
     if answer == "?" || answer == "cannot" {
         out.push_str(answer)
+        let discard = std.bytes.Bytes.new()
+        a.changes(mut host, mut discard, false)
         asked_clear(mut host, mut slots)
         return true
     }
@@ -853,6 +855,12 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     if !heard.is_empty() { seen.insert("heard", heard) }
     if (asks == "interact" || asks == "mobInteract") && seen.contains("removed") { seen.insert("removed", "discarded") }
     if (asks == "interact" || asks == "mobInteract") && slots[1].conn.seated_on == eid { seen.insert("carries", "player") }
+    let diff = std.bytes.Bytes.new()
+    a.changes(mut host, mut diff, false)
+    if diff.len() > 0u64 {
+        let blocks: str = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
+        seen.insert("blocks", blocks.replace(" ", "+"))
+    }
     asked_clear(mut host, mut slots)
     asked_say(seen, mut out)
     true
