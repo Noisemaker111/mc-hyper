@@ -32,10 +32,12 @@ public final class HyperLeaves {
         return d != 0 ? d : (s.mchyper$leaf = (byte) (s.hasProperty(LeavesBlock.DISTANCE) ? s.getValue(LeavesBlock.DISTANCE) : 7)); // the property starts at 1
     }
 
+    private static final ThreadLocal<BlockPos.MutableBlockPos> POS = ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
+
     static BlockState updateDistance(BlockState leaf, LevelAccessor level, BlockPos of) {
         if (!Leaves.PART.on()) return null;
         int x = of.getX(), y = of.getY(), z = of.getZ(), near = 7;
-        BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos p = POS.get();
         // the first look makes this chunk the one last used, and the other five would find it so
         boolean inside = (x + 1 & 15) > 1 && (z + 1 & 15) > 1;
         if (inside && y > level.getMinBuildHeight() && y < level.getMaxBuildHeight() - 1 && Leaves.plain && OWN.get(level.getClass())) {
