@@ -575,6 +575,7 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     host.visitors = Visitors { trader_dice: JavaRandom.from_long(seed) }
     let value: str = asked_word(words, "value")
     if !value.is_empty() && level_rule(host.rules, name) is .Some(i) { host.rules.values[i] = value.clone() }
+    for si in 0u64..slots.len() { slots[si].conn.dies_untold = !host.rules.is_on("showDeathMessages") }
     let laid: Option<str> = if words.contains("asked=what") { .Some("") } else if ruled { level_ruled(mut host, mut slots, name, what, false) } else { level_act(mut host, mut slots, name, what, false) }
     if laid.is_none() { a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
     slots[1].conn.personal = JavaRandom.from_long(seed)
@@ -606,6 +607,13 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
             for e in host.block_entities.entries[bi].named.entries.view_of() {
                 if e.name == "Command" || e.name == "LastExecution" || e.name == "LastOutput" || e.name == "SuccessCount" {
                     asked_flat_one("at:1,0,0.${e.name}", e.tag, mut seen)
+                    if e.name == "LastOutput" && seen.lookup("at:1,0,0.LastOutput") is .Some(lo) {
+                        let a_i: u64 = lo.find("[") catch { NotFound => 999999u64 }
+                        let b_i: u64 = lo.find("]") catch { NotFound => 0u64 }
+                        if b_i == a_i + 9u64 {
+                            seen.insert("at:1,0,0.LastOutput", "${lo[0u64..a_i]}[clock]${lo[b_i + 1u64..lo.len()]}")
+                        }
+                    }
                 }
             }
         }

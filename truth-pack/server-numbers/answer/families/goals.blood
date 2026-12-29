@@ -57,6 +57,17 @@ fn asked_first(host: WorldHost, slots: Vec<SessionSlot>, words: Vec<str>) -> i32
     1002
 }
 
+/// Whether the mob has been removed during the tick loop.
+priv fn goal_mob_gone(host: WorldHost, mi: u64) -> bool {
+    host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_GONE
+}
+
+/// Advances the mob's lived tick count without keeping a mutable view alive across the loop.
+priv fn goal_inc_lived(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.lived[mi] += 1u32
+}
+
 /// The kind of whom the mob is after; empty when nobody.
 fn asked_target(host: WorldHost, slots: Vec<SessionSlot>, mi: u64) -> str {
     let on: i32 = mob_target(host, mi)
@@ -467,13 +478,13 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     if asked_word(words, "is").split(",").contains("fire") { let _ = before.remove("told.0") }
     let held: str = asked_target(host, slots, mi)
     let drops_before: u64 = host.drops.items.len()
+    let orbs_before: u64 = host.mech.orbs.len()
     for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
     let ran: Vec<bool> = []
     for tick in 1i32..41i32 {
         host.world_age = 240000i64 + tick.to_i64()
         if is_brain { step_brain(mut slots, mut host, mi) }
-        let mv_tick = host.mobs.mobs.view_of_mut()
-        mv_tick.lived[mi] += 1u32
+        goal_inc_lived(mut host, mi)
         step_mob_base_ticks(mut slots, mut host)
         step_turning(mut slots, mut host)
         step_mob_effects(mut slots, mut host)
@@ -482,6 +493,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         after_minds(mut slots, mut host)
         ran.push(mind_runs(host, mi))
         let _ = move_active_mobs(mut slots, mut host)
+        if goal_mob_gone(host, mi) { break }
     }
     let seen: Map<str, str> = Map.new<str, str>()
     let now = asked_state(host, mi)
@@ -493,6 +505,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         let _ = before.remove("Fire")
     }
     for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
+    if now.contains("removed") && name == "creeper" { seen.insert("removed", "discarded") }
     if !now.contains("removed") { for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } } }
     let spans: Vec<str> = []
     let from: u64 = 0u64
@@ -507,10 +520,19 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     let holds: str = asked_target(host, slots, mi)
     if holds != held { seen.insert("target", if holds == "" { "gone" } else { holds }) }
     if drops_before > 0u64 && host.drops.items.len() < drops_before { seen.insert("went", "item") }
+    let came: Vec<str> = []
+    for di in drops_before..host.drops.items.len() {
+        let d = host.drops.items[di]
+        came.push("${asked_stack(ItemStack { item_id: d.item_id, count: d.count, data: d.data }, host.books.extras)}@${asked_number(d.x - ASKED_X.to_f64() - 0.5)},${asked_number(d.y - ASKED_Y.to_f64())},${asked_number(d.z - ASKED_Z.to_f64() - 0.5)}~${asked_number(d.vx)},${asked_number(d.vy)},${asked_number(d.vz)}")
+    }
+    for oi in orbs_before..host.mech.orbs.len() { came.push("orb*${host.mech.orbs[oi].value}") }
+    came.sort()
+    if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
     seen.insert("ran", if spans.is_empty() { "never" } else { std.text.join(spans, ",") })
     let head: f32 = if mi < host.mech.minds.len() { host.mech.minds[mi].head } else { 0.0f32 }
     seen.insert("looks", "${asked_number(std.f32.to_f64(head))},${asked_number(std.f32.to_f64(host.mobs.mobs.view_of().pitch[mi]))}")
-    let heard: str = asked_heard(slots[0].conn.tx.view_of())
+    send_world_notes(mut slots, mut host)
+    let heard: str = heard_at_block_with_blast(slots[0].conn.tx.view_of())
     if !heard.is_empty() { seen.insert("heard", heard) }
     let diff = std.bytes.Bytes.new()
     a.changes(mut host, mut diff, false)
