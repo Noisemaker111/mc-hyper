@@ -1,0 +1,258 @@
+/// Navigation, shared targets and a raid's changing leader.
+/// @derived net/minecraft/world/entity/raid/Raider
+namespace mc_proto
+
+priv const PATROL: u8 = 15u8
+priv const TAKE_BANNER: u8 = 16u8
+priv const RAID_MARCH: u8 = 17u8
+priv const RAID_HOMES: u8 = 18u8
+priv const CELEBRATE: u8 = 19u8
+priv const HOLD_GROUND: u8 = 20u8
+
+priv fn raider_goal(class: str) -> u8 {
+    match class {
+        "PatrollingMonster$$LongDistancePatrolGoal" => PATROL,
+        "Raider$$ObtainRaidLeaderBannerGoal" => TAKE_BANNER,
+        "PathfindToRaidGoal" => RAID_MARCH,
+        "Raider$$RaiderMoveThroughVillageGoal" => RAID_HOMES,
+        "Raider$$RaiderCelebration" => CELEBRATE,
+        "Raider$$HoldGroundAttackGoal" => HOLD_GROUND,
+        _ => 0u8,
+    }
+}
+
+priv fn is_raider_kind(kind: u8) -> bool {
+    match mc_tick.mob_kind_name(kind) {
+        "pillager" | "vindicator" | "illusioner" | "evoker" | "ravager" | "witch" => true,
+        _ => false,
+    }
+}
+
+priv fn raid_home_block(state: u32) -> bool {
+    short_name(state).ends_with("_bed") && shape_prop(state, "part") == "head"
+}
+
+/// PoiManager.getRandom with Occupancy.ANY also sees unclaimed beds. Reject palettes
+/// without any bed head before walking the section's block indices.
+priv fn home_points(host: WorldHost, center: mc_world.BlockPos, radius: i32) -> Vec<mc_world.BlockPos> {
+    let out: Vec<mc_world.BlockPos> = []
+    let low = mc_world.BlockPos { x: center.x - radius, y: center.y - radius, z: center.z - radius }
+    let high = mc_world.BlockPos { x: center.x + radius, y: center.y + radius, z: center.z + radius }
+    for rx in low.region_pos().rx..=high.region_pos().rx {
+        for rz in low.region_pos().rz..=high.region_pos().rz {
+            let .Some(bucket) = host.regions.share_bucket(mc_world.RegionPos { rx, rz }) else { continue }
+            Shared.with_mutex(bucket.handle) { mut r =>
+                for chunk in r.chunks.view_of() {
+                    if chunk.pos.x < low.x >> 4 || chunk.pos.x > high.x >> 4 || chunk.pos.z < low.z >> 4 || chunk.pos.z > high.z >> 4 { continue }
+                    for s in chunk.sections.view_of() {
+                        let sy = s.section_y.to_i32() * 16
+                        if s.non_air_count == 0u16 || sy > high.y || sy + 15 < low.y { continue }
+                        if s.blocks.mode is .SingleValue && !raid_home_block(s.blocks.single_state) { continue }
+                        let skip = !s.blocks.palette.is_empty()
+                        for state in s.blocks.palette.view_of() { if raid_home_block(state) { skip = false; break } }
+                        if skip { continue }
+                        for j in 0u64..4096u64 {
+                            if !raid_home_block(s.blocks.get(j)) { continue }
+                            let i = j.to_i64().to_i32()
+                            let p = mc_world.BlockPos { x: chunk.pos.x * 16 + (i & 15), y: sy + (i >> 8), z: chunk.pos.z * 16 + ((i >> 4) & 15) }
+                            if far_squared(center, p) <= (radius * radius).to_i64() { out.push(p) }
+                        }
+                    }
+                }
+            }
+            bucket.release()
+        }
+    }
+    out
+}
+
+priv fn patrol_point(host: WorldHost, mi: u64) -> Option<mc_world.BlockPos> {
+    let tags = mob_tags(host, mi)
+    if tags.get_view("patrol_target") is .Some(.IntArray { items }) && items.len() == 3u64 {
+        return .Some(mc_world.BlockPos { x: items[0], y: items[1], z: items[2] })
+    }
+    .None
+}
+
+priv fn raider_destination(host: WorldHost, mi: u64, p: mc_world.BlockPos) -> f64 {
+    far_apart(brain_feet(host, mi), [p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5])
+}
+
+priv fn patrol_company(host: WorldHost, mi: u64, range: f64) -> Vec<u64> {
+    let mv = host.mobs.mobs.view_of()
+    let found: Vec<u64> = []
+    for i in 0u64..host.mobs.len() {
+        if i == mi || mv.alive[i] != mc_tick.MOB_LIVING || !is_raider_kind(mv.kind[i]) { continue }
+        if std.f64.abs(mv.x[i] - mv.x[mi]) < range && std.f64.abs(mv.z[i] - mv.z[mi]) < range && std.f64.abs(mv.y[i] - mv.y[mi]) < range { found.push(i) }
+    }
+    found
+}
+
+priv fn available_banner(mut host: WorldHost, mi: u64, range: f64) -> Option<u64> {
+    let at = brain_feet(host, mi)
+    let banner = raid_banner(mut host)
+    for i in 0u64..host.drops.items.len() {
+        let item = host.drops.items[i]
+        if item.dimension != DIM_OVERWORLD || item.pickup_delay != 0u16 || item.item_id != banner.item_id || item.data != banner.data { continue }
+        if std.f64.abs(item.x - at[0]) <= range && std.f64.abs(item.z - at[2]) <= range && std.f64.abs(item.y - at[1]) <= std.f64.min(8.0, range) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn can_raid(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    if g.sort == PATROL {
+        return m.target == 0 && host.world_age >= g.next_try && has_tag(host, mi, "Patrolling") && patrol_point(host, mi).is_some()
+    }
+    if g.sort == HOLD_GROUND {
+        if m.target == 0 || mv.aggressive[mi] != 0u8 || raid_of(host, mi).is_some() || !has_tag(host, mi, "Patrolling") { return false }
+        for s in slots { if s.conn.entity_id == mv.hurt_by[mi] { return false } }
+        return true
+    }
+    let .Some(ri) = raid_of(host, mi) else { return false }
+    if g.sort == CELEBRATE { return m.target == 0 && host.mech.raids[ri].status == "loss" }
+    if !host.mech.raids[ri].active || host.mech.raids[ri].status != "ongoing" { return false }
+    if g.sort == TAKE_BANNER {
+        let kind = mc_tick.mob_kind_name(mv.kind[mi])
+        if kind == "witch" || kind == "ravager" || has_tag(host, mi, "PatrolLeader") { return false }
+        let wave = tag_said(host, mi, "Wave")
+        for eid in host.mech.raids[ri].members.view_of() {
+            if host.mobs.find_index_by_id(eid) is .Some(other) && tag_said(host, other, "Wave") == wave && has_tag(host, other, "PatrolLeader") && mv.alive[other] == mc_tick.MOB_LIVING { return false }
+        }
+        let .Some(at) = available_banner(mut host, mi, 16.0) else { return false }
+        let d = host.drops.items[at]
+        return walk_within(mut host, mut m.walk, mi, [d.x, d.y, d.z], 1.149999976158142, 1)
+    }
+    if m.target != 0 && !g.running { return false }
+    if g.sort == RAID_MARCH { return !near_village(host, feet_of(host, mi), 1) }
+    if g.running {
+        let near = mob_width(mv.kind[mi]) + g.way
+        let distance = raider_destination(host, mi, g.point)
+        if !walk_done(m.walk) && m.target == 0 && distance >= near * near { return true }
+        if distance < g.way * g.way {
+            if m.visited.len() >= 2u64 { let _ = try m.visited.remove(0u64) }
+            m.visited.push(g.point)
+        }
+        return false
+    }
+    let homes = home_points(host, feet_of(host, mi), 48)
+    let left = homes.len()
+    while left > 1u64 {
+        let pick = java_next_int(mut dice, left.to_i64().to_i32()).to_u64()
+        left -= 1u64
+        let swap = homes[left]
+        homes[left] = homes[pick]
+        homes[pick] = swap
+    }
+    for home in homes.view_of() {
+        if m.visited.contains(home) { continue }
+        g.point = home
+        return m.target == 0
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/monster/PatrollingMonster$LongDistancePatrolGoal.tick
+priv fn march_patrol(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    if !walk_done(m.walk) { return }
+    let .Some(target) = patrol_point(host, mi) else { return }
+    let mates = patrol_company(host, mi, 16.0)
+    if mates.is_empty() { flag(mut host, mi, "Patrolling", false); return }
+    let leader = has_tag(host, mi, "PatrolLeader")
+    let here = brain_feet(host, mi)
+    let dice = mob_dice(host, mi)
+    if leader && raider_destination(host, mi, target) < 100.0 {
+        let p = feet_of(host, mi)
+        let x = p.x + java_next_int(mut dice, 1000) - 500
+        let z = p.z + java_next_int(mut dice, 1000) - 500
+        set_mob_tag(mut host, mi, "patrol_target", anvil.NbtTag.IntArray { items: [x, p.y, z] })
+    } else {
+        let dx = target.x.to_f64() + 0.5 - here[0]
+        let dz = target.z.to_f64() + 0.5 - here[2]
+        let x = dx - 0.4 * (dx * game_cos(90.0f32).to_f64() + dz * game_sin(90.0f32).to_f64())
+        let z = dz - 0.4 * (dz * game_cos(90.0f32).to_f64() - dx * game_sin(90.0f32).to_f64())
+        let dy = (target.y.to_f64() - here[1]) * 0.6
+        let scale = 10.0 / std.f64.max(0.0001, std.f64.sqrt(x*x + z*z + dy*dy))
+        let px = floor_f64_i32(here[0] + x * scale)
+        let pz = floor_f64_i32(here[2] + z * scale)
+        let py = walk_height(host, px, pz)
+        if !walk_within(mut host, mut m.walk, mi, [px.to_f64(), py.to_f64(), pz.to_f64()], if leader { g.way } else { g.reach }, 1) {
+            let ax = floor_f64_i32(here[0]) + java_next_int(mut dice, 16) - 8
+            let az = floor_f64_i32(here[2]) + java_next_int(mut dice, 16) - 8
+            let ay = walk_height(host, ax, az)
+            let _ = walk_within(mut host, mut m.walk, mi, [ax.to_f64(), ay.to_f64(), az.to_f64()], g.reach, 1)
+            g.next_try = host.world_age + 200i64
+        } else if leader {
+            for mate in mates.view_of() {
+                set_mob_tag(mut host, mate, "patrol_target", anvil.NbtTag.IntArray { items: [px, py, pz] })
+                flag(mut host, mate, "Patrolling", true)
+            }
+        }
+    }
+    keep_dice(mut host, mi, dice)
+}
+
+priv fn rally(mut host: WorldHost, mi: u64, target: i32, aggressive: bool) {
+    for ally in patrol_company(host, mi, 8.0).view_of() {
+        if far_apart(brain_feet(host, mi), brain_feet(host, ally)) > 64.0 { continue }
+        set_mob_target(mut host, ally, target)
+        if aggressive { let v = host.mobs.mobs.view_of_mut(); v.aggressive[ally] = 1u8 }
+    }
+    if aggressive { let v = host.mobs.mobs.view_of_mut(); v.aggressive[mi] = 1u8 }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/PathfindToRaidGoal.tick
+/// @derived net/minecraft/world/entity/raid/Raider$ObtainRaidLeaderBannerGoal.tick
+/// @derived net/minecraft/world/entity/raid/Raider$RaiderCelebration.tick
+priv fn raid_goal_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    if g.sort == PATROL { march_patrol(mut host, mi, mut m, mut g); return }
+    if g.sort == HOLD_GROUND {
+        let .Some(at) = sighted_again(slots, host, m.target) else { return }
+        if far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) > g.reach {
+            look_at(mut m, at.x, at.y + at.eyes, at.z, 30.0f32, 30.0f32)
+            let dice = mob_dice(host, mi)
+            if java_next_int(mut dice, 50) == 0 { m.stand_sound = true }
+            keep_dice(mut host, mi, dice)
+        } else { rally(mut host, mi, m.target, true) }
+        return
+    }
+    if g.sort == CELEBRATE {
+        let dice = mob_dice(host, mi)
+        if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_SILENT == 0u8 && java_next_int(mut dice, 50) == 0 { m.celebrate_voice = true }
+        if mob_vehicle(host, m.id) == 0 && java_next_int(mut dice, 25) == 0 { m.swim_jump = true }
+        keep_dice(mut host, mi, dice)
+        return
+    }
+    if g.sort == TAKE_BANNER {
+        let p = m.walk.target
+        if raider_destination(host, mi, mc_world.BlockPos { x:p[0], y:p[1], z:p[2] }) >= 1.414 * 1.414 { return }
+        let .Some(i) = available_banner(mut host, mi, 4.0) else { return }
+        let .Some(banner) = read_snbt(LEADER_BANNER) else { return }
+        let tags = mob_tags(host, mi)
+        set_gear(mut tags, HEAD, anvil.NbtTag.Compound { compound: move banner })
+        set_gear_drops(mut tags, HEAD, 2.0f32)
+        tags.set("PatrolLeader", nbt_flag(true))
+        host.preserved_entity_nbt.insert(m.id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+        m.took_banner = host.drops.items[i].entity_id
+        let _ = try host.drops.items.remove(i)
+        m.relook = true
+        return
+    }
+    if g.sort != RAID_MARCH { return }
+    let .Some(ri) = raid_of(host, mi) else { return }
+    let ticks = host.mobs.mobs.view_of().lived[mi].to_i64()
+    if ticks > g.next_try {
+        g.next_try = ticks + 20i64
+        let wave = host.mech.raids[ri].groups
+        for ally in patrol_company(host, mi, 16.0).view_of() {
+            if raid_of(host, ally).is_none() && raid_can_join(host, ally, 0) { raid_join(mut host, ri, ally, wave, true) }
+        }
+    }
+    if !walk_done(m.walk) { return }
+    let .Some(who) = walker_of(mut host, mi) else { return }
+    let center = host.mech.raids[ri].center
+    let dice = mob_dice(host, mi)
+    let to = place_towards(mut host, mut dice, mi, who, 15, 4, false, .Some((center.x.to_f64() + 0.5 - who.x, center.z.to_f64() + 0.5 - who.z)))
+    keep_dice(mut host, mi, dice)
+    if to is .Some(at) { let _ = walk_within(mut host, mut m.walk, mi, at, 1.0, 1) }
+}

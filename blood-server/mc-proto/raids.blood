@@ -47,3 +47,211 @@ pub fn raid_bonus_spawns(who: str, difficulty: u8, wave: i32, bonus: bool, mut r
     }
     if bound > 0 { java_next_int(mut r, bound + 1) } else { 0 }
 }
+
+/// Wave membership uses entity ids. The stored RaidId and Wave reconnect a raider after loading.
+/// @derived net/minecraft/world/entity/raid/Raid
+pub struct VillageRaid {
+    pub id: i32
+    pub center: mc_world.BlockPos
+    pub groups: i32 = 0
+    pub waves: i32 = 5
+    pub omen: i32 = 0
+    pub active: bool = true
+    pub started: bool = false
+    pub status: str = "ongoing"
+    pub ticks: i64 = 0i64
+    pub before: i32 = 300
+    pub after: i32 = 0
+    pub total: f32 = 0.0f32
+    pub progress: f32 = 0.0f32
+    pub bar_name: str = "event.minecraft.raid"
+    pub visible: bool = true
+    pub players: Vec<i32> = []
+    pub wave_by_id: Map<i32, i32> = Map.new()
+    pub members: Vec<i32> = []
+    pub heroes: Vec<Vec<i32>> = []
+}
+
+pub fn raid_banner(mut host: WorldHost) -> ItemStack {
+    let .Some(banner) = read_snbt(LEADER_BANNER) else { return ItemStack.empty() }
+    read_slot(banner, mut host.books)
+}
+
+/// @derived net/minecraft/world/entity/raid/Raid.getEnchantOdds
+pub fn raid_enchant_odds(omen: i32) -> f32 {
+    match omen { 2 => 0.1f32, 3 => 0.25f32, 4 => 0.5f32, 5 => 0.75f32, _ => 0.0f32 }
+}
+
+pub fn raid_max_omen() -> i32 { 5 }
+
+pub fn raid_absorb(mut raid: VillageRaid, amplifier: i32) {
+    if amplifier >= 0 { raid.omen = std.num.min(raid_max_omen(), std.num.max(0, raid.omen + amplifier + 1)) }
+}
+
+pub fn raid_stop(mut raid: VillageRaid) {
+    raid.players.clear()
+    raid.active = false
+    raid.status = "stopped"
+}
+
+pub fn raid_hero(mut raid: VillageRaid, uuid: [i32]) {
+    if uuid.len() != 4u64 { return }
+    for hero in raid.heroes.view_of() { if hero.view_of() == uuid { return } }
+    raid.heroes.push([uuid[0], uuid[1], uuid[2], uuid[3]])
+}
+
+/// @derived net/minecraft/world/entity/raid/Raid.save
+pub fn raid_save(raid: VillageRaid) -> anvil.NbtCompound {
+    let tags = anvil.NbtCompound.new()
+    for (key, value) in [("Id", raid.id), ("BadOmenLevel", raid.omen), ("GroupsSpawned", raid.groups),
+        ("PreRaidTicks", raid.before), ("PostRaidTicks", raid.after), ("NumGroups", raid.waves),
+        ("CX", raid.center.x), ("CY", raid.center.y), ("CZ", raid.center.z)] {
+        tags.push(key.clone(), anvil.NbtTag.Int { v: value })
+    }
+    tags.push("Active", nbt_flag(raid.active))
+    tags.push("Started", nbt_flag(raid.started))
+    tags.push("TicksActive", anvil.NbtTag.Long { v: raid.ticks })
+    tags.push("Status", nbt_word(raid.status))
+    tags.push("TotalHealth", anvil.NbtTag.Float { v: raid.total })
+    let heroes: Vec<anvil.NbtTag> = []
+    for hero in raid.heroes.view_of() { heroes.push(anvil.NbtTag.IntArray { items: hero.clone() }) }
+    tags.push("HeroesOfTheVillage", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_INT_ARRAY, move heroes) })
+    tags
+}
+
+pub fn raid_load(tags: anvil.NbtCompound) -> VillageRaid {
+    let c = mc_world.BlockPos { x: (pd_int(tags, "CX") ?? 0i64).to_i32(), y: (pd_int(tags, "CY") ?? 0i64).to_i32(), z: (pd_int(tags, "CZ") ?? 0i64).to_i32() }
+    let raid = VillageRaid {
+        progress: 1.0f32, id: (pd_int(tags, "Id") ?? 0i64).to_i32(), center: c, waves: (pd_int(tags, "NumGroups") ?? 0i64).to_i32(),
+        omen: (pd_int(tags, "BadOmenLevel") ?? 0i64).to_i32(), groups: (pd_int(tags, "GroupsSpawned") ?? 0i64).to_i32(),
+        before: (pd_int(tags, "PreRaidTicks") ?? 0i64).to_i32(), after: (pd_int(tags, "PostRaidTicks") ?? 0i64).to_i32(),
+        started: tag_is_on(tags, "Started"), active: tag_is_on(tags, "Active"), status: pd_str(tags, "Status"),
+        ticks: pd_int(tags, "TicksActive") ?? 0i64, total: (pd_float(tags, "TotalHealth") ?? 0.0).to_f32(),
+    }
+    if tags.get_view("HeroesOfTheVillage") is .Some(.List { list }) {
+        for hero in list.items.view_of() { if hero is .IntArray { items } { raid_hero(mut raid, items.view_of()) } }
+    }
+    raid
+}
+
+/// @derived net/minecraft/world/entity/raid/Raids.getNearbyRaid
+pub fn nearby_raid(host: WorldHost, at: mc_world.BlockPos, within: i32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let distance = within.to_f64()
+    for ri in 0u64..host.mech.raids.len() {
+        if !host.mech.raids[ri].active { continue }
+        let c = host.mech.raids[ri].center
+        let d = far_apart([at.x.to_f64(), at.y.to_f64(), at.z.to_f64()], [c.x.to_f64(), c.y.to_f64(), c.z.to_f64()])
+        if d < distance { distance = d; best = .Some(ri) }
+    }
+    best
+}
+
+priv fn raid_of(host: WorldHost, mi: u64) -> Option<u64> {
+    if host.mech.raids.is_empty() { return .None }
+    let id = tag_said(host, mi, "RaidId").to_i32()
+    for ri in 0u64..host.mech.raids.len() { if host.mech.raids[ri].id == id { return .Some(ri) } }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/raid/Raids.canJoinRaid
+pub fn raid_can_join(host: WorldHost, mi: u64, idle: i32) -> bool {
+    if mi >= host.mobs.len() || idle > 2400 { return false }
+    let mv = host.mobs.mobs.view_of()
+    mv.alive[mi] == mc_tick.MOB_LIVING && mv.health[mi] > 0.0f32 && has_tag(host, mi, "CanJoinRaid")
+}
+
+pub fn raid_health(host: WorldHost, ri: u64) -> f32 {
+    let health = 0.0f32
+    for eid in host.mech.raids[ri].members.view_of() {
+        if host.mobs.find_index_by_id(eid) is .Some(mi) { health += host.mobs.mobs.view_of().health[mi] }
+    }
+    health
+}
+
+pub fn raid_bossbar(mut host: WorldHost, ri: u64) {
+    let health = raid_health(host, ri)
+    let total = host.mech.raids[ri].total
+    host.mech.raids[ri].progress = if total > 0.0f32 { std.num.max(0.0f32, std.num.min(1.0f32, health / total)) } else if health > 0.0f32 { 1.0f32 } else { 0.0f32 }
+}
+
+/// @derived net/minecraft/world/entity/raid/Raid.addWaveMob
+pub fn raid_add_wave_mob(mut host: WorldHost, ri: u64, mi: u64, wave: i32, count_health: bool) {
+    if mi >= host.mobs.len() || ri >= host.mech.raids.len() { return }
+    let mv = host.mobs.mobs.view_of()
+    let eid = mv.id[mi]
+    if !host.mech.raids[ri].members.contains(eid) {
+        if count_health { host.mech.raids[ri].total += mv.health[mi] }
+        host.mech.raids[ri].members.push(eid)
+    }
+    host.mech.raids[ri].wave_by_id.insert(eid, wave)
+    raid_bossbar(mut host, ri)
+}
+
+/// @derived net/minecraft/world/entity/raid/Raid.joinRaid
+pub fn raid_join(mut host: WorldHost, ri: u64, mi: u64, wave: i32, count_health: bool) {
+    if mi >= host.mobs.len() || ri >= host.mech.raids.len() { return }
+    raid_add_wave_mob(mut host, ri, mi, wave, count_health)
+    let eid = host.mobs.mobs.view_of().id[mi]
+    let tags = mob_tags(host, mi)
+    tags.set("RaidId", anvil.NbtTag.Int { v: host.mech.raids[ri].id })
+    tags.set("Wave", anvil.NbtTag.Int { v: wave })
+    tags.set("CanJoinRaid", nbt_flag(true))
+    host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+}
+
+/// @derived net/minecraft/world/entity/raid/Raid.removeFromRaid
+pub fn raid_remove(mut host: WorldHost, ri: u64, mi: u64, subtract: bool) {
+    let eid = host.mobs.mobs.view_of().id[mi]
+    let .Some(wave) = host.mech.raids[ri].wave_by_id.lookup(eid) else { return }
+    if tag_said(host, mi, "Wave").to_i32() != wave { return }
+    let _ = host.mech.raids[ri].wave_by_id.remove(eid)
+    let remaining: Vec<i32> = []
+    for other in host.mech.raids[ri].members.view_of() { if other != eid { remaining.push(other) } }
+    if remaining.len() == host.mech.raids[ri].members.len() { return }
+    host.mech.raids[ri].members = move remaining
+    if subtract { host.mech.raids[ri].total -= host.mobs.mobs.view_of().health[mi] }
+    forget_tag(mut host, mi, "RaidId")
+    raid_bossbar(mut host, ri)
+}
+
+/// @derived net/minecraft/world/entity/raid/Raid.updateRaiders
+pub fn raid_update_raiders(mut host: WorldHost, ri: u64) {
+    let center = host.mech.raids[ri].center
+    let members = host.mech.raids[ri].members.clone()
+    for eid in members.view_of() {
+        if host.mobs.find_index_by_id(eid) is .Some(mi) {
+            let mv = host.mobs.mobs.view_of()
+            if mv.alive[mi] != mc_tick.MOB_LIVING || far_squared(feet_of(host, mi), center) >= 12544i64 {
+                raid_remove(mut host, ri, mi, true)
+            }
+        }
+    }
+}
+
+/// Restore the overworld's raids before the first AI step. Entity chunks can be
+/// loaded either before or after the saved-data file, and entity ids are local
+/// to this run. TotalHealth already includes the saved members.
+/// @derived net/minecraft/world/entity/raid/Raids.load
+priv fn load_raids(mut host: WorldHost) -> bool needs { std.sys.Fs } {
+    if host.world_dir.is_empty() { return true }
+    let path = std.path.join(saved_dir(host.world_dir), "raids.dat")
+    let .Some(data) = saved_data(path) else { return !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }) }
+    for entry in map_list(data, "Raids").view_of() {
+        let .Compound { compound } = entry else { continue }
+        host.mech.raids.push(raid_load(compound))
+    }
+    reconnect_raiders(mut host, 0u64)
+    true
+}
+
+/// @derived net/minecraft/world/entity/raid/Raider.readAdditionalSaveData
+priv fn reconnect_raiders(mut host: WorldHost, first: u64) {
+    if host.mech.raids.is_empty() { return }
+    for mi in first..host.mobs.len() {
+        if !is_raider_kind(host.mobs.mobs.view_of().kind[mi]) { continue }
+        let .Some(ri) = raid_of(host, mi) else { continue }
+        let wave = tag_said(host, mi, "Wave").to_i32()
+        raid_add_wave_mob(mut host, ri, mi, wave, false)
+    }
+}

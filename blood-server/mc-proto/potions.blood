@@ -244,6 +244,7 @@ priv const CLOUD_RADIUS: f32 = 3.0f32
 /// The cloud a lingering bottle leaves where it broke.
 @derive(Copy, Eq, Show)
 pub struct AreaCloud {
+    pub dragon: bool = false
     pub entity_id: i32
     pub x: f64
     pub y: f64
@@ -289,17 +290,21 @@ priv fn cloud_data(c: AreaCloud, radius: f32, waits: bool, colour: bool) -> Vec<
     if colour {
         out.push_byte(10u8)
         write_varint(mut out, 17)
-        write_varint(mut out, 20) // minecraft:entity_effect
-        write_i32_be(mut out, c.colour - 16777216)
+        if c.dragon { write_varint(mut out, place_of(PARTICLES_1211, "dragon_breath")) }
+        else {
+            write_varint(mut out, 20) // minecraft:entity_effect
+            write_i32_be(mut out, c.colour - 16777216)
+        }
     }
     out.push_byte(0xffu8)
     std.bytes.Bytes.into_vec(move out)
 }
 
 /// @derived net/minecraft/world/entity/projectile/ThrownPotion.makeAreaOfEffectCloud
-priv fn leave_cloud(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, colour: i32) {
+priv fn leave_cloud(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, colour: i32, dragon: bool = false) {
     if host.mech.clouds.len() >= MAX_CLOUDS { return }
     let c = AreaCloud {
+        dragon,
         entity_id: host.mobs.next_entity_id,
         x: a.x,
         y: a.y,
@@ -354,7 +359,7 @@ pub fn step_clouds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         c.waits = c.age < CLOUD_WAIT_TICKS
         let gone: bool = c.age >= CLOUD_WAIT_TICKS + CLOUD_TICKS
         if !gone && c.age >= CLOUD_WAIT_TICKS {
-            c.radius -= CLOUD_RADIUS / CLOUD_TICKS.to_f32()
+            c.radius += if c.dragon { 4.0f32 / CLOUD_TICKS.to_f32() } else { 0.0f32 - CLOUD_RADIUS / CLOUD_TICKS.to_f32() }
             if c.age % 5 == 0 && c.radius >= 0.5f32 { cloud_reaches(mut slots, mut host, mut c) }
             gone = c.radius < 0.5f32
         }
@@ -410,7 +415,7 @@ priv fn cloud_reaches(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut c: A
                 apply_effect(mut slots, ti, ActiveEffect { id: e.id, amplifier: e.amplifier, ticks: e.ticks / 4 })
             }
         }
-        c.radius -= 0.5f32
+        if !c.dragon { c.radius -= 0.5f32 }
     }
 
     if c.dim != DIM_OVERWORLD { return }
@@ -427,6 +432,6 @@ priv fn cloud_reaches(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut c: A
                 add_mob_effect(mut slots, mut host, mi, ActiveEffect { id: e.id, amplifier: e.amplifier, ticks: e.ticks / 4 })
             }
         }
-        c.radius -= 0.5f32
+        if !c.dragon { c.radius -= 0.5f32 }
     }
 }

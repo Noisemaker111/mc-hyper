@@ -16,11 +16,11 @@ javac -proc:none -d "$work" -cp "$classes" truth-pack/server-numbers/ask/*.java 
   java -Djava.io.tmpdir="$work" -cp "$classes" Brains "$out/brains_1211.blood"
   java -Djava.io.tmpdir="$work" --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes" EntityLifecycle "$out/entity_lifecycle_1211.blood"
 )
-(cd blood-server/mc-proto && blood test -k registered && blood test -k "single entity tick")
+(cd blood-server/mc-proto && blood test -k registered && blood test -k "single entity tick" && blood test -k "raider ")
 bun truth-pack/server-numbers/score.ts --json
 ```
 
-`Goals` reads each mob’s goal and target selectors, navigation costs and head limits. `Brains` reads the registered memory modules, activity requirements, schedule and weighted behavior trees. Each tree is stored in preorder with a child count, action, weight, duration range, memory conditions and constructor arguments. A memory condition can require a present value (`+`), an absent value (`-`) or a registered slot (`=`). The normalized description and occurrence number distinguish multiple instances at the same priority.
+`Goals` reads each mob’s goal and target selectors, navigation costs and head limits. Goal parameters include patrol and follower speeds, distances to owners and village homes, the hold-ground radius, ranged attack intervals and the stroll settings inherited by subclasses. `Brains` reads the registered memory modules, activity requirements, schedule and weighted behavior trees. Each tree is stored in preorder with a child count, action, weight, duration range, memory conditions and constructor arguments. A memory condition can require a present value (`+`), an absent value (`-`) or a registered slot (`=`). The normalized description and occurrence number distinguish multiple instances at the same priority.
 
 `EntityLifecycle` walks the entity registry to find the ageable mobs and each projectile’s flight class and gravity. Accelerating projectiles also supply their burning policy and inertia in air and water. The generated lookup returns no profile for an unregistered projectile. Blood implements the motion and collisions.
 

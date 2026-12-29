@@ -593,7 +593,6 @@ pub fn strike_from_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let my: f64 = mv.y[mi]
         let mz: f64 = mv.z[mi]
         let mkind: u8 = mv.kind[mi]
-        let meid: i32 = mv.id[mi]
         let fuse: u16 = mv.fuse_ticks[mi]
 
         // Find closest alive survival player within attack range
@@ -642,30 +641,36 @@ pub fn strike_from_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             let mobs = host.mobs.mobs.view_of_mut()
             mobs.attack_cooldown[mi] = 40u8
         } else {
-            mob_swings(mut slots, mi, meid)
-            mob_winds_up(mut slots, mut host, mi)
-            let blow: f32 = mob_rolled_blow(mut host, mi, [see_player(slots[best_si].conn, mut host)])
-            if blow > 0.0f32 {
-                let own: i32 = slots[best_si].conn.entity_id
-                let weapon: ItemStack = weapon_behind(slots, mut host, meid, meid)
-                let b = Landed { victim: own, by: meid, direct: meid, source: DAMAGE_TYPE_MOB_ATTACK, dim: DIM_OVERWORLD }
-                slots[best_si].conn.pierced = armor_pierced(slots, mut host, weapon, b)
-                let had: f32 = slots[best_si].conn.health + slots[best_si].conn.absorption
-                mob_strikes(mut slots, best_si, host, mi, scaled_damage(host.rules.difficulty, blow), DAMAGE_TYPE_MOB_ATTACK)
-                slots[best_si].conn.pierced = UNPIERCED
-                if slots[best_si].conn.health + slots[best_si].conn.absorption < had {
-                    let harder: f32 = shoved_by(slots, mut host, weapon, b)
-                    if harder > 0.0f32 {
-                        let yaw: f64 = host.mobs.mobs.view_of().yaw[mi].to_f64() * 0.017453292519943295
-                        shove(mut slots[best_si].conn, 0.5 * harder.to_f64(), 0.0 - std.f64.sin(yaw), std.f64.cos(yaw))
-                    }
-                    blow_follows(mut slots, mut host, b, weapon)
-                }
-                mob_landed(mut slots, mut host, mi)
-            }
+            strike_player_in_reach(mut slots, mut host, mi, best_si)
             let mobs = host.mobs.mobs.view_of_mut()
             mobs.attack_cooldown[mi] = 20u8
         }
+    }
+}
+
+/// @derived net/minecraft/world/entity/Mob.doHurtTarget
+priv fn strike_player_in_reach(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, best_si: u64) {
+    let meid = host.mobs.mobs.view_of().id[mi]
+    mob_swings(mut slots, mi, meid)
+    mob_winds_up(mut slots, mut host, mi)
+    let blow: f32 = mob_rolled_blow(mut host, mi, [see_player(slots[best_si].conn, mut host)])
+    if blow > 0.0f32 {
+        let own: i32 = slots[best_si].conn.entity_id
+        let weapon: ItemStack = weapon_behind(slots, mut host, meid, meid)
+        let b = Landed { victim: own, by: meid, direct: meid, source: DAMAGE_TYPE_MOB_ATTACK, dim: DIM_OVERWORLD }
+        slots[best_si].conn.pierced = armor_pierced(slots, mut host, weapon, b)
+        let had: f32 = slots[best_si].conn.health + slots[best_si].conn.absorption
+        mob_strikes(mut slots, best_si, host, mi, scaled_damage(host.rules.difficulty, blow), DAMAGE_TYPE_MOB_ATTACK)
+        slots[best_si].conn.pierced = UNPIERCED
+        if slots[best_si].conn.health + slots[best_si].conn.absorption < had {
+            let harder: f32 = shoved_by(slots, mut host, weapon, b)
+            if harder > 0.0f32 {
+                let yaw: f64 = host.mobs.mobs.view_of().yaw[mi].to_f64() * 0.017453292519943295
+                shove(mut slots[best_si].conn, 0.5 * harder.to_f64(), 0.0 - std.f64.sin(yaw), std.f64.cos(yaw))
+            }
+            blow_follows(mut slots, mut host, b, weapon)
+        }
+        mob_landed(mut slots, mut host, mi)
     }
 }
 

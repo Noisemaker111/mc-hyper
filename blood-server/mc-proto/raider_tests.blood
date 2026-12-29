@@ -1,0 +1,85 @@
+namespace mc_proto
+
+test "raider membership distinguishes a roster entry from joining a wave" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 3u64)
+        let pos = mc_world.BlockPos { x: 3, y: 150, z: 3 }
+        host.mech.raids.push(VillageRaid { id: 7, center: pos })
+        let id = host.put_mob(mc_tick.parse_mob_kind("pillager") ?? 0u8, 3.5, 150.0, 3.5, 0)
+        let mi = host.mobs.find_index_by_id(id) ?? 999u64
+        raid_add_wave_mob(mut host, 0u64, mi, 2, true)
+        raid_remove(mut host, 0u64, mi, true)
+        assert host.mech.raids[0].members.len() == 1u64
+        assert raid_of(host, mi).is_none()
+        raid_join(mut host, 0u64, mi, 2, false)
+        assert raid_of(host, mi) == .Some(0u64)
+        assert host.mech.raids[0].total == raid_health(host, 0u64)
+        raid_absorb(mut host.mech.raids[0], 3)
+        raid_absorb(mut host.mech.raids[0], 1)
+        raid_hero(mut host.mech.raids[0], [0, 1, 2, 3])
+        raid_hero(mut host.mech.raids[0], [0, 1, 2, 3])
+        let loaded = raid_load(raid_save(host.mech.raids[0]))
+        assert loaded.omen == raid_max_omen()
+        assert loaded.heroes.len() == 1u64
+        assert loaded.center == pos
+        host.mech.raids = [move loaded]
+        reconnect_raiders(mut host, 0u64)
+        reconnect_raiders(mut host, mi)
+        assert host.mech.raids[0].members.len() == 1u64
+        assert host.mech.raids[0].total == raid_health(host, 0u64)
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.x[mi] += 160.0
+        raid_update_raiders(mut host, 0u64)
+        assert host.mech.raids[0].members.is_empty()
+        assert raid_of(host, mi).is_none()
+        host.release()
+    }
+}
+
+test "raider shooting reuses the projectile pool and block impact" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 2u64)
+        let slots: Vec<SessionSlot> = []
+        let skeleton = host.put_mob(mc_tick.MOB_KIND_SKELETON, 5.5, 150.0, 3.5, 0)
+        let victim = host.put_mob(mc_tick.MOB_KIND_COW, 5.5, 150.0, 11.5, 0)
+        let mi = host.mobs.find_index_by_id(skeleton) ?? 999u64
+        mob_ranged_attack(mut slots, mut host, mi, victim, 1.0f32)
+        assert host.mech.arrows.len() == 1u64
+        let a = host.mech.arrows[0]
+        assert a.owner == skeleton
+        assert a.vz > 1.0
+        let floor = mc_world.BlockPos { x: 5, y: 149, z: 5 }
+        let _ = try host.set_block(floor, block_named("stone"))
+        let caught = projectile_hit(mut slots, mut host, mut a, 0, floor, UP, [5.5, 150.0, 5.5], "onHit")
+        assert !caught && a.stuck && a.shake == 7u8
+        assert a.in_y == floor.y
+        assert a.z < 3.5
+        host.release()
+    }
+}
+
+test "raider mount carries its rider without pushing them away" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 3u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.entity_id = 923
+        slots[0].conn.game_mode = 0
+        slots[0].conn.held_slot = 0i16
+        slots[0].conn.hotbar[0] = ItemStack.empty()
+        slots[0].conn.x = 4.8
+        slots[0].conn.y = 145.0
+        slots[0].conn.z = 6.5
+        let id = host.put_mob(mc_tick.parse_mob_kind("horse") ?? 0u8, 4.5, 145.0, 6.5, 0)
+        let mi = host.mobs.find_index_by_id(id) ?? 999u64
+        assert mob_own_click(mut slots, 0u64, mi, mut host) == CLICK_CONSUME
+        assert slots[0].conn.seated_on == id
+        jostle(mut slots, mut host)
+        assert host.mobs.mobs.view_of().vx[mi] == 0.0
+        leave_seat(mut slots, 0u64, host)
+        jostle(mut slots, mut host)
+        assert host.mobs.mobs.view_of().vx[mi] < 0.0
+        host.release()
+    }
+}

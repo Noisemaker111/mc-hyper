@@ -22,6 +22,16 @@ public class Goals {
 
     /** What tells one registration of a goal from another of the same class; empty where nothing does. */
     static String numbers(Goal g) throws Exception {
+        var ownType = g.getClass();
+        switch (ownType.getSimpleName()) {
+            case "LongDistancePatrolGoal": return field(g, ownType, "speedModifier") + "," + field(g, ownType, "leaderSpeedModifier");
+            case "RaiderMoveThroughVillageGoal": return field(g, ownType, "speedModifier") + "," + field(g, ownType, "distanceToPoi");
+            case "HoldGroundAttackGoal": return "" + field(g, ownType, "hostileRadiusSqr");
+        }
+        if (g instanceof FollowOwnerGoal) return field(g, FollowOwnerGoal.class, "speedModifier") + "," +
+            field(g, FollowOwnerGoal.class, "startDistance") + "," + field(g, FollowOwnerGoal.class, "stopDistance");
+        if (g instanceof RangedAttackGoal) return field(g, RangedAttackGoal.class, "speedModifier") + "," +
+            field(g, RangedAttackGoal.class, "attackRadius") + "," + field(g, RangedAttackGoal.class, "attackIntervalMin") + "," + field(g, RangedAttackGoal.class, "attackIntervalMax");
         if (g instanceof LeapAtTargetGoal) return "" + field(g, LeapAtTargetGoal.class, "yd");
         if (g instanceof RandomStandGoal) return "" + field(g, RandomStandGoal.class, "nextStand");
         if (g instanceof MoveTowardsRestrictionGoal) return "" + field(g, MoveTowardsRestrictionGoal.class, "speedModifier");
@@ -68,7 +78,7 @@ public class Goals {
             young.setAge(0);
             return told;
         }
-        if (g.getClass() == RandomStrollGoal.class || g.getClass() == WaterAvoidingRandomStrollGoal.class) {
+        if (g instanceof RandomStrollGoal) {
             return field(g, RandomStrollGoal.class, "speedModifier") + "," + field(g, RandomStrollGoal.class, "interval") + ","
                 + ((boolean) field(g, RandomStrollGoal.class, "checkNoActionTime") ? 1 : 0) + ","
                 + (g instanceof WaterAvoidingRandomStrollGoal ? field(g, WaterAvoidingRandomStrollGoal.class, "probability") : "-1");
