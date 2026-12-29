@@ -4,19 +4,20 @@ namespace mc_proto
 
 /// @derived net/minecraft/world/entity/Entity.createHoverEvent
 /// @derived net/minecraft/world/entity/player/Player.getDisplayName
-priv fn message_name(source: Asker, slots: Vec<SessionSlot>, host: WorldHost) -> anvil.NbtTag {
+priv fn message_name(source: Asker, slots: Vec<SessionSlot>, host: WorldHost, selected: bool = false) -> anvil.NbtTag {
     let kind: str = "player"
     let id: Vec<i32> = []
     let insertion: str = ""
     let title: anvil.NbtTag = nbt_word("")
     let display = anvil.NbtCompound.new()
+    let decorated = anvil.NbtCompound.new()
     if source.who is .Some(i) {
         let conn = slots[i].conn
         id = uuid_ints(conn.uuid.view_of())
         insertion = conn.username.clone()
         title = nbt_word(insertion)
-        if conn.side.is_some() && component_tag(shown_name(conn)) is .Some(.Compound { compound: team }) {
-            display = team.clone()
+        if conn.side is .Some(t) && (selected || t.prefix != "\"\"" || t.suffix != "\"\"" || t.color != COLORLESS) && component_tag(shown_name(conn)) is .Some(.Compound { compound: team }) {
+            decorated = team.clone()
         }
     } else if source.entity is .Some(entity) {
         kind = entity.kind.clone()
@@ -27,9 +28,12 @@ priv fn message_name(source: Asker, slots: Vec<SessionSlot>, host: WorldHost) ->
     let contents = nbt_group([("name", title.clone()), ("id", anvil.NbtTag.IntArray { items: move id }), ("type", nbt_word("minecraft:$kind"))])
     display.push("hoverEvent", nbt_group([("contents", move contents), ("action", nbt_word("show_entity"))]))
     if source.who.is_some() { display.push("clickEvent", nbt_group([("action", nbt_word("suggest_command")), ("value", nbt_word("/tell $insertion "))])) }
+    for key in ["color", "extra"] {
+        if decorated.get_view(key) is .Some(value) { display.push(key.clone(), value.to_owned()) }
+    }
     display.push("insertion", nbt_word(insertion))
     if source.who.is_none() { display.push("translate", nbt_word("entity.minecraft.$kind")) }
-    else if !display.contains("text") { display.push("text", nbt_word(insertion)) }
+    else { display.push("text", nbt_word(if decorated.contains("text") { pd_str(decorated, "text") } else { insertion.clone() })) }
     anvil.NbtTag.Compound { compound: move display }
 }
 
@@ -78,7 +82,7 @@ priv fn command_message(source: Asker, text: str, slots: Vec<SessionSlot>, host:
             for i in 0u64..found.len() {
                 if i != 0u64 { extra.push(nbt_word(", ")) }
                 let p = found[i]
-                extra.push(message_name(Asker { who: p.player_slot(), entity: .Some(p.clone()), x: p.x, y: p.y, z: p.z }, slots, host))
+                extra.push(message_name(Asker { who: p.player_slot(), entity: .Some(p.clone()), x: p.x, y: p.y, z: p.z }, slots, host, true))
             }
         }
         last = end
@@ -198,4 +202,43 @@ fn show_text(source: Asker, targets: [u64], line: str, json: str, packet: i32, m
     }
     host.command_value = .Some(targets.len().to_i32())
     .None
+}
+
+/// @derived net/minecraft/world/scores/PlayerTeam.getFormattedDisplayName
+/// @derived net/minecraft/server/commands/TeamMsgCommand.sendMessage
+priv fn team_target(team: Team) -> anvil.NbtTag {
+    let display = component_tag(team.title) ?? nbt_word(team.name)
+    let title = anvil.NbtCompound.new()
+    title.push("hoverEvent", nbt_group([("contents", nbt_word(team.name)), ("action", nbt_word("show_text"))]))
+    title.push("insertion", nbt_word(team.name))
+    if display is .Compound { compound: styled } {
+        for entry in styled.entries.view_of() { if !title.contains(entry.name) { title.push(entry.name.clone(), entry.tag.clone()) } }
+    } else { title.push("text", display.clone()) }
+    let target = anvil.NbtCompound.new()
+    target.push("hoverEvent", nbt_group([("contents", nbt_group([("translate", nbt_word("chat.type.team.hover"))])), ("action", nbt_word("show_text"))]))
+    if team.color >= 0 && team.color < 16 { target.push("color", nbt_word(TEXT_COLORS.split(" ")[team.color.to_u64()])) }
+    target.push("with", anvil.NbtTag.List { list: uniform_list([anvil.NbtTag.Compound { compound: move title }]) })
+    target.push("clickEvent", nbt_group([("action", nbt_word("suggest_command")), ("value", nbt_word("/teammsg "))]))
+    target.push("translate", nbt_word("chat.square_brackets"))
+    anvil.NbtTag.Compound { compound: move target }
+}
+
+/// @derived net/minecraft/server/commands/TeamMsgCommand.sendMessage
+fn team_message(source: Asker, text: str, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    host.command_value = .Some(0)
+    let holder = if source.who is .Some(i) { slots[i].conn.username.clone() } else if source.entity is .Some(e) { mob_uuid(host, e.id) } else { return refused("permissions.requires.entity", []) }
+    let .Some(at) = host.scores.team_of(holder) else { return refused("commands.teammsg.failed.noteam", []) }
+    let target = team_target(host.scores.teams[at])
+    let sender = message_name(source, slots, host)
+    let msg = command_message(source, text, slots, host)
+    let incoming: Vec<u64> = []
+    let outgoing: Vec<u64> = []
+    for i in players_in_play(slots) {
+        if source.who == .Some(i) { outgoing.push(i) }
+        else if host.scores.team_of(slots[i].conn.username) == .Some(at) { incoming.push(i) }
+    }
+    say_command(mut slots, outgoing.view_of(), 6, msg, sender, .Some(target.clone()))
+    say_command(mut slots, incoming.view_of(), 5, msg, sender, .Some(target))
+    host.command_value = .Some((incoming.len() + outgoing.len()).to_i32())
+    ""
 }

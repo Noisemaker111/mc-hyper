@@ -98,3 +98,18 @@ test "wire extras without harvested block data still intern the same patch" {
     let removed: Vec<i32> = []
     assert id == extras.sent_with_removed(mut parts, mut removed, [])
 }
+
+test "a block supplies sherds but its state alone does not register a dynamic drop" {
+    let host = WorldHost.generate(0, 1u64)
+    let state = shape_with(block_named("decorated_pot"), "cracked", "true")
+    let table = "minecraft:blocks/decorated_pot"
+    host.loot.files.insert(table_file(table), std.bytes.of_str(r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:dynamic","name":"minecraft:sherds"}]}]}"#))
+    let ctx = LootContext { rng: JavaRandom.from_long(1i64), block: state }
+    let direct = host.loot.roll_with(mut host.books.extras, table, 1i64, mut ctx)
+    assert direct.is_empty() && ctx.scopes.is_empty()
+    host.loot.has_blocks = true
+    let drops = block_loot(mut host, state, (0u32, 0u32), ItemStack.empty(), 0.0f32, false)
+    assert drops.len() == 4u64
+    for st in drops.view_of() { assert st.item_id == stack_named("brick", 1).item_id }
+    host.release()
+}

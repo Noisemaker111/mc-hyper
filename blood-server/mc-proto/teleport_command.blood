@@ -36,7 +36,7 @@ priv fn turn_player(mut conn: ConnState, target: Facing) {
 }
 
 /// @derived net/minecraft/server/commands/TeleportCommand.performTeleport
-priv fn teleport_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, place: (f64, f64, f64), rotation: [f32; 2]) {
+priv fn teleport_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, place: (f64, f64, f64), rotation: [f32; 2], settle: bool = true) {
     let .Some(i) = host.mobs.find_index_by_id(id) else { return }
     let (x, y, z) = place
     let mv = host.mobs.mobs.view_of_mut()
@@ -48,9 +48,9 @@ priv fn teleport_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, 
     mv.last_sent_z[i] = z
     mv.yaw[i] = rotation[0]
     mv.pitch[i] = rotation[1]
-    mv.vy[i] = 0.0
-    mv.on_ground[i] = 1u8
+    if settle { mv.vy[i] = 0.0; mv.on_ground[i] = 1u8 }
     mv.moved[i] = 0u8
+    let grounded = mv.on_ground[i] != 0u8
     let bodies = host.mobs.entities.view_of_mut()
     bodies.x[i] = x
     bodies.y[i] = y
@@ -58,7 +58,7 @@ priv fn teleport_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, 
     move_passengers(mut host, id)
     if i < host.mech.minds.len() { walk_stop(mut host.mech.minds[i].walk) }
     host.entities_dirty = true
-    let packet = encode_teleport_entity(id, x, y, z, rotation[0], rotation[1], true)
+    let packet = encode_teleport_entity(id, x, y, z, rotation[0], rotation[1], grounded)
     for who in players_in_play(slots).view_of() {
         if slots[who].conn.dimension == DIM_OVERWORLD { send_packet(mut slots[who].conn, S2C_TELEPORT_ENTITY, packet.view_of()) }
     }

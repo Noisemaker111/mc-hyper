@@ -137,6 +137,21 @@ priv fn gamemode_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, token
     }
     let actor_idx_opt = asker.who
     let changed: i32 = 0
+    // @derived net/minecraft/server/commands/DefaultGameModeCommands.setMode
+    if tokens[0] == "defaultgamemode" {
+        if tokens.len() != 2u64 { return unknown_command(joined(tokens, 0u64)) }
+        host.default_mode = .Some(gm)
+        if host.force_game_mode {
+            for who in players_in_play(slots) {
+                if slots[who].conn.game_mode == gm { continue }
+                if plugins_hear(host, PLUGIN_EVENT_GAMEMODE) && plugin_refuses_game_mode(mut host, mut slots, who, gm) { continue }
+                set_game_mode(mut slots, who, gm)
+                changed += 1
+            }
+        }
+        host.command_value = .Some(changed)
+        return worded("commands.defaultgamemode.success", [worded("gameMode.${game_mode_name(gm)}", [])])
+    }
     let targets = match command_players(asker, if tokens.len() >= 3u64 { tokens[2u64] } else { "@s" }, false, joined(tokens, 0u64), slots, mut host) { .Ok(w) => w, .Err(why) => return why }
     let mode: str = keyed("gameMode.${game_mode_name(gm)}", "${title_case(game_mode_name(gm))} Mode")
     let reply: str = ""
@@ -585,6 +600,10 @@ pub fn run_command(
     if tokens[0] == "return" { return return_command(asker, tokens.view_of(), cfg, mut slots, mut host) }
     if tokens[0] == "execute" || tokens[0] == "data" { pack_ready_tiles(mut host) }
     if tokens[0] == "execute" { return execute_command(asker, tokens.view_of(), cfg, mut slots, mut host) }
+    if tokens[0] == "spreadplayers" {
+        let said = spread_command(asker, tokens.view_of(), mut slots, mut host)
+        return (said, !is_refused(said))
+    }
     if tokens[0] == "tp" || tokens[0] == "teleport" { return tp_command(asker, tokens.view_of(), mut slots, mut host) }
     let head = tokens[0]
     let online: i32 = count_online_players(slots.view_of())
@@ -633,6 +652,16 @@ pub fn run_command(
         }
     } else if (head == "plugins" || head == "pl") && !host.plugins.plugins.is_empty() {
         reply = host.plugins.format_list()
+    } else if head == "enchant" {
+        reply = enchant_command(asker, tokens.view_of(), mut slots, mut host)
+    } else if head == "particle" {
+        reply = particle_command(asker, tokens.view_of(), mut slots, mut host)
+    } else if head == "trigger" {
+        reply = trigger_command(asker, tokens.view_of(), mut slots, mut host)
+    } else if head == "help" {
+        reply = help_command(asker, tokens.view_of(), slots, mut host)
+    } else if head == "datapack" || head == "reload" {
+        reply = datapack_command(tokens.view_of(), mut host)
     } else if head == "schedule" {
         reply = schedule_function(tokens.view_of(), mut host)
     } else if head == "attribute" {
@@ -680,6 +709,8 @@ pub fn run_command(
     } else if head == "place" {
         reply = place_command(asker, tokens.view_of(), mut host)
         pack_settle(mut slots, mut host)
+    } else if head == "fillbiome" {
+        reply = fill_biome_command(asker, tokens.view_of(), mut slots, mut host)
     } else if head == "clone" {
         reply = clone_command(asker, tokens.view_of(), mut host)
     } else if head == "setblock" || head == "fill" {
@@ -691,7 +722,7 @@ pub fn run_command(
         reply = data_command(asker, tokens.view_of(), mut slots, mut host)
     } else if head == "op" || head == "deop" {
         reply = op_command(mut host, mut slots, tokens.view_of(), asker)
-    } else if head == "gamemode" {
+    } else if head == "gamemode" || head == "defaultgamemode" {
         reply = gamemode_command(mut host, mut slots, tokens.view_of(), asker)
     } else if head == "time" {
         reply = time_command(tokens.view_of(), mut slots, mut host)

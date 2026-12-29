@@ -38,6 +38,7 @@ pub struct ServerConfig {
     pub game_mode: i32
     /// `server.properties` `online-mode`: players prove who they are to the session service.
     pub online_mode: bool = false
+    pub force_game_mode: bool = false
     pub idle_minutes: i32 = 0
     pub enforce_whitelist: bool = false
     pub operator_level: u8 = 4u8
@@ -97,6 +98,7 @@ pub struct ChunkCacheEntry {
     pub holds_slot: bool
     pub base_nbt_bytes: Vec<u8>
     pub pending_edits: Vec<mc_world.ChunkBlockEdit>
+    pub biome_edits: Vec<(i8, anvil.NbtTag)> = []
     /// The light it had before it or a chunk beside it began to run, and the world's age then.
     pub first_light: Vec<u8> = []
     pub first_lit: i64 = -1000i64
@@ -221,6 +223,8 @@ pub linear struct WorldHost {
     /// Where they are saved, `""` without a server folder.
     pub ops_file: str = ""
     pub admin_dir: str = ""
+    pub default_mode: Option<i32> = .None
+    pub force_game_mode: bool = false
     pub idle_minutes: i32 = 0
     pub enforce_whitelist: bool = false
     pub operator_level: u8 = 4u8
@@ -1479,6 +1483,7 @@ pub fn WorldHost.save_dirty_chunks(
                         host.books.pack.blocks,
                     )
                     let .Ok(_) = patch_res else { fail .Chunk }
+                    mc_world.apply_biome_edits(mut root, host.chunk_cache[ci].biome_edits.view_of()) catch { _ => fail .Chunk }
                     mc_world.sync_block_entity_records(mut root, be_cells.view_of())
                     host.block_entities.keep_stored_items(mut chunk_bes, root, mut host.books)
                     mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
@@ -1532,6 +1537,7 @@ pub fn WorldHost.save_dirty_chunks(
                     host.chunk_cache[ci].dirty_save = false
                     host.chunk_cache[ci].holds_slot = true
                     host.chunk_cache[ci].pending_edits.clear()
+                    host.chunk_cache[ci].biome_edits.clear()
                     let saved_cp = mc_world.ChunkPos { x: host.chunk_cache[ci].cx, z: host.chunk_cache[ci].cz }
                     host.block_entities.mark_chunk_saved(saved_cp, host.books)
                     total_saved += 1u64

@@ -1,0 +1,76 @@
+/// A biome cell covers four blocks on each axis. The wire and the world file
+/// use the same order as Region.biome_id, even in negative sections.
+namespace mc_world
+
+pub struct BiomeChange {
+    pub matched: i32 = 0
+    pub sections: Vec<(i8, anvil.NbtTag)> = []
+    pub wire: Vec<u8> = []
+}
+
+/// @derived net/minecraft/server/commands/FillBiomeCommand.fill
+/// @derived net/minecraft/network/protocol/game/ClientboundChunksBiomesPacket$ChunkBiomeData
+pub fn Region.fill_biomes(mut r: Region, cp: ChunkPos, low: BlockPos, high: BlockPos, value: u8, allowed: u64, first: u64, count: u64) -> BiomeChange {
+    let change = BiomeChange {}
+    if !r.has_chunk(cp) { return change }
+    let ci = r.slot_to_idx[cp.region_slot()].to_u64()
+    let wire = std.bytes.Bytes.new()
+    for si in first..first + count {
+        let section = r.chunks[ci].sections[si].section_y
+        let y0 = section.to_i32() * 16
+        if low.y <= y0 + 12 && high.y >= y0 {
+            let cells = r.chunks[ci].sections[si].biome_cells.clone()
+            if cells.len() != 64u64 { cells = Vec.filled<u8>(64u64, r.chunks[ci].sections[si].biome_id.to_u8()) }
+            let changed = false
+            for k in 0u64..64u64 {
+                let x = cp.x * 16 + (k % 4u64).to_i32() * 4
+                let z = cp.z * 16 + (k / 4u64 % 4u64).to_i32() * 4
+                let y = y0 + (k / 16u64).to_i32() * 4
+                if x < low.x || x > high.x || z < low.z || z > high.z || y < low.y || y > high.y { continue }
+                if cells[k] >= 64u8 || (allowed >> cells[k].to_u64()) & 1u64 == 0u64 { continue }
+                change.matched += 1
+                if cells[k] != value { cells[k] = value; changed = true }
+            }
+            if changed {
+                let one = true
+                for cell in cells.view_of() { if cell != cells[0] { one = false; break } }
+                r.chunks[ci].sections[si].biome_id = cells[0].to_u16()
+                if one { cells.clear() }
+                r.chunks[ci].sections[si].biome_cells = move cells
+                change.sections.push((section, section_biomes_tag(r.chunks[ci].sections[si])))
+            }
+        }
+        encode_biomes_into(r.chunks[ci].sections[si], mut wire)
+    }
+    change.wire = std.bytes.Bytes.into_vec(move wire)
+    change
+}
+
+/// Only replace the changed biome palettes. Section lighting, modded keys and
+/// any block edits made since loading the original column stay in place.
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.write
+pub fn apply_biome_edits(mut root: anvil.NbtRoot, edits: [(i8, anvil.NbtTag)]) fails { anvil.ChunkDecodeError } {
+    if edits.is_empty() { return }
+    let sections = anvil.NbtList.empty(anvil.TAG_COMPOUND)
+    if root.value.find_index("sections") is .Some(i) {
+        let old = root.value.entries.replace(i, anvil.NbtEntry { name: "sections", tag: .End }) catch { _ => fail .MissingField }
+        let .List { list } = old.tag else { fail .InvalidType }
+        sections = move list
+    }
+    for (y, tag) in edits {
+        let at = for i in 0u64..sections.items.len() {
+            if sections.items[i] is .Compound { compound: c } && section_compound_y(c) == .Some(y) { break i }
+        } else { sections.items.len() }
+        if at == sections.items.len() {
+            let empty = anvil.NbtCompound.new()
+            empty.push("Y", anvil.NbtTag.Byte { v: y })
+            empty.push("block_states", build_section_block_states_tag(ChunkSection.new_air(y), ModBlocks {}))
+            sections.items.push(.Compound { compound: move empty })
+        }
+        let old = sections.items.replace(at, .End) catch { _ => fail .MissingField }
+        let .Compound { compound: c } = old else { fail .InvalidType }
+        c.set("biomes", tag.clone())
+        sections.items[at] = .Compound { compound: move c }
+    }
+    root.value.set("sections", anvil.NbtTag.List { list: move sections })
+}

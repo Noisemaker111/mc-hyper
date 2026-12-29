@@ -1,0 +1,44 @@
+namespace mc_proto
+
+test "particle viewers use block centres, force range and dimension" {
+    let slots: Vec<SessionSlot> = [empty_session_slot(), empty_session_slot(), empty_session_slot(), empty_session_slot()]
+    for i in 0u64..slots.len() {
+        slots[i].active = true
+        slots[i].conn.phase = ConnPhase.Play
+        slots[i].conn.y = 60.0
+        slots[i].conn.z = 0.0
+    }
+    slots[0].conn.x = 31.9
+    slots[1].conn.x = 32.0
+    slots[2].conn.x = -512.0
+    slots[3].conn.x = 1.0
+    slots[3].conn.dimension = DIM_NETHER
+    let all = players_in_play(slots)
+    let pos: (f64, f64, f64) = (0.5, 60.5, 0.5)
+    let delta = (0.0f32, 0.0f32, 0.0f32)
+    assert show_particles(mut slots, all.view_of(), DIM_OVERWORLD, false, pos, delta, 0.0f32, 1, [31u8]) == 1
+    assert show_particles(mut slots, all.view_of(), DIM_OVERWORLD, true, pos, delta, 0.0f32, 1, [31u8]) == 2
+    assert show_particles(mut slots, [1u64], DIM_OVERWORLD, true, pos, delta, 0.0f32, 1, [31u8]) == 1
+    assert slots[2].conn.tx.len() == 0u64 && slots[3].conn.tx.len() == 0u64
+}
+
+test "an enabled trigger locks again even on a zero change and help respects the player" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let cfg = ServerConfig.default()
+        let host = WorldHost.generate(0, 1u64)
+        host.local_only = false
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.username = "Alex"
+        let (reply, _) = execute_admin_command(.Some(0u64), "help", cfg, mut slots, mut host)
+        assert reply.contains("/trigger <objective> [add|set]") && !reply.contains("/give")
+        let _ = execute_admin_command(.None, "scoreboard objectives add pull trigger", cfg, mut slots, mut host)
+        let _ = execute_admin_command(.None, "scoreboard players enable Alex pull", cfg, mut slots, mut host)
+        let (first, _) = execute_admin_command(.Some(0u64), "trigger pull set 0", cfg, mut slots, mut host)
+        assert !is_refused(first) && host.command_value == .Some(0)
+        let (second, _) = execute_admin_command(.Some(0u64), "trigger pull", cfg, mut slots, mut host)
+        assert second == refused("commands.trigger.failed.unprimed", [])
+        host.release()
+    }
+}

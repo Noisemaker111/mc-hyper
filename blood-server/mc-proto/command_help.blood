@@ -1,0 +1,141 @@
+/// Usage follows the same permission-filtered command tree the player receives.
+namespace mc_proto
+
+priv struct UsageNode {
+    word: str
+    children: Vec<u64>
+    executable: bool
+    redirect: Option<u64>
+    width: u64
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundCommandsPacket.readNode
+/// @derived net/minecraft/commands/synchronization/ArgumentTypeInfos.bootstrap
+priv fn usage_nodes(buf: [u8], level: u8) -> Vec<UsageNode> fails { WireError } {
+    let (count, at) = read_varint(buf, 0u64)?
+    let nodes: Vec<UsageNode> = []
+    for _ in 0i32..count {
+        if at >= buf.len() { fail WireError.Truncated }
+        let flags = buf[at]
+        let (n, from) = read_varint(buf, at + 1u64)?
+        at = from
+        let children: Vec<u64> = []
+        for _ in 0i32..n {
+            let (child, next) = read_varint(buf, at)?
+            if child < 0 || child >= count { fail WireError.InvalidData }
+            children.push(child.to_u64())
+            at = next
+        }
+        let redirect: Option<u64> = .None
+        if flags & 8u8 != 0u8 {
+            let (to, next) = read_varint(buf, at)?
+            if to < 0 || to >= count { fail WireError.InvalidData }
+            redirect = .Some(to.to_u64())
+            at = next
+        }
+        let word = ""
+        let width = 1u64
+        if flags & 3u8 != 0u8 {
+            let (name, next) = read_string(buf, at)?
+            word = name.clone()
+            at = next
+        }
+        if flags & 3u8 == 2u8 {
+            word = "<$word>"
+            let (parser, start) = read_varint(buf, at)?
+            at = start
+            if parser >= 1 && parser <= 4 {
+                if at >= buf.len() { fail WireError.Truncated }
+                let limits = buf[at]
+                let size = if parser == 1 || parser == 3 { 4u64 } else { 8u64 }
+                at += 1u64
+                if limits & 1u8 != 0u8 { at += size }
+                if limits & 2u8 != 0u8 { at += size }
+            } else if parser == 5 {
+                let (how, next) = read_varint(buf, at)?
+                if how == 2 { width = 0u64 }
+                at = next
+            } else if parser == 6 || parser == 30 { at += 1u64 }
+            else if parser == 42 { at += 4u64 }
+            else if parser >= 43 && parser <= 46 {
+                let (_, next) = read_string(buf, at)?
+                at = next
+            }
+            if parser == 8 || parser == 10 { width = 3u64 }
+            if parser == 9 || parser == 11 || parser == 28 { width = 2u64 }
+            if parser == 19 { width = 0u64 }
+            if flags & 16u8 != 0u8 {
+                let (_, next) = read_string(buf, at)?
+                at = next
+            }
+        }
+        nodes.push(UsageNode { word, children, executable: flags & 4u8 != 0u8, redirect, width })
+    }
+    let (root, end) = read_varint(buf, at)?
+    if root != 0 || end != buf.len() || nodes.is_empty() { fail WireError.InvalidData }
+    if level < 4u8 {
+        let visible: Vec<u64> = []
+        for i in nodes[0].children.view_of() {
+            if (command_level(nodes[i].word) ?? 0u8) <= level { visible.push(i) }
+        }
+        nodes[0].children = move visible
+    }
+    nodes
+}
+
+/// Follow a required chain up to a branch, redirect or the first optional argument.
+/// @derived com/mojang/brigadier/CommandDispatcher.getSmartUsage
+priv fn usage_line(nodes: [UsageNode], child: u64, optional: bool) -> str {
+    let out = ""
+    let i = child
+    for _ in 0u64..nodes.len() {
+        let node = nodes[i]
+        if !out.is_empty() { out.push(" ") }
+        if optional { out.push("[${node.word}]"); break }
+        out.push(node.word)
+        if node.redirect is .Some(to) {
+            out.push(if to == 0u64 { " ..." } else { " -> ${nodes[to].word}" })
+            break
+        }
+        if node.children.is_empty() { break }
+        if node.children.len() == 1u64 && !node.executable { i = node.children[0]; continue }
+        let options: Vec<str> = []
+        for next in node.children.view_of() { options.push(nodes[next].word.clone()) }
+        let group = std.text.join(options, "|")
+        out.push(if node.executable { " [$group]" } else { " ($group)" })
+        break
+    }
+    out
+}
+
+/// @derived net/minecraft/server/commands/HelpCommand.register
+fn help_command(asker: Asker, t: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let level = if asker.who is .Some(who) { host.permission_level(slots[who].conn) } else { 4u8 }
+    let packet = encode_commands_packet(level >= 2u8, [])
+    host.command_value = .Some(0)
+    let .Ok(nodes) = try usage_nodes(packet.view_of(), level) else { return cannot("Cannot read command tree") }
+    let at = 0u64
+    let word = 1u64
+    while word < t.len() {
+        if nodes[at].redirect is .Some(to) { at = to }
+        let chosen: Option<u64> = .None
+        for i in nodes[at].children.view_of() {
+            if nodes[i].word == t[word] { chosen = .Some(i); break }
+            if chosen.is_none() && nodes[i].word.starts_with("<") { chosen = .Some(i) }
+        }
+        let .Some(next) = chosen else { break }
+        let width = nodes[next].width
+        if word + width > t.len() { break }
+        at = next
+        word = if width == 0u64 { t.len() } else { word + width }
+    }
+    if word == 1u64 && t.len() > 1u64 { return refused("commands.help.failed", []) }
+    let prefix = if word == 1u64 { "/" } else { "/${joined(t[1u64..word], 0u64)} " }
+    let reply = ""
+    for child in nodes[at].children.view_of() {
+        let usage = usage_line(nodes.view_of(), child, nodes[at].executable)
+        reply = also(reply, "$prefix$usage")
+    }
+    host.command_value = .Some(nodes[at].children.len().to_i32())
+    reply
+}

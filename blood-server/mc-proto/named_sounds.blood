@@ -100,20 +100,37 @@ pub const PARTICLE_SWEEP_ATTACK: i32 = 61
 ///
 /// @derived net/minecraft/server/level/ServerLevel.sendParticles
 pub fn send_particles(mut slots: Vec<SessionSlot>, dim: u8, kind: i32, x: f64, y: f64, z: f64, dx: f32, dy: f32, dz: f32, speed: f32, count: i32, block: Option<u32> = .None) {
-    let out = std.bytes.Bytes.with_capacity(56u64)
-    out.push_byte(0u8)
-    write_f64_be(mut out, x)
-    write_f64_be(mut out, y)
-    write_f64_be(mut out, z)
-    write_f32_be(mut out, dx)
-    write_f32_be(mut out, dy)
-    write_f32_be(mut out, dz)
+    let data = std.bytes.Bytes.new()
+    write_varint(mut data, kind)
+    if block is .Some(state) { write_varint(mut data, state.to_i32()) }
+    let viewers = players_in_play(slots)
+    let _ = show_particles(mut slots, viewers.view_of(), dim, false, (x, y, z), (dx, dy, dz), speed, count, data.view_of())
+}
+
+/// Distance is measured from the centre of the viewer's block, even for forced particles.
+/// @derived net/minecraft/server/level/ServerLevel.sendParticles
+fn show_particles(mut slots: Vec<SessionSlot>, viewers: [u64], dim: u8, force: bool, pos: (f64, f64, f64), delta: (f32, f32, f32), speed: f32, count: i32, data: [u8]) -> i32 {
+    let out = std.bytes.Bytes.with_capacity(45u64 + data.len())
+    write_bool(mut out, force)
+    write_f64_be(mut out, pos.0)
+    write_f64_be(mut out, pos.1)
+    write_f64_be(mut out, pos.2)
+    write_f32_be(mut out, delta.0)
+    write_f32_be(mut out, delta.1)
+    write_f32_be(mut out, delta.2)
     write_f32_be(mut out, speed)
     write_i32_be(mut out, count)
-    write_varint(mut out, kind)
-    if block is .Some(state) { write_varint(mut out, state.to_i32()) }
-    let pkt = std.bytes.Bytes.into_vec(move out)
-    for i in 0u64..slots.len() {
-        if in_earshot(slots, i, dim, x, y, z, 2.0f32) { send_packet(mut slots[i].conn, S2C_LEVEL_PARTICLES, pkt.view_of()) }
+    out.push_bytes(data)
+    let sent: i32 = 0
+    let radius = if force { 512.0 } else { 32.0 }
+    for i in viewers {
+        if slots[i].conn.dimension != dim { continue }
+        let x = slots[i].conn.x.floor() + 0.5 - pos.0
+        let y = slots[i].conn.y.floor() + 0.5 - pos.1
+        let z = slots[i].conn.z.floor() + 0.5 - pos.2
+        if x*x + y*y + z*z >= radius*radius { continue }
+        send_packet(mut slots[i].conn, S2C_LEVEL_PARTICLES, out.view_of())
+        sent += 1
     }
+    sent
 }

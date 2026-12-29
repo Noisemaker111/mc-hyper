@@ -1,0 +1,24 @@
+namespace mc_world
+
+test "one biome cell survives a patch to a saved chunk without changing its neighbour" {
+    let cp = ChunkPos { x: -1, z: 1 }
+    let low = BlockPos { x: -4, y: -4, z: 16 }
+    let r = Region.new(cp.region_pos())
+    let column = Chunk.new_empty(cp)
+    let names = ModBlocks {}
+    let root = chunk_to_anvil_nbt(column, 0i64, names)
+    assert r.insert_chunk(move column)
+    let change = r.fill_biomes(cp, low, low, 0u8, 0xffffffffffffffffu64, 0u64, SECTIONS_PER_CHUNK)
+    assert change.matched == 1
+    assert change.sections.len() == 1u64
+    assert !change.wire.is_empty()
+    assert (try apply_biome_edits(mut root, change.sections.view_of())) is .Ok(_)
+    let bytes = anvil.encode_nbt(root)
+    let saved: Option<Chunk> = try chunk_from_anvil_bytes(bytes.view_of(), names)
+    assert saved.is_some()
+    if saved is .Some(c) {
+        assert r.insert_chunk(c.clone())
+        assert r.biome_id(low)? == 0u16
+        assert r.biome_id(BlockPos { x: -5, y: -4, z: 16 })? == WIRE_BIOME_PLAINS
+    }
+}

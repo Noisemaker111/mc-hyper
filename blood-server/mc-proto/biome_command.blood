@@ -1,0 +1,111 @@
+/// Commands edit the same quart cells used for spawning, weather and chunk data.
+namespace mc_proto
+
+/// @derived net/minecraft/network/protocol/game/ClientboundChunksBiomesPacket
+pub const S2C_CHUNKS_BIOMES: i32 = 0x0e
+
+/// @derived net/minecraft/server/level/ChunkMap.resendBiomesForChunks
+fn send_biome_changes(mut slots: Vec<SessionSlot>, dim: u8, changes: [(mc_world.ChunkPos, Vec<u8>)]) {
+    for who in players_in_play(slots) {
+        if slots[who].conn.dimension != dim { continue }
+        let seen: Vec<u64> = []
+        for i in 0u64..changes.len() {
+            if vec_contains_chunk(slots[who].conn.sent_chunks.view_of(), changes[i].0) { seen.push(i) }
+        }
+        if seen.is_empty() { continue }
+        let out = std.bytes.Bytes.new()
+        write_varint(mut out, seen.len().to_i32())
+        for i in seen.view_of() {
+            write_i64_be(mut out, chunk_long(changes[i].0))
+            write_varint(mut out, changes[i].1.len().to_i32())
+            out.push_bytes(changes[i].1.view_of())
+        }
+        send_packet(mut slots[who].conn, S2C_CHUNKS_BIOMES, out.view_of())
+    }
+}
+
+priv fn biome_number(text: str) -> Option<u8> {
+    let names = vanilla_1_21_1_biome_ids()
+    let id = full_id(text)
+    for i in 0u64..names.len() { if id == "minecraft:${names[i]}" { return .Some(i.to_u8()) } }
+    .None
+}
+
+priv fn biome_corner(p: mc_world.BlockPos) -> mc_world.BlockPos {
+    mc_world.BlockPos { x: p.x & -4, y: p.y & -4, z: p.z & -4 }
+}
+
+/// @derived net/minecraft/server/commands/FillBiomeCommand.fill
+fn fill_biome_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    if t.len() != 8u64 && (t.len() != 10u64 || t[8] != "replace") { return unknown_command(joined(t, 0u64)) }
+    let .Some(value) = biome_number(t[7]) else {
+        return argument_failure(joined(t[0u64..8u64], 0u64), if t.len() == 8u64 { "" } else { " ${joined(t, 8u64)}" }, "argument.resource.not_found", [full_id(t[7]), "minecraft:worldgen/biome"])
+    }
+    let allowed: u64 = 0xffffffffffffffffu64
+    if t.len() == 10u64 {
+        let filter = t[9]
+        if filter.starts_with("#") {
+            let tag = filter[1u64..filter.len()].clone()
+            let matches: Vec<str> = []
+            let _ = try tag_names(host.loot, "worldgen/biome", tag, mut matches)
+            allowed = 0u64
+            for name in matches.view_of() { if biome_number(name) is .Some(b) { allowed |= 1u64 << b.to_u64() } }
+            if allowed == 0u64 { return argument_failure(joined(t, 0u64), "", "argument.resource_tag.not_found", [full_id(tag), "minecraft:worldgen/biome"]) }
+        } else if biome_number(filter) is .Some(b) { allowed = 1u64 << b.to_u64() }
+        else { return argument_failure(joined(t, 0u64), "", "argument.resource.not_found", [full_id(filter), "minecraft:worldgen/biome"]) }
+    }
+    host.command_value = .Some(0)
+    let (.Some(start), .Some(end)) = (block_argument(t[1u64..4u64], asker), block_argument(t[4u64..7u64], asker)) else { return refused("argument.pos.missing.int", []) }
+    for pos in [start, end] {
+        if outside_world(pos) { return refused("argument.pos.outofworld", []) }
+        if (try host.get_block_in_dim(asker.dim, pos)) is .Err(_) { return refused("argument.pos.unloaded", []) }
+    }
+    let a = biome_corner(start)
+    let b = biome_corner(end)
+    let low = mc_world.BlockPos { x: std.num.min(a.x, b.x), y: std.num.min(a.y, b.y), z: std.num.min(a.z, b.z) }
+    let high = mc_world.BlockPos { x: std.num.max(a.x, b.x), y: std.num.max(a.y, b.y), z: std.num.max(a.z, b.z) }
+    let volume = (high.x - low.x + 1).to_u64() * (high.y - low.y + 1).to_u64() * (high.z - low.z + 1).to_u64()
+    let limit = host.rules.number("commandModificationBlockLimit")
+    if volume > limit { return refused("commands.fillbiome.toobig", ["$limit", "$volume"]) }
+    let first = dim_start_section_idx(asker.dim)
+    let size = dim_section_count(asker.dim)
+    let chunks: Vec<mc_world.ChunkPos> = []
+    // Refuse a missing middle chunk before touching any of the others.
+    for z in low.chunk_pos().z..=high.chunk_pos().z {
+        for x in low.chunk_pos().x..=high.chunk_pos().x {
+            if (try host.get_block_in_dim(asker.dim, mc_world.BlockPos { x: x * 16, y: low.y, z: z * 16 })) is .Err(_) { return refused("argument.pos.unloaded", []) }
+            chunks.push(mc_world.ChunkPos { x, z })
+        }
+    }
+    let count: i32 = 0
+    let changed: Vec<(mc_world.ChunkPos, Vec<u8>)> = []
+    host.swap_dim(asker.dim)
+    for cp in chunks.view_of() {
+        let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else { continue }
+        let diff: mc_world.BiomeChange = Shared.with_mutex(bucket.handle) { mut r =>
+            r.fill_biomes(cp, low, high, value, allowed, first, size)
+        }
+        bucket.release()
+        count += diff.matched
+        if !diff.sections.is_empty() && host.chunk_index.lookup(cp) is .Some(ci) {
+            host.chunk_cache[ci].dirty = true
+            host.chunk_cache[ci].dirty_save = true
+            if !host.chunk_cache[ci].base_nbt_bytes.is_empty() {
+                keep_biomes(mut host.chunk_cache[ci].biome_edits, diff.sections.view_of())
+            }
+        }
+        changed.push((cp, move diff.wire))
+    }
+    host.swap_dim(asker.dim)
+    send_biome_changes(mut slots, asker.dim, changed.view_of())
+    host.command_value = .Some(count)
+    worded("commands.fillbiome.success.count", ["$count", "${low.x}", "${low.y}", "${low.z}", "${high.x}", "${high.y}", "${high.z}"])
+}
+
+priv fn keep_biomes(mut edits: Vec<(i8, anvil.NbtTag)>, changes: [(i8, anvil.NbtTag)]) {
+    for entry in changes {
+        let y = entry.0
+        edits.retain({ prior => prior.0 != y })
+        edits.push(entry.clone())
+    }
+}

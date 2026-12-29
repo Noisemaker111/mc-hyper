@@ -60,7 +60,9 @@ pub struct LootContext {
     pub unbuilt: Vec<str> = []
     /// Nobody did it: a block that fell apart by itself.
     pub nobody: bool = false
-    pub pot: u64 = 0u64
+    /// Only the block registers a sherd provider. A direct table roll with
+    /// just a block state has none. An undecorated pot supplies four bricks.
+    pub pot: Option<u64> = .None
     pub occupants: Option<anvil.NbtTag> = .None
     /// The dye of an unshorn sheep, and the name an old release's table gave the item in hand.
     pub wool: str = ""
@@ -972,7 +974,7 @@ priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: Lo
                 loop {
                     let .Some(key) = names.next_elem()? else { break }
                     match plain_name(key.as_str()?) {
-                        "pot_decorations" => st.data.pot = ctx.pot,
+                        "pot_decorations" => st.data.pot = ctx.pot ?? 0u64,
                         "bees" => if ctx.occupants is .Some(tag) {
                             let bees = tag.clone()
                             carry(mut st, mut ctx, "bees", move bees)
@@ -1088,13 +1090,14 @@ priv fn roll_once(data: LootData, pool: std.json.Cursor, mut ctx: LootContext, m
         },
         "dynamic" => {
             let key = plain_name(entry.field("name")?.as_str()?)
-            if key == "sherds" && is_block(ctx.block, "decorated_pot") {
+            if key != "sherds" { ctx.unbuilt.push("dynamic $key") }
+            else if ctx.pot is .Some(pot) {
                 for i in 0u64..4u64 {
-                    let part = ((ctx.pot >> (i * 16u64)) & 65535u64).to_i32()
+                    let part = ((pot >> (i * 16u64)) & 65535u64).to_i32()
                     let st = if part == 0 { stack_named("brick", 1) } else { ItemStack { item_id: part, count: 1 } }
                     hand_out(data, st, mut ctx, mut out)?
                 }
-            } else { ctx.unbuilt.push("dynamic $key") }
+            }
         },
         "tag" => {
             if picks[chosen].item > 0 {
@@ -1221,7 +1224,7 @@ pub fn block_loot(mut host: WorldHost, state: u32, around: (u32, u32), tool: Ite
     let ctx = LootContext {
         rng: world_random(mut host.mech), block: state, above: around.0, below: around.1, tool, explosion, nobody,
     }
-    ctx.pot = kept.pot
+    if is_block(state, "decorated_pot") { ctx.pot = .Some(kept.pot) }
     if host.books.extras.at(kept.bees) is .Some(i) && host.books.extras.all[i].saved.get_view("minecraft:bees") is .Some(tag) {
         ctx.occupants = .Some(tag.to_owned())
     }

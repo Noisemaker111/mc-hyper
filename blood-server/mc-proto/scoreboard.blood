@@ -933,3 +933,29 @@ fn score_english(key: str) -> str {
         _ => key.clone(),
     }
 }
+
+/// One use per enable, including when setting the value to what it already was.
+/// @derived net/minecraft/server/commands/TriggerCommand
+@overflow(wrap)
+fn trigger_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let mode = if t.len() == 2u64 { "simple" } else if t.len() == 4u64 && (t[2] == "add" || t[2] == "set") { t[2] } else { return unknown_command(joined(t, 0u64)) }
+    let n = if mode == "simple" { 1i32 } else {
+        match command_integer(t, 3u64, -2147483648, 2147483647) { .Ok(v) => v, .Err(why) => return why }
+    }
+    host.command_value = .Some(0)
+    let .Some(who) = asker.who else { return refused("permissions.requires.player", []) }
+    let name = t[1]
+    let .Some(at) = host.scores.objective_at(name) else { return refused("arguments.objective.notFound", [name.clone()]) }
+    if host.scores.objectives[at].criteria != "trigger" { return refused("commands.trigger.failed.invalid", []) }
+    let holder = slots[who].conn.username
+    let .Some(i) = host.scores.score_at(holder, name) else { return refused("commands.trigger.failed.unprimed", []) }
+    if host.scores.scores[i].locked { return refused("commands.trigger.failed.unprimed", []) }
+    host.scores.scores[i].locked = true
+    let value = if mode == "set" { n } else { host.scores.scores[i].value + n }
+    let packets: Vec<ScorePacket> = []
+    host.scores.put(holder, name, value, mut packets)
+    for p in packets.view_of() { broadcast_to_all_play(mut slots, p.id, p.body.view_of()) }
+    host.command_value = .Some(value)
+    let title = formatted(host.scores.objectives[at])
+    if mode == "simple" { worded("commands.trigger.simple.success", [title]) } else { worded("commands.trigger.$mode.success", [title, "$n"]) }
+}
