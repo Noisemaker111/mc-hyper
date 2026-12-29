@@ -1,6 +1,127 @@
 /// Answers for what a block does about the block beside it (ask/AskBlockUpdates.java).
 namespace mc_proto
 
+priv fn dormant_nbt_str(tag: anvil.NbtTag) -> str {
+    match tag {
+        .Byte { v } => "${v}b",
+        .Short { v } => "${v}s",
+        .Int { v } => "$v",
+        .Long { v } => "${v}L",
+        .Float { v } => "${v}f",
+        .Double { v } => "${v}d",
+        .String { v } => "\"$v\"",
+        _ => "",
+    }
+}
+
+priv fn dormant_tile_saved(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if tile_data(dim, pos, mut host) is .Some(kept) {
+        for e in kept.entries.view_of() {
+            if e.name == "id" || e.name == "x" || e.name == "y" || e.name == "z" || e.name == "components" || e.name == "LastOutput" || e.name == "LastExecution" { continue }
+            out.insert(e.name.clone(), dormant_nbt_str(e.tag))
+        }
+    }
+    out
+}
+
+priv fn Asking.answer_dormant_update(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    let mid = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+    let state: u32 = get_block_or_air(host, mid)
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    let seed: i64 = if asked_word(words, "seed").is_empty() { 1i64 } else { level_whole(asked_word(words, "seed")) }
+    let spawning: bool = asked_word(words, "spawning") == "1"
+    let viewers_word: str = asked_word(words, "viewers")
+    let has_viewers: bool = !viewers_word.is_empty()
+    let viewers: i32 = if has_viewers { level_whole(viewers_word).to_i32() } else { 0 }
+    let in_nether: bool = asked_word(words, "dim") == "nether"
+    let nbt_word: str = asked_word(words, "nbt").replace("%20", " ")
+    let east_word: str = asked_word(words, "east").replace("%20", " ")
+
+    asked_clear(mut host, mut slots)
+    host.block_entities = BlockEntityStore.new()
+    host.lids.clear()
+    host.command_blocks = true
+    host.rules = GameRules.new()
+    host.rules.difficulty = 2u8
+    for ri in 0u64..host.rules.names.len() {
+        if host.rules.names[ri] == "doMobSpawning" { host.rules.values[ri] = if spawning { "true" } else { "false" } }
+    }
+    let dim: u8 = if in_nether { DIM_NETHER } else { DIM_OVERWORLD }
+    if in_nether {
+        host.swap_dim(DIM_NETHER)
+        let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x: ASKED_X >> 4, z: ASKED_Z >> 4 })
+        let _ = try host.set_block(mid, state)
+    } else {
+        if block_entity_kind_for_state(state) is .Some(kind) { let _ = host.block_entities.ensure_at(mid, kind) }
+        if !nbt_word.is_empty() {
+            if read_snbt(nbt_word) is .Some(tags) { let _ = install_block_data(tags, state, DIM_OVERWORLD, mid, mut host) }
+        }
+        if !east_word.is_empty() {
+            let ep = step(mid, EAST)
+            let es = get_block_or_air(host, ep)
+            if read_snbt(east_word) is .Some(tags) { let _ = install_block_data(tags, es, DIM_OVERWORLD, ep, mut host) }
+        }
+        if has_viewers {
+            host.lids.push(Lid { dim: DIM_OVERWORLD, pos: mid, block: block_number(state), viewers, recheck: true })
+        }
+    }
+    let before_tile: Map<str, str> = if !nbt_word.is_empty() { dormant_tile_saved(mut host, dim, mid) } else { Map.new() }
+    host.dice = JavaRandom.from_long(seed)
+    host.updates.notes.clear()
+    host.updates.events.clear()
+    if thing.starts_with("block-tick/") {
+        run_tick(mut slots, mut host, ScheduledBlockTick { trigger_tick: host.world_age, priority: 0i8, seq: 0u64, pos: mid, kind: TICK_KIND_BLOCK, dim, what: mc_world.state_block_idx(state).to_u32() })
+    } else if thing.starts_with("block-onPlace/") {
+        on_placed(mut host, mid, state, mc_world.AIR_STATE, false)
+    } else if thing.starts_with("block-randomTick/") {
+        random_tick(mut host, mid, state)
+    } else {
+        update_neighbor(mut host, mid, get_block_or_air(host, step(mid, WEST)), step(mid, WEST))
+    }
+    let seen: Vec<str> = []
+    if !in_nether {
+        for n in host.updates.notes.view_of() { if n.kind == NOTE_LEVEL_EVENT { seen.push("event=${n.a},${n.b}") } }
+    }
+    for e in host.updates.events.view_of() { seen.push("queue=${e.pos.x - ASKED_X},${e.pos.y - ASKED_Y},${e.pos.z - ASKED_Z},${e.first},${e.second}") }
+    for lid in host.lids.view_of() {
+        if lid.swings && lid.block != BLOCK_ID_BARREL {
+            seen.push("queue=${lid.pos.x - ASKED_X},${lid.pos.y - ASKED_Y},${lid.pos.z - ASKED_Z},1,${lid.viewers}")
+        }
+    }
+    let mv = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() { if mv.alive[i] != mc_tick.MOB_GONE { seen.push("born=${mc_tick.mob_kind_name(mv.kind[i])}") } }
+    for _ in host.drops.items.view_of() { seen.push("born=item") }
+    for _ in host.mech.primed_tnt.view_of() { seen.push("born=tnt") }
+    if !nbt_word.is_empty() {
+        let after_tile = dormant_tile_saved(mut host, dim, mid)
+        let keys: Vec<str> = []
+        for k in before_tile.keys_view() { keys.push(k.clone()) }
+        for k in after_tile.keys_view() { if !before_tile.contains(k) { keys.push(k.clone()) } }
+        keys.sort()
+        for k in keys.view_of() {
+            let bv = before_tile.get(k) ?? ""
+            let av = after_tile.get(k) ?? ""
+            if bv != av { seen.push("saved.$k=$av") }
+        }
+    }
+    if in_nether {
+        let after_state = get_block_or_air(host, mid)
+        if after_state != state { seen.push("0,0,0,$after_state") }
+        let _ = try host.set_block(mid, mc_world.AIR_STATE)
+        host.swap_dim(DIM_NETHER)
+    } else {
+        let diff = std.bytes.Bytes.with_capacity(256u64)
+        a.changes(mut host, mut diff, true)
+        if diff.len() != 0u64 { seen.push(std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }) }
+    }
+    host.command_blocks = false
+    host.lids.clear()
+    host.rules = GameRules.new()
+    out.push_str(std.text.join(seen, " "))
+}
+
 priv fn Asking.answer_live_update(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     let mid = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
     let state: u32 = get_block_or_air(host, mid)
@@ -18,6 +139,11 @@ priv fn Asking.answer_live_update(mut a: Asking, mut host: WorldHost, mut slots:
     let seen: Vec<str> = []
     for n in host.updates.notes.view_of() { if n.kind == NOTE_LEVEL_EVENT { seen.push("event=${n.a},${n.b}") } }
     for e in host.updates.events.view_of() { seen.push("queue=${e.pos.x - ASKED_X},${e.pos.y - ASKED_Y},${e.pos.z - ASKED_Z},${e.first},${e.second}") }
+    for lid in host.lids.view_of() {
+        if lid.swings && lid.block != BLOCK_ID_BARREL {
+            seen.push("queue=${lid.pos.x - ASKED_X},${lid.pos.y - ASKED_Y},${lid.pos.z - ASKED_Z},1,${lid.viewers}")
+        }
+    }
     let mv = host.mobs.mobs.view_of()
     for i in 0u64..host.mobs.len() { if mv.alive[i] != mc_tick.MOB_GONE { seen.push("born=${mc_tick.mob_kind_name(mv.kind[i])}") } }
     for _ in host.drops.items.view_of() { seen.push("born=item") }
@@ -53,16 +179,19 @@ fn Asking.answer_update(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     } else if thing.starts_with("block-neighborChanged/") {
         let first = a.word()
         if first == "live" { a.answer_live_update(mut host, mut slots, mut out, thing); return }
+        if first == "dormant" { a.answer_dormant_update(mut host, mut slots, mut out, thing); return }
         let side: u64 = (std.num.parse_i64(first) catch { _ => 0i64 }).to_u64()
         update_neighbor(mut host, mid, a.number().to_u32(), step(mid, side))
     } else if thing.starts_with("block-tick/") {
         let first = a.word()
         if first == "live" { a.answer_live_update(mut host, mut slots, mut out, thing); return }
+        if first == "dormant" { a.answer_dormant_update(mut host, mut slots, mut out, thing); return }
         host.dice = JavaRandom.from_long(std.num.parse_i64(first) catch { _ => 0i64 })
         if mc_world.is_fire_state(state) { eval_fire_tick(mut host, mid, host.world_age) } else { block_tick(mut host, mid, state) }
     } else if thing.starts_with("block-onPlace/") {
         let first = a.word()
         if first == "live" { a.answer_live_update(mut host, mut slots, mut out, thing); return }
+        if first == "dormant" { a.answer_dormant_update(mut host, mut slots, mut out, thing); return }
         on_placed(mut host, mid, state, mc_world.AIR_STATE, false)
     } else {
         return
@@ -72,6 +201,9 @@ fn Asking.answer_update(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
 
 fn Asking.route_updates(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     if thing.starts_with("block-randomTick/") {
+        let saved = a.at
+        if a.word() == "dormant" { a.answer_dormant_update(mut host, mut slots, mut out, thing); return true }
+        a.at = saved
         let mid = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
         let state: u32 = a.number().to_u32()
         host.dice = JavaRandom.from_long(a.number())

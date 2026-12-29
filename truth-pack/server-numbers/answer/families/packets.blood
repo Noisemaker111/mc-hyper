@@ -84,8 +84,12 @@ priv fn packet_uuid_str(u: [u8]) -> str {
     "${s[0u64..8u64]}-${s[8u64..12u64]}-${s[12u64..16u64]}-${s[16u64..20u64]}-${s[20u64..32u64]}"
 }
 
-priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+priv fn answer_to_client_packet(key: str, words: Vec<str>, jar: str, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     match key {
+        "status/to-client/status_response" => {
+            packet_wire_out(0x00, status_payload("a", .None, .None).view_of(), mut out)
+            true
+        },
         "status/to-client/pong_response" => {
             let cfg = ServerConfig.default()
             let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
@@ -100,11 +104,14 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
             packet_first_frame(conn.tx.view_of(), mut out)
         },
         "login/to-client/game_profile" => {
-            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
-            conn.username = asked_word(words, "name")
-            conn.uuid = packet_uuid_a()
-            send_profile(mut conn)
-            packet_first_frame(conn.tx.view_of(), mut out)
+            packet_wire_out(0x02, profile_payload(packet_uuid_a().view_of(), asked_word(words, "name"), [], false).view_of(), mut out)
+            true
+        },
+        "login/to-client/cookie_request" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Login
+            if !request_cookie(mut c, "minecraft:stone") { return false }
+            packet_first_frame(c.tx.view_of(), mut out)
         },
         "login/to-client/login_compression" => {
             let cfg = ServerConfig.default()
@@ -118,6 +125,198 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
             let tmp: Vec<SessionSlot> = [move s]
             let _ = login_turn(mut tmp, cfg, mut host)
             packet_first_frame(tmp[0u64].conn.tx.view_of(), mut out)
+        },
+        "configuration/to-client/cookie_request" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.ConfigWaitKnownPacks
+            if !request_cookie(mut c, "minecraft:stone") { return false }
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "configuration/to-client/custom_payload" => {
+            packet_wire_out(0x01, brand_payload(asked_word(words, "value")).view_of(), mut out)
+            true
+        },
+        "configuration/to-client/disconnect" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.ConfigWaitKnownPacks
+            common_disconnect(mut c, "", asked_word(words, "text"))
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "configuration/to-client/keep_alive" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.ConfigWaitKnownPacks
+            challenge_player(mut c, packet_parse_i64(words, "id"))
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "configuration/to-client/ping" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.ConfigWaitKnownPacks
+            ping_client(mut c, packet_parse_i32(words, "id"))
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "configuration/to-client/reset_chat" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.ConfigWaitKnownPacks
+            reset_client_chat(mut c)
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "configuration/to-client/registry_data" => {
+            packet_wire_out(0x07, build_bare_registry_packet("minecraft:overworld", []).view_of(), mut out)
+            true
+        },
+        "configuration/to-client/resource_pack_pop" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.ConfigWaitKnownPacks
+            withdraw_pack(mut c, .None)
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "configuration/to-client/resource_pack_push" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.ConfigWaitKnownPacks
+            offer_pack(mut c, ServerPack { id: packet_uuid_a(), url: "a", hash: "a", required: false, prompt: "" })
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "configuration/to-client/store_cookie" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.ConfigWaitKnownPacks
+            if !store_cookie(mut c, "minecraft:stone", []) { return false }
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "configuration/to-client/transfer" => {
+            packet_wire_out(0x0b, transfer_payload("a", 1).view_of(), mut out)
+            true
+        },
+        "configuration/to-client/update_enabled_features" => {
+            packet_wire_out(0x0c, enabled_features([]).view_of(), mut out)
+            true
+        },
+        "configuration/to-client/update_tags" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.ConfigWaitKnownPacks
+            send_registry_tags(mut c, encode_registry_tags([]).view_of())
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "configuration/to-client/custom_report_details" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.ConfigWaitKnownPacks
+            if !report_details(mut c, []) { return false }
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "configuration/to-client/server_links" => {
+            packet_wire_out(0x10, server_links([]).view_of(), mut out)
+            true
+        },
+        "play/to-client/cookie_request" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            if !request_cookie(mut c, "minecraft:stone") { return false }
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/custom_payload" => {
+            packet_wire_out(0x19, brand_payload(asked_word(words, "value")).view_of(), mut out)
+            true
+        },
+        "play/to-client/disconnect" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            common_disconnect(mut c, "", asked_word(words, "text"))
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/keep_alive" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            challenge_player(mut c, packet_parse_i64(words, "id"))
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/ping" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            ping_client(mut c, 1)
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/pong_response" => {
+            packet_wire_out(0x36, time_payload(1i64).view_of(), mut out)
+            true
+        },
+        "play/to-client/resource_pack_pop" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            withdraw_pack(mut c, .None)
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/resource_pack_push" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            offer_pack(mut c, ServerPack { id: packet_uuid_a(), url: "a", hash: "a", required: false, prompt: "" })
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/store_cookie" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            if !store_cookie(mut c, "minecraft:stone", []) { return false }
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/tab_list" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            player_list_text(mut c, json_string("a"), json_string("a"))
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/update_tags" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            send_registry_tags(mut c, encode_registry_tags([]).view_of())
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/custom_report_details" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            if !report_details(mut c, []) { return false }
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/player_look_at" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            turn_player(mut c, Facing { x: 0.0, y: 0.0, z: 0.0, entity: .Some(42), eyes: false })
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/move_vehicle" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            c.hotbar[0] = asked_item("carrot_on_a_stick")
+            let eid = host.put_mob(mc_tick.MOB_KIND_PIG, 0.0, 0.0, 0.0, 0)
+            let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
+            let mv = host.mobs.mobs.view_of_mut()
+            mv.saddled[mi] = 1u8
+            c.seated_on = eid
+            let body = std.bytes.Bytes.with_capacity(32u64)
+            write_f64_be(mut body, 100.0)
+            write_f64_be(mut body, 0.0)
+            write_f64_be(mut body, 0.0)
+            write_f32_be(mut body, 0.0f32)
+            write_f32_be(mut body, 0.0f32)
+            let .Ok(_) = try ride_move(mut c, mut host, body.view_of()) else { return false }
+            host.mobs.discard(mi)
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/place_ghost_recipe" => {
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            let recipe = asked_word(words, "recipe")
+            let win = packet_parse_i32(words, "window").to_u8()
+            slots[1u64].conn.open_window_id = win
+            slots[1u64].conn.open_container_kind = CONTAINER_CRAFTING_TABLE
+            slots[1u64].conn.game_mode = 0
+            for i in 0u64..slots[1u64].conn.hotbar.len() { slots[1u64].conn.hotbar[i] = ItemStack.empty() }
+            for i in 0u64..slots[1u64].conn.craft_grid.len() { slots[1u64].conn.craft_grid[i] = ItemStack.empty() }
+            let _ = slots[1u64].conn.unlocked.known.insert(recipe.clone())
+            slots[1u64].conn.tx.clear()
+            recipe_clicked(mut slots, 1u64, win, recipe, false, mut host)
+            slots[1u64].conn.open_window_id = 0u8
+            packet_find_frame(slots[1u64].conn.tx.view_of(), S2C_PLACE_GHOST_RECIPE, mut out)
+        },
+        "play/to-client/server_links" => {
+            packet_wire_out(0x7b, server_links([]).view_of(), mut out)
+            true
         },
         "configuration/to-client/select_known_packs" => {
             let shared = build_shared_payloads()
@@ -757,6 +956,14 @@ priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut hos
     conn.z = -5.25
     let actions: Vec<ClientAction> = []
     match key {
+        "handshake/to-server/intention" => {
+            let cfg = ServerConfig.default()
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            let .Ok(_) = try handle_intention(mut c, payload, cfg) else { return false }
+            let intent: str = match c.phase { .Status => "status", .Login => "login", _ => "transfer" }
+            out.push_str("protocol=${c.protocol_version} host=${c.requested_host} port=${c.requested_port} intent=$intent")
+            true
+        },
         "login/to-server/hello" => {
             let cfg = ServerConfig.default()
             cfg.offline_uuids = false
@@ -804,6 +1011,58 @@ priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut hos
             if rid != 1 { return false }
             let .Ok((t, _)) = try read_i64_be(conn.tx.view_of(), body) else { return false }
             out.push_str("time=$t")
+            true
+        },
+        "configuration/to-server/client_information" | "play/to-server/client_information" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = if key.starts_with("play/") { ConnPhase.Play } else { ConnPhase.ConfigWaitKnownPacks }
+            let .Ok(true) = try handle_common(mut c, packet_id, payload, false) else { return false }
+            out.push_str("locale=${c.locale} view=${c.common.options.distance}")
+            true
+        },
+        "configuration/to-server/custom_payload" | "play/to-server/custom_payload" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = if key.starts_with("play/") { ConnPhase.Play } else { ConnPhase.ConfigWaitKnownPacks }
+            let .Ok(true) = try handle_common(mut c, packet_id, payload, false) else { return false }
+            if key.starts_with("play/") { out.push_str("ok=true") } else { out.push_str("channel=${c.common.channel}") }
+            true
+        },
+        "configuration/to-server/keep_alive" | "play/to-server/keep_alive" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = if key.starts_with("play/") { ConnPhase.Play } else { ConnPhase.ConfigWaitKnownPacks }
+            let .Ok(true) = try handle_common(mut c, packet_id, payload, false) else { return false }
+            if !c.should_close { return false }
+            out.push_str("id=${c.common.last_alive}")
+            true
+        },
+        "configuration/to-server/pong" | "play/to-server/pong" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = if key.starts_with("play/") { ConnPhase.Play } else { ConnPhase.ConfigWaitKnownPacks }
+            let .Ok(true) = try handle_common(mut c, packet_id, payload, false) else { return false }
+            if key.starts_with("play/") { out.push_str("ok=true") } else { out.push_str("id=${c.common.pong}") }
+            true
+        },
+        "configuration/to-server/resource_pack" | "play/to-server/resource_pack" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = if key.starts_with("play/") { ConnPhase.Play } else { ConnPhase.ConfigWaitKnownPacks }
+            let .Ok(true) = try handle_common(mut c, packet_id, payload, false) else { return false }
+            if key.starts_with("play/") { out.push_str("ok=true") } else { out.push_str("uuid=${c.common.pack_id} action=${c.common.pack_result}") }
+            true
+        },
+        "play/to-server/cookie_response" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            let .Ok(true) = try handle_common(mut c, packet_id, payload, false) else { return false }
+            if !c.should_close { return false }
+            out.push_str("ok=true")
+            true
+        },
+        "play/to-server/ping_request" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            let .Ok(true) = try handle_common(mut c, packet_id, payload, false) else { return false }
+            if c.tx.is_empty() { return false }
+            out.push_str("ok=true")
             true
         },
         "configuration/to-server/select_known_packs" => {
@@ -1040,7 +1299,7 @@ fn Asking.route_packets(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     while a.more() { words.push(a.word()) }
     let key: str = thing[7u64..thing.len()].clone().split("~")[0u64].clone()
     if key.contains("/to-client/") {
-        if !answer_to_client_packet(key, words, mut host, mut slots, mut out) { out.push_byte(63u8) }
+        if !answer_to_client_packet(key, words, jar, mut host, mut slots, mut out) { out.push_byte(63u8) }
         return true
     }
     let hex = asked_word(words, "wire")
