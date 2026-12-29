@@ -128,6 +128,7 @@ priv fn asked_command_world(host: WorldHost) -> Map<str, str> {
         for key in state.keys_view() { world.insert("world.pig.$key", state.lookup(key) ?? "") }
     }
     asked_board(host.scores, mut world)
+    asked_flat("world.bar", host.bars, mut world)
     world
 }
 
@@ -236,6 +237,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     // The game test world disables weather and monster spawns, and Scene.open stops random ticks.
     host.storage = CommandStorage {}
     host.scores = ScoreBoard {}
+    host.bars = anvil.NbtCompound.new()
     host.rules = GameRules.new()
     host.rules.difficulty = DIFFICULTY_NORMAL
     host.set_day_time(6000i64)
@@ -251,8 +253,12 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     }
     let cfg = ServerConfig.default()
     for setup in asked_word(words, "first").split(";") {
+        // The in-memory world already has active ground around the player.
         if setup.is_empty() || setup == "~loaded" { continue }
         let (said, _) = execute_admin_command(.Some(1u64), asked_line(setup), cfg, mut slots, mut host)
+        // Setup can address a bar which does not exist. AskCommands discards that reply
+        // and still runs the question, just as for a missing entity.
+        if said.starts_with("$REFUSED_MARK${WORDED_MARK}commands.bossbar.unknown$WORDED_MARK") { continue }
         if is_refused(said) && said != refused("argument.entity.notfound.entity", []) { a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
     }
     // AskMobs.dice resets the player and level again after setup.

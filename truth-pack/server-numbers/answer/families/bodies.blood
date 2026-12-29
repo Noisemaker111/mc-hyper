@@ -55,9 +55,9 @@ fn Asking.route_bodies(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     let name = short_name(state)
     let surface = landing_surface(state_around(host.books.pack.facts, state))
     let known = if enters { feels_bodies(state) } else if op == "block-stepOn" {
-        name == "turtle_egg" || name == "redstone_ore" || name == "deepslate_redstone_ore"
+        name == "slime_block" || name == "magma_block" || name == "turtle_egg" || name == "redstone_ore" || name == "deepslate_redstone_ore"
     } else if op == "block-updateEntityAfterFallOn" { surface == .Bed || surface == .Slime } else {
-        surface == .Bed || surface == .Slime || mc_world.is_farmland_state(state) || name == "turtle_egg" || state_around(host.books.pack.facts, state) & FACT_SOFT != 0u16
+        surface == .Bed || surface == .Slime || mc_world.is_farmland_state(state) || name == "powder_snow" || name == "pointed_dripstone" || name == "turtle_egg" || state_around(host.books.pack.facts, state) & FACT_SOFT != 0u16
     }
     if !known { out.push_byte(63u8); return true }
     let words: Vec<str> = []
@@ -73,17 +73,23 @@ fn Asking.route_bodies(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     if enters {
         body_enters(mut slots, mut host, b, pos, state)
     } else if op == "block-stepOn" {
-        trodden_on(mut host, b, pos, state)
+        if name == "magma_block" { step_on_magma(mut slots, mut host, b, sneaks) }
+        else if name == "slime_block" {
+            let velocity: [f64; 3] = [0.1, -0.8, 0.05]
+            step_on_slime(mut velocity, sneaks)
+            if velocity[0] != 0.1 { seen.insert("other.Motion.0", asked_number(velocity[0])) }
+            if velocity[2] != 0.05 { seen.insert("other.Motion.2", asked_number(velocity[2])) }
+        } else { step_on_ground(mut host, b, pos, state, sneaks) }
     } else if op == "block-updateEntityAfterFallOn" {
         let after = mc_rules.landing_speed(surface, -0.8, sneaks, b.living)
         if after != -0.8 { seen.insert("other.Motion.1", asked_number(after)) }
     } else {
         let far = std.num.parse_f64(asked_word(words, "far")) catch { _ => 0.0 }
         let ground = state_around(host.books.pack.facts, state)
-        if b.mob is .Some(mi) { let _ = mob_lands(mut slots, mut host, mi, far.to_f32(), ground) }
+        if b.mob is .Some(mi) { let _ = mob_lands_on(mut slots, mut host, mi, far.to_f32(), ground, state, sneaks) }
         if b.player is .Some(si) {
             fallen_on(mut host, b, pos, state, far.to_f32())
-            player_lands(mut slots, si, far.to_f32(), ground)
+            player_lands_on(mut slots, si, far.to_f32(), ground, state)
         }
     }
     let changes: Map<str, str> = Map.new()
