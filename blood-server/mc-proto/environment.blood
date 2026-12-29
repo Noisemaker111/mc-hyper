@@ -244,7 +244,7 @@ pub fn player_lands(mut slots: Vec<SessionSlot>, si: u64, landed: f32, floor: u1
 
 /// @derived net/minecraft/world/level/block/PowderSnowBlock.fallOn
 /// @derived net/minecraft/world/level/block/HoneyBlock.fallOn
-fn player_lands_on(mut slots: Vec<SessionSlot>, si: u64, landed: f32, floor: u16, state: u32) {
+pub fn player_lands_on(mut slots: Vec<SessionSlot>, si: u64, landed: f32, floor: u16, state: u32) {
     let (dim, x, y, z, id) = (slots[si].conn.dimension, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, slots[si].conn.entity_id)
     let honey = is_block(state, "honey_block")
     let powder = is_block(state, "powder_snow")
@@ -262,7 +262,15 @@ fn player_lands_on(mut slots: Vec<SessionSlot>, si: u64, landed: f32, floor: u16
         let how = if landed > 5.0f32 { "fell from a high place" } else { "hit the ground too hard" }
         harm(mut slots, si, lost.to_f32(), DAMAGE_TYPE_FALL, how)
     }
-    if honey { play_named(mut slots, dim, "block.honey_block.fall", SOURCE_PLAYERS, x, y, z, 0.5f32, 0.75f32, id) }
+    if honey {
+        play_named(mut slots, dim, "block.honey_block.fall", SOURCE_PLAYERS, x, y, z, 0.5f32, 0.75f32, id)
+    } else if state != mc_world.AIR_STATE {
+        let (step, loud, pitch) = step_sound(state)
+        if !step.is_empty() {
+            let fall: str = if step == "block.vine.step" { "block.grass.fall" } else { step.replace(".step", ".fall") }
+            play_named(mut slots, dim, fall, SOURCE_PLAYERS, x, y, z, loud * 0.5f32, pitch * 0.75f32, id)
+        }
+    }
 }
 
 /// One tick of the world acting on every player.

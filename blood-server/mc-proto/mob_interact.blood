@@ -937,6 +937,29 @@ priv fn step_admiring(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
     }
 }
 
+/// @derived net/minecraft/world/entity/decoration/ArmorStand.interactAt
+pub fn armor_stand_interact_at(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, mi: u64) -> str {
+    if si >= slots.len() || mi >= host.mobs.len() { return CLICK_PASS }
+    if slots[si].conn.game_mode == 3 { return CLICK_PASS }
+    let slot_i: u64 = std.num.clamp(slots[si].conn.held_slot.to_i64(), 0i64, 8i64).to_u64()
+    let held: ItemStack = slots[si].conn.hotbar[slot_i]
+    if held.is_empty() { return CLICK_PASS }
+    let name: str = item_name_1211(held.item_id)
+    if name == "name_tag" { return CLICK_PASS }
+    let aslot: i32 = if name.ends_with("_boots") { 2 }
+        else if name.ends_with("_leggings") { 3 }
+        else if name.ends_with("_chestplate") || name == "elytra" { 4 }
+        else if name.ends_with("_helmet") || name == "carved_pumpkin" || name.ends_with("_head") || name.ends_with("_skull") { 5 }
+        else { -1 }
+    if aslot >= 0 {
+        let tags = mob_tags(host, mi)
+        set_gear(mut tags, aslot.to_u64(), stack_tag(ItemStack { item_id: held.item_id, count: 1, data: held.data }, host.books))
+        be_as_tagged(mut host, mi, move tags)
+        return CLICK_SUCCESS
+    }
+    CLICK_FAIL
+}
+
 /// A villager with nothing to sell shakes its head; one that has wares is left to the trading screen.
 ///
 /// @derived net/minecraft/world/entity/npc/Villager.mobInteract
