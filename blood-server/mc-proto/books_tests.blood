@@ -67,11 +67,15 @@ test "a comparator reads a lectern by its page and a crafter by its filled slots
     let pos = mc_world.BlockPos { x: 4, y: 100, z: 4 }
     let book = host.books.edited(quill(), BookEdit { slot: 0, pages: ["a", "b", "c", "d"], title: .None }, "Steve") ?? ItemStack.empty()
     let at: u64 = host.block_entities.ensure_at(pos, .Lectern)
-    let read: Vec<i32> = [analog_signal(host, pos, LECTERN_FIRST)]
+    let empty = with_flag(LECTERN_FIRST, "has_book", false)
+    let occupied = with_flag(LECTERN_FIRST, "has_book", true)
+    let read: Vec<i32> = [analog_signal(host, pos, empty)]
+    // The block state enables the page signal even before the book data arrives.
+    assert analog_signal(host, pos, occupied) == 14
     host.block_entities.entries[at].slots[0] = book
     for page in 0i32..4i32 {
         host.block_entities.entries[at].page = page
-        read.push(analog_signal(host, pos, LECTERN_FIRST))
+        read.push(analog_signal(host, pos, occupied))
     }
     let beside = mc_world.BlockPos { x: 6, y: 100, z: 4 }
     let crafter: u64 = host.block_entities.ensure_at(beside, .Crafter)

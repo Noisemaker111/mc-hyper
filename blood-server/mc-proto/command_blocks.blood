@@ -1,0 +1,61 @@
+/// Command block storage, redstone input and comparator output.
+///
+/// @derived net/minecraft/world/level/block/entity/CommandBlockEntity
+namespace mc_proto
+
+/// @derived net/minecraft/world/level/BaseCommandBlock.load
+/// @derived net/minecraft/world/level/BaseCommandBlock.save
+priv fn command_block_tags(given: anvil.NbtCompound) -> anvil.NbtCompound {
+    let out = anvil.NbtCompound.new()
+    out.push("Command", anvil.NbtTag.String { v: pd_str(given, "Command") })
+    out.push("SuccessCount", anvil.NbtTag.Int { v: mc_world.compound_int_or(given, "SuccessCount", 0) })
+    for key in ["TrackOutput", "UpdateLastExecution", "powered", "conditionMet", "auto"] {
+        let usual = key == "TrackOutput" || key == "UpdateLastExecution"
+        let on = if given.contains(key) { tag_is_on(given, key) } else { usual }
+        out.push(key.clone(), anvil.NbtTag.Byte { v: if on { 1i8 } else { 0i8 } })
+    }
+    for key in ["CustomName", "LastOutput"] {
+        if key == "LastOutput" && !tag_is_on(out, "TrackOutput") { continue }
+        if given.get_view(key) is .Some(.String { v }) && component_tag(v).is_some() { out.push(key.clone(), anvil.NbtTag.String { v: v.clone() }) }
+    }
+    let last = pd_int(given, "LastExecution") ?? 0i64
+    if last > 0i64 && tag_is_on(out, "UpdateLastExecution") { out.push("LastExecution", anvil.NbtTag.Long { v: last }) }
+    if given.get_view("components") is .Some(c) { out.push("components", c.to_owned()) }
+    move out
+}
+
+/// @derived net/minecraft/world/level/block/CommandBlock.getAnalogOutputSignal
+priv fn command_success(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
+    let .Some(i) = host.block_entities.get_index(pos) else { return 0 }
+    if host.block_entities.entries[i].kind != .CommandBlock { return 0 }
+    mc_world.compound_int_or(host.block_entities.entries[i].named, "SuccessCount", 0)
+}
+
+/// @derived net/minecraft/world/level/block/entity/CommandBlockEntity.markConditionMet
+/// @derived net/minecraft/world/level/block/entity/CommandBlockEntity.scheduleTick
+priv fn schedule_command(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, i: u64) {
+    if short_name(state) == "chain_command_block" { return }
+    let behind = step(pos, opposite(facing_of(state)))
+    let met = !is_on(state, "conditional") || command_success(host, behind) > 0
+    host.block_entities.entries[i].named.set("conditionMet", anvil.NbtTag.Byte { v: if met { 1i8 } else { 0i8 } })
+    tick_later(mut host, pos, state, 1i64, 0i8)
+}
+
+/// @derived net/minecraft/world/level/block/entity/CommandBlockEntity.setAutomatic
+priv fn command_installed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let .Some(i) = host.block_entities.get_index(pos) else { return }
+    if tag_is_on(host.block_entities.entries[i].named, "auto") && !tag_is_on(host.block_entities.entries[i].named, "powered") {
+        schedule_command(mut host, pos, state, i)
+    }
+}
+
+/// @derived net/minecraft/world/level/block/CommandBlock.neighborChanged
+priv fn power_command(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let i = host.block_entities.ensure_at(pos, .CommandBlock)
+    let now = has_signal(host, pos)
+    if now == tag_is_on(host.block_entities.entries[i].named, "powered") { return }
+    host.block_entities.entries[i].named.set("powered", anvil.NbtTag.Byte { v: if now { 1i8 } else { 0i8 } })
+    host.block_entities.entries[i].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    if now && !tag_is_on(host.block_entities.entries[i].named, "auto") { schedule_command(mut host, pos, state, i) }
+}

@@ -31,10 +31,11 @@ priv fn brew(mut be: LiveBlockEntity) -> i32 {
 }
 
 /// One tick: whether the progress shown changed, whether any slot did, and the emptied container
-/// (or 0) that no longer fits and spills out of the stand.
+/// (or 0) that no longer fits and spills out of the stand, and whether the brew finished.
 ///
 /// @derived net/minecraft/world/level/block/entity/BrewingStandBlockEntity.serverTick
-pub fn step_brewing(mut be: LiveBlockEntity) -> (bool, bool, i32) {
+pub fn step_brewing(mut be: LiveBlockEntity) -> (bool, bool, i32, bool) {
+    let completed = false
     let changed = false
     let moved = false
     let spilled: i32 = 0
@@ -47,20 +48,19 @@ pub fn step_brewing(mut be: LiveBlockEntity) -> (bool, bool, i32) {
     }
     if be.cook_time > 0i16 {
         changed = true
-        if !brewable(be) {
-            // The ingredient or the last bottle was taken out.
+        be.cook_time -= 1i16
+        if be.cook_time == 0i16 && brewable(be) {
+            completed = true
+            spilled = brew(mut be)
+            moved = true
+        } else if be.slots[3].item_id != be.brewing_item || !brewable(be) {
             be.cook_time = 0i16
-        } else {
-            be.cook_time -= 1i16
-            if be.cook_time == 0i16 {
-                spilled = brew(mut be)
-                moved = true
-            }
         }
     } else if be.burn_time > 0i16 && brewable(be) {
         be.burn_time -= 1i16
         be.cook_time = BREW_TICKS
+        be.brewing_item = be.slots[3].item_id
         changed = true
     }
-    (changed, moved, spilled)
+    (changed, moved, spilled, completed)
 }

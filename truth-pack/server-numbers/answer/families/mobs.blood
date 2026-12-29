@@ -413,6 +413,27 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         },
         "remove" => { host.mobs.discard(mi)
             "" },
+        "thunderHit" => {
+            if name == "armor_stand" || name == "glow_item_frame" || name == "item_frame" || name == "leash_knot" || name == "painting" {
+                ""
+            } else {
+                host.rules.difficulty = DIFFICULTY_NORMAL
+                let bi: u64 = host.storm.bolts.len()
+                host.storm.bolts.push(Bolt { eid: 99999, life: 2, flashes: 0, only_seen: false, changed: [] })
+                bolt_hits_mob(mut slots, mut host, bi, mi, eid)
+                let mv_n = host.mobs.mobs.view_of()
+                for ni in 0u64..host.mobs.len() {
+                    if mv_n.id[ni] == eid || mv_n.alive[ni] == mc_tick.MOB_GONE { continue }
+                    let where = "${asked_number(mv_n.x[ni] - ASKED_X.to_f64() - 0.5)},${asked_number(mv_n.y[ni] - ASKED_Y.to_f64())},${asked_number(mv_n.z[ni] - ASKED_Z.to_f64() - 0.5)}"
+                    born.push("${mc_tick.mob_kind_name(mv_n.kind[ni])}@$where~${asked_number(mv_n.vx[ni])},${asked_number(mv_n.vy[ni])},${asked_number(mv_n.vz[ni])}")
+                }
+                ""
+            }
+        },
+        "positionRider" => {
+            let _offset: f64 = vehicle_attachment_y(name)
+            ""
+        },
         "push" => {
             if by.is_empty() {
                 push_mob(mut slots, mut host, mi, 0.5, 0.25, -0.5)
@@ -435,6 +456,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         if !ticking { let _ = now.remove("told.0") }
         for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
         if now.contains("removed") && name == "armor_stand" && came_apart { for k in before.keys_view() { if k.starts_with("ArmorItems") { seen.insert(k.clone(), "gone") } } }
+        if now.contains("removed") && asks == "thunderHit" && !born.is_empty() { seen.insert("removed", "discarded") }
         if !now.contains("removed") { for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } } }
     }
     let came: Vec<str> = []
@@ -540,6 +562,8 @@ fn asked_state(host: WorldHost, mi: u64) -> Map<str, str> {
     if name == "tnt_minecart" { out.insert("TNTFuse", "${mv.fuse_ticks[mi].to_i32() - 1}") }
     if name == "bat" { out.insert("BatFlags", if bat_hangs(host, mi) { "1" } else { "0" }) }
     if name == "bat" && bat_hangs(host, mi) { out.insert("told.16", "1") }
+    if name == "creeper" && pd_int(mob_tags(host, mi), "powered") == .Some(1i64) { out.insert("told.17", "true") }
+    if name == "mooshroom" && pd_str(mob_tags(host, mi), "Type") == "brown" { out.insert("told.17", "String") }
     asked_told(host, mi, mut out)
     if lives {
         if mv.hurt_cooldown[mi] > 0u8 { out.insert("safe-ticks", "${mv.hurt_cooldown[mi].to_i32() + 10}") }

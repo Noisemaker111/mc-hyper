@@ -65,9 +65,6 @@ priv fn kind_removed(mut host: WorldHost, pos: mc_world.BlockPos, kind: u16, sta
         if is_on(state, "powered") { update_neighbors_at(mut host, step(pos, opposite(facing_of(state))), state, NO_SIDE) }
     } else if kind == ACTS_SCULK || kind == ACTS_CALIBRATED {
         if shape_prop(state, "sculk_sensor_phase") == "active" { wake_sculk(mut host, pos, state) }
-    } else if kind == ACTS_COMMAND {
-        let dim: u8 = host.tick_sched.dim
-        host.updates.commanded.retain({ c => c.0 != dim || c.1 != pos })
     } else if kind == ACTS_TRIPWIRE {
         if !moved { wake_hooks(mut host, pos, with_flag(state, "powered", true)) }
     } else if kind == ACTS_HOOK {
@@ -92,12 +89,7 @@ priv fn kind_hears(mut host: WorldHost, pos: mc_world.BlockPos, kind: u16, state
     } else if kind == ACTS_SPONGE {
         soak(mut host, pos)
     } else if kind == ACTS_COMMAND {
-        let dim: u8 = host.tick_sched.dim
-        let was: bool = host.updates.commanded.contains((dim, pos))
-        let on: bool = has_signal(host, pos)
-        if on && !was { host.updates.commanded.push((dim, pos)) }
-        if !on && was { host.updates.commanded.retain({ c => c.0 != dim || c.1 != pos }) }
-        if on && !was && short_name(state) != "chain_command_block" { tick_later(mut host, pos, state, 1i64, 0i8) }
+        power_command(mut host, pos, state)
     } else if kind == ACTS_CRAFTER {
         let on: bool = has_signal(host, pos)
         if on == is_on(state, "triggered") { return }
@@ -172,6 +164,10 @@ priv fn brittle_beside(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
 priv fn kind_ticks(mut host: WorldHost, pos: mc_world.BlockPos, kind: u16, state: u32) -> bool {
     if kind == ACTS_DETECTOR {
         if is_on(state, "powered") { feel_cart(mut host, pos, state) }
+    } else if kind == ACTS_CAULDRON {
+        fill_from_tip(mut host, pos, state)
+    } else if kind == ACTS_COMPOSTER {
+        if composter_level(state) == 7 { ready_composter(mut host, pos, state) }
     } else if kind == ACTS_WEIGHTED {
         if number_prop(state, "power") > 0 { weigh_plate(mut host, pos, state) }
     } else if kind == ACTS_HOOK {
