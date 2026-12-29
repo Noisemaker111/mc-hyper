@@ -1,0 +1,275 @@
+/// Custom boss events use their level.dat representation, including offline player UUIDs.
+/// @derived net/minecraft/server/bossevents/CustomBossEvent
+namespace mc_proto
+
+priv const BAR_COLORS: str = "pink blue red green yellow purple white"
+priv const BAR_STYLES: str = "progress notched_6 notched_10 notched_12 notched_20"
+
+/// @derived net/minecraft/server/bossevents/CustomBossEvent.save
+priv fn new_bar(title: str) -> anvil.NbtTag {
+    nbt_group([("Name", nbt_word(title)), ("Color", nbt_word("white")), ("Overlay", nbt_word("progress")),
+               ("Value", anvil.NbtTag.Int { v: 0 }), ("Max", anvil.NbtTag.Int { v: 100 }), ("Visible", nbt_flag(true)),
+               ("DarkenScreen", nbt_flag(false)), ("PlayBossMusic", nbt_flag(false)), ("CreateWorldFog", nbt_flag(false)),
+               ("Players", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_END, []) })])
+}
+
+priv fn bar_flag(bar: anvil.NbtCompound, key: str) -> bool { (pd_int(bar, key) ?? 0i64) != 0i64 }
+
+/// @derived net/minecraft/server/bossevents/CustomBossEvent.setValue
+priv fn bar_fraction(bar: anvil.NbtCompound) -> f32 {
+    let n = (pd_int(bar, "Value") ?? 0i64).to_f32()
+    let max = (pd_int(bar, "Max") ?? 100i64).to_f32()
+    let shown = n / max
+    if shown > 1.0f32 { 1.0f32 } else if shown < 0.0f32 { 0.0f32 } else { shown }
+}
+
+/// @derived net/minecraft/server/bossevents/CustomBossEvent.onPlayerConnect
+priv fn bar_member(bar: anvil.NbtCompound, who: [u8]) -> bool {
+    let .Some(.List { list }) = bar.get_view("Players") else { return false }
+    let id = uuid_ints(who)
+    for entry in list.items.view_of() {
+        if entry is .IntArray { items } && items == id { return true }
+    }
+    false
+}
+
+/// The protocol uses one UUID throughout the life of a bar. Derive it from the unique command name.
+/// @derived net/minecraft/network/protocol/game/ClientboundBossEventPacket
+priv fn bar_packet(name: str, bar: anvil.NbtCompound, action: i32) -> Vec<u8> {
+    let id = offline_player_uuid("bossbar/$name")
+    if action == 1 { return encode_boss_event_remove(id.view_of()) }
+    if action == 2 { return encode_boss_event_update_health(id.view_of(), bar_fraction(bar)) }
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_bytes(id.view_of())
+    write_varint(mut out, action)
+    if action == 0 || action == 3 { out.push_bytes(board_component(pd_str(bar, "Name")).view_of()) }
+    if action == 0 { write_f32_be(mut out, bar_fraction(bar)) }
+    if action == 0 || action == 4 {
+        write_varint(mut out, choice(BAR_COLORS, pd_str(bar, "Color")) ?? 6)
+        write_varint(mut out, choice(BAR_STYLES, pd_str(bar, "Overlay")) ?? 0)
+    }
+    if action == 0 {
+        let bits: u8 = 0u8
+        if bar_flag(bar, "DarkenScreen") { bits |= 1u8 }
+        if bar_flag(bar, "PlayBossMusic") { bits |= 2u8 }
+        if bar_flag(bar, "CreateWorldFog") { bits |= 4u8 }
+        out.push_byte(bits)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/server/bossevents/CustomBossEvents.onPlayerConnect
+fn show_bars(mut conn: ConnState, bars: anvil.NbtCompound) {
+    for entry in bars.entries.view_of() {
+        let .Compound { compound: bar } = entry.tag else { continue }
+        if bar_flag(bar, "Visible") && bar_member(bar, conn.uuid.view_of()) {
+            send_packet(mut conn, S2C_BOSS_EVENT, bar_packet(entry.name, bar, 0).view_of())
+        }
+    }
+}
+
+/// @derived net/minecraft/server/level/ServerBossEvent.broadcast
+/// @derived net/minecraft/server/bossevents/CustomBossEvent.setPlayers
+priv fn send_bar_change(name: str, before: anvil.NbtCompound, after: anvil.NbtCompound, mut slots: Vec<SessionSlot>) {
+    for i in players_in_play(slots).view_of() {
+        let id = slots[i].conn.uuid.view_of()
+        let old = bar_flag(before, "Visible") && bar_member(before, id)
+        let now = bar_flag(after, "Visible") && bar_member(after, id)
+        let action = if old != now { if now { 0 } else { 1 } }
+            else if !now { continue }
+            else if pd_str(before, "Name") != pd_str(after, "Name") { 3 }
+            else if pd_str(before, "Color") != pd_str(after, "Color") || pd_str(before, "Overlay") != pd_str(after, "Overlay") { 4 }
+            else if bar_fraction(before) != bar_fraction(after) { 2 }
+            else { continue }
+        send_packet(mut slots[i].conn, S2C_BOSS_EVENT, bar_packet(name, after, action).view_of())
+    }
+}
+
+/// The result consumer may run after a command has removed the bar.
+/// @derived net/minecraft/server/commands/ExecuteCommand.storeValue
+fn store_bar(name: str, max: bool, n: i32, mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    if !host.bars.contains(name) { return }
+    let old = compound_at(host.bars, name)
+    let bar = old.clone()
+    bar.set(if max { "Max" } else { "Value" }, .Int { v: n })
+    send_bar_change(name, old, bar, mut slots)
+    host.bars.set(name.clone(), .Compound { compound: move bar })
+}
+
+/// @derived net/minecraft/server/bossevents/CustomBossEvent.getDisplayName
+priv fn bar_name(bar: anvil.NbtCompound) -> str { worded("chat.square_brackets", [component_words(pd_str(bar, "Name"))]) }
+
+/// @derived net/minecraft/server/commands/BossBarCommands.getPlayers
+priv fn bar_players(bar: anvil.NbtCompound, slots: Vec<SessionSlot>, changed: bool, mut host: WorldHost) -> str {
+    let players: Vec<str> = []
+    for i in players_in_play(slots).view_of() {
+        if bar_member(bar, slots[i].conn.uuid.view_of()) { players.push(slots[i].conn.username.clone()) }
+    }
+    let key = if changed { "commands.bossbar.set.players.success" } else { "commands.bossbar.get.players" }
+    host.command_value = .Some(players.len().to_i64().to_i32())
+    if players.is_empty() { return worded("$key.none", [bar_name(bar)]) }
+    worded("$key.some", [bar_name(bar), "${players.len()}", command_list(players.view_of())])
+}
+
+/// @derived net/minecraft/server/commands/BossBarCommands.register
+fn bossbar_command(source: Asker, line: str, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let n = t.len()
+    if n < 2u64 { return unfinished_command(line) }
+    let op = t[1]
+    if op == "set" && n == 5u64 && t[3] == "players" && selects_nonplayers(t[4]) { return argument_failure("", line, "argument.player.entities", []) }
+    host.command_value = .Some(0)
+    if op == "list" && n == 2u64 {
+        let names: Vec<str> = []
+        for entry in host.bars.entries.view_of() { if entry.tag is .Compound { compound: bar } { names.push(bar_name(bar)) } }
+        if names.is_empty() { return worded("commands.bossbar.list.bars.none", []) }
+        host.command_value = .Some(names.len().to_i64().to_i32())
+        return worded("commands.bossbar.list.bars.some", ["${names.len()}", command_list(names.view_of())])
+    }
+    if n < 3u64 { return unfinished_command(line) }
+    let name = full_id(t[2])
+    if op == "add" {
+        if n < 4u64 { return unfinished_command(line) }
+        let title = joined(t, 3u64)
+        if component_tag(title).is_none() { return invalid_component(line, title) }
+        if host.bars.contains(name) { return refused("commands.bossbar.create.failed", [name.clone()]) }
+        host.bars.push(name.clone(), new_bar(title))
+        host.command_value = .Some(host.bars.len().to_i64().to_i32())
+        return worded("commands.bossbar.create.success", [bar_name(compound_at(host.bars, name))])
+    }
+    let .Some(at) = host.bars.find_index(name) else { return refused("commands.bossbar.unknown", [name.clone()]) }
+    let old = compound_at(host.bars, name)
+    let shown = bar_name(old)
+    if op == "remove" && n == 3u64 {
+        send_bar_change(name, old, anvil.NbtCompound.new(), mut slots)
+        let _ = try host.bars.entries.remove(at)
+        host.command_value = .Some(host.bars.len().to_i64().to_i32())
+        return worded("commands.bossbar.remove.success", [shown])
+    }
+    if n < 4u64 { return unfinished_command(line) }
+    let prop = t[3]
+    let field = if prop == "value" { "Value" } else { "Max" }
+    if op == "get" && n == 4u64 {
+        if prop == "players" { return bar_players(old, slots, false, mut host) }
+        if prop == "visible" {
+            let on = bar_flag(old, "Visible")
+            host.command_value = .Some(if on { 1 } else { 0 })
+            return worded(if on { "commands.bossbar.get.visible.visible" } else { "commands.bossbar.get.visible.hidden" }, [shown])
+        }
+        if prop != "value" && prop != "max" { return unknown_command(line) }
+        let value = pd_int(old, field) ?? 0i64
+        host.command_value = .Some(value.to_i32())
+        return worded("commands.bossbar.get.$prop", [shown, "$value"])
+    }
+    if op != "set" || n > 5u64 && prop != "name" { return unknown_command(line) }
+    if n < 5u64 && prop != "players" { return unfinished_command(line) }
+    let bar = old.clone()
+    let arg = if n > 4u64 { t[4].clone() } else { "" }
+    let reply = ""
+    match prop {
+        "players" => {
+            let ids: Vec<anvil.NbtTag> = []
+            let same = true
+            if !arg.is_empty() {
+                let picked = match players_picked(slots, arg, source, host) {
+                    .Ok(p) => p,
+                    .Err(why) => if why == refused("argument.entity.notfound.player", []) { [] } else { return why },
+                }
+                for i in picked.view_of() {
+                    let id = slots[i].conn.uuid.view_of()
+                    if !bar_member(old, id) { same = false }
+                    ids.push(.IntArray { items: uuid_ints(id) })
+                }
+            }
+            let previous = if old.get_view("Players") is .Some(.List { list }) { list.items.len() } else { 0u64 }
+            if same && previous == ids.len() { return refused("commands.bossbar.set.players.unchanged", []) }
+            let kind = if ids.is_empty() { anvil.TAG_END } else { anvil.TAG_INT_ARRAY }
+            bar.set("Players", .List { list: anvil.NbtList.new(kind, move ids) })
+            reply = bar_players(bar, slots, true, mut host)
+        },
+        "value" | "max" => {
+            let value = std.num.parse_i64(arg) catch { _ => return refused("parsing.int.invalid", [arg.clone()]) }
+            let min = if prop == "max" { 1i64 } else { 0i64 }
+            if value < min { return refused("argument.integer.low", ["$min", arg.clone()]) }
+            if value > 2147483647i64 { return refused("parsing.int.invalid", [arg.clone()]) }
+            if pd_int(old, field) == .Some(value) { return refused("commands.bossbar.set.$prop.unchanged", []) }
+            store_bar(name, prop == "max", value.to_i32(), mut slots, mut host)
+            host.command_value = .Some(value.to_i32())
+            return worded("commands.bossbar.set.$prop.success", [shown, "$value"])
+        },
+        "visible" => {
+            if arg != "true" && arg != "false" { return refused("parsing.bool.invalid", [arg.clone()]) }
+            let on = arg == "true"
+            let state = if on { "visible" } else { "hidden" }
+            if bar_flag(old, "Visible") == on { return refused("commands.bossbar.set.visibility.unchanged.$state", []) }
+            bar.set("Visible", nbt_flag(on))
+            reply = worded("commands.bossbar.set.visible.success.$state", [shown])
+        },
+        "color" | "style" | "name" => {
+            let key = if prop == "color" { "Color" } else if prop == "style" { "Overlay" } else { "Name" }
+            let value = joined(t, 4u64)
+            if prop == "name" && component_tag(value).is_none() { return invalid_component(line, value) }
+            if prop == "color" && choice(BAR_COLORS, value).is_none() || prop == "style" && choice(BAR_STYLES, value).is_none() { return unknown_command(line) }
+            if pd_str(old, key) == value { return refused("commands.bossbar.set.$prop.unchanged", []) }
+            bar.set(key.clone(), nbt_word(value))
+            reply = worded("commands.bossbar.set.$prop.success", [bar_name(bar)])
+        },
+        _ => return unknown_command(line),
+    }
+    send_bar_change(name, old, bar, mut slots)
+    host.bars.set(name.clone(), .Compound { compound: move bar })
+    reply
+}
+
+test "boss bars keep membership across a save and send only changes to visible progress" {
+    let host = WorldHost.generate(0, 3u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot(), empty_session_slot()]
+    for i in 0u64..2u64 {
+        slots[i].active = true
+        slots[i].conn.phase = ConnPhase.Play
+        slots[i].conn.username = "reader$i"
+        slots[i].conn.uuid = offline_player_uuid("reader$i")
+        slots[i].conn.compression_threshold = -1
+    }
+    let source = asker_of(slots, .Some(0u64), host)
+    for line in ["bossbar add demo \"Bar\"", "bossbar set demo players @s", "bossbar set demo value 40"] {
+        assert !is_refused(bossbar_command(source, line, line.split(" ").view_of(), mut slots, mut host))
+    }
+    assert slots[0].conn.packets_out == 2u64 && slots[1].conn.packets_out == 0u64
+    let id = offline_player_uuid("bossbar/minecraft:demo")
+    let expected = std.bytes.Bytes.new()
+    // ClientboundBossEventPacket.STREAM_CODEC writes a string for an unstyled title.
+    for body in ["0008000342617200000000060000", "023ecccccd"] {
+        let payload = std.bytes.Bytes.new()
+        payload.push_bytes(id.view_of())
+        payload.push_bytes(hex_bytes(body).view_of())
+        encode_frame(mut expected, S2C_BOSS_EVENT, payload.view_of(), -1)
+    }
+    assert slots[0].conn.tx.view_of() == expected.view_of()
+    let style = compound_at(host.bars, "minecraft:demo")
+    style.set("Name", nbt_word("{\"text\":\"New\",\"color\":\"red\"}"))
+    let named = bar_packet("minecraft:demo", style, 3)
+    assert named[16u64..named.len()] == hex_bytes("030a080005636f6c6f7200037265640800047465787400034e657700").view_of()
+    let colors = BAR_COLORS.split(" ")
+    let overlays = BAR_STYLES.split(" ")
+    for i in 0u64..colors.len() {
+        style.set("Color", nbt_word(colors[i]))
+        for j in 0u64..overlays.len() {
+            style.set("Overlay", nbt_word(overlays[j]))
+            let sent = bar_packet("minecraft:demo", style, 4)
+            assert sent.len() == 19u64 && sent[16] == 4u8 && sent[17] == i.to_u8() && sent[18] == j.to_u8()
+        }
+    }
+    let bytes = anvil.encode_nbt(anvil.NbtRoot.unnamed(host.bars.clone()))
+    let .Ok(saved) = try anvil.decode_nbt(bytes.view_of()) else { assert false; return }
+    slots[0].conn.tx.clear()
+    show_bars(mut slots[0].conn, saved.value)
+    show_bars(mut slots[1].conn, saved.value)
+    assert slots[0].conn.packets_out == 3u64 && slots[1].conn.packets_out == 0u64
+    let hide = "bossbar set demo visible false"
+    assert !is_refused(bossbar_command(source, hide, hide.split(" ").view_of(), mut slots, mut host))
+    store_bar("minecraft:demo", false, 200, mut slots, mut host)
+    show_bars(mut slots[0].conn, host.bars)
+    assert slots[0].conn.packets_out == 4u64 && slots[1].conn.packets_out == 0u64
+    assert bar_fraction(compound_at(host.bars, "minecraft:demo")) == 1.0f32
+    host.release()
+}

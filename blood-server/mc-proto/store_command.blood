@@ -3,6 +3,7 @@
 namespace mc_proto
 
 enum StoreTarget {
+    Bar { name: str, max: bool }
     Score { names: Vec<str>, objective: str }
     Entity { picked: Picked }
     Block { dim: u8, pos: mc_world.BlockPos }
@@ -20,6 +21,12 @@ struct CommandStore {
 /// @derived net/minecraft/server/commands/ExecuteCommand.wrapStores
 fn store_target(one: Asker, words: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<CommandStore, str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let success = words[0] == "success"
+    if words[1] == "bossbar" {
+        let name = full_id(words[2])
+        if words[3] != "max" && words[3] != "value" { return .Err(refused("command.unknown.argument", [])) }
+        if !host.bars.contains(name) { return .Err(refused("commands.bossbar.unknown", [name.clone()])) }
+        return .Ok(CommandStore { success, target: .Bar { name, max: words[3] == "max" } })
+    }
     if words[1] == "score" {
         let names = match score_holders(words[2], one, slots, host) { .Ok(n) => n, .Err(why) => return .Err(why) }
         if host.scores.objective_at(words[3]).is_none() { return .Err(refused("arguments.objective.notFound", [words[3].clone()])) }
@@ -62,6 +69,10 @@ fn store_outcome(one: Asker, ok: bool, mut slots: Vec<SessionSlot>, mut host: Wo
     for dest in one.stores.view_of() {
         let n = if dest.success { if ok { 1 } else { 0 } } else { result }
         let data = match dest.target {
+            .Bar { name, max } => {
+                store_bar(name, max, n, mut slots, mut host)
+                continue
+            },
             .Score { names, objective } => {
                 let packets: Vec<ScorePacket> = []
                 for name in names.view_of() { host.scores.put(name, objective, n, mut packets) }
@@ -90,7 +101,7 @@ fn store_outcome(one: Asker, ok: bool, mut slots: Vec<SessionSlot>, mut host: Wo
             .Entity { picked } => { let _ = edit_entity(picked, current, move updated, mut slots, mut host) },
             .Block { dim, pos } => { let _ = write_block_data(dim, pos, updated, mut host) },
             .Storage { name } => { let _ = host.storage.put(name, move updated) },
-            .Score { .. } => (),
+            .Score { .. } | .Bar { .. } => (),
         }
     }
 }
