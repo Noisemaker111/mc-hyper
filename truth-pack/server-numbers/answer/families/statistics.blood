@@ -114,14 +114,46 @@ priv fn asked_act(mut host: WorldHost, mut slots: Vec<SessionSlot>, words: Vec<s
         "break" => wore(mut slots[0u64].conn, held, ItemStack.empty()),
         "craft" => crafted_by(mut slots[0u64].conn, "", held, held.count, [], host.books.recipes),
         "sleep" => {
-            host.day_time = 18000i64
-            let _ = try host.set_block(beside, mc_world.block_default_state("minecraft:red_bed") ?? mc_world.AIR_STATE)
+            host.set_day_time(18000i64)
+            let _ = try host.set_block(beside, shape_with(block_named("red_bed"), "part", "head"))
             let _ = try_use_bed(mut slots, 0u64, beside, get_block_or_air(host, beside), NO_SEQUENCE, mut host)
-            host.day_time = 6000i64
+            host.set_day_time(6000i64)
         },
         "talk" => {
             let eid: i32 = asked_farmer(mut host)
             let _ = open_villager_trading(mut slots, 0u64, eid, mut host)
+        },
+        "trade" => {
+            let eid: i32 = asked_farmer(mut host)
+            let _ = open_villager_trading(mut slots, 0u64, eid, mut host)
+            slots[0u64].conn.tallies = Tallies {}
+            if host.mech.villagers.get_cloned(eid) is .Some(vt) && !vt.trades.is_empty() {
+                slots[0u64].conn.station_slots[0] = vt.trades[0].price()
+                slots[0u64].conn.station_slots[1] = vt.trades[0].cost_b
+                slots[0u64].conn.selected_trade_index = 0
+                let pkt = ClickContainerPacket { window_id: slots[0u64].conn.open_window_id, state_id: 0, mode: 0, slot: 2i16, button: 0i8 }
+                let _ = handle_merchant_container_click(mut slots[0u64].conn, pkt, mut host)
+            }
+        },
+        "breed" => {
+            let e1: i32 = asked_helper(mut host, who, 2.0, 0.0)
+            let e2: i32 = asked_helper(mut host, who, 2.5, 0.0)
+            if host.mobs.find_index_by_id(e1) is .Some(m1) && host.mobs.find_index_by_id(e2) is .Some(m2) {
+                let mv = host.mobs.mobs.view_of_mut()
+                mv.fed_by[m1] = slots[0u64].conn.entity_id
+                breed(mut slots, mut host, m1, m2)
+            }
+        },
+        "fish" => {
+            host.dice = JavaRandom.from_long(level_whole(asked_word(words, "seed")))
+            let a = ArrowEntity { entity_id: 99, owner: slots[0u64].conn.entity_id, dim: DIM_OVERWORLD, x: ASKED_X.to_f64() + 2.0, y: ASKED_Y.to_f64(), z: ASKED_Z.to_f64(), vx: 0.0, vy: 0.0, vz: 0.0, age_ticks: 0u16, active: true }
+            let line = Line { bite: 1, open: true }
+            let _ = reel_in(mut slots, 0u64, mut host, a, asked_item("fishing_rod"), line)
+        },
+        "target" => {
+            let _ = try host.set_block(beside, block_named("target"))
+            let a = ArrowEntity { entity_id: 99, owner: slots[0u64].conn.entity_id, dim: DIM_OVERWORLD, x: ASKED_X.to_f64() + 0.5, y: ASKED_Y.to_f64() + 0.5, z: ASKED_Z.to_f64() + 0.5, vx: 1.0, vy: 0.0, vz: 0.0, age_ticks: 0u16, active: true }
+            let _ = step_arrow(mut slots, mut host, mut a)
         },
         "bell" => {
             let _ = try host.set_block(beside, mc_world.block_default_state("minecraft:bell") ?? mc_world.AIR_STATE)
