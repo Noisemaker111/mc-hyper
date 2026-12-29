@@ -55,7 +55,11 @@ pub fn step_entity_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
     let mv = host.mobs.mobs.view_of()
     let kind = mc_tick.mob_kind_name(mv.kind[mi])
     if mv.alive[mi] == mc_tick.MOB_GONE { return }
-    if mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 && tick_slot_projectile(mut slots, mut host, mi) { return }
+    if mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 {
+        if tick_slot_projectile(mut slots, mut host, mi) { return }
+        tick_lifeless_entity(mut slots, mut host, mi, kind)
+        return
+    }
     step_entity_base_tick(mut slots, mut host, mi)
     let state = host.mobs.mobs.view_of().alive[mi]
     if state == mc_tick.MOB_GONE { return }
@@ -83,5 +87,114 @@ priv fn water_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let id = mv.id[mi]
     if mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || rained_on(host, feet_of(host, mi)) {
         scorch(mut slots, mut host, mi, id, 1.0f32, DAMAGE_TYPE_DROWN)
+    }
+}
+
+/// Tick non-living entities (vehicles, items, orbs, TNT, falling blocks, fangs, clouds).
+///
+/// @derived net/minecraft/world/entity/vehicle/AbstractMinecart.tick
+/// @derived net/minecraft/world/entity/vehicle/Boat.tick
+/// @derived net/minecraft/world/entity/item/ItemEntity.tick
+/// @derived net/minecraft/world/entity/ExperienceOrb.tick
+priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, kind: str) {
+    let mv = host.mobs.mobs.view_of()
+    let eid: i32 = mv.id[mi]
+    let mkind: u8 = mv.kind[mi]
+    if kind == "item" {
+        if !mob_tags(host, mi).contains("Item") { remove_mob_at(mut slots, mut host, mi) }
+        return
+    }
+    if kind == "evoker_fangs" {
+        let w: i32 = (pd_int(mob_tags(host, mi), "Warmup") ?? 0i64).to_i32() - 1
+        set_mob_tag(mut host, mi, "Warmup", anvil.NbtTag.Int { v: w })
+        return
+    }
+    if kind == "falling_block" {
+        let t: i32 = (pd_int(mob_tags(host, mi), "Time") ?? 0i64).to_i32() + 1
+        set_mob_tag(mut host, mi, "Time", anvil.NbtTag.Int { v: t })
+        if mv.on_ground[mi] != 0u8 {
+            let _ = try host.set_block(feet_of(host, mi), block_named("sand"))
+            remove_mob_at(mut slots, mut host, mi)
+        }
+        return
+    }
+    if kind == "area_effect_cloud" {
+        set_mob_tag(mut host, mi, "Waiting", nbt_flag(true))
+        host.mech.looks.insert(eid, look_from_tags(mkind, mob_tags(host, mi), mut host.books))
+        return
+    }
+    if kind == "tnt" {
+        let fuse: i32 = (pd_int(mob_tags(host, mi), "fuse") ?? 80i64).to_i32() - 1
+        set_mob_tag(mut host, mi, "fuse", anvil.NbtTag.Short { v: fuse.to_i16() })
+        host.mech.looks.insert(eid, look_from_tags(mkind, mob_tags(host, mi), mut host.books))
+        return
+    }
+    if kind == "experience_orb" {
+        let age: i32 = (pd_int(mob_tags(host, mi), "Age") ?? 0i64).to_i32() + 1
+        set_mob_tag(mut host, mi, "Age", anvil.NbtTag.Short { v: age.to_i16() })
+        return
+    }
+    let boat: bool = is_boat(kind)
+    let cart: bool = kind.contains("minecart")
+    if !boat && !cart { return }
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let grounded: bool = mv.on_ground[mi] != 0u8
+    while host.mech.mob_exposure.len() <= mi {
+        host.mech.mob_exposure.push(MobExposure { mob_id: 0, fire_ticks: 0, fallen: 0.0f32, last_y: 0.0 })
+    }
+    let held: MobExposure = host.mech.mob_exposure[mi]
+    let e: MobExposure = if held.mob_id == eid { held } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: y, air: MOB_AIR } }
+    e.fluid_depth = mob_fluid_height(host, mi, FLUID_WATER_KIND)
+    let wet: bool = e.fluid_depth > 0.0
+    e.lava_depth = mob_fluid_height(host, mi, FLUID_LAVA_KIND)
+    let lava: bool = e.sampled && e.lava_depth > 0.0
+    e.sampled = true
+    let beat: bool = false
+    if cart {
+        if wet { e.fire_ticks = 0; e.doused = true }
+        if lava { e.fire_ticks = std.num.max(e.fire_ticks, 300) }
+    } else {
+        if wet { e.fire_ticks = 0 }
+        beat = e.fire_ticks > 0 && e.fire_ticks % 20 == 0
+        if e.fire_ticks > 0 { e.fire_ticks = std.num.max(e.fire_ticks - 1, 0) }
+        if lava { e.fire_ticks = std.num.max(e.fire_ticks, 300) }
+        e.flames = e.fire_ticks > 0
+        e.doused = false
+    }
+    host.mech.mob_exposure[mi] = e
+
+    let rocks = host.mobs.mobs.view_of_mut()
+    if rocks.hurt_cooldown[mi] > 0u8 { rocks.hurt_cooldown[mi] -= 1u8 }
+    if rocks.last_hurt[mi] > 0.0f32 { rocks.last_hurt[mi] = std.f32.max(0.0f32, rocks.last_hurt[mi] - 1.0f32) }
+
+    if lava {
+        let dice = mob_dice(host, mi)
+        let pitch = 2.0f32 + next_float(mut dice) * 0.4f32
+        keep_dice(mut host, mi, dice)
+        play_named(mut slots, DIM_OVERWORLD, "entity.generic.burn", mob_sound_source(mkind), x, y, z, 0.4f32, pitch, 0)
+        let hit = MobHit { target_eid: eid, dmg: 4.0f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_LAVA, cause_eid: 0, direct_eid: 0 }
+        let _ = strike_thing(mut slots, mut host, mi, hit, .None)
+        if host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_GONE { return }
+    } else if beat && boat {
+        let hit = MobHit { target_eid: eid, dmg: 1.0f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_ON_FIRE, cause_eid: 0, direct_eid: 0 }
+        let _ = strike_thing(mut slots, mut host, mi, hit, .None)
+        if host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_GONE { return }
+    }
+
+    let mv2 = host.mobs.mobs.view_of()
+    let vy: f64 = mv2.vy[mi] - (if boat { 0.04 } else { 0.02 })
+    let body: Box = box_at(x, y, z, mob_width(mkind) / 2.0, mob_height(mkind))
+    let got: [f64; 3] = moved_among(host, DIM_OVERWORLD, body, [mv2.vx[mi], vy, mv2.vz[mi]], grounded)
+    let lands: bool = got[1u64] != vy && vy < 0.0
+    let ny: f64 = y + got[1u64]
+    let next_vy: f64 = if lands { 0.0 } else if cart { vy * 0.95 } else { vy }
+    let mv_set = host.mobs.mobs.view_of_mut()
+    mv_set.y[mi] = ny
+    mv_set.vy[mi] = next_vy
+    mv_set.on_ground[mi] = if lands { 1u8 } else { 0u8 }
+    if lands {
+        host.mech.mob_exposure[mi].fallen = 0.0f32
+    } else if got[1u64] < 0.0 {
+        host.mech.mob_exposure[mi].fallen -= got[1u64].to_f32()
     }
 }

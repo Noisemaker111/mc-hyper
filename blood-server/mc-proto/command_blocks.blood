@@ -118,6 +118,7 @@ pub fn perform_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_w
     let line = pd_str(data, "Command")
     let count = 0i32
     let reply = ""
+    let raw_said = ""
     let ran = host.command_blocks && !line.is_empty()
     if ran {
         let name = pd_str(data, "CustomName")
@@ -136,6 +137,7 @@ pub fn perform_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_w
         host.functions.block_name = .None
         count = host.functions.successes ?? (if is_refused(said) { 0 } else { 1 })
         host.functions.successes = .None
+        raw_said = said.clone()
         reply = reply_in_english(said)
         host.swap_dim(dim)
     }
@@ -151,7 +153,24 @@ pub fn perform_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_w
         if tag_is_on(data, "TrackOutput") && !reply.is_empty() {
             let seconds = std.time.wall_ns() / 1_000_000_000i64 % 86400i64
             let time = "${two_digits(seconds / 3600i64)}:${two_digits(seconds / 60i64 % 60i64)}:${two_digits(seconds % 60i64)}"
-            host.block_entities.entries[i].named.set("LastOutput", nbt_word(json_string("[$time] $reply")))
+            let parts = worded_parts(raw_said)
+            let out_json: str = if !parts.is_empty() {
+                let with_items: Vec<str> = []
+                for wi in 1u64..parts.len() {
+                    let arg = parts[wi]
+                    let is_num = !arg.is_empty() && (try { let _ = std.num.parse_i64(arg)?; true } catch { _ => false })
+                    with_items.push(if is_num { arg.clone() } else { json_string(arg) })
+                }
+                let inner = if with_items.is_empty() {
+                    "{\"translate\":${json_string(parts[0u64])}}"
+                } else {
+                    "{\"translate\":${json_string(parts[0u64])},\"with\":[${std.text.join(with_items, ",")}]}"
+                }
+                "{\"text\":\"[$time] \",\"extra\":[$inner]}"
+            } else {
+                json_string("[$time] $reply")
+            }
+            host.block_entities.entries[i].named.set("LastOutput", nbt_word(out_json))
         }
     }
     true

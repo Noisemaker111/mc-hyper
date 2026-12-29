@@ -54,8 +54,22 @@ pub fn strike_thing(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, h
     match kind {
         "end_crystal" => {
             remove_mob_at(mut slots, mut host, mi)
-            if !mc_world.harm_is(hit.source, mc_world.HARM_IS_EXPLOSION_1211) { host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x, y, z, power: 6.0f32, source: 0 }) }
+            if !mc_world.harm_is(hit.source, mc_world.HARM_IS_EXPLOSION_1211) {
+                host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x, y, z, power: 6.0f32, source: 0, by_block: true })
+                step_explosions(mut slots, mut host)
+            }
             return .Some(true)
+        },
+        "experience_orb" | "item" => {
+            let tags = mob_tags(host, mi)
+            let hp: i32 = (pd_int(tags, "Health") ?? 5i64).to_i32() - floor_f64_i32(hit.dmg.to_f64())
+            if hp <= 0 {
+                set_mob_tag(mut host, mi, "Health", anvil.NbtTag.Short { v: 0i16 })
+                remove_mob_at(mut slots, mut host, mi)
+                return .Some(true)
+            }
+            set_mob_tag(mut host, mi, "Health", anvil.NbtTag.Short { v: hp.to_i16() })
+            return .Some(false)
         },
         "shulker_bullet" => {
             thing_says(mut slots, host, mi, "entity.shulker_bullet.hurt")
