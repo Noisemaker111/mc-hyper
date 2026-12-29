@@ -153,11 +153,12 @@ fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
         return
     }
     if name == "trader_llama" { trader_llama_wait(mut slots, mut host, mi); return }
+    if name == "allay" && mv.lived[mi] % 10u32 == 0u32 { mob_heals(mut host, mi, 1.0f32); return }
+    if name == "wither" && mv.lived[mi] % 20u32 == 0u32 { mob_heals(mut host, mi, 1.0f32); return }
     if mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
     if name == "witch" { witch_drinks(mut slots, mut host, mi); return }
     if name == "bat" { mob_custom_server_ai_step(mut slots, mut host, mi); return }
     if name == "villager" { villager_gossip_clock(mut host, mi); return }
-    if name == "allay" && mv.lived[mi] % 10u32 == 0u32 { mob_heals(mut host, mi, 1.0f32); return }
     if name == "bee" && !has_tag(host, mi, "HasNectar") { mob_custom_server_ai_step(mut slots, mut host, mi); return }
     if name == "blaze" && mv.on_ground[mi] == 0u8 && mv.vy[mi] < 0.0 {
         let floating = host.mobs.mobs.view_of_mut()
@@ -165,6 +166,10 @@ fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     }
     if !is_fish(name) { return }
     if name == "tadpole" { set_mob_tag(mut host, mi, "Age", anvil.NbtTag.Int { v: tag_said(host, mi, "Age").to_i32() + 1 }) }
+    fish_flop(mut slots, mut host, mi, name)
+}
+
+fn fish_flop(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: str) {
     let fish = host.mobs.mobs.view_of()
     if fish.on_ground[mi] == 0u8 || fish.vy[mi] >= 0.0 || fish.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 { return }
     flop(mut host, mi, 0.05f32, 0.4000000059604645, false)
@@ -180,18 +185,21 @@ fn species_controls(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: 
     let kind: u8 = mv.kind[mi]
     let name: str = mc_tick.mob_kind_name(kind)
     // @derived net/minecraft/world/entity/ai/control/SmoothSwimmingMoveControl.tick
+    let wet_now: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
+    if name == "frog" || name == "tadpole" || name == "dolphin" {
+        m.walk.speed_factor = if wet_now { 0.020000000298023224 } else { 0.10000000149011612 }
+    } else if name == "axolotl" {
+        m.walk.speed_factor = if wet_now { 0.10000000149011612 } else { 0.5 }
+    }
     let swims = name == "frog" || name == "tadpole" || name == "dolphin"
     let eyes = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].eyes_wet
-    if swims && mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || !swims && is_fish(name) && eyes {
+    if swims && wet_now || !swims && is_fish(name) && eyes {
         let up = host.mobs.mobs.view_of_mut()
         up.vy[mi] += 0.005
         return
     }
     if name == "strider" {
-        let cold: bool = !mc_world.is_lava_state(mob_block(host, mv.x[mi], mv.y[mi] - 0.2, mv.z[mi])) && mob_fluid_height(host, mi, FLUID_LAVA_KIND) == 0.0
-        if cold != m.cold { m.changed_pose = true }
-        m.cold = cold
-        m.walk.speed_factor = if cold { 1.0 - 0.3400000035762787 } else { 1.0 }
+        m.walk.speed_factor = if m.cold { 1.0 - 0.3400000035762787 } else { 1.0 }
     }
     if name == "blaze" {
         m.height_wait -= 1

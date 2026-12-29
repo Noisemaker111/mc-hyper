@@ -677,6 +677,7 @@ pub fn size_strengths(mut tags: anvil.NbtCompound, name: str) {
 /// @derived net/minecraft/world/entity/LivingEntity.setHealth
 pub fn settle_read(mut tags: anvil.NbtCompound, name: str) {
     if name == "slime" || name == "magma_cube" { size_strengths(mut tags, name) }
+    if name == "pillager" { tags.set("CanPickUpLoot", anvil.NbtTag.Byte { v: 1i8 }) }
     if name.ends_with("llama") { tags.set("Strength", anvil.NbtTag.Int { v: std.num.clamp(mc_world.compound_int_or(tags, "Strength", 0), 1, 5) }) }
     let .Some(health) = pd_float(tags, "Health") else { return }
     let most: f64 = most_health(tags, name)
@@ -767,8 +768,9 @@ pub fn dress_mob(mut host: WorldHost, mi: u64, luck: f32) {
 ///
 /// @derived net/minecraft/world/entity/AgeableMob.setBaby
 pub fn make_young(mut host: WorldHost, mi: u64) {
-    // A frog is never young: that is a tadpole.
-    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "frog" { return }
+    // A frog is never young, and a tadpole uses a positive growing-up Age rather than AgeableMob.
+    let kind_name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    if kind_name == "frog" || kind_name == "tadpole" { return }
     let b = newborn(host, mi, 0.0f32)
     b.be_young()
     settle_born(mut host, mi, move b)

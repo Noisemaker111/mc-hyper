@@ -199,6 +199,10 @@ priv fn states_in(host: WorldHost, dim: u8, lo: mc_world.BlockPos, hi: mc_world.
 ///
 /// @derived net/minecraft/world/level/CollisionGetter.getBlockCollisions
 pub fn solids_in(host: WorldHost, dim: u8, area: Box) -> Vec<Box> {
+    solids_in_for(host, dim, area, false, 0.0)
+}
+
+priv fn solids_in_for(host: WorldHost, dim: u8, area: Box, snow_walk: bool, feet_y: f64) -> Vec<Box> {
     let near: Vec<Box> = []
     // A fence or wall reaches half a block into the place above it.
     let lo = mc_world.BlockPos { x: floor_f64_i32(area.lo[0u64]), y: floor_f64_i32(area.lo[1u64]) - 1, z: floor_f64_i32(area.lo[2u64]) }
@@ -210,6 +214,10 @@ pub fn solids_in(host: WorldHost, dim: u8, area: Box) -> Vec<Box> {
             for y in lo.y..=hi.y {
                 let state: u32 = states[at]
                 at += 1u64
+                if snow_walk && is_block(state, "powder_snow") && (y + 1).to_f64() <= feet_y + 1.0e-5 {
+                    near.push(part_of(mc_world.BlockPos { x, y, z }, [0.0; 3], [16.0; 3]))
+                    continue
+                }
                 if mc_world.is_air_state(state) || update_kind(state) == ACTS_MOVING || shape_varies(state) { continue }
                 let block = block_number(state)
                 if block >= BLOCK_ID_SHULKER_BOX && block <= BLOCK_ID_BLACK_SHULKER_BOX {
@@ -262,20 +270,19 @@ priv fn slide_all(solids: [Box], body: Box, by: [f64; 3]) -> [f64; 3] {
 /// How far a body gets of the move `by`, stepping up as much as 0.6 when it stands on something.
 ///
 /// @derived net/minecraft/world/entity/Entity.collide
-priv fn moved_among(host: WorldHost, dim: u8, body: Box, requested: [f64; 3], grounded: bool) -> [f64; 3] {
+priv fn moved_among(host: WorldHost, dim: u8, body: Box, requested: [f64; 3], grounded: bool, up: f64 = 0.6, snow_walk: bool = false) -> [f64; 3] {
     let by = within_border(host.border, body, requested)
-    let up: f64 = 0.6
     let path: Box = stretched(body, by)
     // Straight down, only what is underfoot can stop it.
     if by[0u64] == 0.0 && by[2u64] == 0.0 && by[1u64] < 0.0 { path.hi[1u64] = body.lo[1u64] + 0.00001 }
-    let solids: Vec<Box> = solids_in(host, dim, path)
+    let solids: Vec<Box> = solids_in_for(host, dim, path, snow_walk, body.lo[1u64])
     let gone: [f64; 3] = slide_all(solids.view_of(), body, by)
     let landed: bool = by[1u64] < 0.0 && gone[1u64] != by[1u64]
     if gone[0u64] == by[0u64] && gone[2u64] == by[2u64] || !grounded && !landed { return gone }
     let from: Box = if landed { shifted(body, [0.0, gone[1u64], 0.0]) } else { body }
     let reach: Box = stretched(from, [by[0u64], up, by[2u64]])
     if !landed { reach.lo[1u64] -= 0.00001 }
-    let steps: Vec<Box> = solids_in(host, dim, reach)
+    let steps: Vec<Box> = solids_in_for(host, dim, reach, snow_walk, from.lo[1u64])
     let heights: Vec<f64> = []
     for b in steps.view_of() {
         for edge in [b.lo[1u64], b.hi[1u64]] {

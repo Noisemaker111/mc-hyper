@@ -429,7 +429,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         mv_by.hurt_by[mi] = hit.cause_eid
         mv_by.hurt_at[mi] = mv_by.lived[mi]
         mv_by.idle[mi] = 0u16
-        if !killed { brain_hurt(slots.view_of(), mut host, mi, hit.cause_eid) }
+        brain_hurt(slots.view_of(), mut host, mi, hit.cause_eid)
     }
     host.entities_dirty = true
     // Stock remembers who hurt it: a death soon after is that player's, even by /kill or a fall.
@@ -444,7 +444,11 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         let dmg_ev = encode_damage_event(target_eid, hit.source, hit.cause_eid, hit.direct_eid, hit.origin)
         send_to_mob_watchers(mut slots, mi, S2C_DAMAGE_EVENT, dmg_ev.view_of())
     }
-    if !glancing { mob_cries(mut slots, mut host, mi, killed) }
+    if !glancing && !(killed && name == "ender_dragon") { mob_cries(mut slots, mut host, mi, killed) }
+    if killed && name == "ender_dragon" {
+        set_mob_tag(mut host, mi, "DragonPhase", anvil.NbtTag.Int { v: 4 })
+        host.mech.looks.insert(target_eid, look_from_tags(mob_kind, mob_tags(host, mi), mut host.books))
+    }
     horse_startles(mut host, mi)
     // 1.8's enderman jumps away from what no armour stops, nine times in ten, dying or not.
     if host.begun_in < VERSIONED_SINCE && mob_kind == mc_tick.MOB_KIND_ENDERMAN && hit.source == DAMAGE_TYPE_OUT_OF_WORLD && next_float(mut host.dice) < 0.9f32 {
@@ -471,7 +475,6 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
             if killer is .Some(who) { raid_hero(mut host.mech.raids[ri], uuid_ints(slots[who].conn.uuid.view_of()).view_of()) }
             raid_remove(mut host, ri, mi, false)
         }
-        let _ = host.mech.villagers.remove(target_eid)
         mob_falls(mut slots, mi, target_eid)
         if killer is .Some(who) {
             let victim = see_mob(mut host, mi)

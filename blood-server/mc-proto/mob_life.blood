@@ -358,7 +358,7 @@ priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
     let mv = host.mobs.mobs.view_of_mut()
     mv.next_step[mi] = floor_f64_i32(mv.walked[mi].to_f64()).to_f32() + 1.0f32
     let quiet = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
-    let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+    let (x, y, z, kind, eid): (f64, f64, f64, u8, i32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi], mv.id[mi])
     if down && !host.block_entities.sensors.is_empty() && mc_tick.mob_kind_name(kind) != "warden" {
         let uuid = mob_uuid_words(host, host.mobs.mobs.view_of().id[mi])
         audible_step(mut host, [x, y, z], mob_block(host, x, y - 0.2, z), uuid.view_of())
@@ -366,7 +366,15 @@ priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
     if quiet { return }
     if mob_step(kind) is .Some((name, loud)) {
         if name.is_empty() { return }
-        play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), x, y, z, loud, 1.0f32, 0)
+        let heard_name: str = if name == "entity.horse.step" {
+            let kn: str = mc_tick.mob_kind_name(kind)
+            let can_gallop: bool = kn == "horse" || kn == "skeleton_horse" || kn == "zombie_horse"
+            let ridden: bool = rider_id(slots.view_of(), host, eid) != 0
+            let under_block: u32 = mob_block(host, x, y - 0.2, z)
+            let (sname, _, _) = step_sound(under_block)
+            if (can_gallop && ridden) || sname.contains("wood.step") { "entity.horse.step_wood" } else { name }
+        } else { name }
+        play_named(mut slots, DIM_OVERWORLD, heard_name, mob_sound_source(kind), x, y, z, loud, 1.0f32, 0)
         return
     }
     let ground: u32 = mob_block(host, x, y - 0.2, z)

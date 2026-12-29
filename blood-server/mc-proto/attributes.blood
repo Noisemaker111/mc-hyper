@@ -26,6 +26,7 @@ priv const ATTR_SWEEPING_SHARE: i32 = 29
 priv const ATTR_FOLLOW_RANGE: i32 = 12
 priv const ATTR_JUMP_STRENGTH: i32 = 14
 priv const ATTR_REINFORCEMENTS: i32 = 26
+priv const ATTR_STEP_HEIGHT: i32 = 27
 
 /// One change to one attribute: added to the base (0), adding a share of that sum (1), or multiplying the total (2).
 ///
@@ -242,7 +243,11 @@ pub fn own_walking_speed(host: WorldHost, mi: u64) -> f64 {
     if !host.preserved_entity_nbt.contains(host.mobs.mobs.view_of().id[mi]) { return attribute_value(changes, ATTR_MOVEMENT_SPEED, base) }
     let tags = mob_tags(host, mi)
     if own_attribute(tags, ATTR_MOVEMENT_SPEED, mut changes) is .Some(own) { base = own }
-    young_changes(mut changes, mc_tick.mob_kind_name(kind), tags)
+    let kind_name: str = mc_tick.mob_kind_name(kind)
+    young_changes(mut changes, kind_name, tags)
+    if kind_name == "zombified_piglin" && (pd_int(tags, "AngerTime") ?? 0i64) > 0i64 {
+        changes.push(AttributeChange { attribute: ATTR_MOVEMENT_SPEED, id: "minecraft:attacking", amount: 0.05, operation: 0u8 })
+    }
     attribute_value(changes, ATTR_MOVEMENT_SPEED, base)
 }
 

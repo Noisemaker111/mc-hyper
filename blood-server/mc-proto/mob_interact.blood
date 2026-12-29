@@ -486,6 +486,14 @@ priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) ->
             CLICK_CONSUME
         },
         "furnace_minecart" => if c.item == "coal" || c.item == "charcoal" { CLICK_PASS } else { CLICK_CONSUME },
+        "chest_minecart" | "hopper_minecart" => {
+            let wid: u8 = if slots[c.si].conn.open_window_id >= 100u8 { 1u8 } else { slots[c.si].conn.open_window_id + 1u8 }
+            slots[c.si].conn.open_window_id = wid
+            let (wtype, title): (i32, str) = if c.kind == "chest_minecart" { (2, "entity.minecraft.chest_minecart") } else { (WINDOW_TYPE_HOPPER, "entity.minecraft.hopper_minecart") }
+            let open = encode_open_screen(wid.to_i32(), wtype, title, true)
+            send_packet(mut slots[c.si].conn, S2C_OPEN_SCREEN, open.view_of())
+            CLICK_CONSUME
+        },
         _ => CLICK_PASS,
     }
 }
@@ -936,13 +944,16 @@ priv fn villager_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHos
     let tags = mob_tags(host, c.mi)
     if tags.contains("Offers") || c.item == "villager_spawn_egg" { return CLICK_PASS }
     if c.age >= 0 && c.offhand { return CLICK_CONSUME }
+    let v = host.mech.villagers.remove(c.eid) ?? VillagerTradeState.new()
+    v.unhappy_ticks = 40
+    host.mech.villagers.insert(c.eid, move v)
     let out = std.bytes.Bytes.with_capacity(12u64)
     write_varint(mut out, c.eid)
     out.push_byte(17u8)
     write_varint(mut out, 1)
     write_varint(mut out, 40)
     out.push_byte(0xffu8)
-    send_to_mob_watchers(mut slots, c.mi, S2C_SET_ENTITY_DATA, out.view_of())
+    send_in_dim(mut slots, DIM_OVERWORLD, S2C_SET_ENTITY_DATA, out.view_of())
     click_sound(mut slots, c, "entity.villager.no", SOURCE_NEUTRAL, 1.0f32, voice_pitch(mut host, c))
     CLICK_CONSUME
 }

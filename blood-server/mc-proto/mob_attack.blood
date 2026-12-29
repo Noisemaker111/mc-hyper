@@ -29,7 +29,14 @@ pub fn mob_rolled_blow(mut host: WorldHost, mi: u64, victim: Vec<Seen>) -> f32 {
     let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
     let golem: bool = name == "iron_golem"
     if !golem && name != "hoglin" && name != "zoglin" { return mob_blow(mut host, mi, victim) }
-    let damage: f32 = std.num.max(0.0f32, mob_attribute(mut host, mi, BLOW_ATTRIBUTE).to_f32())
+    let damage: f32 = if golem {
+        let base_g: f64 = mc_world.kind_attribute(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[mi]), BLOW_ATTRIBUTE) ?? 15.0
+        let ch: Vec<AttributeChange> = []
+        for e in mob_effect_list(host.mech.mob_effects.view_of(), host.mobs.mobs.view_of().id[mi]).view_of() { effect_changes(mut ch, e) }
+        std.num.max(0.0f32, attribute_value(ch, BLOW_ATTRIBUTE, base_g).to_f32())
+    } else {
+        std.num.max(0.0f32, mob_attribute(mut host, mi, BLOW_ATTRIBUTE).to_f32())
+    }
     let whole: i32 = damage.to_i32()
     if whole <= 0 || (!golem && host.mobs.mobs.view_of().age[mi] < 0) { return damage }
     let dice = mob_dice(host, mi)
