@@ -393,7 +393,7 @@ priv fn shove_apart(dx: f64, dz: f64) -> Option<(f64, f64)> {
 /// @derived net/minecraft/world/entity/LivingEntity.isPushable
 priv fn pushable_mob(host: WorldHost, mi: u64) -> Option<Shoved> {
     let mv = host.mobs.mobs.view_of()
-    if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED | mc_tick.STILL_LIFELESS) != 0u8 { return .None }
+    if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_FIXED | mc_tick.STILL_LIFELESS) != 0u8 { return .None }
     if !mc_world.kind_is(mc_tick.mob_kind_entity_type(mv.kind[mi]), mc_world.KIND_PUSHED) { return .None }
     // Nobody bumps into a dragon, and nobody shifts a shulker.
     if mc_tick.mob_kind_name(mv.kind[mi]) == "ender_dragon" || never_moves(mc_tick.mob_kind_name(mv.kind[mi])) { return .None }
@@ -482,11 +482,14 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             }
             crowds[i] += 1
             crowds[j] += 1
-            // Two players push each other in their own moves.
+            // Two players or two NoAI mobs never run pushEntities on each other.
             if a.player && b.player { continue }
+            let a_no_ai: bool = !a.player && host.mobs.mobs.view_of().no_ai[a.at] & mc_tick.STILL_TOLD != 0u8
+            let b_no_ai: bool = !b.player && host.mobs.mobs.view_of().no_ai[b.at] & mc_tick.STILL_TOLD != 0u8
+            if a_no_ai && b_no_ai { continue }
             let .Some((px, pz)) = shove_apart(dx, dz) else { continue }
-            // Every mob pushes once a tick, so two mobs push each other twice; a player's own push is `player_shoves`.
-            let times: f64 = if a.player || b.player { 1.0 } else { 2.0 }
+            // Every active mob pushes once a tick, so two active mobs push each other twice; a player's own push is `player_shoves`, and a NoAI mob doesn't call pushEntities.
+            let times: f64 = if a.player || b.player || a_no_ai || b_no_ai { 1.0 } else { 2.0 }
             pushed(mut slots, mut host, a, 0.0 - px * times, 0.0 - pz * times)
             pushed(mut slots, mut host, b, px * times, pz * times)
         }
