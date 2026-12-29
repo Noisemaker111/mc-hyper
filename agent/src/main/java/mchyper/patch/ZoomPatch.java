@@ -1,42 +1,46 @@
-// Family "worldgen-chunks.biome-corner": the corner a block's biome comes from is picked in Blood (blood-dropin/zoom.blood); the game still looks
-// the biome up there, in the way it always does.
+// Family "worldgen-chunks.biome-corner": the corner a block's biome comes from is picked in shared Blood `mc_engine.zoom_corner`.
+// Uses Structural bytecode discovery (LCG 6364136223846793005L + fiddle constants) instead of hardcoded 1.21.1 shape hashes,
+// so the identical jar works across 1.20.1 and 1.21.1 on Forge, NeoForge, and Fabric (Mojang, SRG, and Intermediary mappings).
 package mchyper.patch;
 
-import java.util.*;
 import mchyper.bridge.Zooms;
 import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
 
 public final class ZoomPatch extends FamilyPatch implements Opcodes {
-    private static final String B = "net/minecraft/world/level/biome/", MANAGER = B + "BiomeManager", RANDOM = "net/minecraft/util/LinearCongruentialGenerator", POS = "net/minecraft/core/BlockPos", GET = "(L" + POS + ";)Lnet/minecraft/core/Holder;";
-    private static final Map<String, String[][]> SHAPES = new HashMap<String, String[][]>();
     static {
-        SHAPES.put(MANAGER, new String[][] { { "getBiome", GET, "5acb68f56d40d07d" }, { "getFiddledDistance", "(JIIIDDD)D", "949ed5739bcab9d8" }, { "getFiddle", "(J)D", "11d8380dcbdf76e1" } });
-        SHAPES.put(RANDOM, new String[][] { { "next", "(JJ)J", "4bab323eb3b0d678" } });
-        Zooms.PART.needed = SHAPES.size();
+        Zooms.PART.needed = 2; // LCG + BiomeManager
     }
 
     @Override public String id() { return Zooms.PART.id(); }
 
-    @Override public boolean wants(String name, byte[] bytes) { return SHAPES.containsKey(name); }
+    @Override public boolean wants(String name, byte[] bytes) { return VersionAdapter.isBiomeZoomCandidate(name); }
 
     @Override public ZipSwap.Result apply(ClassLoader loader, String name, byte[] in) {
         try {
-            for (String[] p : SHAPES.get(name)) {
-                String why = Hooks.pinned(loader, in, name, p[0], p[1], Arrays.asList(p[2]));
-                if (!why.isEmpty()) throw new Exception(why);
-            }
-            if (!name.equals(MANAGER)) { Zooms.PART.proved(name); return new ZipSwap.Result(in, "shape proved unchanged"); }
             ClassNode c = Hooks.node(in);
-            MethodNode m = Hooks.method(c, "getBiome", GET);
+            // 1. Check for LinearCongruentialGenerator.next(JJ)J structurally
+            for (MethodNode m : c.methods) {
+                if (Structural.isLcgNext(m) && Structural.hasNoMixin(c, m)) {
+                    Zooms.PART.proved(name);
+                    return new ZipSwap.Result(in, "LCG next(JJ)J structurally proved");
+                }
+            }
+            // 2. Check for BiomeManager (getFiddle + getFiddledDistance + getBiome) structurally
+            Structural.ZoomSpec spec = Structural.findZoom(c);
+            if (spec == null) return null;
+            if (!Structural.hasNoMixin(c, spec.getBiome)) throw new Exception("getBiome is modified by a mixin");
+
+            MethodNode m = spec.getBiome;
             int at = m.maxLocals; // x, y, z less two, then the corner
             InsnList l = new InsnList();
             LabelNode go = new LabelNode();
             l.add(new VarInsnNode(ALOAD, 0));
-            l.add(new FieldInsnNode(GETFIELD, MANAGER, "biomeZoomSeed", "J"));
+            l.add(new FieldInsnNode(GETFIELD, c.name, spec.seedField, "J"));
+            String[] getters = new String[] { spec.getX, spec.getY, spec.getZ };
             for (int k = 0; k < 3; k++) {
                 l.add(new VarInsnNode(ALOAD, 1));
-                l.add(new MethodInsnNode(INVOKEVIRTUAL, POS, new String[] { "getX", "getY", "getZ" }[k], "()I", false));
+                l.add(new MethodInsnNode(INVOKEVIRTUAL, spec.posOwner, getters[k], "()I", false));
                 l.add(new InsnNode(ICONST_2));
                 l.add(new InsnNode(ISUB));
                 l.add(new InsnNode(DUP));
@@ -47,7 +51,7 @@ public final class ZoomPatch extends FamilyPatch implements Opcodes {
             l.add(new VarInsnNode(ISTORE, at + 3));
             l.add(new JumpInsnNode(IFLT, go));
             l.add(new VarInsnNode(ALOAD, 0));
-            l.add(new FieldInsnNode(GETFIELD, MANAGER, "noiseBiomeSource", "L" + MANAGER + "$NoiseBiomeSource;"));
+            l.add(new FieldInsnNode(GETFIELD, c.name, spec.sourceField, spec.sourceDesc));
             for (int k = 0; k < 3; k++) {
                 l.add(new VarInsnNode(ILOAD, at + k));
                 l.add(new InsnNode(ICONST_2));
@@ -59,7 +63,7 @@ public final class ZoomPatch extends FamilyPatch implements Opcodes {
                 l.add(new InsnNode(IAND));
                 l.add(new InsnNode(IADD));
             }
-            l.add(new MethodInsnNode(INVOKEINTERFACE, MANAGER + "$NoiseBiomeSource", "getNoiseBiome", "(III)Lnet/minecraft/core/Holder;", true));
+            l.add(new MethodInsnNode(spec.sourceInterface ? INVOKEINTERFACE : INVOKEVIRTUAL, spec.sourceOwner, spec.getNoiseBiomeName, spec.getNoiseBiomeDesc, spec.sourceInterface));
             l.add(new InsnNode(ARETURN));
             l.add(go);
             l.add(new FrameNode(F_SAME, 0, null, 0, null));
@@ -68,7 +72,7 @@ public final class ZoomPatch extends FamilyPatch implements Opcodes {
             Zooms.PART.proved(name);
             ClassWriter w = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             c.accept(w);
-            return new ZipSwap.Result(w.toByteArray(), "the corner a biome comes from is picked in Blood; shadow-verified at run time");
+            return new ZipSwap.Result(w.toByteArray(), "biome corner structurally discovered and routed to shared Blood mc_engine.zoom_corner; shadow-verified at run time");
         } catch (Exception e) {
             String why = name.substring(name.lastIndexOf('/') + 1) + ": " + e.getMessage();
             Zooms.PART.refuse(why);

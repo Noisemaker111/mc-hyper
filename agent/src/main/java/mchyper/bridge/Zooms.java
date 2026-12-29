@@ -8,7 +8,7 @@ public final class Zooms {
 
     /** The corner (4 the higher x, 2 the higher y, 1 the higher z) for a block less two, or -1 when the game must look. */
     public static int corner(long seed, int x, int y, int z) {
-        if (!PART.on()) return -1;
+        if (!PART.on() || !NativeLib.loaded()) return -1;
         int c = ZoomNative.corner(seed, x, y, z);
         if (!PART.sample()) return c;
         int want = plain(seed, x, y, z);
