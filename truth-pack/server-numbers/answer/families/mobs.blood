@@ -861,7 +861,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     came.sort()
     if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
     send_world_notes(mut slots, mut host)
-    let heard: str = if ticking || asks == "performRangedAttack" || asks == "customServerAiStep" || asks == "rideTick" || asks == "hurt" { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
+    let heard: str = if ticking || asks == "performRangedAttack" || asks == "customServerAiStep" || asks == "rideTick" || (asks == "hurt" && by == "player_attack") { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
     if asks == "interact" {
         let title: str = observed_window(slots[1].conn)
         if !title.is_empty() {
@@ -977,10 +977,18 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
             out.insert("removed", "discarded")
         } else if is_vehicle && keep_proj_gone {
             out.insert("removed", "killed")
+            if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
+                if host.mech.mob_exposure[mi].fire_ticks != 0 { out.insert("Fire", "${host.mech.mob_exposure[mi].fire_ticks}") }
+                if host.mech.mob_exposure[mi].flames { out.insert("told.0", "1") }
+            }
+            out.insert("Motion.0", asked_number(mv.vx[mi]))
+            out.insert("Motion.1", asked_number(mv.vy[mi]))
+            out.insert("Motion.2", asked_number(mv.vz[mi]))
+            return out
         } else {
             out.insert("removed", if discards { "discarded" } else { "killed" })
-            if (name == "item" || name == "experience_orb") && pd_int(mob_tags(host, mi), "Health") == .Some(0i64) {
-                out.insert("Health", "0")
+            if (name == "item" || name == "experience_orb") && pd_int(mob_tags(host, mi), "Health") is .Some(hp) && hp <= 0i64 {
+                out.insert("Health", "$hp")
             }
             return out
         }
