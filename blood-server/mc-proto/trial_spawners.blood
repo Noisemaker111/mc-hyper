@@ -43,14 +43,8 @@ priv fn trial_ids(mut tags: anvil.NbtCompound, key: str, move ids: Vec<anvil.Nbt
 /// @derived net/minecraft/world/level/block/entity/trialspawner/PlayerDetector.inLineOfSight
 priv fn trial_visible(host: WorldHost, pos: mc_world.BlockPos, from: [f64; 3]) -> bool {
     let way = [pos.x.to_f64() + 0.5 - from[0], pos.y.to_f64() + 0.5 - from[1], pos.z.to_f64() + 0.5 - from[2]]
-    let steps = (std.num.max(std.f64.abs(way[0]), std.num.max(std.f64.abs(way[1]), std.f64.abs(way[2]))) * 4.0).to_i32() + 1
-    for n in 0i32..steps {
-        let t = n.to_f64() / steps.to_f64()
-        let at = mc_world.BlockPos { x: floor_f64_i32(from[0] + way[0] * t), y: floor_f64_i32(from[1] + way[1] * t), z: floor_f64_i32(from[2] + way[2] * t) }
-        if at == pos { return true }
-        if !mc_world.is_passable_state(get_block_or_air(host, at)) { return false }
-    }
-    true
+    let hit = first_block_met(host, DIM_OVERWORLD, from, way, false)
+    if hit is .Some(block) { block.pos == pos } else { true }
 }
 
 /// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawnerData.tryDetectPlayers
@@ -104,6 +98,7 @@ priv fn trial_mob(mut host: WorldHost, pos: mc_world.BlockPos, config: anvil.Nbt
     let .Some(mi) = host.mobs.find_index_by_id(id) else { return .None }
     let mv = host.mobs.mobs.view_of_mut()
     mv.yaw[mi] = yaw
+    host.entities_dirty = true
     let tags = mob_tags(host, mi)
     tags.set("PersistenceRequired", nbt_flag(true))
     be_as_tagged(mut host, mi, move tags)

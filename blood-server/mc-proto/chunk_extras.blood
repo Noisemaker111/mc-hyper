@@ -170,11 +170,13 @@ priv fn encode_block_entities(
         out.push_u16_be(cell.y.to_i16().to_u16())
         write_varint(mut out, cell.type_id.to_i32())
         let kept = untouched_tag(cell.type_id, names.release) ?? anvil.NbtCompound.with_capacity(4u64)
+        let active_trial = cell.type_id == 42u8 && shape_prop(cell.state, "trial_spawner_state") == "active"
+        if active_trial { kept.set("next_mob_spawns_at", .Long { v: 0i64 }) }
         if by_cell.lookup(cell_key(cell.x, cell.y, cell.z)) is .Some(at) {
             let tag = saved.replace(at, .End) catch { std.NotFound { .. } => .End }
             if tag is .Compound { compound: c } {
                 for e in 0u64..c.entries.len() {
-                    if !client_sees(cell.type_id, c.entries[e].name) { continue }
+                    if !client_sees(cell.type_id, c.entries[e].name) && !(active_trial && c.entries[e].name == "next_mob_spawns_at") { continue }
                     let entry = c.entries.replace(e, anvil.NbtEntry { name: "", tag: .End }) catch {
                         std.NotFound { .. } => anvil.NbtEntry { name: "", tag: .End },
                     }

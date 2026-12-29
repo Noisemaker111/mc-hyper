@@ -68,3 +68,24 @@ test "a trial spawner detects a player, tracks its mob and opens after the last 
         host.release()
     }
 }
+
+test "a catalyst blooms and spends charge on the soil under a death" {
+    provide { std.sys.Host } {
+        let host = WorldHost.generate(0, 1u64)
+        let pos = mc_world.BlockPos { x: 8, y: 199, z: 8 }
+        let soil = step(pos, EAST)
+        let _ = try host.set_block(pos, block_named("sculk_catalyst"))
+        let _ = try host.set_block(soil, block_named("stone"))
+        let i = host.block_entities.ensure_at(pos, .SculkCatalyst)
+        host.loot.files.insert("minecraft:tags/block/sculk_replaceable", std.bytes.of_str("{\"values\":[\"minecraft:stone\"]}"))
+        assert catalyst_death(mut host, 9.5, 200.0, 8.5, 5)
+        assert is_on(get_block_or_air(host, pos), "bloom")
+        let slots: Vec<SessionSlot> = []
+        step_kept_block(mut slots, mut host, i)
+        assert is_block(get_block_or_air(host, soil), "sculk")
+        let cursors = list_of(host.block_entities.entries[i].named, "cursors")
+        assert cursors.len() == 1u64
+        assert cursors[0] is .Compound { compound: cursor } && pd_int(cursor, "charge") == .Some(4i64)
+        host.release()
+    }
+}
