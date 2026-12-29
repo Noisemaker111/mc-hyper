@@ -1,0 +1,29 @@
+namespace mc_proto
+
+test "progress commands walk a tree, pay once and resolve recipe criteria before returning" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        small_tree(mut host)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.username = "Alex"
+        let cfg = ServerConfig.default()
+        let _ = execute_admin_command(.Some(0u64), "advancement grant @s through story/hunt", cfg, mut slots, mut host)
+        assert host.command_value == .Some(2)
+        assert slots[0].conn.xp_total == 50
+        let (again, _) = execute_admin_command(.Some(0u64), "advancement grant @s only story/hunt", cfg, mut slots, mut host)
+        assert is_refused(again) && slots[0].conn.xp_total == 50
+        let _ = execute_admin_command(.Some(0u64), "advancement revoke @s from story/root", cfg, mut slots, mut host)
+        assert host.command_value == .Some(2)
+        assert !done_with(slots[0].conn, "minecraft:story/root")
+        did(mut slots[0].conn, Feat { trigger: "tick" })
+        let _ = execute_admin_command(.Some(0u64), "recipe give @s oak_planks", cfg, mut slots, mut host)
+        assert done_with(slots[0].conn, "minecraft:recipes/oak_planks")
+        assert slots[0].conn.feats.len() == 1u64 && slots[0].conn.feats[0].trigger == "tick"
+        let _ = execute_admin_command(.Some(0u64), "recipe take @s *", cfg, mut slots, mut host)
+        assert host.command_value == .Some(1)
+        assert slots[0].conn.unlocked.known.len() == 0u64
+        host.release()
+    }
+}
