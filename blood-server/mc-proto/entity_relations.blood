@@ -1,0 +1,91 @@
+namespace mc_proto
+
+fn vehicle_of(p: Picked, slots: Vec<SessionSlot>, host: WorldHost) -> i32 {
+    if p.player_slot() is .Some(i) { return slots[i].conn.seated_on }
+    mob_vehicle(host, p.id)
+}
+
+fn mob_vehicle(host: WorldHost, id: i32) -> i32 {
+    for (rider, vehicle) in host.mech.riders.view_of() { if rider == id { return vehicle } }
+    0
+}
+
+/// @derived net/minecraft/world/entity/Entity.getPassengers
+fn passengers(slots: Vec<SessionSlot>, host: WorldHost, id: i32) -> Vec<i32> {
+    let ids: Vec<i32> = []
+    for (rider, vehicle) in host.mech.riders.view_of() { if vehicle == id { ids.push(rider) } }
+    for slot in slots.view_of() { if slot.active && slot.conn.seated_on == id { ids.push(slot.conn.entity_id) } }
+    ids
+}
+
+fn picked_by_id(all: [Picked], slots: Vec<SessionSlot>, id: i32) -> Option<Picked> {
+    if id != 0 { for p in all { if p.eid(slots) == id { return .Some(p.clone()) } } }
+    .None
+}
+
+priv fn held_by(all: [Picked], slots: Vec<SessionSlot>, host: WorldHost, uuid: [i32]) -> i32 {
+    if uuid.len() != 4u64 { return 0 }
+    for p in all {
+        let own = if p.player_slot() is .Some(i) { uuid_ints(slots[i].conn.uuid.view_of()) } else { mob_uuid_words(host, p.id) }
+        if own[0] == uuid[0] && own[1] == uuid[1] && own[2] == uuid[2] && own[3] == uuid[3] { return p.eid(slots) }
+    }
+    0
+}
+
+/// @derived net/minecraft/server/commands/ExecuteCommand.createRelationOperations
+priv fn related_id(relation: str, p: Picked, all: [Picked], slots: Vec<SessionSlot>, host: WorldHost) -> i32 {
+    if relation == "vehicle" { return vehicle_of(p, slots, host) }
+    if p.player_slot() is .Some(i) {
+        let c = slots[i].conn
+        if relation == "attacker" && c.lived - c.hurt_at <= 100i64 { return c.hurt_by }
+        return 0
+    }
+    if relation == "origin" && p.among is .Arrows {
+        for a in host.mech.arrows.view_of() { if a.entity_id == p.id && a.owner != 0 { return a.owner } }
+    }
+    if relation == "controller" {
+        let riders = passengers(slots, host, p.id)
+        if riders.is_empty() { return 0 }
+        let .Some(first) = picked_by_id(all, slots, riders[0]) else { return 0 }
+        if first.among is .Mobs || p.kind == "boat" || p.kind == "chest_boat" { return first.eid(slots) }
+        if first.player_slot() is .Some(i) && host.mobs.find_index_by_id(p.id) is .Some(mi) && host.mobs.mobs.view_of().saddled[mi] != 0u8 {
+            if steering_item(p.kind).is_empty() || pilots(slots[i].conn, p.kind) { return first.eid(slots) }
+        }
+        return 0
+    }
+    if host.mobs.find_index_by_id(p.id) is .Some(mi) {
+        if relation == "target" { return mob_target(host, mi) }
+        if relation == "attacker" {
+            let mv = host.mobs.mobs.view_of()
+            if mv.lived[mi] - mv.hurt_at[mi] <= 100u32 { return mv.hurt_by[mi] }
+            return 0
+        }
+        if relation == "leasher" && tied_to(mob_tags(host, mi)) is .Some(holder) {
+            return held_by(all, slots, host, holder.view_of())
+        }
+    }
+    if relation == "origin" || relation == "owner" {
+        let shot = p.among is .Arrows || mc_world.saved_projectile("minecraft:${p.kind}") || p.kind == "tnt" || p.kind == "area_effect_cloud" || p.kind == "evoker_fangs"
+        if shot != (relation == "origin") { return 0 }
+        if host.preserved_entity_nbt.get_view(p.id) is .Some(raw) && (try anvil.decode_nbt(raw.view_of())) is .Ok(root) && root.value.get_view("Owner") is .Some(.IntArray { items }) {
+            return held_by(all, slots, host, items.view_of())
+        }
+    }
+    0
+}
+
+/// A redirect changes @s, but keeps the position, rotation and dimension of the source.
+/// @derived net/minecraft/server/commands/ExecuteCommand.expandOneToManyEntityRelation
+fn redirect_on(mut next: Vec<Asker>, one: Asker, relation: str, all: [Picked], slots: Vec<SessionSlot>, host: WorldHost) {
+    let id = if one.who is .Some(i) { slots[i].conn.entity_id } else if one.entity is .Some(p) { p.id } else { return }
+    let .Some(current) = picked_by_id(all, slots, id) else { return }
+    let ids: Vec<i32> = if relation == "passengers" { passengers(slots, host, id) } else { [related_id(relation, current, all, slots, host)] }
+    for target in ids.view_of() {
+        let .Some(p) = picked_by_id(all, slots, target) else { continue }
+        let source = one.clone()
+        source.who = p.player_slot()
+        source.entity = if source.who.is_some() { .None } else { .Some(p.clone()) }
+        source.eye_offset = source_eyes(source, slots, host)
+        next.push(move source)
+    }
+}

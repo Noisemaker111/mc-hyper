@@ -26,15 +26,6 @@ priv fn pilots(c: ConnState, kind: str) -> bool {
     !wanted.is_empty() && (item_name_1211(held_stack(c).item_id) == wanted || item_name_1211(c.offhand.item_id) == wanted)
 }
 
-/// @derived net/minecraft/network/protocol/game/ClientboundSetPassengersPacket.write
-priv fn seat_changed(mut slots: Vec<SessionSlot>, eid: i32, rider: Option<i32>) {
-    let out = std.bytes.Bytes.new()
-    write_varint(mut out, eid)
-    write_varint(mut out, if rider.is_some() { 1 } else { 0 })
-    if rider is .Some(player) { write_varint(mut out, player) }
-    send_in_dim(mut slots, DIM_OVERWORLD, S2C_SET_PASSENGERS, out.view_of())
-}
-
 /// @derived net/minecraft/world/entity/animal/Pig.mobInteract
 /// @derived net/minecraft/world/entity/monster/Strider.mobInteract
 fn take_saddle(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, mi: u64) -> bool {
@@ -42,18 +33,18 @@ fn take_saddle(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, mi: u64) -
     let mv = host.mobs.mobs.view_of()
     if mv.alive[mi] != mc_tick.MOB_LIVING || mv.saddled[mi] == 0u8 || steering_item(mc_tick.mob_kind_name(mv.kind[mi])).is_empty() { return false }
     let id = mv.id[mi]
-    for other in slots.view_of() { if other.active && other.conn.seated_on == id { return false } }
+    if !passengers(slots, host, id).is_empty() { return false }
     slots[si].conn.seated_on = id
-    seat_changed(mut slots, id, .Some(slots[si].conn.entity_id))
+    show_passengers(mut slots, host, mi)
     did(mut slots[si].conn, Feat { trigger: "started_riding" })
     true
 }
 
-priv fn leave_seat(mut slots: Vec<SessionSlot>, si: u64) {
+priv fn leave_seat(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
     let id = slots[si].conn.seated_on
     if id == 0 { return }
     slots[si].conn.seated_on = 0
-    seat_changed(mut slots, id, .None)
+    if host.mobs.find_index_by_id(id) is .Some(mi) { show_passengers(mut slots, host, mi) }
 }
 
 priv fn write_boost(mut out: std.bytes.Bytes, kind: str, length: i32) {
@@ -131,23 +122,31 @@ priv fn ride_move(mut c: ConnState, mut host: WorldHost, payload: [u8]) fails { 
     v.z[mi] = z
     v.yaw[mi] = yaw
     v.pitch[mi] = pitch
-    c.x = x
-    c.y = y + mob_height(kind)
-    c.z = z
+    let (sx, sy, sz) = riding_position(host, mi, "player")
+    c.x = sx
+    c.y = sy
+    c.z = sz
     host.entities_dirty = true
 }
 
 /// @derived net/minecraft/world/entity/Entity.rideTick
 priv fn follow_mount(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
-    let .Some(mi) = mob_with_id(host, slots[si].conn.seated_on) else { leave_seat(mut slots, si); return }
+    let .Some(mi) = mob_with_id(host, slots[si].conn.seated_on) else { leave_seat(mut slots, si, host); return }
     let mv = host.mobs.mobs.view_of()
-    if slots[si].conn.sneaking || slots[si].conn.is_dead || slots[si].conn.dimension != DIM_OVERWORLD || mv.alive[mi] != mc_tick.MOB_LIVING || mv.saddled[mi] == 0u8 {
-        leave_seat(mut slots, si)
+    if slots[si].conn.sneaking || slots[si].conn.is_dead || slots[si].conn.dimension != DIM_OVERWORLD || mv.alive[mi] != mc_tick.MOB_LIVING {
+        if slots[si].conn.sneaking && slots[si].conn.dimension == DIM_OVERWORLD {
+            let (x,y,z) = beside_mount(host, mi)
+            slots[si].conn.x = x
+            slots[si].conn.y = y
+            slots[si].conn.z = z
+        }
+        leave_seat(mut slots, si, host)
         return
     }
-    slots[si].conn.x = mv.x[mi]
-    slots[si].conn.y = mv.y[mi] + mob_height(mv.kind[mi])
-    slots[si].conn.z = mv.z[mi]
+    let (x,y,z) = riding_position(host, mi, "player")
+    slots[si].conn.x = x
+    slots[si].conn.y = y
+    slots[si].conn.z = z
     slots[si].conn.speed = [0.0; 3]
 }
 
@@ -177,7 +176,7 @@ test "only a matching stick boosts a saddled mount and a worn one becomes a rod"
         slots[0].conn.hotbar[0].data.damage = stack_max_damage(slots[0].conn.hotbar[0]) - 1
         assert use_in_hand(mut slots, 0u64, mut host) == .Some("SUCCESS")
         assert item_name_1211(slots[0].conn.hotbar[0].item_id) == "fishing_rod"
-        leave_seat(mut slots, 0u64)
+        leave_seat(mut slots, 0u64, host)
     }
     host.release()
 }

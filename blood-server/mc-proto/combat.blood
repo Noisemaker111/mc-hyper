@@ -88,6 +88,8 @@ pub fn apply_damage_to_player(
     source_type_id: i32,
     attacker_eid: i32,
     death_reason: str,
+    direct: Option<i32> = .None,
+    origin: Option<(f64, f64, f64)> = .None,
 ) -> bool {
     if target_idx >= slots.len() || !slots[target_idx].active || slots[target_idx].conn.phase != ConnPhase.Play {
         return false
@@ -114,11 +116,11 @@ pub fn apply_damage_to_player(
     slots[target_idx].conn.last_hurt = damage
     if !glancing { slots[target_idx].conn.hurt_cooldown = 10u8 }
     if slots[target_idx].conn.damage_heard {
-        slots[target_idx].conn.held_damage.push(HeldDamage { amount, glancing, source: source_type_id, attacker: attacker_eid, death_reason: death_reason.clone() })
+        slots[target_idx].conn.held_damage.push(HeldDamage { amount, glancing, source: source_type_id, attacker: attacker_eid, direct, origin, death_reason: death_reason.clone() })
         return false
     }
     let taken: f32 = damage_taken(slots[target_idx].conn, amount, source_type_id)
-    take_damage(mut slots, target_idx, amount, source_type_id, attacker_eid, death_reason, taken, glancing)
+    take_damage(mut slots, target_idx, amount, source_type_id, attacker_eid, death_reason, taken, glancing, direct, origin)
 }
 
 /// The same for a blow that comes from somewhere: `dx`, `dz` point from there to the player, who is
@@ -156,6 +158,8 @@ pub fn take_damage(
     death_reason: str,
     after_armor: f32,
     glancing: bool,
+    direct: Option<i32> = .None,
+    origin: Option<(f64, f64, f64)> = .None,
 ) -> bool {
     let target_eid: i32 = slots[target_idx].conn.entity_id
     wear_armor(mut slots[target_idx].conn, damage, source_type_id)
@@ -186,7 +190,7 @@ pub fn take_damage(
     slots[target_idx].conn.health = next_hp
     if taken > 0.0f32 { add_exhaustion(mut slots[target_idx].conn, damage_exhaustion(source_type_id)) }
 
-    let dmg_ev = encode_damage_event(target_eid, source_type_id, attacker_eid, attacker_eid)
+    let dmg_ev = encode_damage_event(target_eid, source_type_id, attacker_eid, direct ?? attacker_eid, origin)
     if taken > 0.0f32 { record_damage(mut slots[target_idx].conn, attacker_eid != 0) }
     if !glancing {
         if source_type_id != DAMAGE_TYPE_DROWN { slots[target_idx].conn.seen.hurt = true }
@@ -218,6 +222,8 @@ pub fn take_damage(
 /// @derived net/minecraft/server/level/ServerPlayer.die
 fn player_dies(mut slots: Vec<SessionSlot>, si: u64, killer: i32, kind: i32, attacker: i32, reason: str) {
     slots[si].conn.is_dead = true
+    slots[si].conn.fire_ticks = 0
+    slots[si].conn.death_loot_due = true
     slots[si].conn.last_death = .Some((slots[si].conn.dimension, mc_world.BlockPos { x: floor_f64_i32(slots[si].conn.x), y: floor_f64_i32(slots[si].conn.y), z: floor_f64_i32(slots[si].conn.z) }))
     slots[si].conn.in_combat = false
     count_death(mut slots, si, killer)
@@ -307,6 +313,7 @@ pub struct MobHit {
     pub source: i32
     pub cause_eid: i32
     pub direct_eid: i32
+    pub origin: Option<(f64, f64, f64)> = .None
 }
 
 /// Takes a mob out of the world and out of every client's view.
@@ -432,8 +439,8 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     if !glancing { mv_struck.panic[mi] = if scares(hit.source) { PANIC_TICKS } else { 0u8 } }
     health_changed(mut host.mech, target_eid)
     if !glancing {
-        let dmg_ev = encode_damage_event(target_eid, hit.source, hit.cause_eid, hit.direct_eid)
-        broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
+        let dmg_ev = encode_damage_event(target_eid, hit.source, hit.cause_eid, hit.direct_eid, hit.origin)
+        send_to_mob_watchers(mut slots, mi, S2C_DAMAGE_EVENT, dmg_ev.view_of())
     }
     if !glancing { mob_cries(mut slots, mut host, mi, killed) }
     // 1.8's enderman jumps away from what no armour stops, nine times in ten, dying or not.
@@ -452,7 +459,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     if killed {
         let by_player: bool = (host.mech.struck.remove(target_eid) ?? 0i64) > host.world_age
         let _ = host.mech.villagers.remove(target_eid)
-        mob_falls(mut slots, target_eid)
+        mob_falls(mut slots, mi, target_eid)
         if killer is .Some(who) {
             let victim = see_mob(mut host, mi)
             count(mut slots[who].conn, "mob_kills", 1)

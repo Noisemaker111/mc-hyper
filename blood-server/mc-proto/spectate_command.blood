@@ -1,0 +1,70 @@
+namespace mc_proto
+
+const S2C_SET_CAMERA: i32 = 0x52
+
+/// @derived net/minecraft/server/level/ServerPlayer.setCamera
+fn send_camera(mut c: ConnState, id: i32) {
+    if id == c.camera_eid { return }
+    c.camera_eid = id
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, if id == 0 { c.entity_id } else { id })
+    send_packet(mut c, S2C_SET_CAMERA, out.view_of())
+}
+
+/// Keep the player's chunk position with the camera until they sneak or the target disappears.
+/// @derived net/minecraft/server/level/ServerPlayer.tick
+fn follow_camera(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) -> bool {
+    let id = slots[si].conn.camera_eid
+    if slots[si].conn.game_mode == 3 && !slots[si].conn.sneaking {
+        for p in everything(slots, host) {
+            if p.eid(slots) != id || p.dim != slots[si].conn.dimension { continue }
+            if p.player_slot() is .Some(i) && slots[i].conn.is_dead { break }
+            slots[si].conn.x = p.x
+            slots[si].conn.y = p.y
+            slots[si].conn.z = p.z
+            slots[si].conn.yaw = p.look[0]
+            slots[si].conn.pitch = p.look[1]
+            return true
+        }
+    }
+    send_camera(mut slots[si].conn, 0)
+    false
+}
+
+/// @derived net/minecraft/server/commands/SpectateCommand.spectate
+fn spectate_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs } {
+    let line = joined(t, 0u64)
+    if t.len() > 3u64 { return unknown_command(line) }
+    if t.len() > 1u64 && many_holders(t[1]) { return argument_failure("", line, "argument.entity.toomany", []) }
+    let who = asker.who
+    if t.len() == 3u64 {
+        let players = match command_players(asker, t[2], true, line, slots, mut host) { .Ok(all) => all, .Err(why) => return why }
+        who = .Some(players[0])
+    }
+    host.command_value = .Some(0)
+    let .Some(si) = who else { return refused("permissions.requires.player", []) }
+    let target: Option<Picked> = .None
+    if t.len() > 1u64 {
+        let p = match one_entity(asker, t[1], slots, host) { .Ok(one) => one, .Err(why) => return why }
+        if p.player_slot() == who { return refused("commands.spectate.self", []) }
+        target = .Some(p)
+    }
+    if slots[si].conn.game_mode != 3 { return refused("commands.spectate.not_spectator", [slots[si].conn.username.clone()]) }
+    host.command_value = .Some(1)
+    if target is .Some(p) {
+        let id = p.eid(slots)
+        if id != slots[si].conn.camera_eid {
+            if p.dim == slots[si].conn.dimension {
+                move_player_to(mut slots, si, (p.x, p.y, p.z), p.look, 0u8, mut host)
+            } else {
+                slots[si].conn.yaw = p.look[0]
+                slots[si].conn.pitch = p.look[1]
+                transition_player_dimension(mut slots, si, p.dim, p.x, p.y, p.z, mut host)
+            }
+            send_camera(mut slots[si].conn, id)
+        }
+        return worded("commands.spectate.success.started", [p.name])
+    }
+    send_camera(mut slots[si].conn, 0)
+    worded("commands.spectate.success.stopped", [])
+}

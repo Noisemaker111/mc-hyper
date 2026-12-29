@@ -88,6 +88,7 @@ priv fn hydrate_disk_entities_into(
                 let tags = root.value.clone()
                 settle_read(mut tags, mc_tick.mob_kind_name(kind))
                 read_mob_nature(tags, eid, mut mobs, mut mech, mut books)
+                load_riders(mut tags, eid, mut mobs, mut drops, mut preserved_nbt, mut books, mut mech)
                 if pd_float(tags, "Health") is .Some(h) && mobs.find_index_by_id(eid) is .Some(mi) {
                     let mv = mobs.mobs.view_of_mut()
                     mv.health[mi] = h.to_f32()
@@ -270,6 +271,7 @@ pub fn mob_record(host: WorldHost, mi: u64) -> mc_world.SaveEntityRecord {
     let extra = anvil.NbtCompound.new()
     let carried: Vec<ActiveEffect> = mob_effect_list(host.mech.mob_effects.view_of(), eid)
     animal_tags(mut extra, host, mi)
+    save_passengers(mut extra, host, mi)
     turning_tags(mut extra, host, mi)
     let known: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid
     let e: MobExposure = if known { host.mech.mob_exposure[mi] } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: 0.0 } }
@@ -522,6 +524,16 @@ priv fn save_entities_in(
             let cp = touched[ci]
             if cp.region_pos() != rp { continue }
             let recs: Vec<mc_world.SaveEntityRecord> = entity_records(host, dim, cp)
+
+            // Passengers appear once, inside their vehicle. The command view still sees each body.
+            if !host.mech.riders.is_empty() {
+                let n = recs.len()
+                while n > 0u64 {
+                    n -= 1u64
+                    let parent = mob_vehicle(host, recs[n].entity_num)
+                    if parent != 0 && host.mobs.find_index_by_id(parent).is_some() { let _ = try recs.remove(n) }
+                }
+            }
 
             // Read the chunk's record so entities that are not simulated here stay untouched.
             existing.clear()

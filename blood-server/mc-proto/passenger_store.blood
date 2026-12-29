@@ -1,0 +1,71 @@
+namespace mc_proto
+
+/// Decode nested records through the same reader as top-level entities.
+/// @derived net/minecraft/world/entity/EntityType.loadEntityRecursive
+fn nested_entities(tags: [anvil.NbtTag]) -> Vec<mc_world.DiskEntity> {
+    let root = anvil.NbtCompound.new()
+    root.push("Entities", .List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, tags.to_vec()) })
+    let encoded = anvil.encode_nbt(anvil.NbtRoot.unnamed(move root))
+    mc_world.decode_entities_chunk_nbt(encoded.view_of()) catch { _ => [] }
+}
+
+/// Only take over riders we can simulate. Unknown passengers stay with the original record.
+/// @derived net/minecraft/world/entity/EntityType.loadEntityRecursive
+fn load_riders(mut tags: anvil.NbtCompound, parent: i32, mut mobs: mc_tick.MobPool, mut drops: ItemDropPool, mut kept: Map<i32,Vec<u8>>, mut books: BookStore, mut mech: MechanicalState) {
+    let .Some(at) = tags.find_index("Passengers") else { return }
+    let .List { list } = tags.entries[at].tag else { return }
+    let pending: Vec<anvil.NbtTag> = []
+    for tag in list.items.view_of() {
+        let nested = nested_entities([tag.clone()])
+        if nested.len() == 1u64 && mc_world.entity_is_kept(nested[0].entity_id_str) && mc_tick.parse_mob_kind(nested[0].entity_id_str).is_some() {
+            let id = mobs.next_entity_id
+            let _ = hydrate_disk_entities_into(nested.view_of(), DIM_OVERWORLD, mut mobs, mut drops, mut kept, mut books, mut mech)
+            if mobs.find_index_by_id(id).is_some() {
+                mech.riders.push((id, parent))
+                continue
+            }
+        }
+        pending.push(tag.clone())
+    }
+    if pending.is_empty() { let _ = try tags.entries.remove(at) }
+    else { tags.set("Passengers", .List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move pending) }) }
+}
+
+/// A rider saves the whole tree and the UUID of its direct vehicle. On a reconnect an
+/// already-loaded vehicle wins, even if it walked away from its saved position.
+/// @derived net/minecraft/server/players/PlayerList.placeNewPlayer
+fn rejoin_vehicle(mut c: ConnState, mut host: WorldHost) {
+    let .Some(.Compound { compound: top }) = c.saved_vehicle else { return }
+    let .Some(.IntArray { items: attach }) = top.get_view("Attach") else { return }
+    let .Some(.Compound { compound: saved }) = top.get_view("Entity") else { return }
+    let .Some(.IntArray { items: uuid }) = saved.get_view("UUID") else { return }
+    if c.dimension != DIM_OVERWORLD || attach.len() != 4u64 || uuid.len() != 4u64 { return }
+    let root = mob_by_uuid(host, uuid.view_of())
+    if root == 0 {
+        let records = nested_entities([.Compound { compound: saved.clone() }])
+        if records.len() != 1u64 || !mc_world.entity_is_kept(records[0].entity_id_str) || mc_tick.parse_mob_kind(records[0].entity_id_str).is_none() { return }
+        root = host.mobs.next_entity_id
+        let _ = hydrate_disk_entities_into(records.view_of(), DIM_OVERWORLD, mut host.mobs, mut host.drops, mut host.preserved_entity_nbt, mut host.books, mut host.mech)
+        host.entities_dirty = true
+    }
+    let id = mob_by_uuid(host, attach.view_of())
+    if id == 0 || root_of(host, id) != root { return }
+    c.seated_on = id
+    c.saved_vehicle = .None
+}
+
+priv fn mob_by_uuid(host: WorldHost, uuid: [i32]) -> i32 {
+    let mv = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() {
+        if mv.alive[i] != mc_tick.MOB_LIVING { continue }
+        let own = mob_uuid_words(host, mv.id[i])
+        if own[0] == uuid[0] && own[1] == uuid[1] && own[2] == uuid[2] && own[3] == uuid[3] { return mv.id[i] }
+    }
+    0
+}
+
+fn root_of(host: WorldHost, id: i32) -> i32 {
+    let top = id
+    while mob_vehicle(host, top) != 0 { top = mob_vehicle(host, top) }
+    top
+}
