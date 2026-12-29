@@ -71,20 +71,45 @@ public final class SamplerPatch extends FamilyPatch implements Opcodes {
         set.visitMaxs(2, 2);
         c.methods.add(set);
 
-        // Replacement sample(III)TargetPoint
+        // Replacement sample(III)TargetPoint: calls BiomeSampler.sample() -> long[7] and constructs TargetPoint directly (no MethodHandle).
         MethodNode wrap = new MethodNode(ASM9, ACC_PUBLIC, "sample", SAMPLE_DESC, null, null);
-        Label fallback = new Label();
+        Label fallback = new Label(), fast = new Label();
         wrap.visitVarInsn(ALOAD, 0);
         wrap.visitVarInsn(ILOAD, 1);
         wrap.visitVarInsn(ILOAD, 2);
         wrap.visitVarInsn(ILOAD, 3);
-        wrap.visitMethodInsn(INVOKESTATIC, BRIDGE, "sample", "(L" + IFACE + ";III)Ljava/lang/Object;", false);
+        wrap.visitMethodInsn(INVOKESTATIC, BRIDGE, "sample", "(L" + IFACE + ";III)[J", false);
         wrap.visitInsn(DUP);
         wrap.visitJumpInsn(IFNULL, fallback);
+        wrap.visitVarInsn(ASTORE, 4);
+        wrap.visitTypeInsn(NEW, TARGET);
+        wrap.visitInsn(DUP);
+        for (int k = 0; k < 6; k++) {
+            wrap.visitVarInsn(ALOAD, 4);
+            wrap.visitInsn(ICONST_0 + k);
+            wrap.visitInsn(LALOAD);
+        }
+        wrap.visitMethodInsn(INVOKESPECIAL, TARGET, "<init>", "(JJJJJJ)V", false);
+        wrap.visitVarInsn(ALOAD, 4);
+        wrap.visitIntInsn(BIPUSH, 6);
+        wrap.visitInsn(LALOAD);
+        wrap.visitInsn(LCONST_0);
+        wrap.visitInsn(LCMP);
+        wrap.visitJumpInsn(IFEQ, fast);
+        wrap.visitVarInsn(ASTORE, 5);
+        wrap.visitVarInsn(ALOAD, 0);
+        wrap.visitVarInsn(ILOAD, 1);
+        wrap.visitVarInsn(ILOAD, 2);
+        wrap.visitVarInsn(ILOAD, 3);
+        wrap.visitVarInsn(ALOAD, 5);
+        wrap.visitMethodInsn(INVOKESTATIC, BRIDGE, "check", "(L" + IFACE + ";IIILjava/lang/Object;)Ljava/lang/Object;", false);
         wrap.visitTypeInsn(CHECKCAST, TARGET);
         wrap.visitInsn(ARETURN);
+        wrap.visitLabel(fast);
+        wrap.visitFrame(F_NEW, 5, new Object[]{SAMPLER, INTEGER, INTEGER, INTEGER, "[J"}, 1, new Object[]{TARGET});
+        wrap.visitInsn(ARETURN);
         wrap.visitLabel(fallback);
-        wrap.visitFrame(F_NEW, 4, new Object[]{SAMPLER, INTEGER, INTEGER, INTEGER}, 1, new Object[]{"java/lang/Object"});
+        wrap.visitFrame(F_NEW, 4, new Object[]{SAMPLER, INTEGER, INTEGER, INTEGER}, 1, new Object[]{"[J"});
         wrap.visitInsn(POP);
         wrap.visitVarInsn(ALOAD, 0);
         wrap.visitVarInsn(ILOAD, 1);
@@ -92,11 +117,11 @@ public final class SamplerPatch extends FamilyPatch implements Opcodes {
         wrap.visitVarInsn(ILOAD, 3);
         wrap.visitMethodInsn(INVOKESPECIAL, SAMPLER, "mchyper$sample", SAMPLE_DESC, false);
         wrap.visitInsn(ARETURN);
-        wrap.visitMaxs(4, 4);
+        wrap.visitMaxs(16, 6);
         c.methods.add(wrap);
 
         ClassWriter w = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         c.accept(w);
-        return new ZipSwap.Result(w.toByteArray(), "6 climate density functions batched 4x4x4 in Blood; proved bit-exact at 512 points and shadow-verified at run time");
+        return new ZipSwap.Result(w.toByteArray(), "6 climate density functions batched 2D@16/chunk + 3D@64/section in Blood; proved bit-exact and shadow-verified at run time");
     }
 }

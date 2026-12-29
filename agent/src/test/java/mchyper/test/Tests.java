@@ -67,6 +67,7 @@ public final class Tests {
             run("tracking: the real modded tracker as defined gets its residual copy: the update instruction for instruction but the compare", () -> moddedTrackerDefined(new File(classes)));
             run("structural multi-version: discovers 1.12.2 Forge, 1.20.1 Fabric Intermediary, and 1.21.1 Mojang AABB/Zoom/Collision without hardcoded hashes", () -> structuralMultiVersionDiscovery(new File(classes)));
             run("multi-loader mods/ jar: ships Forge 1.12.2 FMLCorePlugin, Forge 1.20.1, NeoForge 1.21.1, and Fabric entrypoints in one jar", Tests::multiLoaderDropinJar);
+            run("compiler directives: HotSpot accepts every C2 exclusion pattern without Value errors", Tests::compilerDirectives);
         }
         System.out.println(passed + " passed, " + failed + " failed, backend " + BACKEND + ", Java " + System.getProperty("java.version"));
         if (failed > 0) System.exit(1);
@@ -1315,7 +1316,7 @@ public final class Tests {
         try (java.util.jar.JarFile jf = new java.util.jar.JarFile(jarFile)) {
             java.util.jar.Attributes attrs = jf.getManifest().getMainAttributes();
             check("mchyper.launch.ForgeLegacyStart".equals(attrs.getValue("FMLCorePlugin")), "missing FMLCorePlugin for Forge 1.12.2");
-            check("true".equals(attrs.getValue("FMLCorePluginContainsFMLMod")), "missing FMLCorePluginContainsFMLMod");
+            check(attrs.getValue("FMLCorePluginContainsFMLMod") == null, "FMLCorePluginContainsFMLMod must be omitted so Forge 1.12.2 ASM 5.2 skips Java 17 launch classes");
             check(jf.getEntry("fabric.mod.json") != null, "missing fabric.mod.json for Fabric 1.20.1/1.21.1");
             check(jf.getEntry("META-INF/mods.toml") != null, "missing META-INF/mods.toml for Forge 1.20.1");
             check(jf.getEntry("META-INF/neoforge.mods.toml") != null, "missing META-INF/neoforge.mods.toml for NeoForge 1.21.1");
@@ -1324,5 +1325,15 @@ public final class Tests {
             check(jf.getEntry("mchyper/launch/ForgeLegacyTransformer.class") != null, "missing ForgeLegacyTransformer.class");
             check(jf.getEntry("mc-hyper-engine.jar") != null, "missing nested mc-hyper-engine.jar");
         }
+    }
+
+    static void compilerDirectives() throws Exception {
+        if (System.getProperty("java.version").startsWith("1.8")) return; // compilerDirectivesAdd is Java 9+
+        Class<?> c = Class.forName("mchyper.agent.Compiler");
+        Method m = c.getDeclaredMethod("spare");
+        m.setAccessible(true);
+        String out = String.valueOf(m.invoke(null));
+        check(!out.contains("Value error") && !out.contains("error"), "invalid HotSpot compiler directive: " + out);
+        check(out.contains("1 compiler directives added"), "unexpected Compiler.spare() result: " + out);
     }
 }

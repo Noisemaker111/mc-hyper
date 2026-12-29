@@ -196,9 +196,9 @@ priv fn give_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, m
     let own: bool = host.books.pack.item_named(bare) is .Some(_)
     let item_at: u64 = if own { 1u64 } else { 2u64 }
     if tokens.len() <= item_at { return unknown_command(line) }
-    let targets = match players_picked(slots, if own { "@s" } else { tokens[1] }, asker, host) { .Ok(w) => w, .Err(why) => return why }
+    if !own && selects_nonplayers(tokens[1]) { return argument_failure("", line, "argument.player.entities", []) }
     let (name, data) = match item_argument(tokens[item_at], mut host.books) { .Ok(i) => i, .Err(why) => return why }
-    let .Some(item_id) = host.books.pack.item_named(name) else { return refused("argument.item.id.invalid", [name.clone()]) }
+    let .Some(item_id) = host.books.pack.item_named(name) else { return argument_failure("${std.text.join(tokens[0u64..item_at].to_vec(), " ")} ", std.text.join(tokens[item_at..tokens.len()].to_vec(), " "), "argument.item.id.invalid", [plain_name(name)]) }
     let asked: i64 = if tokens.len() > item_at + 1u64 {
         std.num.parse_i64(tokens[item_at + 1u64]) catch {
             std.Malformed { .. } => return refused("parsing.int.expected", []),
@@ -207,7 +207,15 @@ priv fn give_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, m
     } else {
         1i64
     }
-    if asked < 1i64 { return refused("argument.integer.low", ["1", "$asked"]) }
+    if asked < 1i64 { return argument_failure("${std.text.join(tokens[0u64..item_at + 1u64].to_vec(), " ")} ", "$asked", "argument.integer.low", ["1", "$asked"]) }
+    let targets = match players_picked(slots, if own { "@s" } else { tokens[1] }, asker, host) {
+        .Ok(w) => w,
+        .Err(why) => {
+            if why == refused("argument.entity.notfound.player", []) { host.command_value = .Some(0) }
+            return why
+        },
+    }
+    host.command_value = .Some(0)
     let given = host.books.pack.stack(item_id, 1i32, data)
     let most: i32 = given.limit()
     // A hundred stacks at once is stock's limit.
@@ -222,6 +230,7 @@ priv fn give_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, m
             left -= given.count
         }
     }
+    host.command_value = .Some(targets.len().to_i64().to_i32())
     told_each(slots, targets.view_of(), "commands.give.success", ["$asked", words, "%"])
 }
 
@@ -575,6 +584,10 @@ pub fn run_command(
     if tokens.len() == 0u64 {
         return ("", false)
     }
+    // A function runs at the server's function permission level, including redirects.
+    if host.functions.depth > 0u64 && (command_path_level(tokens.view_of()) ?? 4u8) > 2u8 { return (unknown_command(clean), false) }
+    if tokens[0] == "function" { return function_command(asker, tokens.view_of(), false, cfg, mut slots, mut host) }
+    if tokens[0] == "return" { return return_command(asker, tokens.view_of(), cfg, mut slots, mut host) }
     if tokens[0] == "execute" || tokens[0] == "data" { pack_ready_tiles(mut host) }
     if tokens[0] == "execute" { return execute_command(asker, tokens.view_of(), cfg, mut slots, mut host) }
     if tokens[0] == "tp" || tokens[0] == "teleport" { return tp_command(asker, tokens.view_of(), mut slots, mut host) }
@@ -625,6 +638,8 @@ pub fn run_command(
         }
     } else if (head == "plugins" || head == "pl") && !host.plugins.plugins.is_empty() {
         reply = host.plugins.format_list()
+    } else if head == "schedule" {
+        reply = schedule_function(tokens.view_of(), mut host)
     } else if head == "attribute" {
         reply = attribute_command(asker, tokens.view_of(), mut slots, mut host)
     } else if head == "random" {
