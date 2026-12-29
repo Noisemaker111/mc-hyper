@@ -62,6 +62,12 @@ priv fn goal_mob_gone(host: WorldHost, mi: u64) -> bool {
     host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_GONE
 }
 
+/// Advances the mob's lived tick count without keeping a mutable view alive across the loop.
+priv fn goal_inc_lived(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.lived[mi] += 1u32
+}
+
 /// The kind of whom the mob is after; empty when nobody.
 fn asked_target(host: WorldHost, slots: Vec<SessionSlot>, mi: u64) -> str {
     let on: i32 = mob_target(host, mi)
@@ -478,10 +484,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     for tick in 1i32..41i32 {
         host.world_age = 240000i64 + tick.to_i64()
         if is_brain { step_brain(mut slots, mut host, mi) }
-        {
-            let mv_tick = host.mobs.mobs.view_of_mut()
-            mv_tick.lived[mi] += 1u32
-        }
+        goal_inc_lived(mut host, mi)
         step_mob_base_ticks(mut slots, mut host)
         step_turning(mut slots, mut host)
         step_mob_effects(mut slots, mut host)
