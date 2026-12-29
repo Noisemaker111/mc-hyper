@@ -4,10 +4,8 @@ namespace mc_proto
 /// @derived net/minecraft/server/network/ServerStatusPacketListenerImpl
 priv fn handle_status(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, online: i32) fails { WireError } {
     if packet_id == 0x00 {
-        let json = "{\"version\":{\"name\":\"1.21.1\",\"protocol\":767},\"players\":{\"max\":${cfg.max_players},\"online\":${online}},\"description\":{\"text\":\"${cfg.motd}\"}}"
-        let body = std.bytes.Bytes.with_capacity(json.len() + 8u64)
-        write_string(mut body, json)
-        send_packet(mut conn, 0x00, body.view_of())
+        let reply = status_payload(cfg.motd, .Some((cfg.max_players, online)), .Some(("1.21.1", PROTOCOL_1_21_1)))
+        send_packet(mut conn, 0, reply.view_of())
     } else if packet_id == 0x01 {
         let (ping_val, _end) = read_i64_be(payload, 0u64)?
         let body = std.bytes.Bytes.with_capacity(8u64)
@@ -39,7 +37,7 @@ priv fn handle_config(
                 send_packet(mut conn, 0x07, shared.registries[i].view_of())
             }
         }
-        send_packet(mut conn, 0x0d, shared.update_tags.view_of())
+        send_registry_tags(mut conn, shared.update_tags.view_of())
         if cfg.resource_pack is .Some(info) { offer_pack(mut conn, info) }
         else { finish_configuration(mut conn) }
     } else if conn.phase == .ConfigWaitFinishAck && packet_id == 3 {
@@ -47,4 +45,15 @@ priv fn handle_config(
         emit_play_join_burst(mut conn, cfg, mut host)
         actions.push(ClientAction.EnteredPlay)
     }
+}
+
+/// @derived net/minecraft/network/protocol/status/ServerStatus
+fn status_payload(motd: str, players: Option<(i32, i32)>, version: Option<(str, i32)>) -> Vec<u8> {
+    let fields: Vec<str> = []
+    if version is .Some(v) { fields.push("\"version\":{\"name\":${json_string(v.0)},\"protocol\":${v.1}}") }
+    if players is .Some(count) { fields.push("\"players\":{\"max\":${count.0},\"online\":${count.1}}") }
+    if !motd.is_empty() { fields.push("\"description\":${json_string(motd)}") }
+    let out = std.bytes.Bytes.new()
+    write_string(mut out, "{${std.text.join(fields, ",")}}")
+    std.bytes.Bytes.into_vec(move out)
 }

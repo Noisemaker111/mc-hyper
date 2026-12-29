@@ -1,0 +1,144 @@
+namespace mc_proto
+
+test "a required resource pack waits for application, refuses a decline and keeps configuration alive" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let cfg = ServerConfig.default()
+        let props = parse_properties("resource-pack=https://example.org/world.zip\nrequire-resource-pack=true\nresource-pack-prompt=\"World textures\"\n")
+        cfg.resource_pack = configured_pack(props)
+        let shared = build_shared_payloads()
+        let host = WorldHost.generate(0, 1u64)
+        let actions: Vec<ClientAction> = []
+        for decline in [false, true] {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = .ConfigWaitKnownPacks
+            let known = try handle_config(mut c, 7, [0u8], cfg, shared, mut host, mut actions)
+            assert known is .Ok(_) && c.common.awaiting_pack && c.common.pack_required
+            let uuid = name_uuid("https://example.org/world.zip")
+            assert c.common.pack_id == dashed_uuid(uuid.view_of())
+            let early = try handle_config(mut c, 3, [], cfg, shared, mut host, mut actions)
+            assert early is .Ok(_) && c.phase == .ConfigWaitKnownPacks && actions.is_empty()
+            c.tx.clear()
+            challenge_player(mut c, 91i64)
+            c.common.elapsed_ns = 60_000_000u64
+            let alive = try handle_config(mut c, 4, time_payload(91i64).view_of(), cfg, shared, mut host, mut actions)
+            assert alive is .Ok(_) && c.common.latency == 15 && c.keep_alives_acked == 1u64
+            let answer = uuid.clone()
+            answer.push(0u8)
+            if decline {
+                answer[16] = 1u8
+                let declined = try handle_config(mut c, 6, answer.view_of(), cfg, shared, mut host, mut actions)
+                assert declined is .Ok(_) && c.should_close && c.phase != .Play
+            } else {
+                for step in [3u8, 4u8, 0u8] {
+                    answer[16] = step
+                    let response = try handle_config(mut c, 6, answer.view_of(), cfg, shared, mut host, mut actions)
+                    assert response is .Ok(_) && !c.should_close
+                    assert c.common.awaiting_pack == (step != 0u8)
+                }
+                assert c.phase == .ConfigWaitFinishAck
+                let joined = try handle_config(mut c, 3, [], cfg, shared, mut host, mut actions)
+                assert joined is .Ok(_) && c.phase == .Play
+                actions.clear()
+            }
+        }
+        host.release()
+    }
+}
+
+test "configuration and play share client preferences and reject late or unrelated replies" {
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    for play in [false, true] {
+        slots[0].conn.phase = if play { .Play } else { .ConfigWaitKnownPacks }
+        let packet = std.bytes.Bytes.new()
+        write_string(mut packet, if play { "fr_fr" } else { "en_us" })
+        packet.push_bytes([12u8, 1u8, 1u8, 127u8, 0u8, 0u8, 1u8])
+        let result = try handle_common(mut slots[0].conn, if play { 10 } else { 0 }, packet.view_of(), false)
+        assert result is .Ok(true)
+        assert slots[0].conn.common.options.listed && slots[0].conn.common.options.distance == 12
+        assert slots[0].conn.common.options.chat == 1 && slots[0].conn.common.options.arm == 0
+        let bad = try handle_common(mut slots[0].conn, if play { 10 } else { 0 }, [1u8, 65u8], false)
+        assert bad is .Err(_)
+        assert slots[0].conn.locale == (if play { "fr_fr" } else { "en_us" })
+    }
+    step_keepalive(mut slots, 1u64, 12i64, true)
+    step_keepalive(mut slots, 14_999_999_999u64, 13i64, false)
+    assert !slots[0].conn.should_close
+    step_keepalive(mut slots, 1u64, 14i64, false)
+    assert slots[0].conn.should_close
+    let c = new_conn_state(2u64, 2, 0.0, 0.0, 0.0)
+    c.phase = .Play
+    challenge_player(mut c, 44i64)
+    let wrong = try handle_common(mut c, 24, time_payload(45i64).view_of(), false)
+    assert wrong is .Ok(true) && c.should_close && c.keep_alives_acked == 0u64
+}
+
+test "a transfer cookie crosses phases once and unsolicited data ends the session" {
+    let conn = new_conn_state(2u64, 2, 0.0, 0.0, 0.0)
+    conn.phase = .Login
+    assert request_cookie(mut conn, "example:arrival")
+    assert !request_cookie(mut conn, "example:arrival")
+    assert !store_cookie(mut conn, "example:arrival", [1u8])
+    conn.phase = .ConfigWaitKnownPacks
+    let reply = std.bytes.Bytes.new()
+    write_string(mut reply, "example:arrival")
+    write_bool(mut reply, true)
+    write_varint(mut reply, 2)
+    reply.push_bytes([45u8, 2u8])
+    let decoded = try handle_common(mut conn, 1, reply.view_of(), false)
+    assert decoded is .Ok(true) && !conn.should_close
+    assert conn.common.requests.is_empty() && conn.common.replies.len() == 1u64
+    assert conn.common.replies[0].data is .Some(bytes) && bytes.len() == 2u64 && bytes[0] == 45u8
+    conn.phase = .Play
+    assert store_cookie(mut conn, "example:arrival", [1u8, 2u8])
+    assert !store_cookie(mut conn, "example:arrival", Vec.filled<u8>(5121u64, 0u8).view_of())
+    let replayed = try handle_common(mut conn, 17, reply.view_of(), false)
+    assert replayed is .Ok(true) && conn.should_close && conn.common.replies.len() == 1u64
+}
+
+test "connection services write nonempty registry tags and withdraw an outstanding pack" {
+    let conn = new_conn_state(2u64, 2, 0.0, 0.0, 0.0)
+    conn.phase = .ConfigWaitKnownPacks
+    let tags = encode_registry_tags([RegistryTags { registry: "m:r", tags: [("m:k", [1, 128])] }])
+    assert tags.view_of() == [1u8, 3u8, 109u8, 58u8, 114u8, 1u8, 3u8, 109u8, 58u8, 107u8, 2u8, 1u8, 128u8, 1u8]
+    send_registry_tags(mut conn, tags.view_of())
+    send_server_links(mut conn, "https://example.org/bugs")
+    assert report_details(mut conn, [("World", "Overworld")])
+    ping_client(mut conn, 567)
+    reset_client_chat(mut conn)
+    assert conn.packets_out == 5u64
+    let id = name_uuid("https://example.org/other.zip")
+    offer_pack(mut conn, ServerPack { id: id.clone(), url: "https://example.org/other.zip", hash: "", required: false, prompt: "" })
+    withdraw_pack(mut conn, .Some(name_uuid("some other pack")))
+    assert conn.common.awaiting_pack
+    withdraw_pack(mut conn, .Some(id))
+    assert conn.phase == .ConfigWaitFinishAck && !conn.common.awaiting_pack
+    conn.phase = .Play
+    conn.tx.clear()
+    player_list_text(mut conn, "\"Players\"", "\"End\"")
+    assert std.text.from_utf8_lossy(conn.tx.view_of()).contains("Players")
+}
+
+test "shortening client view evicts distant chunks even while standing still" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        host.chunk_radius = 6
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = .Play
+        slots[0].conn.sent_chunks.push(mc_world.ChunkPos { x: 5, z: 0 })
+        let actions: Vec<ClientAction> = []
+        let packet = std.bytes.Bytes.new()
+        write_string(mut packet, "en_us")
+        packet.push_bytes([2u8, 1u8, 1u8, 127u8, 1u8, 0u8, 1u8])
+        let decoded = try handle_play(mut slots[0].conn, C2S_CLIENT_INFORMATION, packet.view_of(), mut actions, mut host)
+        assert decoded is .Ok(_) && actions.len() == 1u64
+        dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+        assert slots[0].conn.sent_chunks.is_empty()
+        assert slots[0].conn.pending_chunk_queue.len() == collect_tracked_chunk_coords(0, 0, 2).len()
+        let before = slots[0].conn.packets_out
+        send_packet(mut slots[0].conn, S2C_DISGUISED_CHAT, [])
+        assert slots[0].conn.packets_out == before
+        host.release()
+    }
+}

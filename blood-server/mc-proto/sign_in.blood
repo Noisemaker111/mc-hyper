@@ -260,8 +260,10 @@ fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerC
         handle_hello(mut conn, payload, cfg, host)?
     } else if packet_id == 0x01 {
         handle_key(mut conn, payload, cfg, host)?
-    } else if packet_id == 0x02 || packet_id == 0x04 {
-        // Nothing was asked of the client, neither a custom query nor a cookie.
+    } else if packet_id == 4 {
+        cookie_response(mut conn, payload)?
+    } else if packet_id == 2 {
+        // No custom login query was sent.
         login_disconnect(mut conn, translated("multiplayer.disconnect.unexpected_query_response", [], ""))
     } else if packet_id == 0x03 && conn.login.step != LoginStep.Switching {
         login_fault(mut conn, "Unexpected login acknowledgement packet")
@@ -542,14 +544,18 @@ priv fn drop_duplicates(mut slots: Vec<SessionSlot>, newcomer: u64) -> bool {
 /// @derived net/minecraft/network/protocol/login/ClientboundGameProfilePacket.write
 priv fn send_profile(mut conn: ConnState) {
     conn.login.profile_id = dashed_uuid(conn.uuid.view_of())
-    let body = std.bytes.Bytes.with_capacity(64u64 + conn.username.len())
-    body.push_bytes(conn.uuid.view_of())
-    write_string(mut body, conn.username)
-    write_profile_properties(mut body, conn.login.properties.view_of())
-    // Strict error handling.
-    write_bool(mut body, true)
-    send_packet(mut conn, 0x02, body.view_of())
+    let body = profile_payload(conn.uuid.view_of(), conn.username, conn.login.properties.view_of(), true)
+    send_packet(mut conn, 2, body.view_of())
     conn.login.step = LoginStep.Switching
+}
+
+fn profile_payload(uuid: [u8], name: str, properties: [ProfileProperty], strict: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + name.len())
+    out.push_bytes(uuid)
+    write_string(mut out, name)
+    write_profile_properties(mut out, properties)
+    write_bool(mut out, strict)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// @derived net/minecraft/network/codec/ByteBufCodecs.GAME_PROFILE_PROPERTIES

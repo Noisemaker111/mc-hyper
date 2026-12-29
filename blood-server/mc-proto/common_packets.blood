@@ -3,7 +3,7 @@
 namespace mc_proto
 
 pub struct ClientOptions {
-    pub distance: i32 = 2
+    pub distance: i32 = 32
     pub chat: i32 = 0
     pub colors: bool = true
     pub model: u8 = 0u8
@@ -16,6 +16,8 @@ pub struct CommonState {
     pub options: ClientOptions = ClientOptions {}
     pub channel: str = ""
     pub brand: str = ""
+    pub requests: Vec<str> = []
+    pub replies: Vec<CookieReply> = []
     pub pong: i32 = 0
     pub last_alive: i64 = 0i64
     pub challenge: Option<i64> = .None
@@ -25,6 +27,20 @@ pub struct CommonState {
     pub pack_result: i32 = -1
     pub pack_required: bool = false
     pub awaiting_pack: bool = false
+}
+
+/// @derived net/minecraft/server/level/ChunkMap.getPlayerViewDistance
+fn player_radius(conn: ConnState, max: i32) -> i32 {
+    std.num.min(max, std.num.max(2, conn.common.options.distance))
+}
+
+priv fn text_units(locale: str) -> u64 {
+    let units = 0u64
+    for i in 0u64..locale.len() {
+        let b = locale.byte(i)
+        if b < 128u8 || b >= 192u8 { units += if b >= 240u8 { 2u64 } else { 1u64 } }
+    }
+    units
 }
 
 /// @derived net/minecraft/server/level/ClientInformation
@@ -37,7 +53,7 @@ fn client_options(mut conn: ConnState, body: [u8]) fails { WireError } {
     let (arm, f) = read_varint(body, e)?
     let (filtering, g) = read_bool(body, f)?
     let (listed, end) = read_bool(body, g)?
-    if locale.len() > 48u64 || end != body.len() || chat < 0 || chat > 2 || arm < 0 || arm > 1 { fail WireError.InvalidData }
+    if text_units(locale) > 16u64 || end != body.len() || chat < 0 || chat > 2 || arm < 0 || arm > 1 { fail WireError.InvalidData }
     conn.locale = move locale
     conn.common.options = ClientOptions { distance: view.to_i8().to_i32(), chat, colors, model, arm, filtering, listed }
 }
@@ -142,7 +158,7 @@ fn handle_common(mut conn: ConnState, id: i32, body: [u8], local: bool) -> bool 
     if id == (if play { C2S_CLIENT_INFORMATION } else { 0 }) {
         client_options(mut conn, body)?
     } else if id == (if play { 17 } else { 1 }) {
-        common_disconnect(mut conn, "multiplayer.disconnect.unexpected_query_response", "")
+        cookie_response(mut conn, body)?
     } else if id == (if play { C2S_CUSTOM_PAYLOAD } else { 2 }) {
         common_custom(mut conn, body, play)?
     } else if id == (if play { C2S_KEEP_ALIVE } else { 4 }) {
