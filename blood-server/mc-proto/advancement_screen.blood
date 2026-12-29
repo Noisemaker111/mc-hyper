@@ -329,14 +329,19 @@ pub fn tell_advancements(mut conn: ConnState, host: WorldHost) {
     conn.advancements_told.any = false
     conn.advancements_told.finished = false
     if added.is_empty() && removed.is_empty() && told.is_empty() { return }
+    send_advancement_delta(mut conn, host, first, added.view_of(), removed.view_of(), told.view_of())
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateAdvancementsPacket.write
+fn send_advancement_delta(mut conn: ConnState, host: WorldHost, first: bool, added: [u64], removed: [u64], told: [u64]) {
     let out = std.bytes.Bytes.with_capacity(256u64 + added.len() * 256u64)
     write_bool(mut out, first)
     write_varint(mut out, added.len().to_i32())
-    for i in added.view_of() { host.advancements.write_one(mut out, i, host.books) }
+    for i in added { host.advancements.write_one(mut out, i, host.books) }
     write_varint(mut out, removed.len().to_i32())
-    for i in removed.view_of() { write_string(mut out, host.advancements.all[i].id) }
+    for i in removed { write_string(mut out, host.advancements.all[i].id) }
     write_varint(mut out, told.len().to_i32())
-    for i in told.view_of() {
+    for i in told {
         let a = host.advancements.all[i]
         write_string(mut out, a.id)
         // The game lists the criteria of an advancement that has none of them met too.

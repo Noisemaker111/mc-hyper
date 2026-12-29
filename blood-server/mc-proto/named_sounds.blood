@@ -54,14 +54,7 @@ pub fn play_numbered(mut slots: Vec<SessionSlot>, dim: u8, id: i32, source: i32,
 pub fn play_named_on(mut slots: Vec<SessionSlot>, dim: u8, eid: i32, name: str, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32, except: i32) {
     let id: i32 = sound_id(name)
     if id < 0 { return }
-    let out = std.bytes.Bytes.with_capacity(32u64)
-    write_varint(mut out, id + 1)
-    write_varint(mut out, source)
-    write_varint(mut out, eid)
-    write_f32_be(mut out, volume)
-    write_f32_be(mut out, pitch)
-    write_i64_be(mut out, sound_seed(slots, x))
-    let pkt = std.bytes.Bytes.into_vec(move out)
+    let pkt = entity_sound(id, source, eid, volume, pitch, sound_seed(slots, x))
     for i in 0u64..slots.len() {
         if slots[i].conn.entity_id != except && in_earshot(slots, i, dim, x, y, z, volume) { send_packet(mut slots[i].conn, S2C_SOUND_ENTITY, pkt.view_of()) }
     }
@@ -133,4 +126,16 @@ fn show_particles(mut slots: Vec<SessionSlot>, viewers: [u64], dim: u8, force: b
         sent += 1
     }
     sent
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundSoundEntityPacket.write
+fn entity_sound(id: i32, source: i32, eid: i32, volume: f32, pitch: f32, seed: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut out, id + 1)
+    write_varint(mut out, source)
+    write_varint(mut out, eid)
+    write_f32_be(mut out, volume)
+    write_f32_be(mut out, pitch)
+    write_i64_be(mut out, seed)
+    std.bytes.Bytes.into_vec(move out)
 }

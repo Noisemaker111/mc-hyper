@@ -383,13 +383,26 @@ priv fn send_light(mut conn: ConnState, cp: mc_world.ChunkPos, light: [u8]) {
 /// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.<init>
 priv fn light_arrays(light: [u8]) -> [u64; 52] {
     let out: [u64; 52] = [0u64; 52]
-    let at: u64 = 36u64
+    // The four BitSets use zero or one word for a vanilla dimension.
+    let at = 0u64
+    let masks: [u64; 4] = [0u64; 4]
+    for i in 0u64..4u64 {
+        if at >= light.len() { return out }
+        let words = light[at]
+        at += 1u64
+        if words == 0u8 { continue }
+        if words != 1u8 { return out }
+        let .Ok((mask, next)) = try read_u64_be(light, at) else { return out }
+        masks[i] = mask
+        at = next
+    }
     for layer in 0u64..2u64 {
-        let mask: u64 = 0u64
-        for b in 0u64..8u64 { mask = (mask << 8u32) | light[layer * 9u64 + 1u64 + b].to_u64() }
+        let mask = masks[layer]
+        // At most 26 arrays. Each length prefix for 2048 bytes takes two bytes.
         at += 1u64
         for bit in 0u64..26u64 {
             if (mask >> bit.to_u32()) & 1u64 == 0u64 { continue }
+            if at + 2050u64 > light.len() { return out }
             out[layer * 26u64 + bit] = at + 2u64
             at += 2050u64
         }

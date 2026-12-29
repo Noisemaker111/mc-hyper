@@ -221,12 +221,48 @@ pub fn feel_tripwire(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     if held { tick_later(mut host, pos, state, 10i64, 0i8) }
 }
 
+/// @derived net/minecraft/world/level/block/DetectorRailBlock.getSearchBB
+priv fn detector_area(pos: mc_world.BlockPos) -> Box {
+    part_of(pos, [3.2, 0.0, 3.2], [12.8, 12.8, 12.8])
+}
+
+/// A command cart takes priority even when its last command returned zero.
+/// Otherwise the first container cart supplies the comparator signal.
+///
+/// @derived net/minecraft/world/level/block/DetectorRailBlock.getAnalogOutputSignal
+priv fn detector_signal(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> i32 {
+    if !is_on(state, "powered") || host.tick_sched.dim != DIM_OVERWORLD { return 0 }
+    let area = detector_area(pos)
+    let first: Option<(u64, u64)> = .None
+    for mi in 0u64..host.mobs.len() {
+        let .Some(b) = mob_body(host, mi) else { continue }
+        if !overlaps(room_of(b), area) || !feels(host, .Carts, b) { continue }
+        let kind = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+        if kind == "command_block_minecart" { return mc_world.compound_int_or(mob_tags(host, mi), "SuccessCount", 0) }
+        let n = places_in(kind)
+        if n > 0u64 && first.is_none() { first = .Some((mi, n)) }
+    }
+    let .Some((mi, n)) = first else { return 0 }
+    let tags = mob_tags(host, mi)
+    let .Some(at) = tags.find_index("Items") else { return 0 }
+    let .List { list } = tags.entries[at].tag else { return 0 }
+    let slots: Vec<ItemStack> = []
+    while slots.len() < n { slots.push(ItemStack.empty()) }
+    let books = BookStore {}
+    for t in list.items.view_of() {
+        let .Compound { compound: c } = t else { continue }
+        let index = (pd_int(c, "Slot") ?? 0i64).to_u64()
+        if index < n { slots[index] = read_slot(c, mut books) }
+    }
+    container_signal(slot_fill(slots.view_of()), n)
+}
+
 /// A detector rail goes by whether a cart is on it.
 ///
 /// @derived net/minecraft/world/level/block/DetectorRailBlock.checkPressed
 pub fn feel_cart(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     if !supported_at(host, DIM_OVERWORLD, pos, state) { return }
-    let held: bool = bodies_in(host, part_of(pos, [3.2, 0.0, 3.2], [12.8, 12.8, 12.8]), Felt.Carts) > 0
+    let held: bool = bodies_in(host, detector_area(pos), Felt.Carts) > 0
     if held != is_on(state, "powered") {
         let _ = put_state(mut host, pos, with_flag(state, "powered", held), 3u32)
         for end in rail_ends(pos, shape_prop(state, "shape")).view_of() { update_neighbor(mut host, end, get_block_or_air(host, end), pos) }

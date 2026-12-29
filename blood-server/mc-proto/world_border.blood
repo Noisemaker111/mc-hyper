@@ -143,9 +143,7 @@ priv fn border_command(asker: Asker, words: [str], mut slots: Vec<SessionSlot>, 
             let way = if target < b.size { "shrink" } else { "grow" }
             message = worded("commands.worldborder.set.$way", [tick_decimal(target), "${time / 1000i64}"])
             packet = 0x4e
-            write_f64_be(mut out, b.size)
-            write_f64_be(mut out, target)
-            write_varlong(mut out, time)
+            write_border_lerp(mut out, b)
         } else {
             b.size = target
             message = worded("commands.worldborder.set.immediate", [tick_decimal(target)])
@@ -195,4 +193,11 @@ priv fn border_command(asker: Asker, words: [str], mut slots: Vec<SessionSlot>, 
     if packet != 0 { broadcast_to_all_play(mut slots, packet, out.view_of()) }
     host.command_value = .Some(result)
     message
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundSetBorderLerpSizePacket.write
+fn write_border_lerp(mut out: std.bytes.Bytes, b: WorldBorder) {
+    write_f64_be(mut out, b.size)
+    write_f64_be(mut out, b.target)
+    write_varlong(mut out, b.remaining)
 }

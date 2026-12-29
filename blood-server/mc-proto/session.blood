@@ -113,6 +113,12 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
         conn.invulnerable = .None
         if conn.game_mode != 1 && conn.game_mode != 3 { conn.flying = false }
     }
+    send_play_state(mut conn, cfg, mut host)
+}
+
+/// Re-entering play resends the world and inventory without allocating a new
+/// player or reading the saved inventory over the live one.
+fn send_play_state(mut conn: ConnState, cfg: ServerConfig, mut host: WorldHost) needs { std.sys.Fs } {
     let join_cx: i32 = mc_world.floor_div_16(floor_f64_i32(conn.x))
     let join_cz: i32 = mc_world.floor_div_16(floor_f64_i32(conn.z))
 
@@ -307,10 +313,21 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     } else if conn.seated_on != 0 && packet_id == C2S_MOVE_VEHICLE {
         ride_move(mut conn, mut host, payload)?
         check_chunk_crossing(conn, mut actions)
-    } else if conn.seated_on != 0 && packet_id == C2S_PLAYER_INPUT {
-        let (flags, _) = read_u8(payload, 8u64)?
-        conn.sneaking = (flags & 2u8) != 0u8
-    } else if conn.rides && (packet_id == C2S_PLAYER_INPUT || packet_id == C2S_MOVE_VEHICLE || packet_id == C2S_PADDLE_BOAT) {
+    } else if packet_id == C2S_PLAYER_INPUT {
+        let input = player_input(payload)?
+        if conn.seated_on != 0 || conn.rides {
+            conn.riding_input = input
+            conn.sneaking = input.3
+        }
+        if conn.rides { actions.push(.PackPacket { packet_id, payload: payload.to_vec() }) }
+    } else if packet_id == C2S_PADDLE_BOAT {
+        let (left, right) = boat_paddles(payload)?
+        if conn.rides { actions.push(.PackPacket { packet_id, payload: payload.to_vec() }) }
+        else if conn.seated_on != 0 { actions.push(.Paddle { left, right }) }
+    } else if packet_id == C2S_TELEPORT_TO_ENTITY {
+        if payload.len() != 16u64 { fail WireError.InvalidLength }
+        if conn.game_mode == 3 { actions.push(.Visit { uuid: dashed_uuid(payload) }) }
+    } else if conn.rides && packet_id == C2S_MOVE_VEHICLE {
         actions.push(ClientAction.PackPacket { packet_id, payload: payload.to_vec() })
     } else if packet_id == C2S_SIGN_UPDATE {
         let pkt = decode_sign_update(payload)?
@@ -346,6 +363,20 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     } else if packet_id == C2S_CONTAINER_CLOSE {
         let (wid, _end) = read_u8(payload, 0u64)?
         actions.push(ClientAction.ContainerClose { window_id: wid })
+    } else if packet_id == C2S_COMMAND_SUGGESTION {
+        let (id, at) = read_varint(payload, 0u64)?
+        let (line, end) = read_string(payload, at)?
+        if end != payload.len() { fail WireError.InvalidLength }
+        actions.push(ClientAction.Complete { id, line })
+    } else if packet_id == C2S_CHAT_ACK {
+        let _offset = chat_ack(payload)?
+    } else if packet_id == C2S_CHAT_SESSION {
+        let _unverified = chat_session(payload)?
+    } else if packet_id == C2S_SIGNED_COMMAND {
+        let cmd = signed_command(payload)?
+        actions.push(ClientAction.ChatCommand { cmd })
+    } else if packet_id == C2S_DEBUG_SUBSCRIBE {
+        subscribe_samples(mut conn, host, payload)?
     } else if packet_id == C2S_CHAT_COMMAND {
         let (cmd, _end) = read_string(payload, 0u64)?
         actions.push(ClientAction.ChatCommand { cmd })
@@ -451,8 +482,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         // Whom a plugin lets fly only the plugins' side knows.
         if payload.len() > 0u64 { conn.flying = (payload[0u64] & 2u8) != 0u8 && (conn.abilities().may_fly || conn.paper) }
     } else if packet_id == C2S_PLAYER_COMMAND {
-        let (_entity, p1) = read_varint(payload, 0u64)?
-        let (action, _p2) = read_varint(payload, p1)?
+        let (_entity, action, _data) = player_command(payload)?
         if action == 0 || action == 1 { conn.sneaking = action == 0 }
         if action == 2 { actions.push(ClientAction.StopSleeping) }
         if action == 3 || action == 4 { conn.sprinting = action == 3 }
@@ -519,7 +549,10 @@ pub fn process_conn_rx(
                 ConnPhase.ConfigWaitKnownPacks => handle_config(mut conn, frame.packet_id, raw_payload, cfg, shared, mut host, mut actions)?,
                 ConnPhase.ConfigWaitFinishAck => handle_config(mut conn, frame.packet_id, raw_payload, cfg, shared, mut host, mut actions)?,
                 ConnPhase.ConfigByPack => pass_to_pack(mut conn, frame.packet_id, raw_payload, cfg, mut host, mut actions)?,
-                ConnPhase.Play => handle_play(mut conn, frame.packet_id, raw_payload, mut actions, mut host)?,
+                ConnPhase.Play => {
+                    if frame.packet_id == 12 { configuration_ack(mut conn, raw_payload, cfg, shared)? }
+                    else { handle_play(mut conn, frame.packet_id, raw_payload, mut actions, mut host)? }
+                },
                 ConnPhase.Closed => { conn.should_close = true },
             }
             true
@@ -682,6 +715,15 @@ pub fn dispatch_client_actions(
             ClientAction.CheckPortal => {
                 if plugins_hear(host, PLUGIN_EVENT_MOVE) { plugin_move(mut host, mut slots, actor_idx) }
                 check_player_portal_entry(mut slots, actor_idx, mut host)
+            },
+            ClientAction.Visit { uuid } => {
+                spectator_visit(mut slots, actor_idx, uuid, mut host)
+                need_vis_sync = true
+            },
+            ClientAction.Paddle { left, right } => steer_boat(mut slots, actor_idx, host, left, right),
+            ClientAction.Complete { id, line } => {
+                let packet = complete_command(slots, actor_idx, host, id, line)
+                send_packet(mut slots[actor_idx].conn, S2C_COMMAND_SUGGESTIONS, packet.view_of())
             },
             ClientAction.ChatCommand { cmd } => {
                 if handle_slash_command(mut slots, actor_idx, cmd, mut host) {
@@ -1424,14 +1466,16 @@ pub fn step_server_tick(
     }
     host.metrics.record(work_ns, interval_ns, visible_pairs)
     // Paper runs its scheduler inside the server's tick, so whatever drives the server ticks the plugins too.
+    let before_plugins = std.perf.now_ns()
     plugins_tick(mut host, mut slots, t0 + host.tick_rate.period())
+    step_samples(mut slots, host, interval_ns, work_ns, std.perf.now_ns() - before_plugins)
 }
 
 /// The commands the client may complete, as this player may run them. A pack's own list holds what
 /// its mods add (`pack_enter`).
 ///
 /// @derived net/minecraft/commands/Commands.sendCommands
-fn send_command_tree(mut conn: ConnState, host: WorldHost) {
+priv fn extra_commands(host: WorldHost) -> Vec<ModRegisteredCommand> {
     let mod_cmds = host.mods.api.collect_commands()
     if !host.plugins.plugins.is_empty() {
         let labels = host.plugins.command_labels()
@@ -1448,6 +1492,11 @@ fn send_command_tree(mut conn: ConnState, host: WorldHost) {
             })
         }
     }
+    mod_cmds
+}
+
+fn send_command_tree(mut conn: ConnState, host: WorldHost) {
+    let mod_cmds = extra_commands(host)
     // A pack's own list holds what its mods add (`pack_enter`).
     if !host.pack.runs() {
         let cmd_tree = encode_commands_packet(host.is_operator(conn), mod_cmds.view_of())

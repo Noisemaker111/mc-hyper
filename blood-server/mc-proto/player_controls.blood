@@ -1,0 +1,64 @@
+/// Client controls shared by the native server and pack vehicles.
+namespace mc_proto
+
+const C2S_TELEPORT_TO_ENTITY: i32 = 55
+
+/// @derived net/minecraft/network/protocol/game/ServerboundPlayerCommandPacket
+fn player_command(body: [u8]) -> (i32, i32, i32) fails { WireError } {
+    let (id, p) = read_varint(body, 0u64)?
+    let (action, q) = read_varint(body, p)?
+    let (data, end) = read_varint(body, q)?
+    if end != body.len() || action < 0 || action > 8 { fail WireError.InvalidData }
+    (id, action, data)
+}
+
+/// @derived net/minecraft/network/protocol/game/ServerboundPlayerInputPacket
+fn player_input(body: [u8]) -> (f32, f32, bool, bool) fails { WireError } {
+    let (side, p) = read_f32_be(body, 0u64)?
+    let (forward, q) = read_f32_be(body, p)?
+    let (bits, end) = read_u8(body, q)?
+    if end != body.len() { fail WireError.InvalidLength }
+    (side, forward, bits & 1u8 != 0u8, bits & 2u8 != 0u8)
+}
+
+/// @derived net/minecraft/network/protocol/game/ServerboundPaddleBoatPacket
+fn boat_paddles(body: [u8]) -> (bool, bool) fails { WireError } {
+    let (left, p) = read_bool(body, 0u64)?
+    let (right, end) = read_bool(body, p)?
+    if end != body.len() { fail WireError.InvalidLength }
+    (left, right)
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handlePaddleBoat
+fn steer_boat(mut slots: Vec<SessionSlot>, who: u64, host: WorldHost, left: bool, right: bool) {
+    let id = slots[who].conn.seated_on
+    let .Some(mi) = mob_with_id(host, id) else { return }
+    if !is_boat(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])) { return }
+    let riders = passengers(slots, host, id)
+    if riders.is_empty() || riders[0] != slots[who].conn.entity_id { return }
+    let out = std.bytes.Bytes.new()
+    for (index, moving) in [(12u8, left), (13u8, right)] {
+        out.push_byte(index)
+        write_varint(mut out, 8)
+        write_bool(mut out, moving)
+    }
+    let payload = entity_data_payload(id, out.view_of())
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, payload.view_of())
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleTeleportToEntityPacket
+fn spectator_visit(mut slots: Vec<SessionSlot>, who: u64, uuid: str, mut host: WorldHost) needs { std.sys.Fs } {
+    if slots[who].conn.game_mode != 3 { return }
+    for p in everything(slots, host).view_of() {
+        if picked_uuid(p, slots, host) != uuid { continue }
+        leave_seat(mut slots, who, host)
+        if slots[who].conn.dimension == p.dim {
+            move_player_to(mut slots, who, (p.x, p.y, p.z), p.look, 0u8, mut host)
+        } else {
+            slots[who].conn.yaw = p.look[0]
+            slots[who].conn.pitch = p.look[1]
+            transition_player_dimension(mut slots, who, p.dim, p.x, p.y, p.z, mut host)
+        }
+        return
+    }
+}

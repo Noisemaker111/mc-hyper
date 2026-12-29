@@ -43,6 +43,8 @@ pub struct LoginState {
     pub ticks: u32 = 0u32
     pub properties: Vec<ProfileProperty> = []
     pub transferred: bool = false
+    pub pending_query: Option<i32> = .None
+    pub query_answer: Option<Vec<u8>> = .None
     /// Keep the authenticated account separate from an entity UUID changed during play.
     pub profile_id: str = ""
 }
@@ -263,19 +265,13 @@ fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerC
     } else if packet_id == 4 {
         cookie_response(mut conn, payload)?
     } else if packet_id == 2 {
-        // No custom login query was sent.
-        login_disconnect(mut conn, translated("multiplayer.disconnect.unexpected_query_response", [], ""))
+        answer_login_query(mut conn, payload)?
     } else if packet_id == 0x03 && conn.login.step != LoginStep.Switching {
         login_fault(mut conn, "Unexpected login acknowledgement packet")
     } else if packet_id == 0x03 && host.pack.runs() {
         ask_pack_to_configure(mut conn, mut host)
     } else if packet_id == 0x03 {
-        // LoginAcknowledged -> enter Configuration and send SelectKnownPacks (0x0E)
-        conn.phase = ConnPhase.ConfigWaitKnownPacks
-        send_packet(mut conn, 1, brand_payload("vanilla").view_of())
-        send_server_links(mut conn, cfg.bug_report_link)
-        send_packet(mut conn, 12, enabled_features(["minecraft:vanilla"]).view_of())
-        send_packet(mut conn, 0x0e, shared.select_known_packs.view_of())
+        begin_configuration(mut conn, cfg, shared)
     } else {
         fail WireError.InvalidData
     }
@@ -311,13 +307,7 @@ priv fn handle_hello(mut conn: ConnState, payload: [u8], cfg: ServerConfig, host
     }
     conn.login.step = LoginStep.Key
     if host.sign.key is .Some(key) {
-        let body = std.bytes.Bytes.with_capacity(200u64)
-        write_string(mut body, "")
-        write_varint(mut body, key.public_der.len().to_i64().to_i32())
-        body.push_bytes(key.public_der.view_of())
-        write_varint(mut body, 4)
-        body.push_bytes(conn.login.challenge.view_of())
-        write_bool(mut body, true)
+        let body = hello_payload("", key.public_der.view_of(), conn.login.challenge.view_of(), true)
         send_packet(mut conn, 0x01, body.view_of())
     }
 }
@@ -331,8 +321,7 @@ priv fn handle_key(mut conn: ConnState, payload: [u8], cfg: ServerConfig, host: 
         login_fault(mut conn, "Unexpected key packet")
         return
     }
-    let (sealed_secret, p1) = read_byte_array(payload, 0u64)?
-    let (sealed_challenge, _) = read_byte_array(payload, p1)?
+    let (sealed_secret, sealed_challenge) = key_response(payload)?
     if host.sign.key is .Some(key) {
         take_secret(mut conn, key, sealed_secret.view_of(), sealed_challenge.view_of(), cfg, host)
     } else {
@@ -608,7 +597,7 @@ pub fn login_turn(mut slots: Vec<SessionSlot>, cfg: ServerConfig, mut host: Worl
             continue
         }
         let step: LoginStep = slots[i].conn.login.step
-        if step == LoginStep.Verifying {
+        if step == LoginStep.Verifying && slots[i].conn.login.pending_query.is_none() {
             said = true
             let uuid: str = dashed_uuid(slots[i].conn.uuid.view_of())
             let online: u64 = count_online_players(slots.view_of()).to_i64().to_u64()
@@ -780,4 +769,60 @@ pub fn check_joins(
         third.join_ok()
         fourth.join_ok()
     }
+}
+
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.handleLoginAcknowledgement
+fn begin_configuration(mut conn: ConnState, cfg: ServerConfig, shared: SharedPayloads) {
+    conn.phase = ConnPhase.ConfigWaitKnownPacks
+    send_packet(mut conn, 1, brand_payload("vanilla").view_of())
+    send_server_links(mut conn, cfg.bug_report_link)
+    send_packet(mut conn, 12, enabled_features(["minecraft:vanilla"]).view_of())
+    send_packet(mut conn, 0x0e, shared.select_known_packs.view_of())
+}
+
+/// @derived net/minecraft/network/protocol/login/ClientboundHelloPacket.write
+fn hello_payload(server_id: str, public_key: [u8], challenge: [u8], authenticate: bool) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(200u64)
+    write_string(mut body, server_id)
+    write_varint(mut body, public_key.len().to_i32())
+    body.push_bytes(public_key)
+    write_varint(mut body, challenge.len().to_i32())
+    body.push_bytes(challenge)
+    write_bool(mut body, authenticate)
+    std.bytes.Bytes.into_vec(move body)
+}
+
+/// @derived net/minecraft/network/protocol/login/ServerboundKeyPacket
+fn key_response(payload: [u8]) -> (Vec<u8>, Vec<u8>) fails { WireError } {
+    let (secret, p) = read_byte_array(payload, 0u64)?
+    let (challenge, end) = read_byte_array(payload, p)?
+    if end != payload.len() { fail WireError.InvalidLength }
+    (move secret, move challenge)
+}
+
+/// A pack may ask one login question at a time before the profile is sent.
+/// @derived net/minecraft/network/protocol/login/ClientboundCustomQueryPacket
+pub fn login_query(mut c: ConnState, id: i32, channel: str, data: [u8]) -> bool {
+    if c.phase != .Login || c.login.step != .Verifying || c.login.pending_query.is_some() || data.len() > 1048576u64 { return false }
+    let body = std.bytes.Bytes.new()
+    write_varint(mut body, id)
+    write_string(mut body, channel)
+    body.push_bytes(data)
+    c.login.pending_query = .Some(id)
+    c.login.query_answer = .None
+    send_packet(mut c, 4, body.view_of())
+    true
+}
+
+/// @derived net/minecraft/network/protocol/login/ServerboundCustomQueryAnswerPacket
+fn answer_login_query(mut c: ConnState, body: [u8]) fails { WireError } {
+    if c.login.pending_query.is_none() {
+        login_disconnect(mut c, translated("multiplayer.disconnect.unexpected_query_response", [], ""))
+        return
+    }
+    let (id, p) = read_varint(body, 0u64)?
+    let (present, start) = read_bool(body, p)?
+    if c.login.pending_query != .Some(id) || body.len() - start > 1048576u64 || !present && start != body.len() { fail WireError.InvalidData }
+    c.login.pending_query = .None
+    if present { c.login.query_answer = .Some(body[start..body.len()].to_vec()) }
 }

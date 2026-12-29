@@ -263,8 +263,12 @@ priv fn encode_stored_light(root: anvil.NbtRoot, min_section: i32, sections: u64
 /// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.write
 priv fn write_light(masks: [u64; 4], counts: [i32; 2], data: [std.bytes.Bytes; 2], mut out: std.bytes.Bytes) {
     for m in 0u64..4u64 {
-        write_varint(mut out, 1)
-        out.push_u64_be(masks[m])
+        // BitSet.toLongArray omits trailing zero words, including the only word.
+        if masks[m] == 0u64 { write_varint(mut out, 0) }
+        else {
+            write_varint(mut out, 1)
+            out.push_u64_be(masks[m])
+        }
     }
     for layer in 0u64..2u64 {
         write_varint(mut out, counts[layer])

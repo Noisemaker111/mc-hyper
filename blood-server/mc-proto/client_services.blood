@@ -143,3 +143,82 @@ pub fn send_registry_tags(mut conn: ConnState, encoded: [u8]) {
     if conn.phase == .Play { send_packet(mut conn, 120, encoded) }
     else if configuring(conn.phase) { send_packet(mut conn, 13, encoded) }
 }
+
+/// Packets a host wants the client to apply within a single tick.
+/// @derived net/minecraft/network/protocol/BundlerInfo
+pub struct PlayMessage {
+    pub id: i32
+    pub body: Vec<u8>
+}
+
+pub fn send_bundle(mut c: ConnState, messages: [PlayMessage]) -> bool {
+    if c.phase != .Play || messages.len() > 4096u64 { return false }
+    for message in messages {
+        if message.id <= 0 || message.id == 105 || message.id == S2C_DISCONNECT { return false }
+    }
+    send_packet(mut c, 0, [])
+    for message in messages { send_packet(mut c, message.id, message.body.view_of()) }
+    send_packet(mut c, 0, [])
+    true
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundHorseScreenOpenPacket
+pub fn horse_screen(mut c: ConnState, window: u8, columns: i32, entity: i32) {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(window)
+    write_varint(mut out, columns)
+    write_i32_be(mut out, entity)
+    send_packet(mut c, 35, out.view_of())
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundProjectilePowerPacket
+pub fn projectile_power(mut c: ConnState, entity: i32, power: f64) {
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, entity)
+    write_f64_be(mut out, power)
+    send_packet(mut c, 121, out.view_of())
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundSetChunkCacheRadiusPacket
+/// @derived net/minecraft/network/protocol/game/ClientboundSetSimulationDistancePacket
+pub fn update_distances(mut c: ConnState, view: Option<i32>, simulation: Option<i32>) {
+    if view is .Some(radius) {
+        let out = std.bytes.Bytes.new()
+        write_varint(mut out, radius)
+        send_packet(mut c, 85, out.view_of())
+    }
+    if simulation is .Some(radius) {
+        let out = std.bytes.Bytes.new()
+        write_varint(mut out, radius)
+        send_packet(mut c, 98, out.view_of())
+    }
+}
+
+/// The caller writes the data values using their registered serializers.
+/// @derived net/minecraft/network/protocol/game/ClientboundSetEntityDataPacket.pack
+fn entity_data_payload(id: i32, entries: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, id)
+    out.push_bytes(entries)
+    out.push_byte(255u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Changes in one 16 by 16 by 16 section. The section uses X/Z/Y bit
+/// order, as does the 12-bit position below each block state.
+/// @derived net/minecraft/network/protocol/game/ClientboundSectionBlocksUpdatePacket.write
+/// @derived net/minecraft/core/SectionPos.asLong
+pub fn section_blocks(mut c: ConnState, sx: i32, sy: i32, sz: i32, changes: [(mc_world.BlockPos, u32)]) -> bool {
+    let out = std.bytes.Bytes.new()
+    let x = (sx & 4194303).to_u64()
+    let z = (sz & 4194303).to_u64()
+    out.push_u64_be((x << 42u64) | (z << 20u64) | (sy & 1048575).to_u64())
+    write_varint(mut out, changes.len().to_i32())
+    for (pos, state) in changes {
+        if pos.x >> 4 != sx || pos.y >> 4 != sy || pos.z >> 4 != sz { return false }
+        let local = ((pos.x & 15) << 8) | ((pos.z & 15) << 4) | (pos.y & 15)
+        write_varlong(mut out, (state.to_i64() << 12i64) | local.to_i64())
+    }
+    send_packet(mut c, 73, out.view_of())
+    true
+}

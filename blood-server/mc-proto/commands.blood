@@ -56,14 +56,19 @@ pub fn encode_commands_packet(operator: bool, mod_cmds: [ModRegisteredCommand]) 
         write_varint(mut added, 2) // the rest of the line
         count += 2
     }
-    let out = std.bytes.Bytes.with_capacity(tree.len() + added.len() + children.len() + 8u64)
+    command_tree(count, tree[flags_at], children.view_of(), tree[at..tree.len() - 1u64], added.view_of())
+}
+
+/// A root and the other serialized nodes, including any added by a pack.
+/// @derived net/minecraft/network/protocol/game/ClientboundCommandsPacket.write
+fn command_tree(count: i32, flags: u8, children: [i32], nodes: [u8], extra: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(nodes.len() + extra.len() + children.len() + 8u64)
     write_varint(mut out, count)
-    out.push_byte(tree[flags_at])
+    out.push_byte(flags)
     write_varint(mut out, children.len().to_i32())
-    for child in children.view_of() { write_varint(mut out, child) }
-    // The last byte is the root's index, which stays 0.
-    out.push_bytes(tree[at..tree.len() - 1u64])
-    out.push_bytes(added.view_of())
+    for child in children { write_varint(mut out, child) }
+    out.push_bytes(nodes)
+    out.push_bytes(extra)
     write_varint(mut out, 0)
     std.bytes.Bytes.into_vec(move out)
 }

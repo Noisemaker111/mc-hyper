@@ -1,0 +1,20 @@
+namespace mc_proto
+
+test "empty sky or block masks do not move the other light arrays" {
+    let data: [std.bytes.Bytes; 2] = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let empty = std.bytes.Bytes.new()
+    write_light([0u64; 4], [0, 0], data, mut empty)
+    assert empty.len() == 6u64
+    write_varint(mut data[1], 2048)
+    for _ in 0u64..2048u64 { data[1].push_byte(3u8) }
+    let block = std.bytes.Bytes.new()
+    write_light([0u64, 4, 0, 0], [0, 1], data, mut block)
+    let offsets = light_arrays(block.view_of())
+    assert offsets[2] == 0u64 && offsets[28] == 16u64
+    assert block.view_of()[offsets[28]] == 3u8
+    assert changed_light(block.view_of(), block.view_of()).is_empty()
+    let remove = changed_light(block.view_of(), empty.view_of())
+    assert remove.len() == 14u64 && remove[3] == 1u8 && remove[11] == 4u8
+    let add = changed_light(empty.view_of(), block.view_of())
+    assert add.view_of() == block.view_of()
+}

@@ -1,0 +1,42 @@
+/// @derived net/minecraft/util/debugchart/DebugSampleSubscriptionTracker
+namespace mc_proto
+
+const C2S_DEBUG_SUBSCRIBE: i32 = 19
+
+pub struct TickSubscription {
+    ticks: u64 = 0u64
+    ns: u64 = 0u64
+}
+
+/// @derived net/minecraft/network/protocol/game/ServerboundDebugSampleSubscriptionPacket
+fn subscribe_samples(mut conn: ConnState, host: WorldHost, body: [u8]) fails { WireError } {
+    let (kind, end) = read_varint(body, 0u64)?
+    if kind != 0 || end != body.len() { fail WireError.InvalidData }
+    if host.permission_level(conn) > 0u8 { conn.samples = .Some(TickSubscription {}) }
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundDebugSamplePacket
+fn send_tick_sample(mut c: ConnState, values: [u64]) {
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, values.len().to_i32())
+    for value in values { out.push_u64_be(value) }
+    write_varint(mut out, 0)
+    send_packet(mut c, 27, out.view_of())
+}
+
+/// @derived net/minecraft/util/debugchart/TpsDebugDimensions
+fn step_samples(mut slots: Vec<SessionSlot>, host: WorldHost, interval: u64, work: u64, scheduled: u64) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != .Play { continue }
+        let .Some(sub) = slots[i].conn.samples else { continue }
+        sub.ticks += 1u64
+        sub.ns += interval
+        if host.permission_level(slots[i].conn) == 0u8 || sub.ticks > 200u64 && sub.ns > 10_000_000_000u64 {
+            slots[i].conn.samples = .None
+            continue
+        }
+        slots[i].conn.samples = .Some(sub)
+        let full = std.num.max(interval, work + scheduled)
+        send_tick_sample(mut slots[i].conn, [full, work, scheduled, full - work - scheduled])
+    }
+}

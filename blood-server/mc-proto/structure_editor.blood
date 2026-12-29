@@ -1,0 +1,186 @@
+/// Blocks saved and recalled by a structure editor.
+namespace mc_proto
+
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager.createAndValidatePathToGeneratedStructure
+fn build_path(dir: str, id: str) -> Option<str> {
+    let parts = full_id(id).split(":")
+    if parts.len() != 2u64 || parts[0].contains("/") || id.starts_with(":") || id.ends_with(":") || id.ends_with("/") || id.contains("//") { return .None }
+    for part in parts.view_of() {
+        if part.is_empty() || part.starts_with("/") { return .None }
+        for word in part.split("/") {
+            if word.is_empty() || word == "." || word == ".." { return .None }
+            for i in 0u64..word.len() {
+                let b = word.byte(i)
+                if b >= 97u8 && b <= 122u8 || b >= 48u8 && b <= 57u8 || b == 95u8 || b == 45u8 || b == 46u8 { continue }
+                return .None
+            }
+        }
+    }
+    .Some("$dir/generated/${parts[0]}/structures/${parts[1]}.nbt")
+}
+
+priv fn block_triplet(x: i32, y: i32, z: i32) -> anvil.NbtTag {
+    let values: Vec<anvil.NbtTag> = [.Int { v: x }, .Int { v: y }, .Int { v: z }]
+    .List { list: anvil.NbtList.new(anvil.TAG_INT, move values) }
+}
+
+priv fn structure_corner(pos: mc_world.BlockPos, data: anvil.NbtCompound) -> mc_world.BlockPos {
+    off(pos, mc_world.compound_int_or(data,"posX",0), mc_world.compound_int_or(data,"posY",0), mc_world.compound_int_or(data,"posZ",0))
+}
+
+priv fn structure_extent(tag: anvil.NbtCompound) -> (i32,i32,i32) {
+    (mc_world.compound_int_or(tag,"sizeX",0), mc_world.compound_int_or(tag,"sizeY",0), mc_world.compound_int_or(tag,"sizeZ",0))
+}
+
+priv fn set_extent(mut tag: anvil.NbtCompound, size: (i32,i32,i32)) {
+    tag.set("sizeX", .Int { v: size.0 })
+    tag.set("sizeY", .Int { v: size.1 })
+    tag.set("sizeZ", .Int { v: size.2 })
+}
+
+/// @derived net/minecraft/world/level/block/entity/StructureBlockEntity.detectSize
+fn scan_build(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, mut tag: anvil.NbtCompound) -> bool {
+    if pd_str(tag, "mode") != "SAVE" { return false }
+    let corners: Vec<mc_world.BlockPos> = []
+    host.swap_dim(dim)
+    for e in host.block_entities.entries.view_of() {
+        if e.removed || e.kind != .Structure || e.pos.x < pos.x - 80 || e.pos.x > pos.x + 80 || e.pos.z < pos.z - 80 || e.pos.z > pos.z + 80 { continue }
+        if pd_str(e.named, "mode") == "CORNER" && full_id(pd_str(e.named,"name")) == full_id(pd_str(tag,"name")) { corners.push(e.pos) }
+    }
+    host.swap_dim(dim)
+    if corners.is_empty() { return false }
+    if corners.len() == 1u64 { corners.push(pos) }
+    let lo = corners[0]
+    let hi = corners[0]
+    for p in corners.view_of() {
+        lo = mc_world.BlockPos { x: std.num.min(lo.x,p.x), y: std.num.min(lo.y,p.y), z: std.num.min(lo.z,p.z) }
+        hi = mc_world.BlockPos { x: std.num.max(hi.x,p.x), y: std.num.max(hi.y,p.y), z: std.num.max(hi.z,p.z) }
+    }
+    if hi.x - lo.x < 2 || hi.y - lo.y < 2 || hi.z - lo.z < 2 { return false }
+    tag.set("posX", .Int { v: lo.x + 1 - pos.x })
+    tag.set("posY", .Int { v: lo.y + 1 - pos.y })
+    tag.set("posZ", .Int { v: lo.z + 1 - pos.z })
+    set_extent(mut tag, (hi.x - lo.x - 1, hi.y - lo.y - 1, hi.z - lo.z - 1))
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.fillFromWorld
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.save
+fn save_build(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, tag: anvil.NbtCompound, path: str) -> bool needs { std.sys.Fs } {
+    let (sx,sy,sz) = structure_extent(tag)
+    if (pd_int(tag, "ignoreEntities") ?? 1i64) == 0i64 { return false }
+    if sx <= 0 || sy <= 0 || sz <= 0 || sx > 48 || sy > 48 || sz > 48 || pd_str(tag,"mode") != "SAVE" { return false }
+    let origin = structure_corner(pos, tag)
+    let palette: Vec<anvil.NbtTag> = []
+    let ids: Map<u32,i32> = Map.new()
+    let cells: Vec<anvil.NbtTag> = []
+    for y in 0i32..sy { for x in 0i32..sx { for z in 0i32..sz {
+        let at = off(origin,x,y,z)
+        let .Ok(state) = try host.get_block_in_dim(dim, at) else { return false }
+        if state.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT { return false }
+        if is_block(state,"structure_void") { continue }
+        if !ids.contains(state) {
+            ids.insert(state, palette.len().to_i32())
+            let entry = anvil.NbtCompound.new()
+            entry.push("Name", nbt_word(mc_world.state_name(state)))
+            let props = anvil.NbtCompound.new()
+            for kv in mc_world.state_props(state).view_of() { props.push(kv.key.clone(), nbt_word(kv.value)) }
+            if !props.is_empty() { entry.push("Properties", .Compound { compound: move props }) }
+            palette.push(.Compound { compound: move entry })
+        }
+        let cell = anvil.NbtCompound.new()
+        cell.push("pos", block_triplet(x,y,z))
+        cell.push("state", .Int { v: ids.lookup(state) ?? 0 })
+        if region_data(dim, at, state, mut host) is .Some(data) { cell.push("nbt", .Compound { compound: move data }) }
+        cells.push(.Compound { compound: move cell })
+    } } }
+    let root = anvil.NbtCompound.new()
+    root.push("size", block_triplet(sx,sy,sz))
+    root.push("palette", .List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move palette) })
+    root.push("blocks", .List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move cells) })
+    root.push("entities", .List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, []) })
+    root.push("DataVersion", .Int { v: DROP_IN_DATA_VERSION })
+    let raw = anvil.encode_nbt(anvil.NbtRoot.unnamed(move root))
+    let packed = std.compress.gzip.compress(raw.view_of())
+    if !host.world_dir.is_empty() {
+        if host.world_read_only { return false }
+        let .Ok(parent) = try std.path.parent(path) else { return false }
+        if (try std.sys.Fs.make_dir_all(parent)) is .Err(_) || (try std.sys.Fs.write_atomic(path, packed.view_of())) is .Err(_) { return false }
+    }
+    load_place_templates(mut host)
+    host.groves[0].register_build(plain_name(pd_str(tag,"name")), move packed)
+    true
+}
+
+/// The archive reader trusts the layout and indexes of bundled templates.
+/// Validate player-saved files before handing them to that reader.
+priv fn valid_build(packed: [u8]) -> bool {
+    let raw: Vec<u8> = []
+    if (try std.compress.gzip.decompress_into(packed, 16_777_216u64, mut raw)) is .Err(_) { return false }
+    let .Ok(root) = try anvil.decode_nbt(raw.view_of()) else { return false }
+    let data = root.value
+    if data.contains("palettes") { return false }
+    let .Some(.List { list: size }) = data.get_view("size") else { return false }
+    if size.len() != 3u64 || size.element_type != anvil.TAG_INT { return false }
+    for n in size.items.view_of() { if n is .Int { v } && (v < 1 || v > 48) { return false } }
+    if data.contains("entities") {
+        let .Some(.List { list }) = data.get_view("entities") else { return false }
+        if list.len() > 0u64 { return false }
+    }
+    let .Some(.List { list: states }) = data.get_view("palette") else { return false }
+    for state in states.items.view_of() {
+        let .Compound { compound } = state else { return false }
+        if pd_str(compound, "Name").is_empty() { return false }
+        if compound.get_view("Properties") is .Some(props) {
+            let .Compound { compound: fields } = props else { return false }
+            for e in fields.entries.view_of() { if e.tag.id() != anvil.TAG_STRING { return false } }
+        }
+    }
+    let .Some(.List { list: blocks }) = data.get_view("blocks") else { return false }
+    for row in blocks.items.view_of() {
+        let .Compound { compound } = row else { return false }
+        let .Some(.Int { v }) = compound.get_view("state") else { return false }
+        if v < 0 || v.to_u64() >= states.len() { return false }
+        let .Some(.List { list: pos }) = compound.get_view("pos") else { return false }
+        if pos.len() != 3u64 || pos.element_type != anvil.TAG_INT { return false }
+        for i in 0u64..3u64 {
+            let .Int { v: n } = pos.items[i] else { return false }
+            let .Int { v: limit } = size.items[i] else { return false }
+            if n < 0 || n >= limit { return false }
+        }
+        if compound.get_view("nbt") is .Some(nbt) && nbt.id() != anvil.TAG_COMPOUND { return false }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/block/entity/StructureBlockEntity.placeStructureIfSameSize
+fn editor_action(mut c: ConnState, mut host: WorldHost, pos: mc_world.BlockPos, mut tag: anvil.NbtCompound, action: i32) needs { std.sys.Fs } {
+    let id = pd_str(tag,"name")
+    let .Some(path) = build_path(host.world_dir, id) else { tell_answer(mut c, worded("structure_block.invalid_structure_name", [id])); return }
+    let key = "load_not_found"
+    if action == 1 {
+        key = if save_build(mut host, c.dimension, pos, tag, path) { "save_success" } else { "save_failure" }
+    } else if action == 3 {
+        key = if scan_build(mut host, c.dimension, pos, mut tag) { "size_success" } else { "size_failure" }
+    } else if action == 2 && pd_str(tag,"mode") == "LOAD" {
+        load_place_templates(mut host)
+        let name = plain_name(id)
+        if !host.world_dir.is_empty() && (try std.sys.Fs.read(path)) is .Ok(bytes) {
+            if !valid_build(bytes.view_of()) { tell_answer(mut c, worded("structure_block.load_not_found", [full_id(id)])); return }
+            host.groves[0].register_build(name, move bytes)
+        }
+        if host.groves[0].stood(name, 0u64, .None, .None) is .Some(build) {
+            key = "load_prepare"
+            if structure_extent(tag) != build.size { set_extent(mut tag, build.size) }
+            else {
+                let origin = structure_corner(pos, tag)
+                let rot = if pd_str(tag, "rotation") == "CLOCKWISE_180" { "180" } else { ascii_lower(pd_str(tag,"rotation")) }
+                let integrity = pd_float(tag,"integrity") ?? 1.0
+                let seed = pd_int(tag,"seed") ?? 0i64
+                let args: Vec<str> = ["place","template",name.clone(),"~","~","~",rot,ascii_lower(pd_str(tag,"mirror")),"$integrity","$seed"]
+                if place_template(mut host, c.dimension, origin, name, args.view_of()).is_empty() { key = "load_success" }
+            }
+        }
+    }
+    tell_answer(mut c, worded("structure_block.$key", [full_id(id)]))
+}

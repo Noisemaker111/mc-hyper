@@ -400,28 +400,24 @@ pub fn encode_play_login_in(
     rules: GameRules,
     died: Option<(u8, mc_world.BlockPos)>,
 ) -> Vec<u8> {
+    play_login_payload(entity_id, max_players, view_distance, game_mode, flat, dim, simulation_distance, hashed_seed(seed), rules, died, [DIM_OVERWORLD, DIM_NETHER, DIM_END])
+}
+
+/// The spawn seed on the wire is already obfuscated. A server can expose a subset of its levels.
+/// @derived net/minecraft/network/protocol/game/ClientboundLoginPacket.write
+fn play_login_payload(entity_id: i32, max_players: i32, view_distance: i32, game_mode: u8, flat: bool, dim: u8, simulation_distance: i32, seed_hash: i64, rules: GameRules, died: Option<(u8, mc_world.BlockPos)>, levels: [u8]) -> Vec<u8> {
     let login = std.bytes.Bytes.with_capacity(192u64)
     write_i32_be(mut login, entity_id)
-    write_bool(mut login, false) // is_hardcore
-    write_varint(mut login, 3) // 3 Vanilla dimensions
-    write_string(mut login, "minecraft:overworld")
-    write_string(mut login, "minecraft:the_nether")
-    write_string(mut login, "minecraft:the_end")
+    write_bool(mut login, false)
+    write_varint(mut login, levels.len().to_i32())
+    for level in levels { write_string(mut login, dim_resource_name(level)) }
     write_varint(mut login, max_players)
     write_varint(mut login, view_distance)
     write_varint(mut login, simulation_distance)
     write_bool(mut login, rules.is_on("reducedDebugInfo"))
     write_bool(mut login, !rules.is_on("doImmediateRespawn"))
     write_bool(mut login, rules.is_on("doLimitedCrafting"))
-    write_varint(mut login, dim_registry_type_id(dim))
-    write_string(mut login, dim_resource_name(dim))
-    write_i64_be(mut login, hashed_seed(seed))
-    login.push_byte(game_mode)
-    login.push_byte(0xffu8) // previous_game_mode = -1
-    write_bool(mut login, false) // is_debug
-    write_bool(mut login, flat && dim == DIM_OVERWORLD) // is_flat
-    write_death(mut login, died)
-    write_varint(mut login, 0) // portal_cooldown
+    write_spawn_info(mut login, dim_registry_type_id(dim), dim_resource_name(dim), seed_hash, game_mode, flat && dim == DIM_OVERWORLD, died)
     write_bool(mut login, false) // enforces_secure_chat
     std.bytes.Bytes.into_vec(move login)
 }
@@ -470,10 +466,9 @@ pub fn encode_system_chat(msg: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Encodes `OpenScreenS2C` (0x33): `window_id`, `window_type` (`11 = crafting`), and the title's
-/// translation key.
-pub fn encode_open_screen(window_id: i32, window_type: i32, title: str) -> Vec<u8> {
-    let nbt = nbt_translated(title)
+/// @derived net/minecraft/network/protocol/game/ClientboundOpenScreenPacket
+pub fn encode_open_screen(window_id: i32, window_type: i32, title: str, translate: bool = false) -> Vec<u8> {
+    let nbt = if translate { nbt_translated(title) } else { nbt_plain_text(title) }
     let out = std.bytes.Bytes.with_capacity(nbt.len() + 16u64)
     write_varint(mut out, window_id)
     write_varint(mut out, window_type)
@@ -912,6 +907,8 @@ pub fn decode_set_creative_mode_slot(payload: [u8], mut books: BookStore) -> (i1
     (slot, stack)
 }
 
+priv fn stationary_speed() -> (f64, f64, f64) { (0.0, 0.0, 0.0) }
+
 /// Encodes `AddEntityS2C` (0x01) for any Vanilla 1.21.1 entity (mobs, items, etc.) into `out`.
 pub fn encode_add_entity_into(
     mut out: std.bytes.Bytes,
@@ -923,13 +920,17 @@ pub fn encode_add_entity_into(
     yaw: f32,
     pitch: f32,
     data: i32,
+    speed: (f64, f64, f64) = stationary_speed(),
+    uuid: Option<Vec<u8>> = .None,
 ) {
     out.clear()
     write_varint(mut out, entity_id)
-    // Deterministic v4 UUID derived directly from entity_id (0 heap allocations)
-    let id_u64: u64 = entity_id.to_i64().to_u64()
-    out.push_u64_be(0x4d43_4859_4000_0000u64 ^ (id_u64 << 16u64))
-    out.push_u64_be(0x8000_0000_0000_0000u64 | id_u64)
+    if uuid is .Some(bytes) && bytes.len() == 16u64 { out.push_bytes(bytes.view_of()) }
+    else {
+        let id_u64: u64 = entity_id.to_i64().to_u64()
+        out.push_u64_be(0x4d43_4859_4000_0000u64 ^ (id_u64 << 16u64))
+        out.push_u64_be(0x8000_0000_0000_0000u64 | id_u64)
+    }
     write_varint(mut out, entity_type)
     write_f64_be(mut out, x)
     write_f64_be(mut out, y)
@@ -940,9 +941,9 @@ pub fn encode_add_entity_into(
     out.push_byte(qyaw)
     out.push_byte(qyaw) // head_yaw
     write_varint(mut out, data)
-    write_i16_be(mut out, 0i16)
-    write_i16_be(mut out, 0i16)
-    write_i16_be(mut out, 0i16)
+    write_i16_be(mut out, quantize_motion_axis(speed.0))
+    write_i16_be(mut out, quantize_motion_axis(speed.1))
+    write_i16_be(mut out, quantize_motion_axis(speed.2))
 }
 
 /// Encodes `MoveEntityPosRotS2C` (0x2F) directly into a reusable `Bytes` buffer (0 allocs).
@@ -1012,11 +1013,17 @@ pub fn encode_damage_event(
     source_direct_eid: i32,
     origin: Option<(f64, f64, f64)> = .None,
 ) -> Vec<u8> {
+    damage_event_payload(entity_id, source_type_id, if source_cause_eid > 0 { .Some(source_cause_eid) } else { .None }, if source_direct_eid > 0 { .Some(source_direct_eid) } else { .None }, origin)
+}
+
+/// Entity zero is a valid network id. The absence of an entity has its own encoding.
+/// @derived net/minecraft/network/protocol/game/ClientboundDamageEventPacket.writeOptionalEntityId
+fn damage_event_payload(entity_id: i32, source_type_id: i32, cause: Option<i32>, direct: Option<i32>, origin: Option<(f64, f64, f64)>) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(24u64)
     write_varint(mut out, entity_id)
     write_varint(mut out, source_type_id)
-    write_varint(mut out, if source_cause_eid > 0 { source_cause_eid + 1 } else { 0 })
-    write_varint(mut out, if source_direct_eid > 0 { source_direct_eid + 1 } else { 0 })
+    write_varint(mut out, (cause ?? -1) + 1)
+    write_varint(mut out, (direct ?? -1) + 1)
     write_bool(mut out, origin.is_some())
     if origin is .Some((x,y,z)) {
         write_f64_be(mut out, x)
@@ -1077,16 +1084,26 @@ pub fn encode_respawn_for_dim(
     flat: bool,
     died: Option<(u8, mc_world.BlockPos)>,
 ) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(64u64)
+    respawn_payload(dim_type_id, dim_name, hashed_seed(seed), game_mode, data_kept, flat, died)
+}
+
+/// @derived net/minecraft/network/protocol/game/CommonPlayerSpawnInfo.write
+fn write_spawn_info(mut out: std.bytes.Bytes, dim_type_id: i32, dim_name: str, seed_hash: i64, game_mode: u8, flat: bool, died: Option<(u8, mc_world.BlockPos)>) {
     write_varint(mut out, dim_type_id)
     write_string(mut out, dim_name)
-    write_i64_be(mut out, hashed_seed(seed))
+    write_i64_be(mut out, seed_hash)
     out.push_byte(game_mode)
     out.push_byte(0xffu8) // previous_game_mode = -1
     write_bool(mut out, false) // is_debug
     write_bool(mut out, flat) // is_flat
     write_death(mut out, died)
     write_varint(mut out, 0) // portal_cooldown
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundRespawnPacket.write
+fn respawn_payload(dim_type_id: i32, dim_name: str, seed_hash: i64, game_mode: u8, data_kept: u8, flat: bool, died: Option<(u8, mc_world.BlockPos)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    write_spawn_info(mut out, dim_type_id, dim_name, seed_hash, game_mode, flat, died)
     out.push_byte(data_kept)
     std.bytes.Bytes.into_vec(move out)
 }

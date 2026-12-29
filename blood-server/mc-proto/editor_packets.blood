@@ -1,0 +1,114 @@
+/// The server decodes a complete editor request before changing the block.
+namespace mc_proto
+
+/// @derived net/minecraft/network/protocol/game/ServerboundSetJigsawBlockPacket
+fn jigsaw_edit(pos: mc_world.BlockPos, buf: [u8], start: u64) -> OperatorAction fails { WireError } {
+    let tag = anvil.NbtCompound.new()
+    let at = start
+    for field in ["name", "target", "pool", "final_state", "joint"] {
+        let (text, next) = read_string(buf, at)?
+        at = next
+        let value = if field == "final_state" || field == "joint" { text.clone() } else { full_id(text) }
+        tag.set(field.clone(), nbt_word(value))
+    }
+    for field in ["selection_priority", "placement_priority"] {
+        let (n, next) = read_varint(buf, at)?
+        at = next
+        tag.set(field.clone(), anvil.NbtTag.Int { v: n })
+    }
+    if at != buf.len() { fail WireError.InvalidLength }
+    .Editor { pos, kind: .Jigsaw, tag, action: 0 }
+}
+
+/// @derived net/minecraft/network/protocol/game/ServerboundSetStructureBlockPacket
+fn structure_edit(pos: mc_world.BlockPos, buf: [u8], start: u64) -> OperatorAction fails { WireError } {
+    let (action, a) = read_varint(buf, start)?
+    let (mode, b) = read_varint(buf, a)?
+    let (name, c) = read_string(buf, b)?
+    if action < 0 || action > 3 || mode < 0 || mode > 3 { fail WireError.InvalidData }
+    let tag = anvil.NbtCompound.new()
+    let modes = ["SAVE", "LOAD", "CORNER", "DATA"]
+    tag.set("mode", nbt_word(modes[mode.to_u64()]))
+    tag.set("name", nbt_word(name))
+    let at = c
+    for field in ["posX", "posY", "posZ", "sizeX", "sizeY", "sizeZ"] {
+        let (n, next) = read_u8(buf, at)?
+        at = next
+        let value = n.to_i32() - (if n > 127u8 { 256 } else { 0 })
+        tag.set(field.clone(), anvil.NbtTag.Int { v: std.num.clamp(value, if field.starts_with("pos") { -48 } else { 0 }, 48) })
+    }
+    let (mirror, d) = read_varint(buf, at)?
+    let (rotation, e) = read_varint(buf, d)?
+    let (metadata, f) = read_string(buf, e)?
+    let (integrity, g) = read_f32_be(buf, f)?
+    let cur = refract.Cur { pos: g }
+    let .Ok(seed) = try refract.get_varlong(buf, mut cur) else { fail WireError.InvalidData }
+    let (flags, end) = read_u8(buf, cur.pos)?
+    if end != buf.len() || text_units(metadata) > 128u64 || mirror < 0 || mirror > 2 || rotation < 0 || rotation > 3 { fail WireError.InvalidData }
+    let mirrors = ["NONE", "LEFT_RIGHT", "FRONT_BACK"]
+    let turns = ["NONE", "CLOCKWISE_90", "CLOCKWISE_180", "COUNTERCLOCKWISE_90"]
+    tag.set("mirror", nbt_word(mirrors[mirror.to_u64()]))
+    tag.set("rotation", nbt_word(turns[rotation.to_u64()]))
+    tag.set("metadata", nbt_word(metadata))
+    tag.set("integrity", anvil.NbtTag.Float { v: std.num.clamp(integrity, 0.0f32, 1.0f32) })
+    tag.set("seed", anvil.NbtTag.Long { v: seed })
+    tag.set("ignoreEntities", nbt_flag(flags & 1u8 != 0u8))
+    tag.set("showair", nbt_flag(flags & 2u8 != 0u8))
+    tag.set("showboundingbox", nbt_flag(flags & 4u8 != 0u8))
+    .Editor { pos, kind: .Structure, tag, action }
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleSetCommandMinecart
+fn edit_command_cart(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, command: str, track: bool) -> bool {
+    let .Some(mi) = mob_with_id(host, id) else { return false }
+    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) != "command_block_minecart" { return false }
+    let tag = mob_tags(host, mi)
+    tag.set("Command", nbt_word(command))
+    tag.set("SuccessCount", anvil.NbtTag.Int { v: 0 })
+    tag.set("TrackOutput", nbt_flag(track))
+    if !track && tag.find_index("LastOutput") is .Some(at) { let _ = try tag.entries.remove(at) }
+    host.preserved_entity_nbt.insert(id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tag)))
+    host.entities_dirty = true
+    let values = std.bytes.Bytes.new()
+    values.push_byte(14u8)
+    write_varint(mut values, 4)
+    write_string(mut values, command)
+    if !track {
+        values.push_byte(15u8)
+        write_varint(mut values, 5)
+        values.push_bytes(nbt_plain_text("").view_of())
+    }
+    let payload = entity_data_payload(id, values.view_of())
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, payload.view_of())
+    true
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleSetJigsawBlock
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleSetStructureBlock
+fn edit_tile(mut c: ConnState, mut host: WorldHost, pos: mc_world.BlockPos, kind: BlockEntityKind, fields: anvil.NbtCompound, action: i32) needs { std.sys.Fs } {
+    let dim = c.dimension
+    let state = peek(host, dim, pos)
+    if block_entity_kind_for_state(state) != .Some(kind) { return }
+    let .Some(tag) = tile_data(dim, pos, mut host) else { return }
+    for entry in fields.entries.view_of() { tag.set(entry.name.clone(), entry.tag.clone()) }
+    if kind == .Structure {
+        if action != 0 { editor_action(mut c, mut host, pos, mut tag, action) }
+        let next = shape_with(state, "mode", ascii_lower(pd_str(tag, "mode")))
+        if next != state {
+            host.swap_dim(dim)
+            let _ = put_state(mut host, pos, next, SET_CLIENTS)
+            host.swap_dim(dim)
+            state = next
+        }
+    }
+    if !install_block_data(tag, state, dim, pos, mut host) { return }
+    host.swap_dim(dim)
+    let i = host.block_entities.ensure_at(pos, kind)
+    host.block_entities.entries[i].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    host.swap_dim(dim)
+    let .Some(type_id) = host.books.pack.blocks.block_entity_type(state) else { return }
+    let payload = std.bytes.Bytes.new()
+    network_compound(move tag, mut payload)
+    send_packet(mut c, S2C_BLOCK_ENTITY_DATA, encode_block_entity_data(pos, type_id.to_i32(), payload.view_of()).view_of())
+}

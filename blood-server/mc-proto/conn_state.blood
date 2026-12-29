@@ -25,6 +25,9 @@ pub enum ClientAction {
     ChunkBoundaryCrossed { cx: i32, cz: i32 },
     CheckPortal,
     ChatCommand { cmd: str },
+    Visit { uuid: str },
+    Paddle { left: bool, right: bool },
+    Complete { id: i32, line: str },
     ChatMessage { msg: str },
     StartDig { pos: mc_world.BlockPos, sequence: i32 },
     AbortDig { sequence: i32 },
@@ -117,6 +120,8 @@ pub struct ConnState {
     pub protocol_version: i32
     pub requested_host: str = ""
     pub requested_port: u16 = 0u16
+    pub reconfiguring: bool = false
+    pub samples: Option<TickSubscription> = .None
     pub common: CommonState = CommonState {}
     pub compression_threshold: i32
     pub client_has_core_pack: bool
@@ -146,6 +151,7 @@ pub struct ConnState {
     pub sneaking: bool
     /// An entity of a mod carries the player: where they are is its to say.
     pub rides: bool = false
+    pub riding_input: (f32, f32, bool, bool)
     pub seated_on: i32 = 0
     pub saved_vehicle: Option<anvil.NbtTag> = .None
     /// Entity followed in spectator mode. Zero keeps the player camera.
@@ -497,6 +503,7 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         pitch: 0.0f32,
         on_ground: true,
         sneaking: false,
+        riding_input: (0.0f32, 0.0f32, false, false),
         shown_held: ItemStack.empty(),
         offhand: ItemStack.empty(),
         shown_offhand: ItemStack.empty(),

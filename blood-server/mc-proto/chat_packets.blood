@@ -1,0 +1,73 @@
+/// This server advertises unsigned chat. Decode signed envelopes without
+/// attributing a signature or a public key to an authenticated player.
+namespace mc_proto
+
+const C2S_CHAT_ACK: i32 = 3
+const C2S_SIGNED_COMMAND: i32 = 5
+const C2S_CHAT_SESSION: i32 = 7
+
+/// @derived net/minecraft/network/protocol/game/ServerboundChatCommandSignedPacket
+/// @derived net/minecraft/commands/arguments/ArgumentSignatures
+/// @derived net/minecraft/network/chat/LastSeenMessages$Update
+fn signed_command(body: [u8]) -> str fails { WireError } {
+    let (cmd, at) = read_string(body, 0u64)?
+    let (_timestamp, p) = read_i64_be(body, at)?
+    let (_salt, q) = read_i64_be(body, p)?
+    let (count, first) = read_varint(body, q)?
+    if count < 0 || count > 8 { fail WireError.InvalidLength }
+    let pos = first
+    for _ in 0i32..count {
+        let (name, start) = read_string(body, pos)?
+        if text_units(name) > 16u64 || start + 256u64 > body.len() { fail WireError.InvalidLength }
+        pos = start + 256u64
+    }
+    let (offset, bits) = read_varint(body, pos)?
+    if offset < 0 || bits + 3u64 != body.len() { fail WireError.InvalidLength }
+    cmd
+}
+
+/// @derived net/minecraft/network/protocol/game/ServerboundChatAckPacket
+fn chat_ack(body: [u8]) -> i32 fails { WireError } {
+    let (offset, end) = read_varint(body, 0u64)?
+    if offset < 0 || end != body.len() { fail WireError.InvalidData }
+    offset
+}
+
+/// @derived net/minecraft/network/chat/RemoteChatSession$Data.read
+/// @derived net/minecraft/world/entity/player/ProfilePublicKey$Data
+fn chat_session(body: [u8]) -> (str, i64, Vec<u8>, Vec<u8>) fails { WireError } {
+    if body.len() < 24u64 || body.len() > 4640u64 { fail WireError.InvalidLength }
+    let (expires, p) = read_i64_be(body, 16u64)?
+    let (key, q) = read_byte_array(body, p)?
+    let (signature, end) = read_byte_array(body, q)?
+    if end != body.len() || key.is_empty() || key.len() > 512u64 || signature.len() > 4096u64 { fail WireError.InvalidLength }
+    (dashed_uuid(body[0u64..16u64]), expires, move key, move signature)
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundCustomChatCompletionsPacket
+pub fn chat_choices(mut c: ConnState, action: i32, entries: [str]) -> bool {
+    if c.phase != .Play || action < 0 || action > 2 { return false }
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, action)
+    write_varint(mut out, entries.len().to_i32())
+    for e in entries { write_string(mut out, e) }
+    send_packet(mut c, 24, out.view_of())
+    true
+}
+
+/// A host can withdraw a signed line by its cache index or its full signature.
+/// @derived net/minecraft/network/chat/MessageSignature$Packed.write
+pub fn delete_chat(mut c: ConnState, cached: Option<i32>, signature: [u8]) -> bool {
+    if c.phase != .Play { return false }
+    let out = std.bytes.Bytes.new()
+    if cached is .Some(i) {
+        if i < 0 || i >= 128 || !signature.is_empty() { return false }
+        write_varint(mut out, i + 1)
+    } else {
+        if signature.len() != 256u64 { return false }
+        write_varint(mut out, 0)
+        out.push_bytes(signature)
+    }
+    send_packet(mut c, 28, out.view_of())
+    true
+}

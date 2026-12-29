@@ -1,0 +1,103 @@
+/// Suggestions from the same command tree and permissions as /help.
+namespace mc_proto
+
+const C2S_COMMAND_SUGGESTION: i32 = 11
+const S2C_COMMAND_SUGGESTIONS: i32 = 16
+
+/// @derived net/minecraft/network/protocol/game/ClientboundCommandSuggestionsPacket
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleCustomCommandSuggestions
+fn suggestion_packet(id: i32, start: i32, length: i32, choices: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, id)
+    write_varint(mut out, start)
+    write_varint(mut out, length)
+    let n = std.num.min(choices.len(), 1000u64)
+    write_varint(mut out, n.to_i32())
+    for k in 0u64..n {
+        write_string(mut out, choices[k])
+        write_bool(mut out, false)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/commands/SharedSuggestionProvider.matchesSubStr
+priv fn matches_word(prefix: str, name: str) -> bool {
+    if name.starts_with(prefix) { return true }
+    for at in 0u64..name.len() {
+        if name.byte(at) == 95u8 && name[at + 1u64..name.len()].starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/commands/SharedSuggestionProvider.filterResources
+priv fn suggest_key(mut choices: Vec<str>, prefix: str, key: str) {
+    if key == prefix { return }
+    if prefix.contains(":") {
+        if matches_word(prefix, key) { choices.push(key.clone()) }
+    } else if key.starts_with("minecraft:") && (matches_word(prefix, key[10u64..key.len()]) || matches_word(prefix, "minecraft")) {
+        choices.push(key.clone())
+    } else if matches_word(prefix, key) { choices.push(key.clone()) }
+}
+
+priv fn suggest_word(mut choices: Vec<str>, prefix: str, value: str) {
+    if value != prefix && matches_word(prefix, ascii_lower(value)) { choices.push(value.clone()) }
+}
+
+/// @derived net/minecraft/commands/synchronization/ArgumentTypeInfos.bootstrap
+priv fn argument_choices(mut choices: Vec<str>, node: UsageNode, prefix: str, slots: Vec<SessionSlot>, host: WorldHost) {
+    let k = node.parser
+    if k == 0 {
+        for value in ["false", "true"] { suggest_word(mut choices, prefix, value) }
+    } else if k == 6 || k == 7 || k == 30 {
+        for i in players_in_play(slots) { suggest_word(mut choices, prefix, slots[i].conn.username) }
+        for selector in ["@a", "@e", "@n", "@p", "@r", "@s"] { suggest_word(mut choices, prefix, selector) }
+    } else if k == 12 || k == 13 || node.registry == "minecraft:block" {
+        for i in 0u64..mc_rules.BLK_DEFAULT_ID.len() { suggest_key(mut choices, prefix, mc_rules.block_idx_to_name(i)) }
+    } else if k == 14 || k == 15 || node.registry == "minecraft:item" {
+        for i in 0u64..(ITEM_NAMES_1211_AT.len() - 1u64) { suggest_key(mut choices, prefix, "minecraft:${item_name_1211(i.to_i32())}") }
+    } else if k == 23 {
+        for objective in host.scores.objectives.view_of() { suggest_word(mut choices, prefix, objective.name) }
+    } else if k == 32 {
+        for team in host.scores.teams.view_of() { suggest_word(mut choices, prefix, team.name) }
+    } else if k == 36 {
+        for name in host.functions.bodies.keys().view_of() { suggest_key(mut choices, prefix, name) }
+        for name in host.functions.tags.keys().view_of() { suggest_word(mut choices, prefix, name) }
+    } else if k == 37 {
+        for value in ["feet", "eyes"] { suggest_word(mut choices, prefix, value) }
+    } else if k == 40 {
+        for value in ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"] { suggest_key(mut choices, prefix, value) }
+    } else if k == 41 {
+        for value in ["survival", "creative", "adventure", "spectator"] { suggest_word(mut choices, prefix, value) }
+    } else if node.registry == "minecraft:mob_effect" {
+        for i in 0i32..own_effects() { suggest_key(mut choices, prefix, effect_name(i)) }
+    }
+}
+
+fn complete_command(slots: Vec<SessionSlot>, who: u64, host: WorldHost, id: i32, line: str) -> Vec<u8> {
+    let level = host.permission_level(slots[who].conn)
+    let tree = encode_commands_packet(level >= 2u8, extra_commands(host).view_of())
+    let .Ok(nodes) = try usage_nodes(tree.view_of(), level) else { return suggestion_packet(id, 0, 0, []) }
+    let offset = if line.starts_with("/") { 1u64 } else { 0u64 }
+    let start = offset
+    for i in offset..line.len() { if line.byte(i) == 32u8 { start = i + 1u64 } }
+    let args: Vec<str> = []
+    for arg in line[offset..start].clone().split(" ") { if !arg.is_empty() { args.push(arg.clone()) } }
+    let (last, used) = usage_path(nodes.view_of(), args.view_of(), 0u64)
+    if used != args.len() { return suggestion_packet(id, 0, 0, []) }
+    let parent = nodes[last].redirect ?? last
+    let prefix = ascii_lower(line[start..line.len()].clone())
+    let choices: Vec<str> = []
+    for child in nodes[parent].children.view_of() {
+        let node = nodes[child]
+        if node.parser < 0 {
+            if ascii_lower(node.word).starts_with(prefix) && node.word != prefix { choices.push(node.word.clone()) }
+        } else { argument_choices(mut choices, node, prefix, slots, host) }
+    }
+    if choices.is_empty() { return suggestion_packet(id, 0, 0, []) }
+    choices.sort()
+    let distinct: Vec<str> = []
+    for i in 0u64..choices.len() {
+        if i == 0u64 || choices[i] != choices[i - 1u64] { distinct.push(choices[i].clone()) }
+    }
+    suggestion_packet(id, text_units(line[0u64..start]).to_i32(), text_units(line[start..line.len()]).to_i32(), distinct.view_of())
+}

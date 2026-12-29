@@ -261,17 +261,9 @@ pub fn send_held_maps(mut slots: Vec<SessionSlot>, store: MapStore) {
             let id: i32 = slots[i].conn.hotbar[at].data.map_id - 1
             if id < 0 || slots[i].conn.hotbar[at].is_empty() || slots[i].conn.menu.maps_sent.contains(id) { continue }
             let .Some(map) = store.maps.get_view(id) else { continue }
-            let out = std.bytes.Bytes.with_capacity(MAP_PIXELS + 16u64)
-            write_varint(mut out, id)
-            out.push_byte(map.scale.to_u32().to_u8())
-            write_bool(mut out, map.locked)
-            write_bool(mut out, false) // no markers
-            out.push_byte(128u8)
-            out.push_byte(128u8)
-            out.push_byte(0u8)
-            out.push_byte(0u8)
-            write_varint(mut out, MAP_PIXELS.to_u32().to_i32())
-            out.push_bytes(map.colors.view_of())
+            if map.colors.len() != MAP_PIXELS { continue }
+            let patch = map_patch(id, map.scale, map.locked, false, 0u8, 0u8, 128u8, 128u8, map.colors.view_of())
+            let .Some(out) = patch else { continue }
             send_packet(mut slots[i].conn, S2C_MAP_ITEM_DATA, out.view_of())
             slots[i].conn.menu.maps_sent.push(id)
         }
@@ -323,4 +315,27 @@ priv fn take_extended_map(mut conn: ConnState, pkt: ClickContainerPacket, mut ho
         ask_table_craft(mut conn, pkt.window_id, mut host)
         if pkt.mode != 1 { break }
     }
+}
+
+/// Partial map changes use the same wire format as the initial full image.
+/// With clear_icons set, an empty marker list removes old markers.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundMapItemDataPacket.write
+fn map_patch(id: i32, scale: i32, locked: bool, clear_icons: bool, x: u8, y: u8, w: u8, h: u8, colors: [u8]) -> Option<Vec<u8>> {
+    if x.to_u64() + w.to_u64() > 128u64 || y.to_u64() + h.to_u64() > 128u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(colors.len() + 16u64)
+    write_varint(mut out, id)
+    out.push_byte(scale.to_u32().to_u8())
+    write_bool(mut out, locked)
+    write_bool(mut out, clear_icons)
+    if clear_icons { write_varint(mut out, 0) }
+    out.push_byte(w)
+    if w > 0u8 {
+        out.push_byte(h)
+        out.push_byte(x)
+        out.push_byte(y)
+        write_varint(mut out, colors.len().to_i32())
+        out.push_bytes(colors)
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
 }

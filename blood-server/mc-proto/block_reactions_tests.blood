@@ -183,3 +183,23 @@ test "a surface bubble column lifts a boat after sixty ticks of contact" {
         host.release()
     }
 }
+
+test "detector rails count occupied slots and give a command cart priority even at zero" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let pos = mc_world.BlockPos { x: 6, y: 197, z: 6 }
+        let off_rail = block_named("detector_rail")
+        let on = with_flag(off_rail, "powered", true)
+        let hopper = host.put_mob(mc_tick.parse_mob_kind("hopper_minecart") ?? 0u8, 6.5, 197.0625, 6.5, 1)
+        dress_summoned(mut host, hopper, "hopper_minecart", "{Items:[{Slot:4b,id:diamond,count:64},{Slot:8b,id:diamond,count:64}]}")
+        assert analog_signal(host, pos, off_rail) == 0
+        assert analog_signal(host, pos, on) == 3
+        let cart = host.put_mob(mc_tick.parse_mob_kind("command_block_minecart") ?? 0u8, 6.5, 197.0625, 6.5, 1)
+        dress_summoned(mut host, cart, "command_block_minecart", "{SuccessCount:0}")
+        assert analog_signal(host, pos, on) == 0
+        dress_summoned(mut host, cart, "command_block_minecart", "{SuccessCount:11}")
+        assert analog_signal(host, pos, on) == 11
+        assert analog_signal(host, step(step(pos, EAST), EAST), on) == 0
+        host.release()
+    }
+}
