@@ -648,6 +648,69 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             asked_say(seen, mut out)
             return true
         }
+        if asks == "addAdditionalSaveData" || asks == "readAdditionalSaveData" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            a.asked_ground(mut host, asked_word(words, "in"))
+            asked_scene(mut host, mut slots, seed)
+            slots[1].conn.game_mode = 0
+            slots[1].conn.health = 20.0f32
+            slots[1].conn.food = 20
+            slots[1].conn.saturation = 5.0f32
+            slots[1].conn.exhaustion = 0.0f32
+            slots[1].conn.food_ticks = 0u16
+            slots[1].conn.absorption = 0.0f32
+            slots[1].conn.hurt_cooldown = 0u8
+            slots[1].conn.xp_level = 0
+            slots[1].conn.xp_total = 0
+            slots[1].conn.xp_progress = 0.0f32
+            slots[1].conn.score = 0
+            slots[1].conn.held_slot = 0i16
+            slots[1].conn.enchant_seed = 0
+            slots[1].conn.dimension = DIM_OVERWORLD
+            slots[1].conn.warnings = WardenWarnings {}
+            slots[1].conn.last_death = .None
+            slots[1].conn.respawn_pos = .None
+            slots[1].conn.effects.clear()
+            for hi in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[hi] = ItemStack.empty() }
+            slots[1].conn.offhand = ItemStack.empty()
+            slots[1].conn.armor = [ItemStack.empty(), ItemStack.empty(), ItemStack.empty(), ItemStack.empty()]
+            if asked_word(words, "armour") == "1" {
+                let boots = asked_item("golden_boots")
+                if enchantment_name_to_id("feather_falling") is .Some(ff) { set_enchants(mut boots.data, [ItemEnchantment { id: ff, level: 4 }]) }
+                let chest = asked_item("diamond_chestplate")
+                if enchantment_name_to_id("protection") is .Some(pr) { set_enchants(mut chest.data, [ItemEnchantment { id: pr, level: 4 }]) }
+                slots[1].conn.armor = [asked_item("iron_helmet"), chest, asked_item("iron_leggings"), boots]
+            }
+            if asks == "readAdditionalSaveData" && slots[1].conn.enchant_seed == 0 {
+                let r = JavaRandom.from_long(77i64)
+                slots[1].conn.enchant_seed = next_bits(mut r, 32u64).to_u32().to_i32()
+            }
+            let saved = player_tags(slots[1].conn, anvil.NbtCompound.new(), mut host.books)
+            let seen: Map<str, str> = Map.new<str, str>()
+            asked_flat("", saved, mut seen)
+            for gone in ["Pos.0", "Pos.1", "Pos.2", "Rotation.0", "Rotation.1", "Fire", "Air", "FallDistance", "TicksFrozen", "Invulnerable", "OnGround", "PortalCooldown"] {
+                let _ = seen.remove(gone)
+            }
+            let attr_keys: Vec<str> = []
+            for k in seen.keys_view() { if k.starts_with("attributes.") { attr_keys.push(k.clone()) } }
+            for k in attr_keys.view_of() { let _ = seen.remove(k) }
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
+        if asks == "tick" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            let in_kind: str = asked_word(words, "in")
+            a.asked_ground(mut host, in_kind)
+            asked_scene(mut host, mut slots, seed)
+            slots[1].conn.warden_ticks_since_warning = 0
+            player_tick(mut slots, 1u64, host)
+            let seen: Map<str, str> = Map.new<str, str>()
+            seen.insert("warden_spawn_tracker.ticks_since_last_warning", "${slots[1].conn.warden_ticks_since_warning}")
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
     }
     let .Some(kind) = mc_tick.parse_mob_kind(name) else { return false }
     let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
@@ -748,7 +811,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             let other: i32 = host.put_mob(kind, ASKED_X.to_f64() + 1.5, ASKED_Y.to_f64(), ASKED_Z.to_f64() + 0.5, 0)
             if host.mobs.find_index_by_id(other) is .Some(oi) {
                 settle_read(mut was, name)
-                be_as_tagged(mut host, oi, move was)
+                read_mob_saved_tags(mut host, oi, move was)
                 mi = oi
             }
         }
@@ -1093,7 +1156,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     came.sort()
     if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
     send_world_notes(mut slots, mut host)
-    let heard: str = if ticking || asks == "performRangedAttack" || asks == "customServerAiStep" || asks == "rideTick" || (asks == "hurt" && by == "player_attack") { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
+    let heard: str = if (ticking && !(asks == "tick" && name == "tnt_minecart")) || asks == "performRangedAttack" || asks == "customServerAiStep" || asks == "rideTick" || (asks == "hurt" && by == "player_attack") { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
     if asks == "interact" || asks == "mobInteract" {
         let title: str = observed_window(slots[1].conn)
         if !title.is_empty() {
@@ -1107,6 +1170,13 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     if !heard.is_empty() { seen.insert("heard", heard) }
     if (asks == "interact" || asks == "mobInteract") && seen.contains("removed") { seen.insert("removed", "discarded") }
     if (asks == "interact" || asks == "mobInteract") && slots[1].conn.seated_on == eid { seen.insert("carries", "player") }
+    if asks == "finalizeSpawn" {
+        for (rid, mount) in host.mech.riders.view_of() {
+            if mount == eid && host.mobs.find_index_by_id(rid) is .Some(rmi) {
+                seen.insert("carries", mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[rmi]))
+            }
+        }
+    }
     let diff = std.bytes.Bytes.new()
     a.changes(mut host, mut diff, false)
     if diff.len() > 0u64 {
@@ -1207,20 +1277,47 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
             _ => false,
         }
         let discards: bool = match name {
-            "shulker_bullet" | "item" | "experience_orb" | "falling_block" | "evoker_fangs" | "tnt" | "area_effect_cloud" => true,
+            "shulker_bullet" | "item" | "experience_orb" | "falling_block" | "evoker_fangs" | "tnt" | "area_effect_cloud" | "lightning_bolt" => true,
             _ => false,
         }
-        if (is_proj || name == "falling_block") && keep_proj_gone {
-            out.insert("removed", "discarded")
-        } else if is_vehicle && keep_proj_gone {
-            out.insert("removed", "killed")
+        let is_lifeless_gone: bool = name == "lightning_bolt" || name == "ominous_item_spawner" || name == "falling_block" || name == "shulker_bullet" || name == "experience_orb"
+        if is_lifeless_gone && keep_proj_gone {
+            out.insert("removed", if discards { "discarded" } else { "killed" })
             if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
-                if host.mech.mob_exposure[mi].fire_ticks != 0 { out.insert("Fire", "${host.mech.mob_exposure[mi].fire_ticks}") }
+                if host.mech.mob_exposure[mi].fire_ticks != 0 || host.mech.mob_exposure[mi].doused { out.insert("Fire", "${host.mech.mob_exposure[mi].fire_ticks}") }
                 if host.mech.mob_exposure[mi].flames { out.insert("told.0", "1") }
             }
             out.insert("Motion.0", asked_number(mv.vx[mi]))
             out.insert("Motion.1", asked_number(mv.vy[mi]))
             out.insert("Motion.2", asked_number(mv.vz[mi]))
+            out.insert("Rotation.0", asked_number(mv.yaw[mi].to_f64()))
+            out.insert("Rotation.1", asked_number(mv.pitch[mi].to_f64()))
+            out.insert("y", asked_number(mv.y[mi] - ASKED_Y.to_f64()))
+            if name == "experience_orb" {
+                out.insert("x", asked_number(mv.x[mi] - ASKED_X.to_f64() - 0.5))
+                out.insert("z", asked_number(mv.z[mi] - ASKED_Z.to_f64() - 0.5))
+                out.insert("OnGround", "${mv.on_ground[mi]}")
+            }
+            let tags = mob_tags(host, mi)
+            for k in ["Time", "HasBeenShot", "LeftOwner", "Age", "Health"] {
+                if pd_int(tags, k) is .Some(v) { out.insert(k.clone(), "$v") }
+            }
+            return out
+        } else if is_proj && keep_proj_gone {
+            out.insert("removed", "discarded")
+        } else if is_vehicle && keep_proj_gone {
+            out.insert("removed", if name == "tnt_minecart" && mv.fuse_ticks[mi] == 0u16 { "discarded" } else { "killed" })
+            if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
+                if host.mech.mob_exposure[mi].fire_ticks != 0 || host.mech.mob_exposure[mi].doused { out.insert("Fire", "${host.mech.mob_exposure[mi].fire_ticks}") }
+                if host.mech.mob_exposure[mi].flames { out.insert("told.0", "1") }
+                if name == "tnt_minecart" && mv.fuse_ticks[mi] == 0u16 && host.mech.mob_exposure[mi].fire_ticks > 0 {
+                    out.insert("TNTFuse", "0")
+                }
+            }
+            out.insert("Motion.0", asked_number(mv.vx[mi]))
+            out.insert("Motion.1", asked_number(mv.vy[mi]))
+            out.insert("Motion.2", asked_number(mv.vz[mi]))
+            out.insert("y", asked_number(mv.y[mi] - ASKED_Y.to_f64()))
             return out
         } else {
             out.insert("removed", if discards { "discarded" } else { "killed" })
@@ -1280,11 +1377,32 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
     if vname == "frog" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.pose_change == "croaking" {
         out.insert("told.6", "croaking")
     }
+    if vname == "warden" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && (host.mech.minds[mi].brain.pose_change == "digging" || host.mech.minds[mi].brain.pose_change == "emerging") {
+        out.insert("told.6", host.mech.minds[mi].brain.pose_change.clone())
+    }
+    if vname == "warden" && mv.lived[mi] > 0u32 {
+        let tags = mob_tags(host, mi)
+        if tags.get_view("anger") is .Some(.Compound { compound: ang }) {
+            if ang.get_view("suspects") is .Some(.List { list: susp }) {
+                let max_anger: i64 = 0i64
+                for item in susp.items.view_of() {
+                    if item is .Compound { compound: c } {
+                        let a_val: i64 = pd_int(c, "anger") ?? 0i64
+                        if a_val > max_anger { max_anger = a_val }
+                    }
+                }
+                if max_anger > 0i64 { out.insert("told.16", "$max_anger") }
+            }
+        }
+    }
     if vname == "sniffer" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.pose_change == "sniffing" {
         out.insert("told.17", "sniffing")
     }
     if vname == "fox" && has_tag(host, mi, "Sitting") {
         out.insert("told.18", "1")
+    }
+    if vname == "camel" && pd_int(mob_tags(host, mi), "LastPoseTick") is .Some(lpt) && lpt != 0i64 {
+        out.insert("told.19", "$lpt")
     }
     if vname == "villager" {
         if host.mech.villagers.get_view(mv.id[mi]) is .Some(v) && v.unhappy_ticks > 0 {
