@@ -1,0 +1,241 @@
+/// Touching a portal records the entrance. Travel runs once per tick,
+/// outside the loop visiting the blocks and entities in the source world.
+namespace mc_proto
+
+@derive(Copy)
+struct PortalContact {
+    dim: u8
+    pos: mc_world.BlockPos
+    state: u32
+}
+
+@derive(Copy, Eq)
+enum Traveller { Mob, Drop, Shot, Orb }
+
+@derive(Copy)
+struct Crossing {
+    kind: Traveller
+    id: i32
+    entry: PortalContact
+}
+
+/// @derived net/minecraft/world/level/block/EndPortalBlock.entityInside
+priv fn touches_gateway(box: Box, pos: mc_world.BlockPos, state: u32) -> bool {
+    let y = pos.y.to_f64()
+    let bottom = if mc_world.is_end_portal_state(state) { y + 0.375 } else { y }
+    let top = if mc_world.is_end_portal_state(state) { y + 0.75 } else { y + 1.0 }
+    let x = pos.x.to_f64()
+    let z = pos.z.to_f64()
+    overlaps(box, Box { lo: [x, bottom, z], hi: [x + 1.0, top, z + 1.0] })
+}
+
+/// @derived net/minecraft/world/level/block/EndGatewayBlock.entityInside
+/// @derived net/minecraft/world/level/block/NetherPortalBlock.entityInside
+/// @derived net/minecraft/world/entity/Entity.setAsInsidePortal
+fn enter_portal(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing, pos: mc_world.BlockPos, state: u32) {
+    if !touches_gateway(room_of(b), pos, state) { return }
+    if b.player is .Some(si) && (slots[si].conn.seated_on != 0 || slots[si].conn.rides || slots[si].conn.is_dead) { return }
+    if is_block(state, "end_gateway") {
+        let i = host.block_entities.ensure_at(pos, .EndGateway)
+        if host.block_entities.entries[i].busy.gateway_cooldown > 0 { return }
+        gateway_flash(mut host, i, pos, state)
+    }
+    let entry = PortalContact { dim: b.dim, pos, state }
+    if b.player is .Some(si) {
+        if slots[si].conn.portal_cooldown_ticks > 0u16 {
+            slots[si].conn.portal_cooldown_ticks = PORTAL_COOLDOWN_AFTER_SWITCH
+        } else if slots[si].conn.portal_contact.is_none() {
+            slots[si].conn.portal_contact = .Some(entry)
+        }
+        return
+    }
+    let (kind, id): (Traveller, i32) = if b.drop is .Some(di) { (.Drop, host.drops.items[di].entity_id) }
+        else if b.shot is .Some(ai) { (.Shot, host.mech.arrows[ai].entity_id) }
+        else if b.orb is .Some(oi) { (.Orb, host.mech.orbs[oi].entity_id) }
+        else if b.mob is .Some(mi) { (.Mob, host.mobs.mobs.view_of().id[mi]) }
+        else { return }
+    if (host.mech.portal_until.lookup(id) ?? 0i64) > host.world_age {
+        host.mech.portal_until.insert(id, host.world_age + 300i64)
+        return
+    }
+    for pending in host.mech.crossings.view_of() { if pending.id == id { return } }
+    host.mech.crossings.push(Crossing { kind, id, entry })
+}
+
+/// Movement packets can arrive more than once a tick. They can find an
+/// entrance, but cannot advance the clock for the Nether delay.
+/// @derived net/minecraft/world/entity/Entity.checkInsideBlocks
+pub fn check_player_portal_entry(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) {
+    if si >= slots.len() || !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.is_dead { return }
+    let room = shrunk(player_box(slots[si].conn))
+    let dim = slots[si].conn.dimension
+    for x in floor_f64_i32(room.lo[0])..=floor_f64_i32(room.hi[0]) {
+        for y in floor_f64_i32(room.lo[1])..=floor_f64_i32(room.hi[1]) {
+            for z in floor_f64_i32(room.lo[2])..=floor_f64_i32(room.hi[2]) {
+                let pos = mc_world.BlockPos { x, y, z }
+                let state = get_block_dim_or(host, dim, pos, mc_world.AIR_STATE)
+                if !mc_world.is_nether_portal_state(state) && !mc_world.is_end_portal_state(state) && !is_block(state, "end_gateway") { continue }
+                let b = Standing { dim, kind: ENTITY_TYPE_PLAYER, player: .Some(si), living: true,
+                    x: slots[si].conn.x, y: slots[si].conn.y, z: slots[si].conn.z, wide: 0.6, high: room.hi[1] - room.lo[1] }
+                host.swap_dim(dim)
+                enter_portal(mut slots, mut host, b, pos, state)
+                host.swap_dim(dim)
+                return
+            }
+        }
+    }
+}
+
+/// @derived net/minecraft/world/level/block/EndPortalBlock.getPortalDestination
+/// @derived net/minecraft/world/level/block/NetherPortalBlock.getPortalDestination
+/// @derived net/minecraft/world/level/block/EndGatewayBlock.getPortalDestination
+priv fn portal_target(mut host: WorldHost, entry: PortalContact, x: f64, y: f64, z: f64) -> Option<(u8, f64, f64, f64)> needs { std.sys.Fs } {
+    if mc_world.is_nether_portal_state(entry.state) {
+        let (dim, bx, by, bz) = scale_nether_portal_coords(entry.dim, x, y, z)
+        let (tx, ty, tz) = ensure_arrival_nether_portal(mut host, dim, bx, by, bz)
+        return .Some((dim, tx, ty, tz))
+    }
+    if mc_world.is_end_portal_state(entry.state) {
+        if entry.dim == DIM_END { return .Some((DIM_OVERWORLD, host.spawn_x, host.spawn_y, host.spawn_z)) }
+        let (tx, ty, tz) = ensure_end_spawn_platform(mut host)
+        return .Some((DIM_END, tx, ty, tz))
+    }
+    let .Some(at) = gateway_destination(mut host, entry.dim, entry.pos) else { return .None }
+    .Some((entry.dim, at.x.to_f64() + 0.5, at.y.to_f64(), at.z.to_f64() + 0.5))
+}
+
+/// @derived net/minecraft/world/entity/PortalProcessor.processPortalTeleportation
+/// @derived net/minecraft/world/entity/PortalProcessor.decayTick
+priv fn step_portal_cooldowns(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
+        let touched = std.mem.replace(mut slots[si].conn.portal_contact, .None)
+        if slots[si].conn.portal_cooldown_ticks > 0u16 {
+            slots[si].conn.portal_wait_ticks = 0u16
+            slots[si].conn.portal_cooldown_ticks -= 1u16
+            continue
+        }
+        let .Some(entry) = touched else {
+            let time = slots[si].conn.portal_wait_ticks
+            slots[si].conn.portal_wait_ticks = if time > 4u16 { time - 4u16 } else { 0u16 }
+            continue
+        }
+        if slots[si].conn.is_dead || slots[si].conn.dimension != entry.dim || slots[si].conn.seated_on != 0 || slots[si].conn.rides { continue }
+        if !touches_gateway(player_box(slots[si].conn), entry.pos, entry.state) || get_block_dim_or(host, entry.dim, entry.pos, mc_world.AIR_STATE) != entry.state { continue }
+        if mc_world.is_nether_portal_state(entry.state) && slots[si].conn.portal_wait_ticks < portal_delay(host.rules, slots[si].conn) {
+            slots[si].conn.portal_wait_ticks += 1u16
+            continue
+        }
+        slots[si].conn.portal_wait_ticks = 0u16
+        let .Some((dim, x, y, z)) = portal_target(mut host, entry, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z) else { continue }
+        if dim == entry.dim {
+            teleport_player_slot(mut slots, si, x, y, z, mut host)
+            slots[si].conn.portal_cooldown_ticks = PORTAL_COOLDOWN_AFTER_SWITCH
+        } else {
+            transition_player_dimension(mut slots, si, dim, x, y, z, mut host)
+        }
+    }
+    if !host.mech.crossings.is_empty() {
+        let pending = std.mem.take(mut host.mech.crossings)
+        for trip in pending { cross_portal(mut slots, mut host, trip) }
+    }
+    if host.world_age % 100i64 == 0i64 && !host.mech.portal_until.is_empty() {
+        let expired: Vec<i32> = []
+        for id in host.mech.portal_until.keys_view() {
+            if (host.mech.portal_until.lookup(id) ?? 0i64) <= host.world_age { expired.push(id) }
+        }
+        for id in expired { let _ = host.mech.portal_until.remove(id) }
+    }
+}
+
+/// Resolve by id, since an earlier pickup or collision can compact a pool.
+/// @derived net/minecraft/world/entity/Entity.handlePortal
+priv fn traveller(host: WorldHost, trip: Crossing) -> Option<(u64, f64, f64, f64)> {
+    match trip.kind {
+        .Mob => {
+            let .Some(i) = host.mobs.find_index_by_id(trip.id) else { return .None }
+            let mv = host.mobs.mobs.view_of()
+            if mv.alive[i] != mc_tick.MOB_LIVING { return .None }
+            return .Some((i, mv.x[i], mv.y[i], mv.z[i]))
+        },
+        .Drop => for i in 0u64..host.drops.items.len() {
+            let d = host.drops.items[i]
+            if d.entity_id == trip.id && d.dimension == trip.entry.dim && d.count > 0 && d.health > 0 { return .Some((i, d.x, d.y, d.z)) }
+        },
+        .Orb => for i in 0u64..host.mech.orbs.len() {
+            let o = host.mech.orbs[i]
+            if o.entity_id == trip.id && o.dim == trip.entry.dim { return .Some((i, o.x, o.y, o.z)) }
+        },
+        .Shot => for i in 0u64..host.mech.arrows.len() {
+            let a = host.mech.arrows[i]
+            if a.entity_id == trip.id && a.dim == trip.entry.dim && a.active { return .Some((i, a.x, a.y, a.z)) }
+        },
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/Entity.changeDimension
+priv fn cross_portal(mut slots: Vec<SessionSlot>, mut host: WorldHost, trip: Crossing) needs { std.sys.Fs } {
+    let entry = trip.entry
+    if get_block_dim_or(host, entry.dim, entry.pos, mc_world.AIR_STATE) != entry.state { return }
+    let .Some((i, x, y, z)) = traveller(host, trip) else { return }
+    // The live mob pool belongs to the Overworld. Never remove a mob
+    // from it when the target dimension cannot keep it alive.
+    if trip.kind == .Mob && !is_block(entry.state, "end_gateway") { return }
+    let .Some((dim, tx, ty, tz)) = portal_target(mut host, entry, x, y, z) else { return }
+    host.mech.portal_until.insert(trip.id, host.world_age + 300i64)
+    if trip.kind != .Mob {
+        let remove = encode_remove_entity(trip.id)
+        send_in_dim(mut slots, entry.dim, S2C_REMOVE_ENTITIES, remove.view_of())
+    }
+    match trip.kind {
+        .Mob => {
+            let mv = host.mobs.mobs.view_of()
+            let vy = mv.vy[i]
+            let rotation: [f32; 2] = [mv.yaw[i], mv.pitch[i]]
+            teleport_mob(mut slots, mut host, trip.id, (tx, ty, tz), rotation)
+            let moved = host.mobs.mobs.view_of_mut()
+            moved.vy[i] = vy
+            moved.on_ground[i] = 0u8
+        },
+        .Drop => {
+            let d = host.drops.items[i]
+            d.dimension = dim
+            d.x = tx
+            d.y = ty
+            d.z = tz
+            d.grounded = false
+            d.seen = Tracked.of(trip.id, drop_now(d), ITEM_LOOK_TICKS)
+            host.drops.items[i] = d
+            broadcast_item_drop_spawn(mut slots, d, mut host.mob_pkt_scratch, host.books)
+        },
+        .Shot => {
+            let a = host.mech.arrows[i]
+            a.dim = dim
+            a.x = tx
+            a.y = ty
+            a.z = tz
+            a.stuck = false
+            if is_block(entry.state, "end_gateway") && mc_world.entity_number("ender_pearl") == .Some(a.thrown) {
+                a.vx = 0.0
+                a.vy = -1.0
+                a.vz = 0.0
+            }
+            a.seen = Tracked.of(trip.id, shot_now(a), if is_thrown(a) { 10 } else { 20 })
+            host.mech.arrows[i] = a
+            show_shot(mut slots, mut host, a)
+        },
+        .Orb => {
+            let o = host.mech.orbs[i]
+            o.dim = dim
+            o.x = tx
+            o.y = ty
+            o.z = tz
+            o.seen = Tracked.of(trip.id, orb_now(o), 20)
+            o.shown = true
+            host.mech.orbs[i] = o
+            show_orb(mut slots, o)
+        },
+    }
+    host.entities_dirty = true
+}

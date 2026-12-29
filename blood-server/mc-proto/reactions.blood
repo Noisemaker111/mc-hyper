@@ -193,9 +193,7 @@ priv fn neighbor_changed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32
         let on: bool = has_signal(host, pos)
         if on == is_on(state, "powered") { return }
         if on {
-            let dim: u8 = host.tick_sched.dim
-            note_block_event(mut host, dim, pos, 1, facing_of(state).to_i64().to_i32(), state)
-            block_sound(mut host, pos, sound_id("block.bell.use"), 2.0f32, 1.0f32, 0)
+            ring_bell(mut host, pos, state, facing_of(state))
         }
         let _ = put_state(mut host, pos, with_flag(state, "powered", on), 3u32)
     } else if kind == ACTS_FLUID {
@@ -434,7 +432,18 @@ pub fn trigger_block_event(mut host: WorldHost, pos: mc_world.BlockPos, state: u
     // Other block entities inherit the base rejection.
     match mc_world.block_entity_name(tile) {
         "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:ender_chest" | "minecraft:shulker_box"
-        | "minecraft:bell" | "minecraft:mob_spawner" | "minecraft:end_gateway" => .Some(id == 1),
+        | "minecraft:mob_spawner" => .Some(id == 1),
+        "minecraft:bell" => {
+            if id == 1 { bell_hit(mut host, pos) }
+            .Some(id == 1)
+        },
+        "minecraft:end_gateway" => {
+            if id == 1 {
+                let i = host.block_entities.ensure_at(pos, .EndGateway)
+                host.block_entities.entries[i].busy.gateway_cooldown = 40
+            }
+            .Some(id == 1)
+        },
         "minecraft:decorated_pot" => .Some(id == 1 && (param == 0 || param == 1)),
         _ => .Some(false),
     }

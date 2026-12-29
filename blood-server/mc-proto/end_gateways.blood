@@ -1,0 +1,169 @@
+namespace mc_proto
+
+/// @derived net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.loadAdditional
+fn gateway_link(tags: anvil.NbtCompound) -> Option<mc_world.BlockPos> {
+    let .Some(.IntArray { items }) = tags.get_view("exit_portal") else { return .None }
+    if items.len() != 3u64 { return .None }
+    let pos = mc_world.BlockPos { x: items[0], y: items[1], z: items[2] }
+    if outside_world(pos) { return .None }
+    .Some(pos)
+}
+
+/// @derived net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.setExitPosition
+priv fn link_gateway(mut tags: anvil.NbtCompound, exit: mc_world.BlockPos) {
+    tags.set("exit_portal", .IntArray { items: [exit.x, exit.y, exit.z] })
+}
+
+/// @derived net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.triggerCooldown
+fn gateway_flash(mut host: WorldHost, i: u64, pos: mc_world.BlockPos, state: u32) {
+    host.block_entities.entries[i].busy.gateway_cooldown = 40
+    queue_block_event(mut host, pos, state, 1, 0)
+}
+
+/// @derived net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.portalTick
+fn gateway_tick(mut host: WorldHost, i: u64, pos: mc_world.BlockPos, state: u32) -> bool {
+    let age = (pd_int(host.block_entities.entries[i].named, "Age") ?? 0i64) + 1i64
+    host.block_entities.entries[i].named.set("Age", .Long { v: age })
+    if host.block_entities.entries[i].busy.gateway_cooldown > 0 {
+        host.block_entities.entries[i].busy.gateway_cooldown -= 1
+    } else if age % 2400i64 == 0i64 {
+        gateway_flash(mut host, i, pos, state)
+    }
+    true
+}
+
+priv fn load_gateway_area(mut host: WorldHost, dim: u8, middle: mc_world.BlockPos, radius: i32) needs { std.sys.Fs } {
+    let low = off(middle, 0 - radius, 0, 0 - radius).chunk_pos()
+    let high = off(middle, radius, 0, radius).chunk_pos()
+    for cx in low.x..=high.x { for cz in low.z..=high.z {
+        let _ = host.ensure_chunk_loaded_in_dim(dim, mc_world.ChunkPos { x: cx, z: cz })
+    } }
+}
+
+/// Find a full landing surface. Arrival skips the gateway's own column
+/// and bedrock. Choosing the site of the return gateway allows both.
+/// @derived net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.findTallestBlock
+fn gateway_ground(mut host: WorldHost, dim: u8, middle: mc_world.BlockPos, radius: i32, building: bool) -> mc_world.BlockPos needs { std.sys.Fs } {
+    load_gateway_area(mut host, dim, middle, radius)
+    let best = middle
+    let height = dim_min_y(dim)
+    for dx in (0 - radius)..=radius {
+        for dz in (0 - radius)..=radius {
+            if !building && dx == 0 && dz == 0 { continue }
+            let y = dim_max_y(dim)
+            while y > height {
+                let pos = mc_world.BlockPos { x: middle.x + dx, y, z: middle.z + dz }
+                let state = get_block_dim_or(host, dim, pos, mc_world.AIR_STATE)
+                if fact(host, state, FACT_FULL) && (building || !is_block(state, "bedrock")) {
+                    height = y
+                    best = pos
+                    break
+                }
+                y -= 1
+            }
+        }
+    }
+    best
+}
+
+/// @derived net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.findExitPortalXZPosTentative
+priv fn island_chunk(mut host: WorldHost, x: f64, z: f64) -> Vec<(u32, u32)> needs { std.sys.Fs } {
+    let cp = entity_chunk(x, z)
+    let _ = host.ensure_chunk_loaded_in_dim(DIM_END, cp)
+    let .Some(bucket) = host.the_end.regions.share_bucket(cp.region_pos()) else { return [] }
+    let blocks: Vec<(u32, u32)> = Shared.with_mutex(bucket.handle) { mut r => r.standing(cp) }
+    bucket.release()
+    blocks
+}
+
+/// @derived net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.findValidSpawnInChunk
+priv fn island_footing(host: WorldHost, cp: mc_world.ChunkPos, blocks: [(u32, u32)]) -> Option<mc_world.BlockPos> {
+    let best: Option<mc_world.BlockPos> = .None
+    let dist = 0.0
+    for (key, state) in blocks {
+        if !is_block(state, "end_stone") { continue }
+        let pos = mc_world.BlockPos { x: cp.x * 16 + (key & 15u32).to_i32(), y: mc_world.CHUNK_MIN_Y + (key >> 8u32).to_i32(), z: cp.z * 16 + ((key >> 4u32) & 15u32).to_i32() }
+        if pos.y < 30 { continue }
+        let x = pos.x.to_f64() + 0.5
+        let y = pos.y.to_f64() + 0.5
+        let z = pos.z.to_f64() + 0.5
+        let d = x * x + y * y + z * z
+        if best.is_some() && d >= dist { continue }
+        if fact(host, get_block_dim_or(host, DIM_END, step(pos, UP), mc_world.AIR_STATE), FACT_FULL) { continue }
+        if fact(host, get_block_dim_or(host, DIM_END, off(pos, 0, 2, 0), mc_world.AIR_STATE), FACT_FULL) { continue }
+        dist = d
+        best = .Some(pos)
+    }
+    best
+}
+
+/// @derived net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.findOrCreateValidTeleportPos
+priv fn outer_gateway(mut host: WorldHost, entry: mc_world.BlockPos) -> Option<mc_world.BlockPos> needs { std.sys.Fs } {
+    let length = std.f64.sqrt(entry.x.to_f64() * entry.x.to_f64() + entry.z.to_f64() * entry.z.to_f64())
+    let dx = if length == 0.0 { 0.0 } else { entry.x.to_f64() / length }
+    let dz = if length == 0.0 { 0.0 } else { entry.z.to_f64() / length }
+    let x = dx * 1024.0
+    let z = dz * 1024.0
+    let blocks = island_chunk(mut host, x, z)
+    for _ in 0i32..16 {
+        if blocks.is_empty() { break }
+        x -= dx * 16.0
+        z -= dz * 16.0
+        blocks = island_chunk(mut host, x, z)
+    }
+    for _ in 0i32..16 {
+        if !blocks.is_empty() { break }
+        x += dx * 16.0
+        z += dz * 16.0
+        blocks = island_chunk(mut host, x, z)
+    }
+    let base = island_footing(host, entity_chunk(x, z), blocks.view_of())
+    let at = base ?? mc_world.BlockPos { x: floor_f64_i32(x + 0.5), y: 75, z: floor_f64_i32(z + 0.5) }
+    if base.is_none() {
+        load_gateway_area(mut host, DIM_END, at, 8)
+        host.swap_dim(DIM_END)
+        let saved = host.dice
+        host.dice = JavaRandom.from_long(((at.x.to_i64() & 67108863i64) << 38i64) | ((at.z.to_i64() & 67108863i64) << 12i64) | (at.y.to_i64() & 4095i64))
+        let placed = place_feature(mut host, "end_island", at)
+        host.dice = saved
+        host.swap_dim(DIM_END)
+        if placed != .Some(true) { return .None }
+    }
+    let gate = off(gateway_ground(mut host, DIM_END, at, 16, true), 0, 10, 0)
+    load_gateway_area(mut host, DIM_END, gate, 1)
+    host.swap_dim(DIM_END)
+    let made = place_feature(mut host, "end_gateway_delayed", gate)
+    if made == .Some(true) {
+        let i = host.block_entities.ensure_at(gate, .EndGateway)
+        link_gateway(mut host.block_entities.entries[i].named, entry)
+        host.block_entities.entries[i].dirty_save = true
+        host.mark_chunk_dirty_save(gate.chunk_pos())
+    }
+    host.swap_dim(DIM_END)
+    if made == .Some(true) { .Some(gate) } else { .None }
+}
+
+/// @derived net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.getPortalPosition
+fn gateway_destination(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> Option<mc_world.BlockPos> needs { std.sys.Fs } {
+    host.swap_dim(dim)
+    let i = host.block_entities.ensure_at(pos, .EndGateway)
+    let target = gateway_link(host.block_entities.entries[i].named)
+    let exact = tag_is_on(host.block_entities.entries[i].named, "ExactTeleport")
+    host.swap_dim(dim)
+    if target.is_none() && dim == DIM_END {
+        target = outer_gateway(mut host, pos)
+        if target is .Some(exit) {
+            host.swap_dim(dim)
+            link_gateway(mut host.block_entities.entries[i].named, exit)
+            host.block_entities.entries[i].dirty_save = true
+            host.mark_chunk_dirty_save(pos.chunk_pos())
+            host.swap_dim(dim)
+        }
+    }
+    let .Some(exit) = target else { return .None }
+    if exact {
+        let _ = host.ensure_chunk_loaded_in_dim(dim, exit.chunk_pos())
+        return .Some(exit)
+    }
+    .Some(step(gateway_ground(mut host, dim, off(exit, 0, 2, 0), 5, false), UP))
+}

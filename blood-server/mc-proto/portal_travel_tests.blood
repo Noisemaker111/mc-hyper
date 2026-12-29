@@ -1,0 +1,105 @@
+namespace mc_proto
+
+test "an End gateway keeps its exit on disk and starts its beam after 2400 ticks" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let pos = mc_world.BlockPos { x: 6, y: 196, z: 6 }
+        let state = block_named("end_gateway")
+        let _ = put_state(mut host, pos, state, SET_NOW)
+        let tags = read_snbt("{Age:2399L,exit_portal:[I;9,191,8],ExactTeleport:1b}") ?? anvil.NbtCompound.new()
+        assert install_block_data(tags, state, DIM_OVERWORLD, pos, mut host)
+        let raw = host.block_entities.nbt_at(pos, host.books)
+        assert host.block_entities.load_at(pos, raw.view_of(), mut host.books)
+        let i = host.block_entities.get_index(pos) ?? host.block_entities.entries.len()
+        assert gateway_tick(mut host, i, pos, state)
+        assert host.block_entities.entries[i].busy.gateway_cooldown == 40
+        assert gateway_destination(mut host, DIM_OVERWORLD, pos) == .Some(mc_world.BlockPos { x: 9, y: 191, z: 8 })
+        for _ in 0i32..40 { let _ = gateway_tick(mut host, i, pos, state) }
+        assert host.block_entities.entries[i].busy.gateway_cooldown == 0
+        let _ = put_state(mut host, off(pos, 2, 12, 0), mc_world.STONE_STATE, SET_NOW)
+        let _ = put_state(mut host, off(pos, 3, 14, 0), block_named("bedrock"), SET_NOW)
+        assert gateway_ground(mut host, DIM_OVERWORLD, pos, 4, false) == off(pos, 2, 12, 0)
+        host.release()
+    }
+}
+
+test "a portal touching the head counts once per tick and leaving decays the wait" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.game_mode = 0
+        slots[0].conn.x = 6.5
+        slots[0].conn.y = 195.0
+        slots[0].conn.z = 6.5
+        let pos = mc_world.BlockPos { x: 6, y: 196, z: 6 }
+        let _ = try host.set_block(pos, mc_world.NETHER_PORTAL_X_STATE)
+        for _ in 0i32..6 {
+            for _ in 0i32..3 { check_player_portal_entry(mut slots, 0u64, mut host) }
+            step_bodies_in_blocks(mut slots, mut host)
+            step_portal_cooldowns(mut slots, mut host)
+        }
+        assert slots[0].conn.portal_wait_ticks == 6u16
+        slots[0].conn.x = 10.5
+        step_portal_cooldowns(mut slots, mut host)
+        assert slots[0].conn.portal_wait_ticks == 2u16
+        let _ = try host.set_block(pos, mc_world.END_PORTAL_STATE)
+        slots[0].conn.x = 6.5
+        slots[0].conn.y = 196.8
+        check_player_portal_entry(mut slots, 0u64, mut host)
+        assert slots[0].conn.portal_contact.is_none()
+        slots[0].conn.y = 196.7
+        check_player_portal_entry(mut slots, 0u64, mut host)
+        assert slots[0].conn.portal_contact.is_some()
+        host.release()
+    }
+}
+
+test "a linked gateway transfers its first visitor on the tick and holds back the second" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.x = 6.5
+        slots[0].conn.y = 196.0
+        slots[0].conn.z = 6.5
+        let pos = mc_world.BlockPos { x: 6, y: 196, z: 6 }
+        let state = block_named("end_gateway")
+        let _ = put_state(mut host, pos, state, SET_NOW)
+        let tags = read_snbt("{exit_portal:[I;9,191,8],ExactTeleport:1b}") ?? anvil.NbtCompound.new()
+        assert install_block_data(tags, state, DIM_OVERWORLD, pos, mut host)
+        let at = host.block_entities.get_index(pos) ?? host.block_entities.entries.len()
+        let _ = host.drops.spawn(mut host.dice, mut host.mobs.next_entity_id, stack_named("stone", 1).item_id, 3, 6.5, 196.5, 6.5)
+        step_bodies_in_blocks(mut slots, mut host)
+        assert slots[0].conn.x == 6.5
+        step_portal_cooldowns(mut slots, mut host)
+        assert slots[0].conn.x == 9.5 && slots[0].conn.y == 191.0 && slots[0].conn.z == 8.5
+        assert host.drops.items[0].x == 6.5
+        for _ in 0i32..40 { let _ = gateway_tick(mut host, at, pos, state) }
+        step_bodies_in_blocks(mut slots, mut host)
+        step_portal_cooldowns(mut slots, mut host)
+        assert host.drops.items[0].x == 9.5 && host.drops.items[0].count == 3
+        host.release()
+    }
+}
+
+test "an unlinked End gateway builds a return gate and keeps both links" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let pos = mc_world.BlockPos { x: 96, y: 75, z: 0 }
+        let _ = host.ensure_chunk_loaded_in_dim(DIM_END, pos.chunk_pos())
+        let _ = try host.set_block_in_dim(DIM_END, pos, block_named("end_gateway"))
+        let dest = gateway_destination(mut host, DIM_END, pos)
+        assert dest.is_some()
+        let i = host.the_end.block_entities.get_index(pos) ?? host.the_end.block_entities.entries.len()
+        let outer = gateway_link(host.the_end.block_entities.entries[i].named) ?? pos
+        assert outer.x >= 768 && outer != pos
+        assert is_block(get_block_dim_or(host, DIM_END, outer, mc_world.AIR_STATE), "end_gateway")
+        let j = host.the_end.block_entities.get_index(outer) ?? host.the_end.block_entities.entries.len()
+        assert gateway_link(host.the_end.block_entities.entries[j].named) == .Some(pos)
+        assert gateway_destination(mut host, DIM_END, pos) == dest
+        host.release()
+    }
+}
