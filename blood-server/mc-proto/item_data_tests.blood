@@ -384,3 +384,36 @@ test "extras with custom_name alongside modded components stay partially unsettl
     assert extras.all[at2].count == 1
     assert extras.all[at2].count + extras.all[at2].removed.len().to_i64().to_i32() < extras.all[at2].saved.entries.len().to_i64().to_i32()
 }
+
+test "pack mode falls back to extras measurement for rich potion_contents with custom effects" {
+    let books = BookStore {}
+    let raw = std.bytes.Bytes.new()
+    write_varint(mut raw, 1) // count
+    write_varint(mut raw, ITEM_STONE) // item
+    write_varint(mut raw, 1) // added
+    write_varint(mut raw, 0) // removed
+    write_varint(mut raw, COMPONENT_POTION_CONTENTS)
+    let val_start: u64 = raw.len()
+    write_bool(mut raw, false) // no potion
+    write_bool(mut raw, false) // no custom color
+    write_varint(mut raw, 1) // 1 custom effect -> rejected by read_data_component
+    write_varint(mut raw, 5) // dummy effect payload bytes
+    let val_end: u64 = raw.len()
+
+    // First pass: measuring mode asks the pack to measure COMPONENT_POTION_CONTENTS instead of failing with unknown == None
+    books.extras.measuring = true
+    books.extras.unknown = .None
+    let first = try read_wire_slot_full(raw.view_of(), 0u64, mut books)
+    assert first is .Err(_)
+    assert books.extras.unknown == .Some((val_start, COMPONENT_POTION_CONTENTS))
+
+    // Second pass: once the pack supplies the end offset, the full component is preserved verbatim in extras
+    books.extras.ends.insert(val_start, val_end)
+    books.extras.unknown = .None
+    let (st, end) = read_wire_slot_full(raw.view_of(), 0u64, mut books) catch { _ => (ItemStack.empty(), 0u64) }
+    books.extras.measuring = false
+    assert end == raw.len() && st.data.extra != 0 && st.data.potion == 0
+    let out = std.bytes.Bytes.new()
+    write_wire_slot(mut out, st, books)
+    assert out.view_of() == raw.view_of()
+}
