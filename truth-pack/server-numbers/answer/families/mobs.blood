@@ -861,7 +861,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     came.sort()
     if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
     send_world_notes(mut slots, mut host)
-    let heard: str = if ticking || asks == "performRangedAttack" || asks == "customServerAiStep" || asks == "rideTick" { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
+    let heard: str = if ticking || asks == "performRangedAttack" || asks == "customServerAiStep" || asks == "rideTick" || asks == "hurt" { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
     if asks == "interact" {
         let title: str = observed_window(slots[1].conn)
         if !title.is_empty() {
@@ -958,9 +958,10 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
     let mv = host.mobs.mobs.view_of()
     let lives: bool = mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8
     let name: str = mc_tick.mob_kind_name(mv.kind[mi])
-    if (is_boat(name) || name.contains("minecart")) && mv.last_hurt[mi] > 0.0f32 {
+    let is_vehicle: bool = is_boat(name) || name.contains("minecart")
+    if is_vehicle && mv.last_hurt[mi] > 0.0f32 {
         out.insert("told.8", "${mv.hurt_cooldown[mi]}")
-        out.insert("told.9", if mv.rocks_left[mi] != 0u8 { "-1" } else { "1" })
+        if mv.rocks_left[mi] != 0u8 { out.insert("told.9", "-1") }
         out.insert("told.10", asked_number(mv.last_hurt[mi].to_f64()))
     }
     if mv.alive[mi] == mc_tick.MOB_GONE {
@@ -974,6 +975,8 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
         }
         if (is_proj || name == "falling_block") && keep_proj_gone {
             out.insert("removed", "discarded")
+        } else if is_vehicle && keep_proj_gone {
+            out.insert("removed", "killed")
         } else {
             out.insert("removed", if discards { "discarded" } else { "killed" })
             if (name == "item" || name == "experience_orb") && pd_int(mob_tags(host, mi), "Health") == .Some(0i64) {
