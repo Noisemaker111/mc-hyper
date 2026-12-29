@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'check (multi-version mods/ matrix + session), matrix (multi-version mods/ check only), speed (paired mods/ speed only), sessions (ATM10 recorded sessions only)'
+        description: 'check (fast 4-loader mods/ matrix + session), matrix (fast 4-loader check), packs (full modpacks: RLCraft 1.12.2, ATM9 1.20.1, ATM10 1.21.1, Cobblemon Fabric 1.21.1), speed (paired mods/ speed), all (matrix + packs + speed), sessions (ATM10 recorded sessions)'
         default: 'check'
       sessions:
         description: 'JSON list of ATM10 recorded sessions; branch plays journey, trunk all five: ["journey", "night crowd", "base rough"]; ["real-crowd", "real-explore"] for 218-mod A/B'
@@ -40,6 +40,7 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       run_sessions: ${{ steps.plan.outputs.run_sessions }}
       run_matrix_check: ${{ steps.plan.outputs.run_matrix_check }}
+      run_matrix_packs: ${{ steps.plan.outputs.run_matrix_packs }}
       run_matrix_speed: ${{ steps.plan.outputs.run_matrix_speed }}
       jar: ${{ steps.plan.outputs.jar }}
       pack: ${{ steps.plan.outputs.pack }}
@@ -66,14 +67,18 @@ jobs:
           echo "pack=dropin-pack-${{ hashFiles('agent/session/pack.json', 'agent/session/java/**', 'agent/session/base/**', 'tools/manifest.toml') }}" >> "$GITHUB_OUTPUT"
           run_sessions=false
           run_matrix_check=false
+          run_matrix_packs=false
           run_matrix_speed=false
           if [ "$mode" = "check" ]; then run_matrix_check=true; run_sessions=true; fi
           if [ "$mode" = "matrix" ]; then run_matrix_check=true; fi
-          if [ "$mode" = "speed" ]; then run_matrix_speed=true; fi
+          if [ "$mode" = "packs" ]; then run_matrix_packs=true; fi
+          if [ "$mode" = "speed" ]; then run_matrix_speed=true; run_matrix_packs=true; fi
+          if [ "$mode" = "all" ]; then run_matrix_check=true; run_matrix_packs=true; run_matrix_speed=true; fi
           if [ "$mode" = "sessions" ]; then run_sessions=true; fi
           if [ -n "$PAIRS" ] || [ -n "${{ inputs.sessions }}" ]; then run_sessions=true; fi
           echo "run_sessions=$run_sessions" >> "$GITHUB_OUTPUT"
           echo "run_matrix_check=$run_matrix_check" >> "$GITHUB_OUTPUT"
+          echo "run_matrix_packs=$run_matrix_packs" >> "$GITHUB_OUTPUT"
           echo "run_matrix_speed=$run_matrix_speed" >> "$GITHUB_OUTPUT"
           bun -e 'const all = JSON.parse(process.env.SESSIONS), pairs = JSON.parse(process.env.PAIRS || "null"); console.log("matrix=" + JSON.stringify((pairs ? all.flatMap((s) => s.split(" ")) : all).flatMap((session) => (pairs || [""]).map((runner) => ({ session, runner })))))' >> "$GITHUB_OUTPUT"
       - id: jar
@@ -190,6 +195,52 @@ jobs:
           path: build/matrix/${{ matrix.target }}.json
           retention-days: 7
 
+  packs: # Real full modpacks across 1.12.2 / 1.20.1 / 1.21.1 (identical mc-hyper.jar in mods/, no -javaagent)
+    needs: build
+    if: needs.build.outputs.run_matrix_packs == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: rlcraft-1.12.2
+            pack: rlcraft-2.9.3
+          - target: atm9-1.20.1
+            pack: atm9-1.1.1
+          - target: atm10-1.21.1
+            pack: atm10-8.7
+          - target: cobblemon-fabric-1.21.1
+            pack: cobblemon-fabric-1.8.4
+    name: pack ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache/restore@v4
+        with:
+          path: build/mc-hyper.jar
+          key: ${{ needs.build.outputs.jar }}
+          fail-on-cache-miss: true
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.mmt/packs/${{ matrix.pack }}
+            ~/.mmt/jdks
+          key: dropin-fullpack-${{ matrix.target }}-${{ hashFiles('tools/manifest.toml', 'agent/matrix.ts') }}
+          restore-keys: dropin-fullpack-${{ matrix.target }}-
+      - name: Check full pack ${{ matrix.target }} (mods/ drop-in)
+        run: bun agent/matrix.ts check ${{ matrix.target }} --out build/matrix/${{ matrix.target }}.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-${{ matrix.target }}
+          path: build/matrix/${{ matrix.target }}.json
+          retention-days: 7
+
   matrix-speed: # Paired speed across real modded servers (strictly separate from fast correctness; nightly / dispatch)
     needs: build
     if: needs.build.outputs.run_matrix_speed == 'true'
@@ -229,8 +280,8 @@ jobs:
           retention-days: 7
 
   matrix-sum:
-    needs: [build, matrix, matrix-speed]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.build.outputs.run_matrix_check == 'true' || needs.build.outputs.run_matrix_speed == 'true') }}
+    needs: [build, matrix, packs, matrix-speed]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.build.outputs.run_matrix_check == 'true' || needs.build.outputs.run_matrix_packs == 'true' || needs.build.outputs.run_matrix_speed == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
