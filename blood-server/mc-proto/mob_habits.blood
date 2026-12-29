@@ -387,6 +387,60 @@ fn species_controls(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: 
         }
         return
     }
+    if name == "vex" {
+        let (vx_p, vy_p, vz_p): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+        if m.grazing == 2 {
+            m.grazing = 0
+            let tags = mob_tags(host, mi)
+            let bx: i32 = (pd_int(tags, "BoundX") ?? floor_f64_i32(vx_p).to_i64()).to_i32()
+            let by: i32 = (pd_int(tags, "BoundY") ?? floor_f64_i32(vy_p).to_i64()).to_i32()
+            let bz: i32 = (pd_int(tags, "BoundZ") ?? floor_f64_i32(vz_p).to_i64()).to_i32()
+            let dice = mob_dice(host, mi)
+            for _ in 0i32..3i32 {
+                let tx: i32 = bx + java_next_int(mut dice, 15) - 7
+                let ty: i32 = by + java_next_int(mut dice, 11) - 5
+                let tz: i32 = bz + java_next_int(mut dice, 15) - 7
+                if mc_world.is_air_state(get_block_or_air(host, mc_world.BlockPos { x: tx, y: ty, z: tz })) {
+                    m.stroll_to = [tx.to_f64() + 0.5, ty.to_f64() + 0.5, tz.to_f64() + 0.5]
+                    m.grazing = 1
+                    if m.target == 0 {
+                        m.wanted = m.stroll_to
+                        m.wait = 2
+                        m.turn = 180.0f32
+                        m.tilt = 20.0f32
+                    }
+                    break
+                }
+            }
+            keep_dice(mut host, mi, dice)
+        }
+        // VexMoveControl.tick
+        if m.grazing != 0 {
+            let dx: f64 = m.stroll_to[0] - vx_p
+            let dy: f64 = m.stroll_to[1] - vy_p
+            let dz: f64 = m.stroll_to[2] - vz_p
+            let d: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            let bb_size: f64 = (mob_width(kind) * 2.0 + mob_height(kind)) / 3.0
+            let v_mut = host.mobs.mobs.view_of_mut()
+            if d < bb_size {
+                m.grazing = 0
+                v_mut.vx[mi] *= 0.5
+                v_mut.vy[mi] *= 0.5
+                v_mut.vz[mi] *= 0.5
+            } else {
+                let s: f64 = 0.25 * 0.05 / d
+                v_mut.vx[mi] += dx * s
+                v_mut.vy[mi] += dy * s
+                v_mut.vz[mi] += dz * s
+                if m.target == 0 {
+                    let yaw: f32 = -(game_atan2(v_mut.vx[mi], v_mut.vz[mi]) * 57.2957763671875).to_f32()
+                    v_mut.yaw[mi] = yaw
+                    m.body = yaw
+                }
+            }
+        }
+        return
+    }
     if name == "blaze" {
         m.height_wait -= 1
         if m.height_wait <= 0 {

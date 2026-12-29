@@ -51,6 +51,7 @@ pub fn move_raid_center(mut host: WorldHost, ri: u64) {
 pub fn raid_spawn_position(mut host: WorldHost, ri: u64, ring: i32, tries: i32) -> Option<mc_world.BlockPos> {
     let center = host.mech.raids[ri].center
     let scale = (2 - ring).to_f32()
+    let spawn_cp = chunk_of(mc_world.BlockPos { x: floor_f64_i32(host.spawn_x), y: 0, z: floor_f64_i32(host.spawn_z) })
     for _ in 0i32..tries {
         let angle = next_float(mut host.dice) * 6.2831855f32
         let x = center.x + floor_f64_i32((game_cos(angle) * 32.0f32 * scale).to_f64()) + java_next_int(mut host.dice, 5)
@@ -58,8 +59,25 @@ pub fn raid_spawn_position(mut host: WorldHost, ri: u64, ring: i32, tries: i32) 
         if !raid_chunk_loaded(host, x,z) { continue }
         let p = mc_world.BlockPos { x, y: host.surface_y_at(x,z) + 1, z }
         if ring < 2 && village_here(host,p) { continue }
-        if !raid_chunk_loaded(host,x-10,z-10) || !raid_chunk_loaded(host,x+10,z+10) ||
-            !raid_chunk_loaded(host,x-10,z+10) || !raid_chunk_loaded(host,x+10,z-10) { continue }
+        let cx0 = mc_world.floor_div_16(x - 10)
+        let cx1 = mc_world.floor_div_16(x + 10)
+        let cz0 = mc_world.floor_div_16(z - 10)
+        let cz1 = mc_world.floor_div_16(z + 10)
+        let all_loaded: bool = true
+        for cx in cx0..=cx1 {
+            for cz in cz0..=cz1 {
+                if !raid_chunk_loaded(host, cx * 16, cz * 16) { all_loaded = false; break }
+            }
+            if !all_loaded { break }
+        }
+        if !all_loaded { continue }
+        let ticking: bool = if !host.tick_sched.awake.is_empty() {
+            host.tick_sched.runs_in(DIM_OVERWORLD, p, 0)
+        } else {
+            let at = chunk_of(p)
+            abs_i32(at.x - spawn_cp.x) <= 1 && abs_i32(at.z - spawn_cp.z) <= 1
+        }
+        if !ticking { continue }
         if placement_ok(host, p, 0, "ravager", false) || is_block(get_block_or_air(host, step(p,DOWN)), "snow") && empty_at(host,p) { return .Some(p) }
     }
     .None
@@ -200,11 +218,36 @@ pub fn raid_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, ri: u64) {
         let .Some(pos) = spot else { raid_stop(mut host.mech.raids[ri]); return }
         host.mech.raids[ri].started = true
         raid_spawn_group(mut host, ri, pos)
-        block_sound(mut host, pos, sound_id("event.raid.horn"), 64.0f32, 1.0f32, 0)
+        raid_play_horn(mut slots, mut host, ri, pos)
     }
     if host.mech.raids[ri].started && empty && host.mech.raids[ri].groups >= total {
         if host.mech.raids[ri].after < 40 { host.mech.raids[ri].after += 1 }
         else { raid_victory(mut slots, mut host, ri) }
+    }
+}
+
+/// @derived net/minecraft/world/entity/raid/Raid.playSound
+priv fn raid_play_horn(mut slots: Vec<SessionSlot>, mut host: WorldHost, ri: u64, pos: mc_world.BlockPos) {
+    let hi: i64 = next_bits(mut host.mech.raids[ri].dice, 32u64).to_u32().cast_signed().to_i64()
+    let lo: i64 = next_bits(mut host.mech.raids[ri].dice, 32u64).to_u32().cast_signed().to_i64()
+    let seed: i64 = (hi << 32) + lo
+    let sid: i32 = sound_id("event.raid.horn")
+    let cx: f64 = pos.x.to_f64() + 0.5
+    let cz: f64 = pos.z.to_f64() + 0.5
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != DIM_OVERWORLD { continue }
+        let px: f64 = slots[i].conn.x
+        let py: f64 = slots[i].conn.y
+        let pz: f64 = slots[i].conn.z
+        let dx: f64 = cx - px
+        let dz: f64 = cz - pz
+        let dist: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        if dist <= 64.0 || host.mech.raids[ri].players.contains(slots[i].conn.entity_id) {
+            let sx: f64 = if dist > 0.0 { px + (13.0 / dist) * dx } else { px }
+            let sz: f64 = if dist > 0.0 { pz + (13.0 / dist) * dz } else { pz }
+            let pkt = encode_sound(sid, SOURCE_NEUTRAL, sx, py, sz, 64.0f32, 1.0f32, seed)
+            send_packet(mut slots[i].conn, S2C_SOUND, pkt.view_of())
+        }
     }
 }
 

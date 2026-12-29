@@ -277,6 +277,100 @@ priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, stack: I
 /// `/locate structure|biome <name>` from the player in the world they are in, or from spawn for the console.
 ///
 /// @derived net/minecraft/server/commands/LocateCommand.locateStructure
+priv fn is_valid_poi_query(pkind: str) -> bool {
+    let clean: str = pkind.replace("minecraft:", "")
+    if clean == "#village" || clean == "#acquirable_job_site" || clean == "#bee_home" { return true }
+    match clean {
+        "armorer" | "bee_nest" | "beehive" | "butcher" | "cartographer" | "cleric" | "farmer" |
+        "fisherman" | "fletcher" | "home" | "leatherworker" | "librarian" | "lightning_rod" |
+        "lodestone" | "mason" | "meeting" | "nether_portal" | "shepherd" | "toolsmith" | "weaponsmith" => true,
+        _ => false,
+    }
+}
+
+priv fn is_valid_structure_query(skind: str) -> bool {
+    let clean: str = skind.replace("minecraft:", "")
+    if clean.starts_with("#") { return true }
+    match clean {
+        "ancient_city" | "bastion_remnant" | "buried_treasure" | "desert_pyramid" | "end_city" |
+        "fortress" | "igloo" | "jungle_pyramid" | "mansion" | "mineshaft" | "mineshaft_mesa" |
+        "monument" | "nether_fossil" | "ocean_ruin_cold" | "ocean_ruin_warm" | "pillager_outpost" |
+        "ruined_portal" | "ruined_portal_desert" | "ruined_portal_jungle" | "ruined_portal_mountain" |
+        "ruined_portal_nether" | "ruined_portal_ocean" | "ruined_portal_swamp" | "shipwreck" |
+        "shipwreck_beached" | "stronghold" | "swamp_hut" | "trail_ruins" | "trial_chambers" |
+        "village_desert" | "village_plains" | "village_savanna" | "village_snowy" | "village_taiga" => true,
+        _ => false,
+    }
+}
+
+priv fn locate_poi_matches(state: u32, pkind: str) -> Option<str> {
+    let clean: str = pkind.replace("minecraft:", "")
+    if clean == "#village" {
+        if raid_home_block(state) { return .Some("home") }
+        if is_block(state, "bell") { return .Some("meeting") }
+        let work = job_of_block(mc_world.state_name(state))
+        if work != 0 { return .Some(VILLAGER_TRADES.split(" ")[work.to_u32().to_u64()].clone()) }
+        return .None
+    }
+    if clean == "#acquirable_job_site" {
+        let work = job_of_block(mc_world.state_name(state))
+        if work != 0 { return .Some(VILLAGER_TRADES.split(" ")[work.to_u32().to_u64()].clone()) }
+        return .None
+    }
+    if clean == "#bee_home" {
+        if is_block(state, "bee_nest") { return .Some("bee_nest") }
+        if is_block(state, "beehive") { return .Some("beehive") }
+        return .None
+    }
+    match clean {
+        "home" => if raid_home_block(state) { .Some("home") } else { .None },
+        "meeting" => if is_block(state, "bell") { .Some("meeting") } else { .None },
+        "lightning_rod" => if is_block(state, "lightning_rod") { .Some("lightning_rod") } else { .None },
+        "lodestone" => if is_block(state, "lodestone") { .Some("lodestone") } else { .None },
+        "nether_portal" => if is_block(state, "nether_portal") { .Some("nether_portal") } else { .None },
+        "bee_nest" => if is_block(state, "bee_nest") { .Some("bee_nest") } else { .None },
+        "beehive" => if is_block(state, "beehive") { .Some("beehive") } else { .None },
+        _ => {
+            let work = job_of_block(mc_world.state_name(state))
+            if work != 0 && VILLAGER_TRADES.split(" ")[work.to_u32().to_u64()] == clean { .Some(clean) } else { .None }
+        },
+    }
+}
+
+priv fn locate_nearest_poi(host: WorldHost, center: mc_world.BlockPos, radius: i32, pkind: str) -> Option<(mc_world.BlockPos, str)> {
+    let best: Option<(mc_world.BlockPos, str)> = .None
+    let best_d2: i64 = (radius * radius).to_i64() + 1i64
+    let low = mc_world.BlockPos { x: center.x - radius, y: center.y - radius, z: center.z - radius }
+    let high = mc_world.BlockPos { x: center.x + radius, y: center.y + radius, z: center.z + radius }
+    for rx in low.region_pos().rx..=high.region_pos().rx {
+        for rz in low.region_pos().rz..=high.region_pos().rz {
+            let .Some(bucket) = host.regions.share_bucket(mc_world.RegionPos { rx, rz }) else { continue }
+            Shared.with_mutex(bucket.handle) { mut r =>
+                for chunk in r.chunks.view_of() {
+                    if chunk.pos.x < low.x >> 4 || chunk.pos.x > high.x >> 4 || chunk.pos.z < low.z >> 4 || chunk.pos.z > high.z >> 4 { continue }
+                    for s in chunk.sections.view_of() {
+                        let sy = s.section_y.to_i32() * 16
+                        if s.non_air_count == 0u16 || sy > high.y || sy + 15 < low.y { continue }
+                        if s.blocks.mode is .SingleValue && locate_poi_matches(s.blocks.single_state, pkind).is_none() { continue }
+                        let skip = !s.blocks.palette.is_empty()
+                        for state in s.blocks.palette.view_of() { if locate_poi_matches(state, pkind).is_some() { skip = false; break } }
+                        if skip { continue }
+                        for j in 0u64..4096u64 {
+                            let .Some(matched) = locate_poi_matches(s.blocks.get(j), pkind) else { continue }
+                            let i = j.to_i64().to_i32()
+                            let p = mc_world.BlockPos { x: chunk.pos.x * 16 + (i & 15), y: sy + (i >> 8), z: chunk.pos.z * 16 + ((i >> 4) & 15) }
+                            let d2 = far_squared(center, p)
+                            if d2 < best_d2 { best_d2 = d2; best = .Some((p, matched)) }
+                        }
+                    }
+                }
+            }
+            bucket.release()
+        }
+    }
+    best
+}
+
 priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [SessionSlot], mut host: WorldHost) -> str needs { std.sys.Fs } {
     let reply: str = ""
     let (ox, oy, oz): (i32, i32, i32) = match actor_idx_opt {
@@ -286,7 +380,13 @@ priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [Sessio
     let dim: u8 = if actor_idx_opt is .Some(ai) { slots[ai].conn.dimension } else { DIM_OVERWORLD }
     if tokens.len() >= 3u64 && tokens[1] == "structure" {
         let skind = tokens[2]
-        let found: Option<(i32, i32)> = if dim == DIM_NETHER {
+        if !is_valid_structure_query(skind) {
+            host.command_value = .Some(0)
+            return refused("commands.locate.structure.invalid", [skind.clone()])
+        }
+        let found: Option<(i32, i32)> = if host.rules.flat && dim == DIM_OVERWORLD {
+            .None
+        } else if dim == DIM_NETHER {
             host.nether_gen.make_ready()
             host.nether_gen.locate_structure(skind, ox, oz)
         } else if dim == DIM_END {
@@ -300,14 +400,22 @@ priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [Sessio
             let ddx: f64 = (sx - ox).to_f64()
             let ddz: f64 = (sz - oz).to_f64()
             let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
-            reply = "The nearest ${skind} is at [${sx}, ~, ${sz}] (${dist} blocks away)"
+            host.command_value = .Some(dist)
+            reply = worded("commands.locate.structure.success", [skind.clone(), worded("chat.square_brackets", [worded("chat.coordinates", ["$sx", "~", "$sz"])]), "$dist"])
         } else {
-            reply = "Could not find a structure of type '${skind}' within reasonable distance"
+            host.command_value = .Some(0)
+            reply = refused("commands.locate.structure.not_found", [skind.clone()])
         }
     } else if tokens.len() >= 3u64 && tokens[1] == "biome" {
         let bkind = tokens[2]
+        let clean: str = bkind.replace("minecraft:", "")
         let named: str = if bkind.contains(":") { bkind.clone() } else { "minecraft:${bkind}" }
-        let found: Option<(i32, i32, i32)> = if dim == DIM_NETHER {
+        let here_biome: str = plain_name(biome_at(host, mc_world.BlockPos { x: ox, y: oy, z: oz }))
+        let found: Option<(i32, i32, i32)> = if here_biome == clean {
+            .Some((ox, oy, oz))
+        } else if host.rules.flat && dim == DIM_OVERWORLD {
+            .None
+        } else if dim == DIM_NETHER {
             host.nether_gen.land.locate_biome(named, ox, oy, oz)
         } else if dim == DIM_END {
             host.end_gen.land.locate_biome(named, ox, oy, oz)
@@ -318,12 +426,31 @@ priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [Sessio
             let ddx: f64 = (bx - ox).to_f64()
             let ddz: f64 = (bz - oz).to_f64()
             let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
-            reply = "The nearest ${bkind} is at [${bx}, ${by}, ${bz}] (${dist} blocks away)"
+            host.command_value = .Some(dist)
+            reply = worded("commands.locate.biome.success", [bkind.clone(), worded("chat.square_brackets", [worded("chat.coordinates", ["$bx", "$by", "$bz"])]), "$dist"])
         } else {
-            reply = "Could not find a biome of type '${bkind}' within reasonable distance"
+            host.command_value = .Some(0)
+            reply = refused("commands.locate.biome.not_found", [bkind.clone()])
+        }
+    } else if tokens.len() >= 3u64 && tokens[1] == "poi" {
+        let pkind = tokens[2]
+        if !is_valid_poi_query(pkind) {
+            return argument_failure("locate poi $pkind", "", "argument.resource.not_found", [full_id(pkind), "minecraft:point_of_interest_type"])
+        }
+        let found = locate_nearest_poi(host, mc_world.BlockPos { x: ox, y: oy, z: oz }, 256, pkind)
+        if found is .Some((pos, matched)) {
+            let ddx: f64 = (pos.x - ox).to_f64()
+            let ddz: f64 = (pos.z - oz).to_f64()
+            let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
+            let label: str = if pkind.starts_with("#") { "${pkind} (${matched})" } else { pkind.clone() }
+            host.command_value = .Some(dist)
+            reply = worded("commands.locate.poi.success", [label, worded("chat.square_brackets", [worded("chat.coordinates", ["${pos.x}", "~", "${pos.z}"])]), "$dist"])
+        } else {
+            host.command_value = .Some(0)
+            reply = refused("commands.locate.poi.not_found", [pkind.clone()])
         }
     } else {
-        reply = "Usage: /locate <structure|biome> <name>"
+        reply = unknown_command(std.text.join(tokens.to_vec(), " "))
     }
     reply
 }

@@ -26,6 +26,9 @@ fn walking_speed(mut host: WorldHost, mi: u64) -> f64 {
         slow.own_speed[mi] = own.to_f32()
     }
     let mv = host.mobs.mobs.view_of()
+    if mv.speed_scale[mi] != 1.0f32 {
+        return mob_attribute(mut host, mi, ATTR_MOVEMENT_SPEED)
+    }
     mv.own_speed[mi].to_f64() * mv.speed_scale[mi].to_f64()
 }
 
@@ -72,10 +75,19 @@ priv fn move_mob_range(mut host: WorldHost, riders: [SessionSlot], first: u64, s
         if mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 && mv.alive[mi] != mc_tick.MOB_DYING {
             let name = mc_tick.mob_kind_name(mv.kind[mi])
             if (name == "squid" || name == "glow_squid") && mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER == 0u8 {
+                let _ = mob_travel(mut host, mi, [0.0, 0.0, 0.0], 0.0f32)
                 let sink = host.mobs.mobs.view_of_mut()
                 sink.vx[mi] = 0.0
                 sink.vz[mi] = 0.0
                 sink.vy[mi] = (sink.vy[mi] - 0.08) * 0.9800000190734863
+            } else {
+                let slow = host.mobs.mobs.view_of_mut()
+                slow.vx[mi] *= 0.98
+                slow.vy[mi] *= 0.98
+                slow.vz[mi] *= 0.98
+                if std.f64.abs(slow.vx[mi]) < 0.003 { slow.vx[mi] = 0.0 }
+                if std.f64.abs(slow.vy[mi]) < 0.003 { slow.vy[mi] = 0.0 }
+                if std.f64.abs(slow.vz[mi]) < 0.003 { slow.vz[mi] = 0.0 }
             }
             continue
         }
@@ -176,7 +188,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     let name: str = mc_tick.mob_kind_name(kind)
     // It holds where it is, and is never said to stand.
     if name == "shulker" {
-        if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].doused = false }
+        if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].lava_depth == 0.0 { host.mech.mob_exposure[mi].doused = false }
         let still = host.mobs.mobs.view_of_mut()
         still.on_ground[mi] = 0u8
         return false
@@ -187,7 +199,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     // Only the environment pass samples contact. A travel or aiStep call on its own uses the last sample.
     let wet: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
     let contact = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi]
-    let lava: bool = !wet && contact && host.mech.mob_exposure[mi].lava_depth > 0.0
+    let lava: bool = !wet && contact && host.mech.mob_exposure[mi].lava_depth > 0.0 && name != "strider"
     let under: u32 = peek(host, DIM_OVERWORLD, falling_place(x, y - 0.500001, z))
     let falling = mv.vy[mi] <= 0.0
     let v: [f64; 3] = [mv.vx[mi], mv.vy[mi], mv.vz[mi]]
@@ -222,15 +234,15 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
         for axis in 0u64..3u64 { v[axis] += want[axis] * shrink * grip.to_f64() }
     }
     let way: [f64; 3] = v
-    // A dragon goes through what is in its way.
-    let ghost: bool = name == "ender_dragon"
+    // A dragon (or vex during tick) goes through what is in its way.
+    let ghost: bool = name == "ender_dragon" || (contact && host.mech.mob_exposure[mi].no_physics)
     let step_up: f64 = mc_world.kind_attribute(mc_tick.mob_kind_entity_type(kind), ATTR_STEP_HEIGHT) ?? 0.6
     let snow_walk: bool = name == "endermite" || name == "fox" || name == "rabbit" || name == "silverfish"
     let body: Box = box_at(x, y, z, mob_width(kind) / 2.0, mob_height(kind))
     let got: [f64; 3] = if ghost { way } else { moved_among(host, DIM_OVERWORLD, body, way, grounded, step_up, snow_walk) }
     // Entity.move resets an extinguished counter to the negative fire immunity interval
     // once the entity is outside fire and lava, including a zero-length move.
-    if contact && !lava && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = false }
+    if contact && host.mech.mob_exposure[mi].lava_depth == 0.0 && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = false }
     // At rest nothing about it changes but the water it may come to stand in.
     if grounded && !steers && way[0u64] == 0.0 && way[2u64] == 0.0 && way[1u64] < 0.0 && got[1u64] == 0.0 && way[1u64] == RESTING_FALL {
         let about: u8 = water_about(host, x, y, z)

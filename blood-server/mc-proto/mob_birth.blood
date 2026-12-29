@@ -498,7 +498,7 @@ priv fn Newborn.is_born(mut b: Newborn, why: Birth, given: Option<Litter>, at: m
             } else {
                 l = Litter { young: 0.5f32 }
             }
-            return b.as_any_that_grows(.Some(l), 0.05f32)
+            return .Some(l)
         },
         "hoglin" => {
             if next_float(mut b.world) < 0.2f32 { b.be_young() }
@@ -679,6 +679,7 @@ pub fn settle_read(mut tags: anvil.NbtCompound, name: str) {
     if name == "slime" || name == "magma_cube" { size_strengths(mut tags, name) }
     if name == "pillager" { tags.set("CanPickUpLoot", anvil.NbtTag.Byte { v: 1i8 }) }
     if name.ends_with("llama") { tags.set("Strength", anvil.NbtTag.Int { v: std.num.clamp(mc_world.compound_int_or(tags, "Strength", 0), 1, 5) }) }
+    if name == "wandering_trader" { tags.set("Age", anvil.NbtTag.Int { v: std.num.max(0, mc_world.compound_int_or(tags, "Age", 0)) }) }
     let .Some(health) = pd_float(tags, "Health") else { return }
     let most: f64 = most_health(tags, name)
     if health > most { tags.set("Health", anvil.NbtTag.Float { v: most.to_f32() }) }
@@ -748,10 +749,19 @@ pub fn give_birth(mut host: WorldHost, mi: u64, why: Birth, luck: f32, litter: O
     let at = mc_world.BlockPos { x: floor_f64_i32(mv.x[mi]), y: floor_f64_i32(mv.y[mi]), z: floor_f64_i32(mv.z[mi]) }
     let home = mc_world.biome_kinds(biome_at(host, at).replace("minecraft:", ""))
     let b = newborn(host, mi, luck)
+    let strider_adult: bool = b.name == "strider" && !tag_is_young(b.tags)
     let l = b.is_born(why, litter, at, home.view_of(), host.full_day_time(), host.world_age)
     let rider = b.passenger.clone()
+    if strider_adult {
+        if rider is .Some((name, young)) {
+            host.dice = b.world
+            egg_rider(mut host, mi, name, young, luck)
+            b.world = host.dice
+        }
+        l = b.as_any_that_grows(l, 0.05f32)
+    }
     settle_born(mut host, mi, move b)
-    if why is .Egg && rider is .Some((name, young)) { egg_rider(mut host, mi, name, young, luck) }
+    if !strider_adult && why is .Egg && rider is .Some((name, young)) { egg_rider(mut host, mi, name, young, luck) }
     l
 }
 
