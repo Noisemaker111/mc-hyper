@@ -14,4 +14,4 @@ Written by the merge queue from the locked scorer's own output at [`3dcc2a496`](
 Trunk is missing, and still expected to have:
 
 - version-1-8-9.mobs-3-appear#entities, version-1-8-9.mobs-3-appear#player, since a merge that is being looked for
-- shield.a-blow-from-behind-gets-past#motion, shield.to-the-end#motion, since a merge that is being looked for
+- shield.a-blow-from-behind-gets-past#motion, shield.to-the-end#motion, since #618
