@@ -2,7 +2,7 @@
 namespace mc_proto
 
 /// @derived net/minecraft/world/Container.getMaxStackSize
-fn container_limit(kind: BlockEntityKind) -> i32 { if kind == .Bookshelf { 1 } else { 99 } }
+fn container_limit(kind: BlockEntityKind) -> i32 { if kind == .Bookshelf || kind == .Jukebox { 1 } else { 99 } }
 
 /// @derived net/minecraft/world/level/block/entity/CrafterBlockEntity.isSlotDisabled
 fn crafter_disabled(be: LiveBlockEntity, slot: u64) -> bool {
@@ -45,6 +45,7 @@ fn container_takes(host: WorldHost, at: u64, slot: u64, one: ItemStack) -> bool 
             be.slots[slot].is_empty() && (is_potion_bottle(one.item_id) || one.item_id == ITEM_GLASS_BOTTLE)
         },
         .Crafter => crafter_takes(be, slot),
+        .Jukebox => be.slots[slot].is_empty() && disc_number(one).is_some(),
         .Bookshelf => shelf_accepts(host, at, slot, one),
         _ => be.kind.holds_stacks() && be.kind != .Lectern,
     }
@@ -96,8 +97,9 @@ fn insert_at_block(mut host: WorldHost, at: u64, stack: ItemStack, face: u64) ->
         let old = host.block_entities.entries[at].slots[n]
         if !old.is_empty() && (!same_item(old, one) || old.count >= std.num.min(old.limit(), container_limit(kind))) { continue }
         one.count = if old.is_empty() { 1 } else { old.count + 1 }
-        host.block_entities.entries[at].slots[n] = one
+        host.block_entities.entries[at].set_slot(n, one, host.books.recipes)
         host.block_entities.entries[at].dirty_save = true
+        if kind == .Jukebox { disc_changed(mut host, at) }
         if kind == .Bookshelf { shelf_changed(mut host, at, n) }
         return true
     }

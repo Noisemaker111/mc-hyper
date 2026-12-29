@@ -271,13 +271,13 @@ priv fn read_parts(store: BlockEntityStore, parts: [mc_world.BlockPos], size: u6
 }
 
 /// @derived net/minecraft/world/CompoundContainer.setItem
-priv fn write_parts(mut store: BlockEntityStore, parts: [mc_world.BlockPos], size: u64, cells: [ItemStack]) {
+priv fn write_parts(mut store: BlockEntityStore, recipes: RecipeBook, parts: [mc_world.BlockPos], size: u64, cells: [ItemStack]) {
     let each: u64 = size / parts.len()
     for p in 0u64..parts.len() {
         let .Some(be) = store.get_index(parts[p]) else { continue }
         for i in 0u64..each {
             if i >= store.entries[be].slots.len() { break }
-            store.entries[be].slots[i] = cells[p * each + i]
+            store.entries[be].set_slot(i, cells[p * each + i], recipes)
         }
         store.entries[be].dirty_save = true
     }
@@ -352,11 +352,11 @@ priv fn store_cells(mut conn: ConnState, mut host: WorldHost, parts: [mc_world.B
     }
     let dim: u8 = conn.dimension
     if dim == DIM_NETHER {
-        write_parts(mut host.nether.block_entities, parts, size, cells)
+        write_parts(mut host.nether.block_entities, host.books.recipes, parts, size, cells)
     } else if dim == DIM_END {
-        write_parts(mut host.the_end.block_entities, parts, size, cells)
+        write_parts(mut host.the_end.block_entities, host.books.recipes, parts, size, cells)
     } else {
-        write_parts(mut host.block_entities, parts, size, cells)
+        write_parts(mut host.block_entities, host.books.recipes, parts, size, cells)
     }
     for part in parts {
         host.mark_chunk_dirty_save_in_dim(dim, part.chunk_pos())

@@ -17,6 +17,7 @@ pub struct Busy {
     hums_after: i64 = 0i64
     prey: i32 = 0
     vault_rejected: i64 = 0i64
+    brushed_from: i32 = -1
 }
 
 /// The powers a beacon may give.
@@ -46,6 +47,8 @@ fn untouched_tags(kind: BlockEntityKind) -> anvil.NbtCompound {
             for (key, v) in SPAWNER_NUMBERS { out.push(key.clone(), anvil.NbtTag.Short { v }) }
             out.push("SpawnPotentials", one_potential(anvil.NbtCompound.new()))
         },
+        .Jigsaw => return untouched_tag(31u8, 0) ?? anvil.NbtCompound.new(),
+        .CommandBlock => return command_block_tags(anvil.NbtCompound.new()),
         .Structure => return untouched_tag(20u8, 0) ?? structure_tags(anvil.NbtCompound.new()),
         .Vault => return vault_tags(anvil.NbtCompound.new()),
         .Beehive => out.push("bees", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, []) }),
@@ -105,6 +108,17 @@ fn loaded_tags(kind: BlockEntityKind, saved: [anvil.NbtEntry], books: BookStore)
             if given.get_view("SpawnPotentials") is .Some(.List { list }) { out.set("SpawnPotentials", anvil.NbtTag.List { list: list.clone() }) }
             else { out.set("SpawnPotentials", one_potential(tag_compound(given, "SpawnData"))) }
         },
+        .Jigsaw => return move given,
+        .CommandBlock => return command_block_tags(given),
+        .Brushable => {
+            if !pd_str(given, "LootTable").is_empty() {
+                out.set("LootTable", anvil.NbtTag.String { v: pd_str(given, "LootTable") })
+                let seed = pd_int(given, "LootTableSeed") ?? 0i64
+                if seed != 0i64 { out.set("LootTableSeed", anvil.NbtTag.Long { v: seed }) }
+            } else if given.get_view("item") is .Some(.Compound { compound }) && !pd_str(compound, "id").is_empty() {
+                out.set("item", anvil.NbtTag.Compound { compound: compound.clone() })
+            }
+        },
         .Structure => return structure_tags(given),
         .Vault => return vault_tags(given),
         .Beehive => {
@@ -150,12 +164,13 @@ fn step_kept_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64) nee
         tick_sign(mut slots, mut host.block_entities.entries[i], host.tick_sched.dim)
         return
     }
-    if kind != .Crafter && !mc_world.kept_as_tags(block_entity_kind_id_str(kind)) { return }
+    if kind != .Crafter && kind != .Jukebox && !mc_world.kept_as_tags(block_entity_kind_id_str(kind)) { return }
     let pos: mc_world.BlockPos = host.block_entities.entries[i].pos
     if host.chunk_index.lookup(pos.chunk_pos()).is_none() { return }
     let state: u32 = get_block_or_air(host, pos)
     if block_entity_kind_for_state(state) != .Some(kind) { return }
     let changed: bool = match kind {
+        .Jukebox => tick_disc(mut host, i, pos, state),
         .Crafter => crafter_countdown(mut host, i, pos, state),
         .Campfire => campfire_ticks(mut host, i, pos, state),
         .Beacon => beacon_ticks(mut slots, mut host, i, pos),
