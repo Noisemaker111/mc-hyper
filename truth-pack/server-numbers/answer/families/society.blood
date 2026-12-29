@@ -78,6 +78,7 @@ fn Asking.answer_villager(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
         for item in ITEM_NAMES_1211.split(" ") {
             if villager_wants(job, empty_inv.view_of(), asked_item(item)) { said.push(item.clone()) }
         }
+        said.sort()
         out.push_str(asked_list(said))
         return
     }
@@ -98,11 +99,14 @@ fn Asking.answer_villager(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
     let eid: i32 = asked_helper(mut host, "villager", 1.0, 0.0)
     let v = VillagerTradeState.new()
     v.job = place_of(VILLAGER_JOBS_1211, "farmer")
-    let offers: bool = asks == "updateSpecialPrices" || asks == "shouldRestock" || asks == "restock"
-    if offers || asks == "increaseMerchantCareer" || asks == "rewardTradeXp" {
+    let offers: bool = asks == "updateSpecialPrices" || asks == "shouldRestock" || asks == "restock" || asks == "increaseMerchantCareer"
+    if offers || asks == "rewardTradeXp" {
         if asks == "updateSpecialPrices" { v.level = 2 }
         if asks == "increaseMerchantCareer" && !asked_word(words, "level").is_empty() { v.level = made_int(asked_word(words, "level")).to_i32() }
-        if asks == "rewardTradeXp" && !asked_word(words, "xp").is_empty() { v.xp = made_int(asked_word(words, "xp")).to_i32() }
+        if asks == "rewardTradeXp" && !asked_word(words, "xp").is_empty() {
+            v.xp = made_int(asked_word(words, "xp")).to_i32()
+            if v.xp > 100 { v.level = 4 }
+        }
         let dice = JavaRandom.from_long(5i64)
         add_offers(mut v, mut dice)
     }
@@ -137,22 +141,28 @@ fn Asking.answer_villager(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
     }
     keep_dice(mut host, mi, JavaRandom.from_long(seed))
     let before = asked_state(host, mi)
-    let orbs_before: u64 = host.mech.orbs.len()
+    let world_before = asked_command_world(host)
+    let known: Set<i32> = Set.new()
+    for o in host.mech.orbs.view_of() { let _ = known.insert(o.entity_id) }
+    for d in host.drops.items.view_of() { let _ = known.insert(d.entity_id) }
+    for i in 0u64..host.mobs.len() { let _ = known.insert(host.mobs.mobs.view_of().id[i]) }
     let seen: Map<str, str> = Map.new<str, str>()
     let .Some(w) = host.mech.villagers.remove(eid) else { return }
     match asks {
         "setLastHurtByMob" => {
             let by: str = asked_word(words, "by")
-            let h_low: i64 = if by == "player" { low } else { seed ^ asked_resource_hash(by) }
+            let by_eid: i32 = if by == "player" { slots[1u64].conn.entity_id } else { host.loot.salt = 5; asked_helper(mut host, by, 3.0, 0.0) }
+            let h_low: i64 = if by == "player" { low } else { 5i64 ^ asked_resource_hash(by) }
             let who_uuid: [i32; 4] = [0, 7, (h_low >> 32i64).to_i32(), ((h_low << 32i64) >> 32i64).to_i32()]
-            w.thinks(who_uuid, "villager_hurt")
+            villager_hurt_by(mut host, mi, by_eid, who_uuid, mut w)
         },
         "onReputationEventFrom" => for _ in 0i64..made_int(asked_word(words, "times")) { w.thinks(about, asked_word(words, "event")) },
         "updateSpecialPrices" => w.greet(about, made_int(asked_word(words, "hero-of-the-village")).to_i32() + 1),
         "shouldRestock" => { seen.insert("answer", yes_no(w.should_restock(now, 6000i64))) },
         "restock" => w.restock(now),
         "canBreed" => {
-            let age: i32 = if asked_word(words, "young") == "1" { -24000 } else { 0 }
+            let age_s: str = asked_word(words, "age")
+            let age: i32 = if !age_s.is_empty() { made_int(age_s).to_i32() } else { 0 }
             let sleeping: bool = asked_word(words, "asleep") == "1"
             seen.insert("answer", yes_no(villager_can_breed(w, inv.view_of(), age, sleeping)))
         },
@@ -183,14 +193,13 @@ fn Asking.answer_villager(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
         },
         _ => {},
     }
-    if asks == "getPlayerReputation" || asks == "onReputationEventFrom" { seen.insert("answer", "${reputation(w.gossips.view_of(), about)}") }
+    if asks == "getPlayerReputation" || asks == "onReputationEventFrom" || asks == "setLastHurtByMob" { seen.insert("answer", "${reputation(w.gossips.view_of(), about)}") }
     if offers { for i in 0u64..w.trades.len() { seen.insert("offer.$i", society_offer(w.trades[i], host.books)) } }
     host.mech.villagers.insert(eid, move w)
     asked_difference(before, asked_state(host, mi), mut seen)
-    let came: Vec<str> = []
-    for i in orbs_before..host.mech.orbs.len() { came.push("orb*${host.mech.orbs[i].value}") }
-    came.sort()
-    if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
+    asked_difference(world_before, asked_command_world(host), mut seen)
+    let born = command_born(host, known)
+    if !born.is_empty() { seen.insert("came", born) }
     asked_clear(mut host, mut slots)
     asked_say(seen, mut out)
 }
