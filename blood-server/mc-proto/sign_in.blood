@@ -43,6 +43,8 @@ pub struct LoginState {
     pub ticks: u32 = 0u32
     pub properties: Vec<ProfileProperty> = []
     pub transferred: bool = false
+    /// Keep the authenticated account separate from an entity UUID changed during play.
+    pub profile_id: str = ""
 }
 
 /// The connection's ciphers, once the two sides share a secret.
@@ -108,6 +110,9 @@ pub struct JoinAnswer {
 pub struct Ban {
     /// A dashed profile id, or an address.
     pub who: str
+    pub name: str = ""
+    pub source: str = "(Unknown)"
+    pub created: str = ""
     pub reason: str
     /// Seconds since 1970, `.None` for ever.
     pub expires: Option<i64>
@@ -122,6 +127,7 @@ pub struct Doors {
     pub whitelist_on: bool = false
     /// Dashed profile ids.
     pub whitelist: Vec<str> = []
+    pub names: Map<str,str> = Map.new()
 }
 
 /// The server's side of signing in: the key pair of an online server, the way to the thread that
@@ -452,7 +458,10 @@ priv fn read_list(server_dir: str, file: str, key: str) -> Vec<Ban> needs { std.
         if who.is_empty() { continue }
         let reason: str = entry.str_or("reason", "Banned by an operator.") catch { std.json.Bad { .. } => "Banned by an operator." }
         let until: str = entry.str_or("expires", "forever") catch { std.json.Bad { .. } => "forever" }
-        found.push(Ban { who: ascii_lower(who), reason, expires: ban_expiry(until) })
+        let name = entry.str_or("name", "") catch { _ => "" }
+        let source = entry.str_or("source", "(Unknown)") catch { _ => "(Unknown)" }
+        let created = entry.str_or("created", "") catch { _ => "" }
+        found.push(Ban { who: ascii_lower(who), name, source, created, reason, expires: ban_expiry(until) })
     }
     move found
 }
@@ -460,12 +469,17 @@ priv fn read_list(server_dir: str, file: str, key: str) -> Vec<Ban> needs { std.
 /// @derived net/minecraft/server/dedicated/DedicatedPlayerList.<init>
 pub fn read_doors(server_dir: str, whitelist_on: bool) -> Doors needs { std.sys.Fs } {
     let listed: Vec<str> = []
-    for row in read_list(server_dir, "whitelist.json", "uuid").view_of() { listed.push(row.who.clone()) }
+    let names: Map<str,str> = Map.new()
+    for row in read_list(server_dir, "whitelist.json", "uuid").view_of() {
+        listed.push(row.who.clone())
+        names.insert(row.who.clone(), row.name.clone())
+    }
     Doors {
         bans: read_list(server_dir, "banned-players.json", "uuid"),
         ip_bans: read_list(server_dir, "banned-ips.json", "ip"),
         whitelist_on,
         whitelist: move listed,
+        names: move names,
     }
 }
 
@@ -529,6 +543,7 @@ priv fn drop_duplicates(mut slots: Vec<SessionSlot>, newcomer: u64) -> bool {
 
 /// @derived net/minecraft/network/protocol/login/ClientboundGameProfilePacket.write
 priv fn send_profile(mut conn: ConnState) {
+    conn.login.profile_id = dashed_uuid(conn.uuid.view_of())
     let body = std.bytes.Bytes.with_capacity(64u64 + conn.username.len())
     body.push_bytes(conn.uuid.view_of())
     write_string(mut body, conn.username)
