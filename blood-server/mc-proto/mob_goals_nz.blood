@@ -215,7 +215,7 @@ pub fn nz_write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) 
                 }
             }
         }
-        if best > 0 { say_int(mut out, 16u8, best, 0) }
+        if best > 0 && mv.lived[mi] > 0u32 { say_int(mut out, 16u8, best, 0) }
     } else if kname == "camel" {
         let pose_tick: i64 = pd_int(mob_tags(host, mi), "LastPoseTick") ?? 0i64
         if pose_tick != 0i64 {
@@ -779,5 +779,71 @@ pub fn nz_tick_extras(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
                 play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.polar_bear.warning", mob_sound_source(kind), px, py, pz, vol, pitch, 0)
             }
         }
+    }
+    if kname == "cat" && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid {
+        let lying = host.mech.minds[mi].cat_lying
+        let relax = host.mech.minds[mi].cat_relax
+        if lying != host.mech.minds[mi].cat_lying_sent {
+            host.mech.minds[mi].cat_lying_sent = lying
+            show_animal(mut slots, host, mi, 20u8, 8, if lying { 1u8 } else { 0u8 })
+        }
+        let mv = host.mobs.mobs.view_of()
+        if (lying || relax) && mv.lived[mi] % 5u32 == 0u32 && mv.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
+            let (cx, cy, cz): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+            let dice = mob_dice(host, mi)
+            let vol: f32 = 0.6f32 + 0.4f32 * (next_float(mut dice) - next_float(mut dice))
+            keep_dice(mut host, mi, dice)
+            play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.cat.purr", mob_sound_source(kind), cx, cy, cz, vol, 1.0f32, 0)
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Cat$CatRelaxOnOwnerGoal.canUse
+pub fn nz_cat_relax_can_use(slots: [SessionSlot], host: WorldHost, mi: u64, mut g: Goal) -> bool {
+    let tags = mob_tags(host, mi)
+    if !tags.contains("Owner") && !tag_is_on(tags, "Tame") { return false }
+    if tag_is_on(tags, "Sitting") { return false }
+    let me = brain_feet(host, mi)
+    for si in 0u64..slots.len() {
+        if !slots[si].conn.sleeping { continue }
+        if !owns(host, mi, slots[si].conn.uuid.view_of()) { continue }
+        if far_apart(me, [slots[si].conn.x, slots[si].conn.y, slots[si].conn.z]) > 100.0 { return false }
+        let bed_pos = slots[si].conn.sleep_pos
+        let state = get_block_or_air(host, bed_pos)
+        if !short_name(state).ends_with("_bed") { return false }
+        let facing = shape_prop(state, "facing")
+        let (dx, dz): (i32, i32) = match facing {
+            "north" => (0, 1),
+            "south" => (0, -1),
+            "west" => (1, 0),
+            "east" => (-1, 0),
+            _ => (0, 0),
+        }
+        g.point = mc_world.BlockPos { x: bed_pos.x + dx, y: bed_pos.y, z: bed_pos.z + dz }
+        g.seen = slots[si].conn.entity_id
+        return true
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/animal/Cat$CatRelaxOnOwnerGoal.tick
+pub fn nz_cat_relax_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    let found: Option<u64> = for i in 0u64..slots.len() { if slots[i].conn.entity_id == g.seen { break .Some(i) } } else { .None }
+    let .Some(si) = found else { return }
+    let p = g.point
+    let _ = walk_to(mut host, mut m.walk, mi, [p.x.to_f64(), p.y.to_f64(), p.z.to_f64()], 1.100000023841858)
+    let me = brain_feet(host, mi)
+    let owner = [slots[si].conn.x, slots[si].conn.y, slots[si].conn.z]
+    if far_apart(me, owner) < 2.5 {
+        g.left += 1
+        if g.left > 8 {
+            m.cat_lying = true
+            m.cat_relax = false
+        } else {
+            look_at(mut m, owner[0u64], owner[1u64] + 1.62, owner[2u64], 45.0f32, 45.0f32)
+            m.cat_relax = true
+        }
+    } else {
+        m.cat_lying = false
     }
 }

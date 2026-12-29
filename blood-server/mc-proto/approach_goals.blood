@@ -434,9 +434,7 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         return false
     }
     if g.sort == CAT_RELAX {
-        if !mob_tags(host, mi).contains("Owner") && !has_tag(host, mi, "Tame") { return false }
-        if has_tag(host, mi, "Sitting") { return false }
-        return false
+        return nz_cat_relax_can_use(slots, host, mi, mut g)
     }
     if g.sort == BREATH_AIR {
         let air: i32 = if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == host.mobs.mobs.view_of().id[mi] { host.mech.mob_exposure[mi].air } else { most_air(host.mobs.mobs.view_of().kind[mi]) }
@@ -712,7 +710,10 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     if g.sort == PANDA_SIT {
         let mv = host.mobs.mobs.view_of()
         if mv.on_ground[mi] == 0u8 || mv.age[mi] < 0 || mv.hurt_by[mi] != 0 { return false }
-        if g.running && g.level { return true }
+        if g.running {
+            if java_next_int(mut dice, 1000) == 1 { return false }
+            if g.level { return true }
+        }
         return !host.drops.items.is_empty()
     }
     if g.sort == PANDA_ROLL {
@@ -1219,7 +1220,11 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         nz_bow_tick(slots, mut host, mi, mut m, mut g)
         return
     }
-    if g.sort == MOVE_VILLAGE || g.sort == SHOULDER || g.sort == CAT_RELAX || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT || g.sort == PANDA_BREED || g.sort == PANDA_AVOID || g.sort == PANDA_LIE || g.sort == PANDA_SNEEZE || g.sort == BEE_HIVE || g.sort == BEE_FLOWER || g.sort == WITHER_IDLE || g.sort == TRIDENT || g.sort == DROWNED_BEACH || g.sort == DROWNED_SWIM_UP || g.sort == CAST_SPELL || g.sort == WOLOLO || g.sort == BLINDNESS_SPELL || g.sort == TRADE_PLAYER || g.sort == SWIM_PLAYER || g.sort == ENDERMAN_LEAVE || g.sort == FOX_FACEPLANT || g.sort == FOX_STALK || g.sort == FOX_POUNCE || g.sort == FOX_SLEEP || g.sort == SILVERFISH_WAKE || g.sort == BREAK_DOOR || g.sort == OPEN_DOOR || g.sort == MOVE_TARGET || g.sort == EVOKER_SPELL || g.sort == BLAZE_ATTACK || g.sort == GHAST_FIREBALL || g.sort == DOLPHIN_TREASURE || g.sort == DOLPHIN_PLAY || g.sort == BEE_POLLINATE || g.sort == BEE_LOCATE_HIVE || g.sort == BEE_WANDER || g.sort == BEE_HIVE_GO || g.sort == BEE_CROP || g.sort == PANDA_ROLL || g.sort == FOX_ITEMS || g.sort == FOX_BERRIES || g.sort == VEX_CHARGE || g.sort == PHANTOM_ATTACK || g.sort == TURTLE_EGG || g.sort == TURTLE_WATER || g.sort == TURTLE_HOME || g.sort == TURTLE_TRAVEL || g.sort == RABBIT_GARDEN || g.sort == PUFFER_PUFF { return }
+    if g.sort == CAT_RELAX {
+        nz_cat_relax_tick(slots, mut host, mi, mut m, mut g)
+        return
+    }
+    if g.sort == MOVE_VILLAGE || g.sort == SHOULDER || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT || g.sort == PANDA_BREED || g.sort == PANDA_AVOID || g.sort == PANDA_LIE || g.sort == PANDA_SNEEZE || g.sort == BEE_HIVE || g.sort == BEE_FLOWER || g.sort == WITHER_IDLE || g.sort == TRIDENT || g.sort == DROWNED_BEACH || g.sort == DROWNED_SWIM_UP || g.sort == CAST_SPELL || g.sort == WOLOLO || g.sort == BLINDNESS_SPELL || g.sort == TRADE_PLAYER || g.sort == SWIM_PLAYER || g.sort == ENDERMAN_LEAVE || g.sort == FOX_FACEPLANT || g.sort == FOX_STALK || g.sort == FOX_POUNCE || g.sort == FOX_SLEEP || g.sort == SILVERFISH_WAKE || g.sort == BREAK_DOOR || g.sort == OPEN_DOOR || g.sort == MOVE_TARGET || g.sort == EVOKER_SPELL || g.sort == BLAZE_ATTACK || g.sort == GHAST_FIREBALL || g.sort == DOLPHIN_TREASURE || g.sort == DOLPHIN_PLAY || g.sort == BEE_POLLINATE || g.sort == BEE_LOCATE_HIVE || g.sort == BEE_WANDER || g.sort == BEE_HIVE_GO || g.sort == BEE_CROP || g.sort == PANDA_ROLL || g.sort == FOX_ITEMS || g.sort == FOX_BERRIES || g.sort == VEX_CHARGE || g.sort == PHANTOM_ATTACK || g.sort == TURTLE_EGG || g.sort == TURTLE_WATER || g.sort == TURTLE_HOME || g.sort == TURTLE_TRAVEL || g.sort == RABBIT_GARDEN || g.sort == PUFFER_PUFF { return }
     if g.sort == GHAST_LOOK {
         let yaw_deg: f32 = if m.target != 0 && sighted_again(slots, host, m.target) is .Some(at) && far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 4096.0 {
             let mv_l = host.mobs.mobs.view_of()
