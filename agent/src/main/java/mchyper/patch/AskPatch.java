@@ -24,7 +24,7 @@ public final class AskPatch extends FamilyPatch implements Opcodes {
     @Override public ZipSwap.Result apply(ClassLoader loader, String name, byte[] in) { return name.equals(CACHE) ? ready(loader, in) : list(in); }
 
     private static ZipSwap.Result ready(ClassLoader loader, byte[] in) {
-        String why = Hooks.pinned(loader, in, CACHE, "getChunk", GET, PIN);
+        String why = Hooks.verified(loader, in, CACHE, "getChunk", GET, PIN);
         if (!why.isEmpty()) return new ZipSwap.Result(null, why);
         ClassNode c = new ClassNode();
         new ClassReader(in).accept(c, ClassReader.EXPAND_FRAMES);

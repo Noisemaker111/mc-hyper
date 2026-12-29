@@ -38,7 +38,7 @@ public final class PathPatch extends FamilyPatch implements Opcodes {
         try {
             for (String one : SHAPES.get(name).split(";;")) {
                 String[] p = one.split(" ");
-                String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
+                String why = Hooks.verified(loader, in, name, p[0], p[1], p[2]);
                 if (!why.isEmpty()) throw new Exception(why);
             }
             if (!name.equals(FINDER)) { Around.SEARCH.proved(name); return new ZipSwap.Result(in, "shape proved unchanged"); }

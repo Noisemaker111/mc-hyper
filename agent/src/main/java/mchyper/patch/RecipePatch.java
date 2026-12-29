@@ -43,14 +43,14 @@ public final class RecipePatch extends FamilyPatch implements Opcodes {
             if (KNOWN.containsKey(name)) {
                 StringBuilder no = new StringBuilder();
                 for (String[] k : KNOWN.get(name)) {
-                    String why = Hooks.pinned(loader, in, name, k[1], k[2], k[3]);
+                    String why = Hooks.verified(loader, in, name, k[1], k[2], k[3]);
                     if (why.isEmpty()) Recipes.read(name, k[1]); else no.append(no.length() > 0 ? "; " : "always tried: ").append(why);
                 }
                 return no.length() > 0 ? new ZipSwap.Result(null, no.toString()) : new ZipSwap.Result(in, "its rule is the one that was read");
             }
             ClassNode c = Hooks.node(in);
             if (name.equals(INGREDIENT)) {
-                String why = Hooks.pinned(loader, in, name, "test", "(Lnet/minecraft/world/item/ItemStack;)Z", "dd64a0f9c98e13a3");
+                String why = Hooks.verified(loader, in, name, "test", "(Lnet/minecraft/world/item/ItemStack;)Z", "dd64a0f9c98e13a3");
                 if (!why.isEmpty()) throw new Exception(why);
                 Recipes.PART.proved(name);
                 return new ZipSwap.Result(in, "shape proved unchanged");

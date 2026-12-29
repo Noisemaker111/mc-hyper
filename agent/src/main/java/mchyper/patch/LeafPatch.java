@@ -36,7 +36,7 @@ public final class LeafPatch extends FamilyPatch implements Opcodes {
         try {
             for (String one : SHAPES.get(name)) {
                 String[] p = one.split(" ");
-                String why = Hooks.pinned(loader, in, name, p[0], p[1], Arrays.asList(p[2].split(",")));
+                String why = Hooks.verified(loader, in, name, p[0], p[1], Arrays.asList(p[2].split(",")));
                 if (!why.isEmpty()) throw new Exception(why);
             }
             if (name.equals(LEVEL)) { Leaves.plain = true; return new ZipSwap.Result(in, "a level's look at a block is the game's own"); }
