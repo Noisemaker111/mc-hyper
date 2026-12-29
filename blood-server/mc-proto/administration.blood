@@ -1,0 +1,132 @@
+namespace mc_proto
+
+const S2C_TRANSFER: i32 = 0x73
+
+fn account_id(c: ConnState) -> str {
+    if c.login.profile_id.is_empty() { dashed_uuid(c.uuid.view_of()) } else { c.login.profile_id.clone() }
+}
+
+fn player_address(c: ConnState) -> str {
+    if c.peer == 0u32 { "<unknown>" } else { dotted(c.peer) }
+}
+
+/// @derived net/minecraft/commands/arguments/GameProfileArgument.parse
+fn profile_parse_error(t: [str], at: u64) -> Option<str> {
+    if t[at] == "@s" || selects_nonplayers(t[at]) {
+        let prefix = joined(t[0u64..at + 1u64], 0u64)
+        return .Some(argument_failure(prefix, if t.len() > at + 1u64 { " ${joined(t, at + 1u64)}" } else { "" }, "argument.player.entities", []))
+    }
+    .None
+}
+
+/// @derived net/minecraft/network/protocol/common/ClientboundDisconnectPacket
+fn disconnect_play(mut c: ConnState, key: str, text: str) {
+    if c.should_close { return }
+    if text.is_empty() {
+        send_packet(mut c, S2C_DISCONNECT, said_nbt(worded(key, [])).view_of())
+    } else {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(8u8)
+        out.push_u16_be(text.len().to_u16())
+        out.push_str(text)
+        send_packet(mut c, S2C_DISCONNECT, out.view_of())
+    }
+    c.should_close = true
+}
+
+/// @derived net/minecraft/server/MinecraftServer.kickUnlistedPlayers
+fn enforce_list(mut slots: Vec<SessionSlot>, host: WorldHost) {
+    if !host.enforce_whitelist || !host.sign.doors.whitelist_on { return }
+    for i in players_in_play(slots) {
+        if host.is_operator(slots[i].conn) || host.sign.doors.whitelist.contains(account_id(slots[i].conn)) { continue }
+        disconnect_play(mut slots[i].conn, "multiplayer.disconnect.not_whitelisted", "")
+    }
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.tick
+fn step_idle(mut slots: Vec<SessionSlot>, minutes: i32, elapsed: u64) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.should_close { continue }
+        slots[i].conn.idle_ns += elapsed
+        if minutes > 0 && slots[i].conn.idle_ns / 1_000_000u64 > minutes.to_u64() * 60_000u64 {
+            disconnect_play(mut slots[i].conn, "multiplayer.disconnect.idling", "")
+        }
+    }
+}
+
+/// @derived net/minecraft/server/level/ServerPlayer.resetLastActionTime
+fn player_activity(packet: i32) -> bool {
+    packet == C2S_CHAT_COMMAND || packet == C2S_CHAT_MESSAGE || packet == C2S_PLAYER_ACTION ||
+    packet == C2S_CLIENT_COMMAND || packet == C2S_PLACE_RECIPE ||
+    packet == C2S_USE_ITEM || packet == C2S_USE_ITEM_ON || packet == C2S_SWING_ARM ||
+    packet == C2S_PLAYER_COMMAND || packet == C2S_INTERACT || packet == C2S_SET_HELD_ITEM ||
+    packet == C2S_CONTAINER_CLICK || packet == C2S_CONTAINER_BUTTON_CLICK || packet == C2S_SIGN_UPDATE
+}
+
+
+/// @derived net/minecraft/server/commands/ListPlayersCommand.format
+fn list_command(t: [str], slots: Vec<SessionSlot>, mut host: WorldHost, max: i32) -> str {
+    if t.len() > 2u64 || t.len() == 2u64 && t[1] != "uuids" { return unknown_command(joined(t, 0u64)) }
+    let names: Vec<str> = []
+    for i in players_in_play(slots) {
+        let name = slots[i].conn.username.clone()
+        names.push(if t.len() == 2u64 { worded("commands.list.nameAndId", [name, account_id(slots[i].conn)]) } else { name })
+    }
+    host.command_value = .Some(names.len().to_i32())
+    worded("commands.list.players", ["${names.len()}", "$max", command_list(names.view_of())])
+}
+
+/// @derived net/minecraft/server/commands/TransferCommand.transfer
+/// @derived net/minecraft/server/commands/KickCommand.kickPlayers
+fn move_connections(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let line = joined(t, 0u64)
+    if t.len() < 2u64 { return unfinished_command(line) }
+    if t[0] == "kick" {
+        let selected = match command_players(asker, t[1], false, line, slots, mut host) { .Ok(ids) => ids, .Err(why) => return why }
+        let reason = if t.len() == 2u64 { "" } else { joined(t, 2u64) }
+        let key = "multiplayer.disconnect.kicked"
+        let reply = ""
+        for i in selected.view_of() {
+            disconnect_play(mut slots[i].conn, key, reason)
+            reply = also(reply, worded("commands.kick.success", [slots[i].conn.username.clone(), if reason.is_empty() { worded(key, []) } else { reason.clone() }]))
+        }
+        host.command_value = .Some(selected.len().to_i32())
+        return reply
+    }
+    if t.len() > 4u64 { return unknown_command(line) }
+    let port = if t.len() < 3u64 { 25565 } else { match command_integer(t, 2u64, 1, 65535) { .Ok(n) => n, .Err(why) => return why } }
+    let selected: Vec<u64> = if t.len() == 4u64 {
+        match command_players(asker, t[3], false, line, slots, mut host) { .Ok(ids) => ids, .Err(why) => return why }
+    } else if asker.who is .Some(who) { [who] } else { host.command_value = .Some(0); return refused("permissions.requires.player", []) }
+    let out = std.bytes.Bytes.new()
+    write_string(mut out, t[1])
+    write_varint(mut out, port)
+    for i in selected.view_of() { send_packet(mut slots[i].conn, S2C_TRANSFER, out.view_of()) }
+    host.command_value = .Some(selected.len().to_i32())
+    told_each(slots, selected.view_of(), "commands.transfer.success", ["%", t[1].clone(), "$port"])
+}
+
+/// @derived net/minecraft/server/commands/SetPlayerIdleTimeoutCommand.setIdleTimeout
+/// @derived net/minecraft/server/commands/SaveOffCommand.register
+/// @derived net/minecraft/server/commands/SaveOnCommand.register
+fn server_setting(t: [str], mut host: WorldHost) -> str needs { std.sys.Fs } {
+    let line = joined(t, 0u64)
+    if t[0] == "setidletimeout" {
+        if t.len() == 1u64 { return unfinished_command(line) }
+        if t.len() != 2u64 { return unknown_command(line) }
+        let minutes = match command_integer(t, 1u64, 0, 2147483647) { .Ok(n) => n, .Err(why) => return why }
+        host.command_value = .Some(0)
+        if !write_setting(host.admin_dir, "player-idle-timeout", "$minutes") { return cannot("Cannot save server.properties") }
+        host.idle_minutes = minutes
+        host.command_value = .Some(minutes)
+        return worded("commands.setidletimeout.success", ["$minutes"])
+    }
+    if t.len() != 1u64 { return unknown_command(line) }
+    let on = t[0] == "save-on"
+    host.command_value = .Some(0)
+    let off = if on { 0u8 } else { 7u8 }
+    if host.autosave_off == off { return refused(if on { "commands.save.alreadyOn" } else { "commands.save.alreadyOff" }, []) }
+    host.autosave_off = off
+    host.command_value = .Some(1)
+    worded(if on { "commands.save.enabled" } else { "commands.save.disabled" }, [])
+}

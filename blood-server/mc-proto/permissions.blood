@@ -47,8 +47,8 @@ fn read_operators(server_dir: str) -> Vec<Operator> needs { std.sys.Fs } {
         let .Some(entry) = elem else { break }
         let name: str = entry.str_or("name", "") catch { std.json.Bad { .. } => "" }
         let uuid: str = entry.str_or("uuid", "") catch { std.json.Bad { .. } => "" }
-        let level: i64 = entry.i64_or("level", 0i64) catch { std.json.Bad { .. } => 0i64 }
-        if uuid.is_empty() || level < 1i64 { continue }
+        let level: i64 = entry.i64_or("level", -1i64) catch { std.json.Bad { .. } => -1i64 }
+        if uuid.is_empty() || level < 0i64 { continue }
         let bypasses_limit: bool = entry.bool_or("bypassesPlayerLimit", false) catch { std.json.Bad { .. } => false }
         found.push(Operator { name, uuid: ascii_lower(uuid), level: std.num.min(level, 4i64).to_u64().to_u8(), bypasses_limit })
     }
@@ -58,26 +58,32 @@ fn read_operators(server_dir: str) -> Vec<Operator> needs { std.sys.Fs } {
 /// `/op` and `/deop`: the list, `ops.json`, the player's level and commands, and what plugins ask.
 ///
 /// @derived net/minecraft/server/commands/DeOpCommands.deopPlayers
-fn op_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, tokens: [str], actor: Option<u64>) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
-    let making: bool = tokens[0u64] == "op"
+fn op_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, tokens: [str], asker: Asker) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let making = tokens[0] == "op"
     if tokens.len() != 2u64 { return unfinished_command(joined(tokens, 0u64)) }
-    if profile_parse_error(tokens, 1u64) is .Some(problem) { return problem }
-    host.command_value = .Some(0)
-    let changed = 0
-    let found = match players_named(slots, tokens[1u64], actor, host) { .Ok(w) => w, .Err(why) => return why }
-    let reply: str = ""
+    let found = match accounts(asker, tokens, 1u64, slots, mut host) { .Ok(list) => list, .Err(why) => return why }
+    let before = host.operators.clone()
+    let changed: Vec<Account> = []
     for who in found.view_of() {
-        let name: str = slots[who].conn.username.clone()
-        if !record_operator(mut host, slots[who].conn, making) { continue }
-        changed += 1
-        send_permission_level(mut slots[who].conn, host)
-        if !host.pack.runs() { send_command_tree(mut slots[who].conn, host) }
-        plugin_operator(mut host, mut slots, name.clone(), making)
-        reply = also(reply, worded(if making { "commands.op.success" } else { "commands.deop.success" }, [name.clone()]))
+        if set_operator(mut host, who, making) { changed.push(who.clone()) }
     }
-    if reply.is_empty() { return refused(if making { "commands.op.failed" } else { "commands.deop.failed" }, []) }
-    write_operators(host)
-    host.command_value = .Some(changed)
+    if changed.is_empty() { return refused(if making { "commands.op.failed" } else { "commands.deop.failed" }, []) }
+    if !save_operators(host) {
+        host.operators = move before
+        return cannot("Could not write ops.json")
+    }
+    let reply = ""
+    for who in changed.view_of() {
+        // PlayerList looks up the affected connection by the profile UUID.
+        for si in players_in_play(slots) {
+            if dashed_uuid(slots[si].conn.uuid.view_of()) != who.id { continue }
+            send_permission_level(mut slots[si].conn, host)
+            if !host.pack.runs() { send_command_tree(mut slots[si].conn, host) }
+        }
+        plugin_operator(mut host, mut slots, who.name.clone(), making)
+        reply = also(reply, worded(if making { "commands.op.success" } else { "commands.deop.success" }, [who.name.clone()]))
+    }
+    host.command_value = .Some(changed.len().to_i32())
     if !making { enforce_list(mut slots, host) }
     reply
 }
@@ -86,13 +92,17 @@ fn op_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, tokens: [str], a
 ///
 /// @derived net/minecraft/server/players/PlayerList.op
 fn record_operator(mut host: WorldHost, conn: ConnState, making: bool) -> bool {
-    let id = profile_id(conn)
+    set_operator(mut host, Account { name: conn.username.clone(), id: account_id(conn) }, making)
+}
+
+priv fn set_operator(mut host: WorldHost, who: Account, making: bool) -> bool {
+    let id = who.id.clone()
     let kept: Vec<Operator> = []
     for op in host.operators.view_of() {
         if op.uuid != id { kept.push(Operator { name: op.name.clone(), uuid: op.uuid.clone(), level: op.level, bypasses_limit: op.bypasses_limit }) }
     }
     if (kept.len() < host.operators.len()) == making { return false }
-    if making { kept.push(Operator { name: conn.username.clone(), uuid: id, level: host.operator_level }) }
+    if making { kept.push(Operator { name: who.name.clone(), uuid: id, level: host.operator_level }) }
     host.operators = move kept
     true
 }
@@ -107,9 +117,10 @@ fn write_operators(host: WorldHost) needs { std.sys.Fs, std.sys.Stdio } {
 /// @derived net/minecraft/server/players/StoredUserList.save
 fn save_operators(host: WorldHost) -> bool needs { std.sys.Fs } {
     if host.ops_file.is_empty() { return true }
+    if !readable_access(host.ops_file, "uuid") { return false }
     let rows: Vec<str> = []
     for op in host.operators.view_of() {
-        rows.push("  {\n    \"uuid\": \"${op.uuid}\",\n    \"name\": \"${op.name}\",\n    \"level\": ${op.level},\n    \"bypassesPlayerLimit\": ${op.bypasses_limit}\n  }")
+        rows.push("  {\n    \"uuid\": ${json_string(op.uuid)},\n    \"name\": ${json_string(op.name)},\n    \"level\": ${op.level},\n    \"bypassesPlayerLimit\": ${op.bypasses_limit}\n  }")
     }
     let text: str = "[\n${std.text.join(rows, ",\n")}\n]"
     let wrote = try std.sys.Fs.write_atomic(host.ops_file, std.bytes.of_str(text).view_of())
@@ -136,7 +147,7 @@ fn dashed_uuid(uuid: [u8]) -> str {
 /// @derived net/minecraft/server/MinecraftServer.getProfilePermissions
 pub fn WorldHost.permission_level(host: WorldHost, conn: ConnState) -> u8 {
     if host.local_only { return 4u8 }
-    let id: str = dashed_uuid(conn.uuid.view_of())
+    let id = account_id(conn)
     for op in host.operators.view_of() {
         if op.uuid == id { return op.level }
     }

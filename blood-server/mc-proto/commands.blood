@@ -647,44 +647,39 @@ pub fn run_command(
     } else if head == "seed" {
         host.command_value = .Some(host.seed.to_i32())
         reply = worded("commands.seed.success", [worded("chat.square_brackets", ["${host.seed.to_i64()}"])])
+    } else if head == "whitelist" {
+        reply = whitelist_command(asker, tokens.view_of(), mut slots, mut host)
+    } else if head == "ban" || head == "pardon" {
+        reply = change_bans(asker, tokens.view_of(), mut slots, mut host)
+    } else if head == "ban-ip" || head == "pardon-ip" {
+        reply = change_ip_bans(asker, tokens.view_of(), mut slots, mut host)
+    } else if head == "banlist" {
+        reply = list_bans(tokens.view_of(), mut host)
     } else if head == "list" {
-        let names: Vec<str> = []
-        for i in 0u64..slots.len() {
-            if slots[i].active && slots[i].conn.phase == ConnPhase.Play {
-                names.push(slots[i].conn.username.clone())
-            }
-        }
-        let joined: str = std.text.join(names, ", ")
-        reply = "There are ${online} of a max of ${cfg.max_players} players online: ${joined}"
+        reply = list_command(tokens.view_of(), slots, mut host, cfg.max_players)
+    } else if head == "kick" || head == "transfer" {
+        reply = move_connections(asker, tokens.view_of(), mut slots, mut host)
+    } else if head == "save-on" || head == "save-off" || head == "setidletimeout" {
+        reply = server_setting(tokens.view_of(), mut host)
     } else if head == "stop" {
+        if tokens.len() != 1u64 { return (unknown_command(clean), false) }
         host.stop_requested = true
+        host.command_value = .Some(1)
         reply = worded("commands.stop.stopping", [])
     } else if head == "save-all" {
+        if tokens.len() > 2u64 || tokens.len() == 2u64 && tokens[1] != "flush" { return (unknown_command(clean), false) }
+        host.command_value = .Some(0)
+        if !host.world_dir.is_empty() && host.world_read_only {
+            return (cannot("Nothing saved: the drop-in world is read-only (restart with --write-world to persist)"), false)
+        }
         host.save_players_requested = true
-        if host.world_read_only {
-            reply = "Nothing saved: the drop-in world is read-only (restart with --write-world to persist)"
-        } else if host.world_dir == "" {
-            reply = "Saved 0 chunks (in-memory mode; pass --world <dir> to persist .mca)"
-        } else {
-            let t0: u64 = std.perf.now_ns()
-            let prev_ent: u64 = host.entity_chunks_saved_total
+        if !host.world_dir.is_empty() {
             begin_save_all(mut host)
             pack_save(mut host)
-            let save_res = try host.save_dirty_chunks()
-            reply = match save_res {
-                .Ok(saved) => {
-                    let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
-                    let ent_saved: u64 = host.entity_chunks_saved_total - prev_ent
-                    "Saved ${saved} dirty chunk(s) + ${ent_saved} entity chunk(s) to ${host.world_dir}/region (${ms}ms)"
-                },
-                .Err(err) => match err {
-                    WorldSaveError.Io => "save-all failed: I/O error writing ${host.world_dir}/region",
-                    WorldSaveError.Mca => "save-all failed: .mca encoding error",
-                    WorldSaveError.Nbt => "save-all failed: NBT decode error",
-                    WorldSaveError.Chunk => "save-all failed: chunk section patch error",
-                },
-            }
+            if (try host.save_dirty_chunks()) is .Err(_) { return (refused("commands.save.failed", []), false) }
         }
+        host.command_value = .Some(1)
+        reply = also(worded("commands.save.saving", []), worded("commands.save.success", []))
     } else if head == "locate" {
         reply = locate_command(tokens.view_of(), actor_idx_opt, slots.view_of(), mut host)
     } else if head == "place" {
@@ -700,7 +695,7 @@ pub fn run_command(
     } else if head == "data" {
         reply = data_command(asker, tokens.view_of(), mut slots, mut host)
     } else if head == "op" || head == "deop" {
-        reply = op_command(mut host, mut slots, tokens.view_of(), actor_idx_opt)
+        reply = op_command(mut host, mut slots, tokens.view_of(), asker)
     } else if head == "gamemode" {
         reply = gamemode_command(mut host, mut slots, tokens.view_of(), asker)
     } else if head == "time" {
