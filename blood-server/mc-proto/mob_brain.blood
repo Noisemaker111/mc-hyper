@@ -284,6 +284,10 @@ priv fn sense_brain(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind)
     if m.brain.registered.contains("visible_mobs") {
         m.brain.known.insert("visible_mobs", Recollection { entity: nearby(slots, host, mi, "", 256.0, false) })
     }
+    if m.brain.registered.contains("hurt_by") {
+        if frightened(host, Goal {}, mi) { m.brain.known.insert("hurt_by", Recollection { value: mv.harm[mi].to_i64() }) }
+        else { let _ = m.brain.known.remove("hurt_by") }
+    }
     if m.brain.registered.contains("tempting_player") {
         let near = 0
         let dist = 100.0
@@ -623,6 +627,8 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
                 let id = mob_uuid_words(host, hog)
                 m.brain.known.insert("angry_at", Recollection { entity: hog, until: m.brain.now + 600i64 })
                 brain_remember(mut host, mi, "minecraft:angry_at", anvil.NbtTag.IntArray { items: move id }, 600i64)
+                let hunt_ttl: i64 = (600 + java_next_int(mut host.dice, 1201)).to_i64()
+                remember_number(mut host, mi, mut m.brain, "hunted_recently", 1i64, hunt_ttl)
                 return true
             }
             if kind == "villager" && n.activity == "raid" {
@@ -837,8 +843,10 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
             if n.action == "ArmadilloPanic" {
                 if !scares(host.mobs.mobs.view_of().harm[mi]) { return false }
                 if curled(host, mi) { m.brain.pose_change = "idle" }
+                if !frightened(host, Goal {}, mi) { return false }
+            } else {
+                if !m.brain.known.contains("hurt_by") && !(m.alone && frightened(host, Goal {}, mi)) { return false }
             }
-            if !frightened(host, Goal {}, mi) { return false }
             remember_number(mut host, mi, mut m.brain, "is_panicking", 1i64, 0i64)
             let _ = m.brain.known.remove("walk_target")
         },
