@@ -1,0 +1,145 @@
+/// Services a host can request from a connected client. Use the same
+/// connection for the response even if login has finished in the meantime.
+namespace mc_proto
+
+pub struct CookieReply {
+    pub key: str
+    pub data: Option<Vec<u8>>
+}
+
+priv fn configuring(phase: ConnPhase) -> bool {
+    phase == .ConfigWaitKnownPacks || phase == .ConfigWaitFinishAck
+}
+
+/// @derived net/minecraft/network/protocol/cookie/ClientboundCookieRequestPacket
+pub fn request_cookie(mut conn: ConnState, key: str) -> bool {
+    if conn.phase != .Login && conn.phase != .Play && !configuring(conn.phase) { return false }
+    if key.is_empty() || conn.common.requests.contains(key) { return false }
+    let out = std.bytes.Bytes.new()
+    write_string(mut out, key)
+    conn.common.requests.push(key.clone())
+    let id = if conn.phase == .Login { 5 } else if conn.phase == .Play { 22 } else { 0 }
+    send_packet(mut conn, id, out.view_of())
+    true
+}
+
+/// @derived net/minecraft/network/protocol/common/ClientboundStoreCookiePacket
+pub fn store_cookie(mut conn: ConnState, key: str, data: [u8]) -> bool {
+    if conn.phase != .Play && !configuring(conn.phase) || data.len() > 5120u64 || key.is_empty() { return false }
+    let out = std.bytes.Bytes.new()
+    write_string(mut out, key)
+    write_varint(mut out, data.len().to_i32())
+    out.push_bytes(data)
+    let id = if conn.phase == .Play { 107 } else { 10 }
+    send_packet(mut conn, id, out.view_of())
+    true
+}
+
+/// Never accept unsolicited data or conflate an absent value with an empty one.
+/// @derived net/minecraft/network/protocol/cookie/ServerboundCookieResponsePacket
+fn cookie_response(mut conn: ConnState, body: [u8]) fails { WireError } {
+    let (key, at) = read_string(body, 0u64)?
+    let (present, start) = read_bool(body, at)?
+    let data: Option<Vec<u8>> = .None
+    if present {
+        let (n, offset) = read_varint(body, start)?
+        if n < 0 || n > 5120 || offset + n.to_u64() != body.len() { fail WireError.InvalidLength }
+        data = .Some(body[offset..body.len()].to_vec())
+    } else if start != body.len() { fail WireError.InvalidLength }
+    for i in 0u64..conn.common.requests.len() {
+        if conn.common.requests[i] != key { continue }
+        let _ = try conn.common.requests.remove(i)
+        conn.common.replies.push(CookieReply { key, data })
+        return
+    }
+    let reason = "multiplayer.disconnect.unexpected_query_response"
+    if conn.phase == .Login { login_disconnect(mut conn, translated(reason, [], "")) }
+    else { common_disconnect(mut conn, reason, "") }
+}
+
+/// @derived net/minecraft/network/protocol/common/ClientboundPingPacket
+pub fn ping_client(mut conn: ConnState, id: i32) {
+    let out = std.bytes.Bytes.new()
+    write_i32_be(mut out, id)
+    if conn.phase == .Play { send_packet(mut conn, 53, out.view_of()) }
+    else if configuring(conn.phase) { send_packet(mut conn, 5, out.view_of()) }
+}
+
+/// @derived net/minecraft/network/protocol/common/ClientboundResourcePackPopPacket
+pub fn withdraw_pack(mut conn: ConnState, uuid: Option<Vec<u8>>) {
+    if conn.phase != .Play && !configuring(conn.phase) { return }
+    let out = std.bytes.Bytes.new()
+    write_bool(mut out, uuid.is_some())
+    let pending = true
+    if uuid is .Some(id) {
+        if id.len() != 16u64 { return }
+        out.push_bytes(id.view_of())
+        pending = conn.common.pack_id == dashed_uuid(id.view_of())
+    }
+    let number = if conn.phase == .Play { 69 } else { 8 }
+    send_packet(mut conn, number, out.view_of())
+    if pending {
+        conn.common.pack_id = ""
+        conn.common.pack_required = false
+        conn.common.pack_result = -1
+        if conn.common.awaiting_pack { finish_configuration(mut conn) }
+    }
+}
+
+/// @derived net/minecraft/network/protocol/common/ClientboundCustomReportDetailsPacket
+pub fn report_details(mut conn: ConnState, details: [(str, str)]) -> bool {
+    if conn.phase != .Play && !configuring(conn.phase) || details.len() > 32u64 { return false }
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, details.len().to_i32())
+    for pair in details {
+        if text_units(pair.0) > 128u64 || text_units(pair.1) > 4096u64 { return false }
+        write_string(mut out, pair.0)
+        write_string(mut out, pair.1)
+    }
+    let id = if conn.phase == .Play { 122 } else { 15 }
+    send_packet(mut conn, id, out.view_of())
+    true
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundTabListPacket
+pub fn player_list_text(mut conn: ConnState, header: str, footer: str) {
+    if conn.phase != .Play { return }
+    let out = std.bytes.Bytes.new()
+    write_wire_component(mut out, header)
+    write_wire_component(mut out, footer)
+    send_packet(mut conn, 109, out.view_of())
+}
+
+/// @derived net/minecraft/network/protocol/configuration/ClientboundResetChatPacket
+pub fn reset_client_chat(mut conn: ConnState) {
+    if configuring(conn.phase) { send_packet(mut conn, 6, []) }
+}
+
+/// Each tag names registry entries by their packet ids, in the order of
+/// the active data pack. For immutable registries the server caches the bytes.
+pub struct RegistryTags {
+    pub registry: str
+    pub tags: Vec<(str, Vec<i32>)>
+}
+
+/// @derived net/minecraft/network/protocol/common/ClientboundUpdateTagsPacket
+/// @derived net/minecraft/tags/TagNetworkSerialization$NetworkPayload.write
+pub fn encode_registry_tags(registries: [RegistryTags]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, registries.len().to_i32())
+    for registry in registries {
+        write_string(mut out, registry.registry)
+        write_varint(mut out, registry.tags.len().to_i32())
+        for tag in registry.tags.view_of() {
+            write_string(mut out, tag.0)
+            write_varint(mut out, tag.1.len().to_i32())
+            for entry in tag.1.view_of() { write_varint(mut out, entry) }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn send_registry_tags(mut conn: ConnState, encoded: [u8]) {
+    if conn.phase == .Play { send_packet(mut conn, 120, encoded) }
+    else if configuring(conn.phase) { send_packet(mut conn, 13, encoded) }
+}

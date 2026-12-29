@@ -1,0 +1,198 @@
+/// Configuration and play have different packet numbers for the same messages.
+/// Keep the payload and its effect on the connection together across the switch.
+namespace mc_proto
+
+pub struct ClientOptions {
+    pub distance: i32 = 32
+    pub chat: i32 = 0
+    pub colors: bool = true
+    pub model: u8 = 0u8
+    pub arm: i32 = 1
+    pub filtering: bool = false
+    pub listed: bool = false
+}
+
+pub struct CommonState {
+    pub options: ClientOptions = ClientOptions {}
+    pub channel: str = ""
+    pub brand: str = ""
+    pub requests: Vec<str> = []
+    pub replies: Vec<CookieReply> = []
+    pub pong: i32 = 0
+    pub last_alive: i64 = 0i64
+    pub challenge: Option<i64> = .None
+    pub elapsed_ns: u64 = 0u64
+    pub latency: i32 = 0
+    pub pack_id: str = ""
+    pub pack_result: i32 = -1
+    pub pack_required: bool = false
+    pub awaiting_pack: bool = false
+}
+
+/// @derived net/minecraft/server/level/ChunkMap.getPlayerViewDistance
+fn player_radius(conn: ConnState, max: i32) -> i32 {
+    std.num.min(max, std.num.max(2, conn.common.options.distance))
+}
+
+priv fn text_units(locale: str) -> u64 {
+    let units = 0u64
+    for i in 0u64..locale.len() {
+        let b = locale.byte(i)
+        if b < 128u8 || b >= 192u8 { units += if b >= 240u8 { 2u64 } else { 1u64 } }
+    }
+    units
+}
+
+/// @derived net/minecraft/server/level/ClientInformation
+fn client_options(mut conn: ConnState, body: [u8]) fails { WireError } {
+    let (locale, a) = read_string(body, 0u64)?
+    let (view, b) = read_u8(body, a)?
+    let (chat, c) = read_varint(body, b)?
+    let (colors, d) = read_bool(body, c)?
+    let (model, e) = read_u8(body, d)?
+    let (arm, f) = read_varint(body, e)?
+    let (filtering, g) = read_bool(body, f)?
+    let (listed, end) = read_bool(body, g)?
+    if text_units(locale) > 16u64 || end != body.len() || chat < 0 || chat > 2 || arm < 0 || arm > 1 { fail WireError.InvalidData }
+    conn.locale = move locale
+    conn.common.options = ClientOptions { distance: view.to_i8().to_i32(), chat, colors, model, arm, filtering, listed }
+}
+
+/// @derived net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket
+fn brand_payload(value: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_string(mut out, "minecraft:brand")
+    write_string(mut out, value)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/network/protocol/configuration/ClientboundUpdateEnabledFeaturesPacket
+fn enabled_features(features: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, features.len().to_i32())
+    for feature in features { write_string(mut out, feature) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/network/protocol/common/ClientboundTransferPacket
+fn transfer_payload(address: str, port: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_string(mut out, address)
+    write_varint(mut out, port)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/network/protocol/common/ClientboundDisconnectPacket
+fn common_disconnect(mut conn: ConnState, key: str, text: str) {
+    if conn.should_close { return }
+    let id = if conn.phase == .Play { S2C_DISCONNECT } else { 2 }
+    if text.is_empty() { send_packet(mut conn, id, said_nbt(worded(key, [])).view_of()) }
+    else {
+        let out = std.bytes.Bytes.new()
+        write_wire_tag(mut out, nbt_word(text))
+        send_packet(mut conn, id, out.view_of())
+    }
+    conn.should_close = true
+}
+
+/// @derived net/minecraft/network/protocol/common/ClientboundKeepAlivePacket
+/// @derived net/minecraft/network/protocol/ping/ClientboundPongResponsePacket
+fn time_payload(value: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_i64_be(mut out, value)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn challenge_player(mut conn: ConnState, value: i64) {
+    conn.common.challenge = .Some(value)
+    conn.common.elapsed_ns = 0u64
+    let id = if conn.phase == .Play { S2C_KEEP_ALIVE } else { 4 }
+    send_packet(mut conn, id, time_payload(value).view_of())
+}
+
+/// @derived net/minecraft/server/network/ServerCommonPacketListenerImpl.keepConnectionAlive
+fn step_keepalive(mut slots: Vec<SessionSlot>, interval_ns: u64, id: i64, due: bool) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.should_close { continue }
+        let phase = slots[i].conn.phase
+        if phase != .Play && phase != .ConfigWaitKnownPacks && phase != .ConfigWaitFinishAck { continue }
+        slots[i].conn.common.elapsed_ns += interval_ns
+        if slots[i].conn.common.challenge.is_some() {
+            if slots[i].conn.common.elapsed_ns < 15_000_000_000u64 { continue }
+            common_disconnect(mut slots[i].conn, "disconnect.timeout", "")
+        } else if due { challenge_player(mut slots[i].conn, id) }
+    }
+}
+
+/// @derived net/minecraft/server/network/ServerCommonPacketListenerImpl.handleKeepAlive
+priv fn accept_alive(mut conn: ConnState, value: i64, local: bool) {
+    conn.common.last_alive = value
+    if conn.common.challenge != .Some(value) {
+        if !local { common_disconnect(mut conn, "disconnect.timeout", "") }
+        return
+    }
+    let took = (conn.common.elapsed_ns / 1_000_000u64).to_i32()
+    conn.common.latency = (conn.common.latency * 3 + took) / 4
+    conn.common.challenge = .None
+    conn.keep_alives_acked += 1u64
+}
+
+/// @derived net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket
+priv fn common_custom(mut conn: ConnState, body: [u8], play: bool) fails { WireError } {
+    let (channel, at) = read_string(body, 0u64)?
+    if body.len() - at > 32767u64 { fail WireError.InvalidLength }
+    if channel == "minecraft:brand" {
+        let (brand, end) = read_string(body, at)?
+        if end != body.len() { fail WireError.InvalidLength }
+        conn.common.brand = move brand
+    } else if !play && (channel == "minecraft:register" || channel == "neoforge:register") {
+        send_packet(mut conn, 1, body)
+    }
+    conn.common.channel = move channel
+}
+
+/// @derived net/minecraft/server/network/ServerCommonPacketListenerImpl.handleCookieResponse
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handlePingRequest
+fn handle_common(mut conn: ConnState, id: i32, body: [u8], local: bool) -> bool fails { WireError } {
+    let play = conn.phase == .Play
+    if id == (if play { C2S_CLIENT_INFORMATION } else { 0 }) {
+        client_options(mut conn, body)?
+    } else if id == (if play { 17 } else { 1 }) {
+        cookie_response(mut conn, body)?
+    } else if id == (if play { C2S_CUSTOM_PAYLOAD } else { 2 }) {
+        common_custom(mut conn, body, play)?
+    } else if id == (if play { C2S_KEEP_ALIVE } else { 4 }) {
+        let (value, end) = read_i64_be(body, 0u64)?
+        if end != body.len() { fail WireError.InvalidLength }
+        accept_alive(mut conn, value, local)
+    } else if id == (if play { 39 } else { 5 }) {
+        let (value, end) = read_u32_be(body, 0u64)?
+        if end != body.len() { fail WireError.InvalidLength }
+        conn.common.pong = value.to_i32()
+    } else if id == (if play { 43 } else { 6 }) {
+        pack_response(mut conn, body)?
+    } else if play && id == 33 {
+        let (stamp, end) = read_i64_be(body, 0u64)?
+        if end != body.len() { fail WireError.InvalidLength }
+        send_packet(mut conn, 54, time_payload(stamp).view_of())
+    } else { return false }
+    true
+}
+
+/// @derived net/minecraft/server/ServerLinks
+fn server_links(links: [(i32, str)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, links.len().to_i32())
+    for link in links {
+        write_bool(mut out, true)
+        write_varint(mut out, link.0)
+        write_string(mut out, link.1)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn send_server_links(mut conn: ConnState, report: str) {
+    if !report.starts_with("https://") && !report.starts_with("http://") { return }
+    let id = if conn.phase == .Play { 123 } else { 16 }
+    send_packet(mut conn, id, server_links([(0, report.clone())]).view_of())
+}

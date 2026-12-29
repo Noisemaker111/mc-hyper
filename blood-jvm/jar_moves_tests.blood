@@ -1,10 +1,31 @@
 /// `jar-relocator` as plugins bring it: the VM must know the real library, or every jar is moved through ASM instead.
 namespace jvm
 
-/// Maven Central's jar-relocator 1.7, where `.github/blood-tests.sh` puts it.
-priv fn relocator_jar() -> Vec<u8> needs { std.sys.Env, std.sys.Fs } fails { JvmError } {
-    let path = "${std.sys.Env.var("HOME") ?? ""}/.mmt/mc-hyper/libraries/jar-relocator-1.7.jar"
-    let .Ok(raw) = try std.sys.Fs.read(path) else { fail .TypeMismatch { detail: "$path is missing: .github/blood-tests.sh fetches it from Maven Central" } }
+/// Check the same Maven Central artifact as CI, including on a fresh developer machine.
+priv fn is_relocator(bytes: [u8]) -> bool {
+    let expected: [u8; 32] = [111, 125, 17, 132, 225, 122, 144, 120, 135, 151, 227, 185, 178, 227, 75, 135, 255, 158, 2, 189, 98, 56, 81, 5, 45, 120, 112, 144, 113, 195, 187, 130]
+    let actual = std.crypto.sha256(bytes)
+    for i in 0u64..32u64 { if actual[i] != expected[i] { return false } }
+    true
+}
+
+priv fn relocator_jar() -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { JvmError } {
+    let .Some(home) = std.sys.Env.var("HOME") else { fail .TypeMismatch { detail: "HOME is missing" } }
+    let dir = "$home/.mmt/mc-hyper/libraries"
+    let path = "$dir/jar-relocator-1.7.jar"
+    if (try std.sys.Fs.read(path)) is .Ok(raw) {
+        if is_relocator(raw.view_of()) { return raw }
+    }
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail .TypeMismatch { detail: "cannot create $dir" } }
+    let temp = "$path.${std.sys.Process.pid()}.part"
+    let cmd = std.sys.command("curl")
+    for a in ["-q", "-fsS", "--max-time", "15", "--retry", "1", "-o", temp.clone(), "https://repo.maven.apache.org/maven2/me/lucko/jar-relocator/1.7/jar-relocator-1.7.jar"] { std.sys.arg(mut cmd, a) }
+    let fetched: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let result = try std.sys.Fs.read(temp)
+    let _removed = try std.sys.Fs.remove(temp)
+    let .Ok(raw) = result else { fail .TypeMismatch { detail: "cannot fetch $path from Maven Central" } }
+    if fetched is .None || !is_relocator(raw.view_of()) { fail .TypeMismatch { detail: "failed download or SHA256 mismatch for $path" } }
+    std.sys.Fs.write_atomic(path, raw.view_of()) catch { _ => fail .TypeMismatch { detail: "cannot save $path" } }
     raw
 }
 

@@ -9,6 +9,7 @@ pub const PLAYER_VIEW_RANGE: i32 = 128i32
 pub const TIME_SYNC_INTERVAL_TICKS: u64 = 20u64 // broadcast SetTime every 1s
 
 pub fn send_packet(mut conn: ConnState, packet_id: i32, payload: [u8]) {
+    if conn.phase == .Play && conn.common.options.chat != 0 && (packet_id == S2C_PLAYER_CHAT || packet_id == S2C_DISGUISED_CHAT) { return }
     encode_frame(mut conn.tx, packet_id, payload, conn.compression_threshold)
     conn.packets_out += 1u64
 }
@@ -152,7 +153,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     // 7. The chunks in view wait their turn at the end of each tick.
     host.load_unsent_corners(conn.dimension, join_cx, join_cz)
     rejoin_vehicle(mut conn, mut host)
-    let coords = collect_tracked_chunk_coords(join_cx, join_cz, host.chunk_radius)
+    let coords = collect_tracked_chunk_coords(join_cx, join_cz, player_radius(conn, host.chunk_radius))
     conn.sent_chunks.clear()
     conn.pending_chunk_queue.clear()
     for i in 0u64..coords.len() {
@@ -178,9 +179,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     enter_end_fight(mut conn, mut host)
 
     // 12. PlayKeepAliveS2C (0x26)
-    let ka = std.bytes.Bytes.with_capacity(8u64)
-    write_i64_be(mut ka, PLAY_KEEP_ALIVE_ID_BASE)
-    send_packet(mut conn, S2C_KEEP_ALIVE, ka.view_of())
+    if conn.common.challenge.is_none() { challenge_player(mut conn, PLAY_KEEP_ALIVE_ID_BASE) }
 }
 
 /// Streams newly entered chunks (`SetChunkCacheCenter` + `ChunkBatchStart` + `ChunkData` +
@@ -196,7 +195,7 @@ pub fn stream_chunks_for_player(
     if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play {
         return
     }
-    let radius: i32 = host.chunk_radius
+    let radius = player_radius(slots[actor_idx].conn, host.chunk_radius)
     let evict_radius: i32 = radius + 1
 
     slots[actor_idx].conn.current_chunk_x = new_cx
@@ -273,9 +272,13 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     if player_activity(packet_id) { conn.idle_ns = 0u64 }
     if packet_id >= C2S_SET_PLAYER_POS && packet_id <= C2S_SET_PLAYER_ON_GROUND { conn.looks_about = true }
     if conn.lives_by_moves && packet_id >= C2S_SET_PLAYER_POS && packet_id <= C2S_SET_PLAYER_ON_GROUND { conn.moves_due = std.num.min(conn.moves_due + 1, MOVES_KEPT) }
+    let radius = player_radius(conn, host.chunk_radius)
     let windowed: bool = packet_id == C2S_CONTAINER_BUTTON_CLICK || packet_id == C2S_CONTAINER_CLICK || packet_id == C2S_CONTAINER_CLOSE
     if host.pack.runs() && (packet_id == C2S_CUSTOM_PAYLOAD || windowed && conn.open_container_kind == CONTAINER_PACK) {
         actions.push(ClientAction.PackPacket { packet_id, payload: payload.to_vec() })
+    } else if handle_common(mut conn, packet_id, payload, host.local_only)? {
+        if packet_id == C2S_CLIENT_INFORMATION && radius != player_radius(conn, host.chunk_radius) { actions.push(.ViewChanged) }
+        return
     } else if menu_packet(packet_id) {
         actions.push(ClientAction.MenuAction { action: decode_menu_packet(packet_id, payload)? })
     } else if operator_packet(packet_id) {
@@ -327,9 +330,6 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
             }
         }
         actions.push(ClientAction.UseHeldItem { offhand })
-    } else if packet_id == C2S_KEEP_ALIVE {
-        let (_ka_id, _end) = read_i64_be(payload, 0u64)?
-        conn.keep_alives_acked += 1u64
     } else if packet_id == C2S_CONTAINER_BUTTON_CLICK {
         let (wid, p1) = read_u8(payload, 0u64)?
         let (bid, _end) = read_u8(payload, p1)?
@@ -668,6 +668,11 @@ pub fn dispatch_client_actions(
                     slots[actor_idx].conn.username,
                 )
                 need_vis_sync = true
+            },
+            ClientAction.ViewChanged => {
+                let cx = slots[actor_idx].conn.current_chunk_x
+                let cz = slots[actor_idx].conn.current_chunk_z
+                stream_chunks_for_player(mut slots, actor_idx, cx, cz, mut host)
             },
             ClientAction.ChunkBoundaryCrossed { cx, cz } => {
                 if cx != slots[actor_idx].conn.current_chunk_x || cz != slots[actor_idx].conn.current_chunk_z {
@@ -1405,12 +1410,7 @@ pub fn step_server_tick(
     if host.ticking { pack_tick(mut slots, mut host) } else { send_world_notes(mut slots, mut host) }
     if host.ticking { tick_kept_blocks(mut slots, mut host) }
 
-    if send_keepalive {
-        let ka_id: i64 = PLAY_KEEP_ALIVE_ID_BASE + host.metrics.total_ticks.to_i64() + 1i64
-        let ka = std.bytes.Bytes.with_capacity(8u64)
-        write_i64_be(mut ka, ka_id)
-        broadcast_to_all_play(mut slots, S2C_KEEP_ALIVE, ka.view_of())
-    }
+    step_keepalive(mut slots, interval_ns, PLAY_KEEP_ALIVE_ID_BASE + host.metrics.total_ticks.to_i64() + 1i64, send_keepalive)
 
     step_chunk_batches(mut slots, mut host)
 
