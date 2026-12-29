@@ -599,6 +599,19 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         set_gear(mut tags, 0u64, one_item("diamond_sword"))
         be_as_tagged(mut host, mi, move tags)
     }
+    let asked_mate: u64 = 0u64
+    if asks == "getBreedOffspring" {
+        let mate_eid: i32 = asked_helper(mut host, name, 1.0, 0.0)
+        asked_mate = host.mobs.find_index_by_id(mate_eid) ?? 0u64
+        keep_dice(mut host, asked_mate, JavaRandom.from_long(9i64))
+        if name == "llama" || name == "trader_llama" {
+            for li in [mi, asked_mate] {
+                let tags = mob_tags(host, li)
+                tags.set("Strength", anvil.NbtTag.Int { v: 3 })
+                be_as_tagged(mut host, li, move tags)
+            }
+        }
+    }
     let before = asked_state(host, mi)
     // Java sets the flames and the swirls its clients see in the tick itself.
     if ticking && asks != "aiStep" { let _ = before.remove("told.0")
@@ -607,6 +620,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     let orbs: u64 = host.mech.orbs.len()
     for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
     let turned: Option<u64> = .None
+    let child_offspring: Option<u64> = .None
     let born: Vec<str> = []
     let answer: str = match asks {
         "interact" | "mobInteract" => {
@@ -745,6 +759,21 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             let _offset: f64 = vehicle_attachment_y(name)
             ""
         },
+        "getBreedOffspring" => {
+            if breed_offspring(mut host, mi, asked_mate) is .Some(ci) {
+                let ctags = mob_tags(host, ci)
+                let changed: bool = false
+                for key in ["EggLayTime", "scute_time"] {
+                    if ctags.contains(key) {
+                        ctags.set(key.clone(), anvil.NbtTag.Int { v: 6000 })
+                        changed = true
+                    }
+                }
+                if changed { be_as_tagged(mut host, ci, move ctags) }
+                child_offspring = .Some(ci)
+                mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[ci])
+            } else { "" }
+        },
         "push" => {
             if by.is_empty() {
                 push_mob(mut slots, mut host, mi, 0.5, 0.25, -0.5)
@@ -772,6 +801,9 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     }
     let came: Vec<str> = []
     for one in born.view_of() { came.push(one.clone()) }
+    if child_offspring is .Some(ci) {
+        for (k, v) in asked_pairs(asked_state(host, ci)) { seen.insert("new.$k", v.clone()) }
+    }
     if turned is .Some(ni) {
         for (k, v) in asked_pairs(asked_state(host, ni)) { seen.insert("new.$k", v.clone()) }
         for k in before.keys_view() { if k.starts_with("ArmorItems") { seen.insert(k.clone(), "gone") } }
