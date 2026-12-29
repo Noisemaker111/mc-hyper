@@ -79,7 +79,14 @@ pub fn table_answers(conn: ConnState, window: u8) -> bool {
 ///
 /// @derived net/minecraft/world/inventory/CraftingMenu.slotChangedCraftingGrid
 pub fn ask_table_craft(mut conn: ConnState, window: u8, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
-    if !host.pack.runs() || table_answers(conn, window) { return }
+    if table_answers(conn, window) { return }
+    if !host.pack.runs() {
+        // A map's scale belongs to the saved world. A grid alone cannot answer.
+        if window != 0u8 && host.block_entities.maps.extended(conn.craft_grid.view_of(), host.books.extras) is .Some(made) {
+            conn.table_craft = TableCraft { grid: conn.craft_grid.clone(), made, left: [] }
+        }
+        return
+    }
     let side: u64 = table_side(window)
     let kept: Vec<ItemStack> = []
     for i in 0u64..side * side { kept.push(conn.craft_grid[i]) }

@@ -1,0 +1,32 @@
+namespace mc_proto
+
+test "a lodestone compass survives a slot update and loses its stone only in the right dimension" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.game_mode = 0
+        slots[0].conn.hotbar[0] = stack_named("compass", 1)
+        let at = mc_world.BlockPos { x: 8, y: 199, z: 8 }
+        let stone = block_named("lodestone")
+        assert (try host.set_block(at, stone)) is .Ok(_)
+        assert use_item_on(mut slots, 0u64, at, 1, stone, 1, mut host)
+        let linked = slots[0].conn.hotbar[0]
+        assert linked.data.extra != 0
+        let wire = std.bytes.Bytes.new()
+        write_wire_slot(mut wire, linked, host.books)
+        let result = try read_wire_slot_full(wire.view_of(), 0u64, mut host.books)
+        assert result is .Ok(_)
+        if result is .Ok((copy, end)) { assert end == wire.len() && copy == linked }
+        step_compasses(mut slots, mut host)
+        assert slots[0].conn.hotbar[0] == linked
+        let _ = try host.set_block(at, mc_world.AIR_STATE)
+        assert check_compass(mut host, DIM_NETHER, linked) == linked
+        step_compasses(mut slots, mut host)
+        let lost = slots[0].conn.hotbar[0]
+        assert lost.data.extra != 0 && lost != linked
+        assert check_compass(mut host, DIM_OVERWORLD, lost) == lost
+        host.release()
+    }
+}

@@ -87,12 +87,31 @@ pub fn contents_of(mut books: BookStore, st: ItemStack) -> Vec<ItemStack> {
 ///
 /// @derived net/minecraft/core/component/DataComponentPatch.CODEC
 pub fn stored_beside(mut books: BookStore, comps: anvil.NbtCompound) -> i32 {
-    let .Some(at) = comps.find_index("minecraft:container") else { return books.extras.stored(comps) }
+    let bundle = comps.find_index("minecraft:bundle_contents")
+    let box = comps.find_index("minecraft:container")
+    let tracker = comps.find_index(TRACKER_KEY)
+    if bundle.is_none() && box.is_none() && tracker.is_none() { return books.extras.stored(comps) }
     let rest = anvil.NbtCompound.new()
-    for i in 0u64..comps.entries.len() { if i != at { rest.push(comps.entries[i].name.clone(), comps.entries[i].tag.clone()) } }
-    let inside: Vec<ItemStack> = places_saved(comps.entries[at].tag, mut books)
+    for i in 0u64..comps.entries.len() {
+        if bundle == .Some(i) || box == .Some(i) || tracker == .Some(i) { continue }
+        rest.push(comps.entries[i].name.clone(), comps.entries[i].tag.clone())
+    }
     let shell = ItemStack { item_id: 1, count: 1, data: ItemData { extra: books.extras.stored(rest) } }
-    filled_with(mut books, shell, inside.view_of()).data.extra
+    if tracker is .Some(at) && comps.entries[at].tag is .Compound { compound: tag } {
+        shell.data.extra = with_tracker(mut books, shell.data.extra, tag.clone())
+    }
+    if box is .Some(at) {
+        let inside = places_saved(comps.entries[at].tag, mut books)
+        shell = filled_with(mut books, shell, inside.view_of())
+    }
+    if bundle is .Some(at) && comps.entries[at].tag is .List { list } {
+        let items: Vec<ItemStack> = []
+        for entry in list.items.view_of() {
+            if entry is .Compound { compound: one } { items.push(read_slot(one, mut books)) }
+        }
+        shell = pack_bundle(mut books, shell, items.view_of())
+    }
+    shell.data.extra
 }
 
 /// The contents a client sends with a stack, from after the component's number, and where they end.

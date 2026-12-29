@@ -17,9 +17,36 @@ pub fn use_spawn_egg(mut conn: ConnState, mut host: WorldHost) -> Option<str> {
     if conn.game_mode > 1 || conn.dimension != DIM_OVERWORLD { return .Some(CLICK_FAIL) }
     let eid: i32 = host.put_mob(kind, pos.x.to_f64() + 0.5, pos.y.to_f64(), pos.z.to_f64() + 0.5, 3)
     let .Some(mi) = host.mobs.find_index_by_id(eid) else { return .Some(CLICK_PASS) }
+    // EntityType.create rolls the facing before the group and passenger rolls.
+    let yaw = wrap_degrees(next_float(mut host.dice) * 360.0f32)
+    let moving = host.mobs.mobs.view_of_mut()
+    moving.yaw[mi] = yaw
     let luck: f32 = luck_now(host)
     let _ = give_birth(mut host, mi, Birth.Egg, luck, .None)
     spend_held(mut conn, host.books)
     used(mut conn, held)
     .Some(CLICK_CONSUME)
+}
+
+/// @derived net/minecraft/world/entity/monster/Strider.spawnJockey
+/// @derived net/minecraft/world/entity/monster/Strider.finalizeSpawn
+priv fn egg_rider(mut host: WorldHost, mount: u64, name: str, young: bool, luck: f32) {
+    let .Some(kind) = mc_tick.parse_mob_kind(name) else { return }
+    let mv = host.mobs.mobs.view_of()
+    let (vehicle, x, y, z, yaw) = (mv.id[mount], mv.x[mount], mv.y[mount], mv.z[mount], mv.yaw[mount])
+    let id = host.put_mob(kind, x, y, z, 3)
+    let .Some(mi) = host.mobs.find_index_by_id(id) else { return }
+    let rider = host.mobs.mobs.view_of_mut()
+    rider.yaw[mi] = yaw
+    if name == "strider" {
+        make_young(mut host, mi)
+        let _ = give_birth(mut host, mi, Birth.Jockey, luck, .None)
+    } else {
+        let group = Litter { kin: if young { 1 } else { 0 } }
+        let _ = give_birth(mut host, mi, Birth.Jockey, luck, .Some(group))
+        let tags = mob_tags(host, mi)
+        set_gear(mut tags, MAIN_HAND, one_item("warped_fungus_on_a_stick"))
+        be_as_tagged(mut host, mi, move tags)
+    }
+    host.mech.riders.push((id, vehicle))
 }

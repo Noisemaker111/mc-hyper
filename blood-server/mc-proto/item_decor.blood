@@ -265,6 +265,12 @@ pub fn read_decor(buf: [u8], pos: u64, component: i32, mut data: ItemData) -> Op
         data.dye = rgb.to_u64().to_i64().to_i32() + 1
         return .Some(end)
     }
+    if component == COMPONENT_MAP_POST_PROCESSING {
+        let (v, end) = read_varint(buf, pos)?
+        if v < 0 || v > 1 { fail WireError.InvalidData }
+        data.map_post = v + 1
+        return .Some(end)
+    }
     if component == COMPONENT_MAP_ID || component == COMPONENT_BASE_COLOR {
         let (v, end) = read_varint(buf, pos)?
         if v < 0 { fail WireError.InvalidData }
@@ -403,7 +409,7 @@ pub fn push_decor(mut comps: anvil.NbtCompound, data: ItemData) {
         for i in 0u64..rocket_stars(data) {
             stars.push(anvil.NbtTag.Compound { compound: explosion_nbt(star_at(data, i)) })
         }
-        rocket.push("explosions", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move stars) })
+        if !stars.is_empty() { rocket.push("explosions", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move stars) }) }
         comps.push("minecraft:fireworks", anvil.NbtTag.Compound { compound: move rocket })
     } else if star_at(data, 0u64).present() {
         comps.push("minecraft:firework_explosion", anvil.NbtTag.Compound { compound: explosion_nbt(star_at(data, 0u64)) })

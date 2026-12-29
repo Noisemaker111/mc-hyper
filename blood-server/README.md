@@ -76,7 +76,13 @@ Dispensers launch all twelve projectile items. Arrows keep their ammunition for 
 
 Snowballs, eggs, ender pearls, experience bottles, wind charges and thrown potions share a flight and collision pass. Throws use the current pose for eye height. Pearls and wind charges have separate cooldowns. These short-lived projectiles are not saved across a restart.
 
-Bows and crossbows use the ammunition in hand or inventory. A loaded crossbow keeps the projectile stacks through a save or a slot update. Rockets can boost gliding players and Eyes of Ender fly toward the nearest stronghold in a normal Overworld. Empty maps allocate a chart, bottles draw water, and using a filled bundle drops its contents.
+Bows and crossbows use the ammunition in hand or inventory. A loaded crossbow keeps the projectile stacks through a save or a slot update. Rockets can boost gliding players and Eyes of Ender fly toward the nearest stronghold in a normal Overworld. Bottles draw water. A strider from an egg can arrive carrying a young strider or a zombified piglin with a warped fungus on a stick.
+
+Right-clicking with a bundle or on a bundle moves what fits. Stack limits, nested bundles and bees determine the space used. The contents keep their order through a slot update and a save. Using a filled bundle drops its contents.
+
+A compass used on a lodestone remembers the position and dimension. It loses its target when the player returns to the same dimension and the loaded block is gone. Eight sheets of paper around a filled map make a scaled copy when taken. Maps still do not paint new terrain as players travel.
+
+Shears wear even on grass that breaks instantly. A mace smash ends the fall even when the weapon breaks. After hitting a grounded target, the next landing throws up particles from the floor.
 
 A fishing rod casts one hook per player, pulls caught items and bodies, and rolls the fishing loot table on a bite. Riders steer saddled pigs and striders with the matching stick. Mount movement uses the rider’s vehicle packets. The fishing approach particles are still missing.
 

@@ -1,0 +1,101 @@
+namespace mc_proto
+
+/// @derived net/minecraft/core/component/DataComponents.BUNDLE_CONTENTS
+const COMPONENT_BUNDLE_CONTENTS: i32 = 30
+
+fn is_bundle(st: ItemStack) -> bool {
+    !st.is_empty() && item_name_1211(st.item_id) == "bundle"
+}
+
+/// Keep the same item order in the saved component and its stream codec.
+/// @derived net/minecraft/world/item/component/BundleContents.STREAM_CODEC
+fn pack_bundle(mut books: BookStore, st: ItemStack, stacks: [ItemStack]) -> ItemStack {
+    let bare = st
+    if books.extras.at(st.data.extra) is .Some(at) && books.extras.all[at].saved.find_index("minecraft:bundle_contents").is_some() {
+        bare.data.extra = books.extras.all[at].beside
+    }
+    if stacks.is_empty() { return bare }
+    let saved: Vec<anvil.NbtTag> = []
+    let wire = std.bytes.Bytes.new()
+    write_varint(mut wire, COMPONENT_BUNDLE_CONTENTS)
+    write_varint(mut wire, stacks.len().to_i32())
+    for item in stacks {
+        saved.push(saved_stack(item, books))
+        write_wire_slot(mut wire, item, books)
+    }
+    bare.data.extra = books.extras.filled(bare.data.extra, .List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move saved) }, wire.view_of(), "minecraft:bundle_contents")
+    bare
+}
+
+fn bundle_load(mut books: BookStore, stacks: [ItemStack]) -> i32 {
+    let used: i32 = 0
+    for st in stacks {
+        let weight = bundle_cost(mut books, st)
+        if weight <= 0 || st.count > (64 - used) / weight { return 64 }
+        used += weight * st.count
+    }
+    used
+}
+
+priv fn bundle_cost(mut books: BookStore, st: ItemStack) -> i32 {
+    if st.is_empty() || item_name_1211(st.item_id).ends_with("shulker_box") { return 0 }
+    if is_bundle(st) {
+        let items = bundled(mut books, st)
+        return mc_rules.bundle_weight(st.limit(), .Some(bundle_load(mut books, items.view_of())), false)
+    }
+    let bees = false
+    if books.extras.at(st.data.extra) is .Some(at) && books.extras.all[at].saved.get_view("minecraft:bees") is .Some(.List { list }) { bees = !list.items.is_empty() }
+    mc_rules.bundle_weight(st.limit(), .None, bees)
+}
+
+/// Either the cursor or the slot holds the bundle. A right click is consumed even if full.
+/// @derived net/minecraft/world/item/BundleItem.overrideOtherStackedOnMe
+/// @derived net/minecraft/world/item/BundleItem.overrideStackedOnOther
+fn bundle_click(mut host: WorldHost, mut conn: ConnState, mut slot: ItemStack, mut cursor: ItemStack, layout: mc_rules.MenuLayout, at: u64, right: bool) -> bool {
+    if !right || at >= layout.slots { return false }
+    let carried = is_bundle(cursor)
+    if !carried && !is_bundle(slot) { return false }
+    let bag = if carried { cursor } else { slot }
+    let other = if carried { slot } else { cursor }
+    if !carried && mc_rules.room_for(layout, at, bag, false) == 0 { return false }
+    let contents = bundled(mut host.books, bag)
+    let taking = other.is_empty()
+    let room = if taking && !contents.is_empty() {
+        if carried { mc_rules.room_for(layout, at, contents[0], false) } else { contents[0].limit() }
+    } else { 0 }
+    let used = bundle_load(mut host.books, contents.view_of())
+    let each = bundle_cost(mut host.books, other)
+    let moved = mc_rules.bundle_move(mut contents, mut other, used, each, room)
+    if moved != 0 {
+        let updated = pack_bundle(mut host.books, bag, contents.view_of())
+        if carried { cursor = updated; slot = other } else { slot = updated; cursor = other }
+    }
+    if moved != 0 || taking && carried {
+        let name = if taking { "item.bundle.remove_one" } else { "item.bundle.insert" }
+        let pitch = 0.8f32 + next_float(mut conn.personal) * 0.4f32
+        note_sound(mut host, conn.dimension, (conn.x, conn.y, conn.z), sound_id(name), SOURCE_PLAYERS, (0.8f32, pitch), 0)
+    }
+    true
+}
+
+/// A player window routes ordinary clicks through its crafting and armour handlers.
+/// @derived net/minecraft/world/inventory/InventoryMenu
+fn player_bundle_click(c: ConnState, pkt: ClickContainerPacket) -> bool {
+    if pkt.window_id != 0u8 || pkt.mode != 0 || pkt.button != 1i8 || pkt.slot < 1i16 || pkt.slot > 45i16 { return false }
+    if is_bundle(c.carried) { return true }
+    let at = pkt.slot.to_u64()
+    if at < 5u64 { return is_bundle(c.craft_grid[at - 1u64]) }
+    if at < 9u64 { return false }
+    if at == 45u64 { return is_bundle(c.offhand) }
+    is_bundle(c.hotbar[inv_index(at - 9u64)])
+}
+
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.tryItemClickBehaviourOverride
+fn bundle_override(mut conn: ConnState, mut host: WorldHost, kind: i32, first: u64, mut cells: Vec<ItemStack>, mut cursor: ItemStack, pkt: ClickContainerPacket) -> bool {
+    if pkt.mode != 0 || pkt.button != 1i8 || pkt.slot < 0i16 || pkt.slot.to_u64() >= cells.len() { return false }
+    let at = pkt.slot.to_u64()
+    let layout = mc_rules.MenuLayout { kind, first, slots: cells.len() }
+    if !bundle_click(mut host, mut conn, mut cells[at], mut cursor, layout, at, true) { return false }
+    conn.menu.drag.clear()
+    true
+}

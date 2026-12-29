@@ -27,6 +27,8 @@ priv struct Newborn {
     own: JavaRandom
     luck: f32
     hard: bool
+    /// A passenger selected by the mount's birth roll, before either is added to the world.
+    passenger: Option<(str, bool)> = .None
 }
 
 /// From nothing to one: how much the difficulty, the days gone by, the time players have spent in a place and the moon add to what is
@@ -487,10 +489,11 @@ priv fn Newborn.is_born(mut b: Newborn, why: Birth, given: Option<Litter>, at: m
             if tag_is_young(b.tags) { return b.as_any_that_grows(given, 0.05f32) }
             let l: Litter = given ?? Litter { young: 0.05f32 }
             if java_next_int(mut b.world, 30) == 0 {
-                let _ = next_float(mut b.world)
+                b.passenger = .Some(("zombified_piglin", next_float(mut b.world) < 0.05f32))
                 b.flag("Saddle", true)
                 l = Litter { young: 0.0f32 }
             } else if java_next_int(mut b.world, 10) == 0 {
+                b.passenger = .Some(("strider", true))
                 l = Litter { young: 0.0f32 }
             } else {
                 l = Litter { young: 0.5f32 }
@@ -743,7 +746,9 @@ pub fn give_birth(mut host: WorldHost, mi: u64, why: Birth, luck: f32, litter: O
     let home = mc_world.biome_kinds(biome_at(host, at).replace("minecraft:", ""))
     let b = newborn(host, mi, luck)
     let l = b.is_born(why, litter, at, home.view_of(), host.full_day_time(), host.world_age)
+    let rider = b.passenger.clone()
     settle_born(mut host, mi, move b)
+    if why is .Egg && rider is .Some((name, young)) { egg_rider(mut host, mi, name, young, luck) }
     l
 }
 
