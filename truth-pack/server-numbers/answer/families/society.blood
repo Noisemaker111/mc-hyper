@@ -42,15 +42,47 @@ priv fn society_gossip(words: Vec<str>, name: str, mut out: std.bytes.Bytes) {
 /// An offer, as `AskTrades.said` and what `AskSociety` adds to it.
 priv fn society_offer(t: MerchantTrade, books: BookStore) -> str {
     let price: ItemStack = t.price()
-    let one = [t.cost_a, t.output, price]
-    let said: Vec<str> = []
-    for s in one { said.push("${books.pack.item_name(s.item_id).replace("minecraft:", "")}*${s.count}") }
-    let second: str = if t.cost_b.is_empty() { "" } else { "+${books.pack.item_name(t.cost_b.item_id).replace("minecraft:", "")}*${t.cost_b.count}" }
-    "${said[0u64]}$second>${said[1u64]}|uses:${t.max_uses}|xp:${t.xp}|dearer:${asked_number(t.price_multiplier.to_f64())}|pays-xp:true|used:${t.uses}|wanted:${t.demand}|off:${t.special}|asks:${said[2u64]}"
+    let a: str = asked_stack(t.cost_a, books.extras)
+    let second: str = if t.cost_b.is_empty() { "" } else { "+${asked_stack(t.cost_b, books.extras)}" }
+    let res: str = asked_stack(t.output, books.extras)
+    let p: str = asked_stack(price, books.extras)
+    "$a$second>$res|uses:${t.max_uses}|xp:${t.xp}|dearer:${asked_number(t.price_multiplier.to_f64())}|pays-xp:true|used:${t.uses}|wanted:${t.demand}|off:${t.special}|asks:$p"
+}
+
+priv fn society_inv_tag(inv: [ItemStack], books: BookStore) -> anvil.NbtTag {
+    let items: Vec<anvil.NbtTag> = []
+    for st in inv {
+        if !st.is_empty() { items.push(stack_tag(st, books)) }
+    }
+    anvil.NbtTag.List { list: anvil.NbtList.new(10u8, move items) }
+}
+
+priv fn society_parse_inv(has: str) -> Vec<ItemStack> {
+    let inv: Vec<ItemStack> = []
+    for part in has.split("+") {
+        if part.is_empty() { continue }
+        let kv = part.split(":")
+        let item_id: i32 = item_id_1211(kv[0u64]) ?? 0
+        let count: i32 = if kv.len() > 1u64 { made_int(kv[1u64]).to_i32() } else { 1 }
+        if item_id != 0 && count > 0 { inv.push(ItemStack { item_id, count }) }
+    }
+    while inv.len() < 8u64 { inv.push(ItemStack.empty()) }
+    inv
 }
 
 fn Asking.answer_villager(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, asks: str, words: Vec<str>) {
-    let known: Vec<str> = ["getPlayerReputation", "onReputationEventFrom", "updateSpecialPrices", "shouldRestock", "restock", "gossip", "setLastHurtByMob"]
+    if asks == "wantsToPickUp" {
+        let job: str = asked_word(words, "job")
+        let empty_inv: Vec<ItemStack> = []
+        let said: Vec<str> = []
+        for item in ITEM_NAMES_1211.split(" ") {
+            if villager_wants(job, empty_inv.view_of(), asked_item(item)) { said.push(item.clone()) }
+        }
+        said.sort()
+        out.push_str(asked_list(said))
+        return
+    }
+    let known: Vec<str> = ["getPlayerReputation", "onReputationEventFrom", "updateSpecialPrices", "shouldRestock", "restock", "gossip", "setLastHurtByMob", "canBreed", "eatAndDigestFood", "increaseMerchantCareer", "rewardTradeXp"]
     if !known.contains(asks) {
         out.push_byte(63u8)
         return
@@ -67,11 +99,20 @@ fn Asking.answer_villager(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
     let eid: i32 = asked_helper(mut host, "villager", 1.0, 0.0)
     let v = VillagerTradeState.new()
     v.job = place_of(VILLAGER_JOBS_1211, "farmer")
-    let offers: bool = asks == "updateSpecialPrices" || asks == "shouldRestock" || asks == "restock"
-    if offers {
+    let offers: bool = asks == "updateSpecialPrices" || asks == "shouldRestock" || asks == "restock" || asks == "increaseMerchantCareer"
+    if offers || asks == "rewardTradeXp" {
         if asks == "updateSpecialPrices" { v.level = 2 }
+        if asks == "increaseMerchantCareer" && !asked_word(words, "level").is_empty() { v.level = made_int(asked_word(words, "level")).to_i32() }
+        if asks == "rewardTradeXp" && !asked_word(words, "xp").is_empty() {
+            v.xp = made_int(asked_word(words, "xp")).to_i32()
+            if v.xp > 100 { v.level = 4 }
+        }
         let dice = JavaRandom.from_long(5i64)
         add_offers(mut v, mut dice)
+    }
+    let inv: Vec<ItemStack> = if asks == "canBreed" || asks == "eatAndDigestFood" { society_parse_inv(asked_word(words, "has")) } else { [] }
+    if asks == "canBreed" || asks == "eatAndDigestFood" {
+        v.food = made_int(asked_word(words, "fed")).to_i32()
     }
     let now: i64 = 20000i64
     match asks {
@@ -95,20 +136,53 @@ fn Asking.answer_villager(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
     }
     host.mech.villagers.insert(eid, move v)
     let .Some(mi) = host.mobs.find_index_by_id(eid) else { return }
+    if asks == "eatAndDigestFood" {
+        set_mob_tag(mut host, mi, "Inventory", society_inv_tag(inv.view_of(), host.books))
+    }
     keep_dice(mut host, mi, JavaRandom.from_long(seed))
     let before = asked_state(host, mi)
-    let seen: Map<str, str> = Map.new<str, str>()
-    if asks == "setLastHurtByMob" && asked_word(words, "by") == "player" {
-        let mv = host.mobs.mobs.view_of_mut()
-        mv.hurt_by[mi] = slots[1u64].conn.entity_id
-        villager_wronged(mut slots, mut host, mi, 1u64, false)
+    let world_before = asked_command_world(host)
+    let known: Set<i32> = Set.new()
+    for o in host.mech.orbs.view_of() { let _ = known.insert(o.entity_id) }
+    for d in host.drops.items.view_of() { let _ = known.insert(d.entity_id) }
+    let mv_k = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() {
+        if mv_k.alive[i] != mc_tick.MOB_GONE { let _ = known.insert(mv_k.id[i]) }
     }
+    let seen: Map<str, str> = Map.new<str, str>()
     let .Some(w) = host.mech.villagers.remove(eid) else { return }
     match asks {
+        "setLastHurtByMob" => {
+            let by: str = asked_word(words, "by")
+            let by_eid: i32 = if by == "player" { slots[1u64].conn.entity_id } else { host.loot.salt = 5; asked_helper(mut host, by, 3.0, 0.0) }
+            let h_low: i64 = if by == "player" { low } else { 5i64 ^ asked_resource_hash(by) }
+            let who_uuid: [i32; 4] = [0, 7, (h_low >> 32i64).to_i32(), ((h_low << 32i64) >> 32i64).to_i32()]
+            villager_hurt_by(mut host, mi, by_eid, who_uuid, mut w)
+        },
         "onReputationEventFrom" => for _ in 0i64..made_int(asked_word(words, "times")) { w.thinks(about, asked_word(words, "event")) },
         "updateSpecialPrices" => w.greet(about, made_int(asked_word(words, "hero-of-the-village")).to_i32() + 1),
         "shouldRestock" => { seen.insert("answer", yes_no(w.should_restock(now, 6000i64))) },
         "restock" => w.restock(now),
+        "canBreed" => {
+            let age_s: str = asked_word(words, "age")
+            let age: i32 = if !age_s.is_empty() { made_int(age_s).to_i32() } else { 0 }
+            let sleeping: bool = asked_word(words, "asleep") == "1"
+            seen.insert("answer", yes_no(villager_can_breed(w, inv.view_of(), age, sleeping)))
+        },
+        "eatAndDigestFood" => {
+            villager_digest(mut w, mut inv)
+            set_mob_tag(mut host, mi, "Inventory", society_inv_tag(inv.view_of(), host.books))
+        },
+        "increaseMerchantCareer" => {
+            let dice = JavaRandom.from_long(seed)
+            villager_promote(mut w, mut dice)
+        },
+        "rewardTradeXp" => {
+            let idx: u64 = made_int(asked_word(words, "offer")).to_u64()
+            let earned: i32 = if idx < w.trades.len() { w.trades[idx].xp } else { 0 }
+            keep_dice(mut host, mi, JavaRandom.from_long(seed))
+            reward_trade(mut host, eid, mut w, earned)
+        },
         "gossip" => {
             let other = VillagerTradeState.new()
             for g in asked_word(words, "other").split(",").view_of() {
@@ -126,6 +200,9 @@ fn Asking.answer_villager(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
     if offers { for i in 0u64..w.trades.len() { seen.insert("offer.$i", society_offer(w.trades[i], host.books)) } }
     host.mech.villagers.insert(eid, move w)
     asked_difference(before, asked_state(host, mi), mut seen)
+    asked_difference(world_before, asked_command_world(host), mut seen)
+    let born = command_born(host, known)
+    if !born.is_empty() { seen.insert("came", born) }
     asked_clear(mut host, mut slots)
     asked_say(seen, mut out)
 }

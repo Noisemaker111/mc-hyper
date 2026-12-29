@@ -154,10 +154,21 @@ priv fn asked_feat(mut host: WorldHost, mut slots: Vec<SessionSlot>, words: Vec<
             .Some(Feat { trigger, item: held_item(held, host.books), who: [("entity", [move met])] })
         },
         "using_item" => {
-            let _ = asked_seen(mut host, who, 0.0)
-            if host.mobs.find_index_by_id(asked_helper(mut host, who, 0.0, 3.0)) is .Some(_) {}
+            let eid: i32 = asked_helper(mut host, who, 0.0, 3.0)
+            if eid != 0 && asked_word(words, "looked-at") == "1" {
+                let h: f64 = if mc_world.entity_number(who) is .Some(tid) { mc_world.kind_height(tid) } else { 1.0 }
+                let dy: f64 = (h * 0.5) - 1.62
+                slots[0u64].conn.yaw = 0.0f32
+                slots[0u64].conn.pitch = (-std.f64.atan2(dy, 3.0) * (180.0 / std.f64.PI)).to_f32()
+            }
             slots[0u64].conn.hotbar[0u64] = held
             .Some(Feat { trigger, item: held_item(held, host.books) })
+        },
+        "tame_animal" => {
+            let met: Seen = asked_seen(mut host, who, 2.0)
+            let coat: str = asked_word(words, "coat")
+            if !coat.is_empty() { met.tags.set("variant", anvil.NbtTag.String { v: "minecraft:$coat" }) }
+            .Some(Feat { trigger, who: [("entity", [move met])] })
         },
         "bred_animals" => {
             let kinds = who.split(",")
@@ -172,7 +183,14 @@ priv fn asked_feat(mut host: WorldHost, mut slots: Vec<SessionSlot>, words: Vec<
             let rides: str = asked_word(words, "rides")
             if !rides.is_empty() {
                 let eid: i32 = asked_helper(mut host, rides, 0.0, 0.0)
-                if eid != 0 { slots[0u64].conn.seated_on = eid }
+                if eid != 0 {
+                    slots[0u64].conn.seated_on = eid
+                    let with_mob: str = asked_word(words, "with")
+                    if !with_mob.is_empty() {
+                        let companion: i32 = asked_helper(mut host, with_mob, 0.0, 0.0)
+                        if companion != 0 { host.mech.riders.push((companion, eid)) }
+                    }
+                }
             }
             .Some(Feat { trigger })
         },
@@ -212,6 +230,62 @@ priv fn asked_feat(mut host: WorldHost, mut slots: Vec<SessionSlot>, words: Vec<
             }
             let left: i32 = asked_int(words, "left")
             .Some(Feat { trigger, item: Held { item: held }, counts: [("durability", (max_damage(held.item_id) - left).to_f64()), ("delta", (-left).to_f64())] })
+        },
+        "hero_of_the_village" | "voluntary_exile" | "avoid_vibration" => .Some(Feat { trigger }),
+        "kill_mob_near_sculk_catalyst" => {
+            let far: f64 = if asked_word(words, "far").is_empty() { 2.0 } else { asked_int(words, "far").to_f64() }
+            let met: Seen = asked_seen(mut host, who, far)
+            let blow = asked_strike(mut host, slots[0u64].conn, asked_word(words, "by"), far, 5.0f32)
+            .Some(Feat { trigger, who: [("entity", [move met])], blow: move blow })
+        },
+        "slide_down_block" => {
+            let state: u32 = block_named(block)
+            .Some(Feat { trigger, about: mc_world.state_name(state), spot: .Some(Spot { x: here[0u64], y: here[1u64], z: here[2u64], dim: dim_resource_name(DIM_OVERWORLD), block: state }) })
+        },
+        "allay_drop_item_on_block" => {
+            let state: u32 = block_named(block)
+            let _ = try host.set_block(beside, state)
+            .Some(block_feat(mut host, trigger, DIM_OVERWORLD, beside, state, held))
+        },
+        "thrown_item_picked_up_by_entity" | "thrown_item_picked_up_by_player" => {
+            let met: Seen = asked_seen(mut host, who, 2.0)
+            .Some(Feat { trigger, item: held_item(held, host.books), who: [("entity", [move met])] })
+        },
+        "channeled_lightning" => {
+            let met: Seen = asked_seen(mut host, who, 2.0)
+            .Some(Feat { trigger, who: [("victims", [move met])] })
+        },
+        "lightning_strike" => {
+            if asked_word(words, "far") == "20" { slots[0u64].conn.x = (ASKED_X + 22).to_f64() }
+            let bolt: Seen = see_thing(mut host, "lightning_bolt", DIM_OVERWORLD, ASKED_X.to_f64() + 3.5, ASKED_Y.to_f64(), ASKED_Z.to_f64() + 0.5)
+            let bys: Seen = asked_seen(mut host, who, 2.0)
+            .Some(Feat { trigger, who: [("lightning", [move bolt]), ("bystander", [move bys])] })
+        },
+        "cured_zombie_villager" => {
+            let z: Seen = asked_seen(mut host, "zombie_villager", 2.0)
+            let v: Seen = asked_seen(mut host, "villager", 2.0)
+            .Some(Feat { trigger, who: [("zombie", [move z]), ("villager", [move v])] })
+        },
+        "fall_after_explosion" => {
+            let up: f64 = asked_int(words, "up").to_f64()
+            let cause: Seen = asked_seen(mut host, asked_word(words, "by"), 1.0)
+            .Some(Feat { trigger, began: .Some(spot_at(mut host, DIM_OVERWORLD, here[0u64], here[1u64] + up, here[2u64])), who: [("cause", [move cause])] })
+        },
+        "ride_entity_in_lava" => {
+            let rides: str = asked_word(words, "rides")
+            if !rides.is_empty() {
+                let eid: i32 = asked_helper(mut host, rides, 0.0, 0.0)
+                if eid != 0 { slots[0u64].conn.seated_on = eid }
+            }
+            .Some(Feat { trigger, began: .Some(spot_at(mut host, DIM_OVERWORLD, here[0u64] + asked_int(words, "far").to_f64(), here[1u64], here[2u64])) })
+        },
+        "bee_nest_destroyed" => {
+            let state: u32 = block_named(block)
+            let tool: ItemStack = asked_item("diamond_axe")
+            if asked_word(words, "silk") == "1" {
+                if enchantment_name_to_id("silk_touch") is .Some(st) { set_enchants(mut tool.data, [ItemEnchantment { id: st, level: 1 }]) }
+            }
+            .Some(Feat { trigger, about: mc_world.state_name(state), item: held_item(tool, host.books), counts: [("num_bees_inside", asked_int(words, "bees").to_f64())] })
         },
         "effects_changed" => {
             let names: Vec<str> = if asked_word(words, "effects") == "all" {

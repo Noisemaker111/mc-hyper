@@ -21,6 +21,24 @@ priv fn raid_hero_uuid(seed: i64) -> Vec<i32> {
     uuid_ints(u.view_of())
 }
 
+priv fn raid_village_beds(mut host: WorldHost) {
+    let bed: u32 = shape_with(block_named("red_bed"), "part", "head")
+    for dx in -3i32..3i32 {
+        let _ = try host.set_block(mc_world.BlockPos { x: ASKED_X + dx, y: ASKED_Y, z: ASKED_Z + 4 }, bed)
+    }
+}
+
+priv fn raid_known_ids(host: WorldHost) -> Set<i32> {
+    let known: Set<i32> = Set.new()
+    for o in host.mech.orbs.view_of() { let _ = known.insert(o.entity_id) }
+    for d in host.drops.items.view_of() { let _ = known.insert(d.entity_id) }
+    let mv = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() {
+        if mv.alive[i] != mc_tick.MOB_GONE { let _ = known.insert(mv.id[i]) }
+    }
+    known
+}
+
 priv fn raid_setup_two(mut host: WorldHost, hurt: f32, strayed: bool) -> (u64, u64) {
     let ri: u64 = host.mech.raids.len()
     host.mech.raids.push(VillageRaid {
@@ -29,6 +47,7 @@ priv fn raid_setup_two(mut host: WorldHost, hurt: f32, strayed: bool) -> (u64, u
         groups: 2,
         omen: 1,
         started: true,
+        dice: JavaRandom.from_long(7i64),
     })
     let first_mi: u64 = 0u64
     for n in 0i32..2i32 {
@@ -64,12 +83,23 @@ fn Asking.route_raids(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     if thing.starts_with("raid/") {
         let method: str = thing[5u64..thing.len()].clone()
         let supported: bool = match method {
-            "absorbRaidOmen" | "stop" | "addHeroOfTheVillage" | "save" | "Raids.getNearbyRaid" | "Raids.canJoinRaid" | "updateBossbar" | "updateRaiders" | "removeFromRaid" => true,
+            "absorbRaidOmen" | "stop" | "addHeroOfTheVillage" | "save" | "Raids.getNearbyRaid" | "Raids.canJoinRaid" | "updateBossbar" | "updateRaiders" | "removeFromRaid" | "findRandomSpawnPos" | "moveRaidCenterToNearbyVillageSection" | "spawnGroup" | "joinRaid" | "tick" | "Raids.createOrExtendRaid" | "Raids.tick" => true,
             _ => false,
         }
         if !supported { return false }
         let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 1i64 }
+        a.asked_floor(mut host)
         asked_scene(mut host, mut slots, seed)
+        slots[0].active = false
+        slots[1].conn.x = ASKED_X.to_f64() + 0.5
+        slots[1].conn.y = ASKED_Y.to_f64()
+        slots[1].conn.z = ASKED_Z.to_f64() + 0.5
+        let hero_u = std.bytes.Bytes.with_capacity(16u64)
+        write_i64_be(mut hero_u, 7i64)
+        write_i64_be(mut hero_u, seed ^ -913320236i64)
+        slots[1].conn.uuid = std.bytes.Bytes.into_vec(move hero_u)
+        host.rules = GameRules.new()
+        host.rules.difficulty = DIFFICULTY_NORMAL
         host.mobs.next_entity_id = 1001
         host.mech.raids = []
         let seen: Map<str, str> = Map.new<str, str>()
@@ -77,7 +107,7 @@ fn Asking.route_raids(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
             "absorbRaidOmen" => {
                 let omen: i32 = (std.num.parse_i64(asked_word(words, "omen")) catch { _ => 0i64 }).to_i32()
                 let eff: i32 = (std.num.parse_i64(asked_word(words, "effect")) catch { _ => -1i64 }).to_i32()
-                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 0, omen, started: false })
+                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 0, omen, started: false, dice: JavaRandom.from_long(7i64) })
                 let ok: bool = if eff >= 0 {
                     let before_omen: i32 = host.mech.raids[0u64].omen
                     raid_absorb(mut host.mech.raids[0u64], eff)
@@ -91,7 +121,7 @@ fn Asking.route_raids(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
                 for dx in -3i32..3i32 {
                     let _ = try host.set_block(mc_world.BlockPos { x: ASKED_X + dx, y: ASKED_Y, z: ASKED_Z + 4 }, bed)
                 }
-                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 2, omen: 3, started: true })
+                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 2, omen: 3, started: true, dice: JavaRandom.from_long(7i64) })
                 raid_stop(mut host.mech.raids[0u64])
                 let stopped: bool = host.mech.raids[0u64].status == "stopped"
                 let over: bool = host.mech.raids[0u64].status == "victory" || host.mech.raids[0u64].status == "loss"
@@ -105,14 +135,14 @@ fn Asking.route_raids(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
                 raid_state_report(host, 0u64, mut seen)
             },
             "addHeroOfTheVillage" => {
-                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 0, omen: 3, started: false })
+                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 0, omen: 3, started: false, dice: JavaRandom.from_long(7i64) })
                 raid_hero(mut host.mech.raids[0u64], raid_hero_uuid(seed).view_of())
                 raid_state_report(host, 0u64, mut seen)
             },
             "save" => {
                 let omen: i32 = (std.num.parse_i64(asked_word(words, "omen")) catch { _ => 3i64 }).to_i32()
                 let waves: i32 = (std.num.parse_i64(asked_word(words, "waves")) catch { _ => 2i64 }).to_i32()
-                let r = VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: waves, omen, started: true }
+                let r = VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: waves, omen, started: true, dice: JavaRandom.from_long(7i64) }
                 raid_hero(mut r, raid_hero_uuid(seed).view_of())
                 let saved = raid_save(r)
                 host.mech.raids.push(raid_load(saved))
@@ -121,14 +151,14 @@ fn Asking.route_raids(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
             "Raids.getNearbyRaid" => {
                 let far: i32 = (std.num.parse_i64(asked_word(words, "far")) catch { _ => 0i64 }).to_i32()
                 let within: i32 = (std.num.parse_i64(asked_word(words, "within")) catch { _ => 9216i64 }).to_i32()
-                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 0, omen: 1, started: false })
+                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 0, omen: 1, started: false, dice: JavaRandom.from_long(7i64) })
                 let found = nearby_raid(host, mc_world.BlockPos { x: ASKED_X + far, y: ASKED_Y, z: ASKED_Z }, within)
                 seen.insert("answer", if found.is_some() { "one" } else { "none" })
             },
             "Raids.canJoinRaid" => {
                 let who: str = asked_word(words, "who")
                 let how: str = asked_word(words, "how")
-                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 0, omen: 1, started: false })
+                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 0, omen: 1, started: false, dice: JavaRandom.from_long(7i64) })
                 let eid: i32 = asked_helper(mut host, who, 2.0, 0.0)
                 if host.mobs.find_index_by_id(eid) is .Some(mi) {
                     if how == "dead" { let mv_d = host.mobs.mobs.view_of_mut(); mv_d.health[mi] = 0.0f32 }
@@ -159,8 +189,119 @@ fn Asking.route_raids(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
                 raid_remove(mut host, ri, first_mi, dead)
                 raid_state_report(host, ri, mut seen)
             },
+            "findRandomSpawnPos" => {
+                let ring: i32 = (std.num.parse_i64(asked_word(words, "ring")) catch { _ => 0i64 }).to_i32()
+                let tries: i32 = (std.num.parse_i64(asked_word(words, "tries")) catch { _ => 20i64 }).to_i32()
+                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 0, omen: 1, started: false, dice: JavaRandom.from_long(7i64) })
+                if raid_spawn_position(mut host, 0u64, ring, tries) is .Some(p) {
+                    seen.insert("answer", "${p.x - ASKED_X},${p.y - ASKED_Y},${p.z - ASKED_Z}")
+                }
+            },
+            "moveRaidCenterToNearbyVillageSection" => {
+                let village: bool = asked_word(words, "village") == "true"
+                if village { raid_village_beds(mut host) }
+                let cx: i32 = if village { ASKED_X + 24 } else { ASKED_X }
+                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: cx, y: ASKED_Y, z: ASKED_Z }, groups: 0, omen: 1, started: false, dice: JavaRandom.from_long(7i64) })
+                move_raid_center(mut host, 0u64)
+                let c = host.mech.raids[0u64].center
+                seen.insert("answer", "${c.x - ASKED_X},${c.y - ASKED_Y},${c.z - ASKED_Z}")
+            },
+            "spawnGroup" => {
+                let wave: i32 = (std.num.parse_i64(asked_word(words, "wave")) catch { _ => 1i64 }).to_i32()
+                let omen: i32 = (std.num.parse_i64(asked_word(words, "omen")) catch { _ => 1i64 }).to_i32()
+                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: wave - 1, omen, started: true, dice: JavaRandom.from_long(7i64) })
+                let known = raid_known_ids(host)
+                raid_spawn_group(mut host, 0u64, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z })
+                let born = command_born(host, known)
+                if !born.is_empty() { seen.insert("came", born) }
+                raid_state_report(host, 0u64, mut seen)
+            },
+            "joinRaid" => {
+                let who: str = asked_word(words, "who")
+                let wave: i32 = (std.num.parse_i64(asked_word(words, "wave")) catch { _ => 2i64 }).to_i32()
+                let already: bool = asked_word(words, "already-here") == "true"
+                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 2, omen: 1, started: true, dice: JavaRandom.from_long(7i64) })
+                let known = raid_known_ids(host)
+                let eid: i32 = if already {
+                    asked_helper(mut host, who, 2.0, 0.0)
+                } else if mc_tick.parse_mob_kind(who) is .Some(kind) {
+                    host.put_mob(kind, 0.0, 0.0, 0.0, 0)
+                } else { 0 }
+                if already && eid != 0 { let _ = known.insert(eid) }
+                if host.mobs.find_index_by_id(eid) is .Some(mi) {
+                    if !already {
+                        let mv_j = host.mobs.mobs.view_of_mut()
+                        mv_j.on_ground[mi] = 0u8
+                    }
+                    let before = asked_state(host, mi)
+                    raid_join_at(mut host, 0u64, mi, wave, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, already)
+                    asked_difference(before, asked_state(host, mi), mut seen)
+                }
+                let born = command_born(host, known)
+                if !born.is_empty() { seen.insert("came", born) }
+                raid_state_report(host, 0u64, mut seen)
+            },
+            "tick" => {
+                let times: i32 = (std.num.parse_i64(asked_word(words, "times")) catch { _ => 1i64 }).to_i32()
+                let diff_s: str = asked_word(words, "difficulty")
+                let peaceful: bool = diff_s == "peaceful"
+                let village: bool = asked_word(words, "village") == "true" || peaceful
+                let omen_s: str = asked_word(words, "omen")
+                let omen: i32 = if !omen_s.is_empty() { (std.num.parse_i64(omen_s) catch { _ => 1i64 }).to_i32() } else { 1 }
+                let beaten: bool = asked_word(words, "beaten") == "1"
+                if peaceful { host.rules.difficulty = DIFFICULTY_PEACEFUL }
+                if village { raid_village_beds(mut host) }
+                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: if beaten { 6 } else { 0 }, omen, started: beaten, dice: JavaRandom.from_long(7i64) })
+                if beaten { raid_hero(mut host.mech.raids[0u64], raid_hero_uuid(seed).view_of()) }
+                let known = raid_known_ids(host)
+                for _ in 0i32..times { raid_tick(mut slots, mut host, 0u64) }
+                let born = command_born(host, known)
+                if !born.is_empty() { seen.insert("came", born) }
+                raid_state_report(host, 0u64, mut seen)
+            },
+            "Raids.createOrExtendRaid" => {
+                let village: bool = asked_word(words, "village") == "true"
+                let eff: i32 = (std.num.parse_i64(asked_word(words, "effect")) catch { _ => 0i64 }).to_i32()
+                let existing: bool = asked_word(words, "raid") == "1"
+                if village { raid_village_beds(mut host) }
+                if existing { host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 0, omen: 1, started: false }) }
+                let got = start_raid(mut slots, mut host, 1u64, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, eff)
+                if !existing {
+                    if got is .Some(ri) {
+                        let c = host.mech.raids[ri].center
+                        seen.insert("answer", "${c.x - ASKED_X},${c.y - ASKED_Y},${c.z - ASKED_Z}")
+                        raid_state_report(host, ri, mut seen)
+                    } else {
+                        seen.insert("answer", "none")
+                    }
+                } else if !host.mech.raids.is_empty() {
+                    raid_state_report(host, 0u64, mut seen)
+                }
+            },
+            "Raids.tick" => {
+                let how: str = asked_word(words, "how")
+                raid_village_beds(mut host)
+                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 0, omen: 1, started: false, dice: JavaRandom.from_long(7i64) })
+                if how == "stopped" { raid_stop(mut host.mech.raids[0u64]) }
+                if how == "ruled-out" && level_rule(host.rules, "disableRaids") is .Some(ri_r) { host.rules.values[ri_r] = "true" }
+                let removed: Vec<VillageRaid> = step_raids(mut slots, mut host)
+                seen.insert("answer", "${host.mech.raids.len()}")
+                if !host.mech.raids.is_empty() {
+                    raid_state_report(host, 0u64, mut seen)
+                } else if !removed.is_empty() {
+                    host.mech.raids.push(removed[0u64].clone())
+                    raid_state_report(host, 0u64, mut seen)
+                }
+            },
             _ => {},
         }
+        let diff = std.bytes.Bytes.new()
+        a.changes(mut host, mut diff, false)
+        if diff.len() > 0u64 && !seen.contains("blocks") {
+            let blocks = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
+            seen.insert("blocks", blocks.replace(" ", "+"))
+        }
+        host.rules = GameRules.new()
         asked_clear(mut host, mut slots)
         asked_say(seen, mut out)
         return true
