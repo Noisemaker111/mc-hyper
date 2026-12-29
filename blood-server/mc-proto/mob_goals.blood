@@ -266,13 +266,13 @@ priv fn goals_of(kind: u8) -> Vec<Goal> {
                 goals.push(Goal { sort: STAND, priority, left: reset.to_i32(), way: reset })
             },
             "RestrictSunGoal" => goals.push(Goal { sort: RESTRICT_SUN, priority }),
-            "FleeSunGoal" => goals.push(Goal { sort: FLEE_SUN, priority, reach: row_number(words[4]) }),
+            "FleeSunGoal" | "Fox$$SeekShelterGoal" => goals.push(Goal { sort: FLEE_SUN, priority, reach: if !words[4].is_empty() { row_number(words[4]) } else { 1.25 } }),
             "MoveTowardsRestrictionGoal" => goals.push(Goal { sort: RETURN_HOME, priority, reach: row_number(words[4]) }),
             _ => {},
         }
         if words[3u64] == "FloatGoal" || words[3u64].ends_with("$$FoxFloatGoal") { goals.push(Goal { sort: FLOAT, priority }) }
         if words[3u64] == "RandomLookAroundGoal" { goals.push(Goal { sort: LOOK_AROUND, priority }) }
-        if words[3u64] != "LookAtPlayerGoal" && words[3u64] != "InteractGoal" { continue }
+        if words[3u64] != "LookAtPlayerGoal" && words[3u64] != "InteractGoal" && words[3u64] != "Fox$$FoxLookAtPlayerGoal" && words[3u64] != "Panda$$PandaLookAtPlayerGoal" { continue }
         let told = words[4u64].split(",")
         let whom: u8 = match told[0u64] {
             "Mob" => AT_MOB,
@@ -628,7 +628,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             if held { continue }
             let starts: bool = match goal.sort {
                 PATROL | TAKE_BANNER | RAID_MARCH | RAID_HOMES | CELEBRATE | HOLD_GROUND => can_raid(slots, mut host, mi, mut m, mut goal, mut dice),
-                MELEE | RANGED | BUCK | CLIMB_SNOW | SIT_DOWN | FOLLOW_OWNER | FLOCK | STOMP_EGG | STALK | SWELL | SQUID_SWIM | SQUID_FLEE | MOVE_VILLAGE | CARAVAN | OFFER_FLOWER | SHOULDER | CAT_BED | CAT_SIT | CAT_RELAX | BREATH_AIR | FIND_WATER | FOLLOW_BOAT | PANDA_BREED | PANDA_AVOID | PANDA_LIE | PANDA_SNEEZE | BEE_HIVE | BEE_FLOWER | WITHER_IDLE | BEG | TRIDENT | DROWNED_BEACH | DROWNED_SWIM_UP | CAST_SPELL | WOLOLO | BLINDNESS_SPELL | TRADE_PLAYER | LOOK_TRADER => approaches(slots, mut host, mi, mut m, mut goal, mut dice),
+                MELEE | RANGED | BUCK | CLIMB_SNOW | SIT_DOWN | FOLLOW_OWNER | FLOCK | STOMP_EGG | STALK | SWELL | SQUID_SWIM | SQUID_FLEE | MOVE_VILLAGE | CARAVAN | OFFER_FLOWER | SHOULDER | CAT_BED | CAT_SIT | CAT_RELAX | BREATH_AIR | FIND_WATER | FOLLOW_BOAT | PANDA_BREED | PANDA_AVOID | PANDA_LIE | PANDA_SNEEZE | BEE_HIVE | BEE_FLOWER | WITHER_IDLE | BEG | TRIDENT | DROWNED_BEACH | DROWNED_SWIM_UP | CAST_SPELL | WOLOLO | BLINDNESS_SPELL | TRADE_PLAYER | LOOK_TRADER | SWIM_PLAYER | ENDERMAN_LEAVE | FOX_FACEPLANT | FOX_STALK | FOX_POUNCE | FOX_SLEEP | SILVERFISH_WAKE => approaches(slots, mut host, mi, mut m, mut goal, mut dice),
                 SLIME_FLOAT | SLIME_TURN | SLIME_ATTACK | SLIME_JUMP => slime_ready(slots, host, mi, m, mut goal),
                 EAT_GRASS => wants_grass(host, mi, mut dice),
                 LEAP => can_leap(slots, host, m, mut goal, mut dice, mi),
@@ -750,10 +750,10 @@ fn goal_holds(sort: u8) -> u8 {
         STOMP_EGG => MOVES | JUMPS,
         STALK => MOVES | LOOKS,
         SWELL | MOVE_VILLAGE | CARAVAN | CAT_BED | CAT_SIT | FIND_WATER | FOLLOW_BOAT | PANDA_AVOID | BEE_FLOWER | DROWNED_BEACH | DROWNED_SWIM_UP => MOVES,
-        OFFER_FLOWER | PANDA_BREED | TRIDENT | CAST_SPELL => MOVES | LOOKS,
-        BREATH_AIR | WITHER_IDLE | TRADE_PLAYER => MOVES | LOOKS | JUMPS,
+        OFFER_FLOWER | PANDA_BREED | TRIDENT | CAST_SPELL | SWIM_PLAYER | FOX_STALK => MOVES | LOOKS,
+        BREATH_AIR | WITHER_IDLE | TRADE_PLAYER | FOX_FACEPLANT | FOX_POUNCE | FOX_SLEEP => MOVES | LOOKS | JUMPS,
         BEG | LOOK_TRADER => LOOKS,
-        SHOULDER | CAT_RELAX | PANDA_LIE | PANDA_SNEEZE | BEE_HIVE | WOLOLO | BLINDNESS_SPELL => 0u8,
+        SHOULDER | CAT_RELAX | PANDA_LIE | PANDA_SNEEZE | BEE_HIVE | WOLOLO | BLINDNESS_SPELL | ENDERMAN_LEAVE | SILVERFISH_WAKE => 0u8,
         STROLL | PANIC | AVOID | RETURN_HOME | FLEE_SUN | PATROL | TAKE_BANNER | RAID_MARCH | RAID_HOMES | CELEBRATE => MOVES,
         LEAP => MOVES | JUMPS,
         RESTRICT_SUN | STAND => 0u8,
@@ -969,7 +969,7 @@ priv fn turn_head(mut m: Mind, x: f64, y: f64, z: f64, walks: bool) -> f32 {
         }
     } else {
         if m.swimming_look { pitch = if walks { last_pitch } else { turned_towards(last_pitch, 0.0f32, 5.0f32) } }
-        m.head = turned_towards(m.head, m.body, m.turn_rate)
+        m.head = turned_towards(m.head, m.body, if m.swimming_look { m.turn } else { m.turn_rate })
     }
     if m.swimming_look { m.swimming_pitch = pitch }
     if walks { m.head = kept_within(m.head, m.body, m.max_yaw) }
