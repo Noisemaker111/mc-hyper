@@ -82,3 +82,55 @@ fn placed_by_hand(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
 }
 
 pub fn item_block_state(item: i32) -> Option<u32> { mc_rules.item_block_state(item) }
+
+/// @derived net/minecraft/world/level/block/StructureBlock.setPlacedBy
+fn name_builder(mut host: WorldHost, pos: mc_world.BlockPos, name: str) {
+    let i = host.block_entities.ensure_at(pos, .Structure)
+    host.block_entities.entries[i].named.set("author", anvil.NbtTag.String { v: name.clone() })
+    host.block_entities.entries[i].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+}
+
+/// @derived net/minecraft/world/level/block/entity/StructureBlockEntity.loadAdditional
+priv fn structure_tags(given: anvil.NbtCompound) -> anvil.NbtCompound {
+    let out = anvil.NbtCompound.new()
+    for field in ["name", "author", "metadata"] {
+        let text = pd_str(given, field)
+        out.push(field.clone(), anvil.NbtTag.String { v: if field == "name" && !text.is_empty() { full_id(text) } else { text } })
+    }
+    for key in ["posX", "posY", "posZ", "sizeX", "sizeY", "sizeZ"] {
+        let lo = if key.starts_with("pos") { -48 } else { 0 }
+        out.push(key.clone(), anvil.NbtTag.Int { v: std.num.clamp(mc_world.compound_int_or(given, key, 0), lo, 48) })
+    }
+    for (key, names) in [("rotation", "NONE CLOCKWISE_90 CLOCKWISE_180 COUNTERCLOCKWISE_90"), ("mirror", "NONE LEFT_RIGHT FRONT_BACK"), ("mode", "DATA SAVE LOAD CORNER")] {
+        let name = pd_str(given, key)
+        let valid = names.split(" ")
+        out.push(key.clone(), anvil.NbtTag.String { v: if valid.contains(name) { name } else { valid[0].clone() } })
+    }
+    for key in ["ignoreEntities", "powered", "showair", "showboundingbox"] {
+        out.push(key.clone(), anvil.NbtTag.Byte { v: if (pd_int(given, key) ?? 0i64) != 0i64 { 1i8 } else { 0i8 } })
+    }
+    out.push("integrity", anvil.NbtTag.Float { v: (pd_float(given, "integrity") ?? 1.0).to_f32() })
+    out.push("seed", anvil.NbtTag.Long { v: pd_int(given, "seed") ?? 0i64 })
+    if given.get_view("components") is .Some(tag) { out.set("components", tag.to_owned()) }
+    move out
+}
+
+/// A placement method belonging to a block without a placing item, as when a
+/// mod requests its state directly. The outer option distinguishes a missing
+/// method from an actual refusal to place the block in that space.
+/// @derived net/minecraft/world/level/block/Block.getStateForPlacement
+pub fn indirect_placement(mut host: WorldHost, context: mc_rules.Placing, state: u32) -> Option<Option<u32>> {
+    for i in 0u64..mc_rules.INDIRECT_BLOCK.len() {
+        if mc_rules.INDIRECT_BLOCK[i].to_u32() != state { continue }
+        let class = nth_word(mc_rules.PLACING_CLASSES, mc_rules.INDIRECT_LIES[i].to_u64())
+        let pos = server_pos(context.pos)
+        return match class {
+            "BaseFireBlock" => .Some(.Some(fire_for(host, pos, 0u32))),
+            "FireBlock" => .Some(.Some(ordinary_fire(host, pos, get_block_or_air(host, step(pos, DOWN)), 0u32))),
+            "GrowingPlantBlock" | "TallSeagrassBlock" => .Some(mc_rules.lies(mut host, context, state, class)),
+            _ => .None,
+        }
+    }
+    .None
+}

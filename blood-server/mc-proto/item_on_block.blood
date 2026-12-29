@@ -139,6 +139,13 @@ pub fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
     let item: str = if held.is_empty() { "" } else { item_name_1211(held.item_id) }
     let dim: u8 = slots[actor_idx].conn.dimension
     let name: str = short_name(state)
+    if name == "vault" {
+        if held.is_empty() || !mc_rules.vault_accepts_click(state) { return .Pass }
+        host.swap_dim(dim)
+        vault_offer(mut slots, actor_idx, mut host, pos, state, held)
+        host.swap_dim(dim)
+        return .Success
+    }
     if name == "decorated_pot" { return offer_pot(mut slots, actor_idx, pos, state, held, mut host) }
     // FenceBlock.useItemOn only intercepts the item on the client.
     // On the server, useWithoutItem gets the chance to tie the player's leads.
@@ -457,7 +464,7 @@ priv fn touch_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.B
             .Some(true)
         },
         "bell" => {
-            if !bell_rings(state, face, cursor.1) { return .Some(false) }
+            if !mc_rules.bell_rings(state, face, cursor.1.to_f64()) { return .Some(false) }
             note_block_event(mut host, dim, pos, 1, face.to_i64().to_i32(), state)
             host.swap_dim(dim)
             block_sound(mut host, pos, sound_id("block.bell.use"), 2.0f32, 1.0f32, 0)
@@ -541,19 +548,6 @@ priv fn turn_wire(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bo
         }
     }
     true
-}
-
-/// Whether a click on this face of a bell, this high, swings it.
-///
-/// @derived net/minecraft/world/level/block/BellBlock.isProperHit
-priv fn bell_rings(state: u32, face: u64, high: f32) -> bool {
-    if face < NORTH || high > 0.8124f32 { return false }
-    let along: bool = side_of(shape_prop(state, "facing")) / 2u64 == face / 2u64
-    match shape_prop(state, "attachment") {
-        "floor" => along,
-        "ceiling" => true,
-        _ => !along,
-    }
 }
 
 // ---- what the item does ----
