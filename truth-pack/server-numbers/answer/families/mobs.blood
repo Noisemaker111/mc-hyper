@@ -563,6 +563,10 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         mv_go.vy[mi] = 0.2
     }
     let ticking: bool = asks == "tick" || asks == "baseTick" || asks == "aiStep"
+    if ticking || asks == "rideTick" {
+        slots[0].conn.game_mode = 3
+        slots[1].conn.game_mode = 3
+    }
     if ticking {
         let mv_t = host.mobs.mobs.view_of_mut()
         if !asked_word(words, "young").is_empty() && mc_world.entity_is(id, "m") { make_young(mut host, mi) }
@@ -625,14 +629,14 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         "tick" | "baseTick" | "aiStep" => {
             let times: i64 = std.num.parse_i64(asked_word(words, "ticks")) catch { _ => 1i64 }
             for _ in 0i64..times {
-                if asks != "aiStep" {
-                    step_mob_environment(mut slots, mut host)
-                    step_mob_effects(mut slots, mut host)
-                    step_idle_voices(mut slots, mut host)
+                if times > 1i64 {
+                    let mv_lived = host.mobs.mobs.view_of_mut()
+                    mv_lived.lived[mi] += 1u32
                 }
-                if asks != "baseTick" {
-                    step_animals(mut slots, mut host)
-                    let _ = move_mobs(mut host)
+                match asks {
+                    "tick" => step_entity_tick(mut slots, mut host, mi),
+                    "baseTick" => step_entity_base_tick(mut slots, mut host, mi),
+                    _ => step_entity_ai(mut slots, mut host, mi),
                 }
             }
             ""
@@ -833,6 +837,7 @@ fn asked_clear(mut host: WorldHost, mut slots: Vec<SessionSlot>) {
     host.mech.mob_effects = []
     host.mech.mob_exposure = []
     host.mech.turning = Map.new<i32, Turning>()
+    host.mech.minds = []
     host.mech.struck = Map.new<i32, i64>()
     host.mech.blasts = []
     host.mech.villagers = Map.new<i32, VillagerTradeState>()
