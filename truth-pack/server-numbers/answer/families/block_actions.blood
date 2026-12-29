@@ -83,6 +83,23 @@ priv fn observed_window(conn: ConnState) -> str {
     ""
 }
 
+priv fn observed_offers(conn: ConnState) -> i32 {
+    let sent = conn.tx.view_of()
+    let at = 0u64
+    while at < sent.len() {
+        let .Ok((len, from)) = try read_varint(sent, at) else { break }
+        let end = from + len.to_u64()
+        let .Ok((id, body)) = try read_varint(sent, from) else { break }
+        if id == S2C_MERCHANT_OFFERS {
+            let .Ok((_, mid)) = try read_varint(sent, body) else { break }
+            let .Ok((count, _)) = try read_varint(sent, mid) else { break }
+            return count
+        }
+        at = end
+    }
+    -1
+}
+
 priv fn observed_contents(host: WorldHost, pos: mc_world.BlockPos, mut keys: Map<str, str>) {
     let bytes = host.block_entities.nbt_at(pos, host.books)
     if bytes.is_empty() { return }

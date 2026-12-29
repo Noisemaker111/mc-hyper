@@ -667,6 +667,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     }
     host.dice = JavaRandom.from_long(seed)
     keep_dice(mut host, mi, JavaRandom.from_long(seed))
+    if name == "wandering_trader" { let _ = ready_offers(mut host, eid) }
     if !asked_word(words, "armour").is_empty() && !asks.ends_with("SaveData") && mc_world.kind_is(id, mc_world.KIND_LIVES) { asked_dress(mut host, eid) }
     let said: str = match asks {
         "getHurtSound" => "answer=${mob_cry(host, mi, false)}",
@@ -1093,10 +1094,14 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
     send_world_notes(mut slots, mut host)
     let heard: str = if ticking || asks == "performRangedAttack" || asks == "customServerAiStep" || asks == "rideTick" || (asks == "hurt" && by == "player_attack") { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
-    if asks == "interact" {
+    if asks == "interact" || asks == "mobInteract" {
         let title: str = observed_window(slots[1].conn)
         if !title.is_empty() {
             heard = if heard.is_empty() { "opens:$title" } else { "$heard+opens:$title" }
+        }
+        let offers_n: i32 = observed_offers(slots[1].conn)
+        if offers_n >= 0 {
+            heard = if heard.is_empty() { "offers:$offers_n" } else { "$heard+offers:$offers_n" }
         }
     }
     if !heard.is_empty() { seen.insert("heard", heard) }
