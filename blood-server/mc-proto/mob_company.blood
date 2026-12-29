@@ -221,6 +221,17 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             host.mech.minds[mi].relook = false
             retell(mut slots, mut host, mi)
         }
+        if host.mech.minds[mi].changed_crouch {
+            host.mech.minds[mi].changed_crouch = false
+            let pose: u8 = if host.mech.minds[mi].crouching { 5u8 } else { 0u8 }
+            let out = std.bytes.Bytes.with_capacity(12u64)
+            write_varint(mut out, host.mobs.mobs.view_of().id[mi])
+            out.push_byte(6u8)
+            write_varint(mut out, 20)
+            write_varint(mut out, pose.to_i32())
+            out.push_byte(0xffu8)
+            send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+        }
         if host.mech.minds[mi].changed_pose {
             host.mech.minds[mi].changed_pose = false
             let strider: bool = mc_tick.mob_kind_name(kind) == "strider"

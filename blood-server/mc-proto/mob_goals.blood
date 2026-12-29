@@ -96,6 +96,8 @@ pub struct Mind {
     pub allowed_height: f64 = 0.5
     pub cold: bool = false
     pub creepy: bool = false
+    pub crouching: bool = false
+    pub changed_crouch: bool = false
     pub changed_pose: bool = false
     pub head: f32 = 0.0f32
     pub body: f32 = 0.0f32
@@ -618,7 +620,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             if held { continue }
             let starts: bool = match goal.sort {
                 PATROL | TAKE_BANNER | RAID_MARCH | RAID_HOMES | CELEBRATE | HOLD_GROUND => can_raid(slots, mut host, mi, mut m, mut goal, mut dice),
-                MELEE | RANGED | BUCK | CLIMB_SNOW | SIT_DOWN | FOLLOW_OWNER => approaches(slots, mut host, mi, mut m, mut goal, mut dice),
+                MELEE | RANGED | BUCK | CLIMB_SNOW | SIT_DOWN | FOLLOW_OWNER | FLOCK | STOMP_EGG | STALK => approaches(slots, mut host, mi, mut m, mut goal, mut dice),
                 SLIME_FLOAT | SLIME_TURN | SLIME_ATTACK | SLIME_JUMP => slime_ready(slots, host, mi, m, mut goal),
                 EAT_GRASS => wants_grass(host, mi, mut dice),
                 LEAP => can_leap(slots, host, m, mut goal, mut dice, mi),
@@ -655,6 +657,10 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
                 let p = goal.point
                 let _ = walk_to(mut host, mut m.walk, mi, [p.x.to_f64(), p.y.to_f64(), p.z.to_f64()], goal.reach)
             }
+            if goal.sort == STOMP_EGG {
+                let p = goal.point
+                let _ = walk_to(mut host, mut m.walk, mi, [p.x.to_f64() + 0.5, (p.y + 1).to_f64(), p.z.to_f64() + 0.5], 1.0)
+            }
             if goal.sort == CELEBRATE { m.celebrating = true; m.changed_pose = true }
             if goal.sort == HOLD_GROUND { walk_stop(mut m.walk); rally(mut host, mi, m.target, false) }
             if goal.sort == LEAP { mob_leap_at(slots, mut host, goal, mi) }
@@ -688,7 +694,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         }
         if m.goals[at].sort >= MELEE {
             let g = m.goals[at]
-            if full || g.sort == MELEE || g.sort == RANGED || g.sort == CLIMB_SNOW { approach_tick(slots, mut host, mi, mut m, mut g) }
+            if full || g.sort == MELEE || g.sort == RANGED || g.sort == CLIMB_SNOW || g.sort == STALK { approach_tick(slots, mut host, mi, mut m, mut g) }
             m.goals[at] = g
             continue
         }
@@ -732,6 +738,9 @@ fn goal_holds(sort: u8) -> u8 {
         FLOAT | CLIMB_SNOW => JUMPS,
         BUCK => MOVES,
         SIT_DOWN => MOVES | JUMPS,
+        FLOCK => 0u8,
+        STOMP_EGG => MOVES | JUMPS,
+        STALK => MOVES | LOOKS,
         STROLL | PANIC | AVOID | RETURN_HOME | FLEE_SUN | PATROL | TAKE_BANNER | RAID_MARCH | RAID_HOMES | CELEBRATE => MOVES,
         LEAP => MOVES | JUMPS,
         RESTRICT_SUN | STAND => 0u8,
@@ -745,7 +754,8 @@ fn goal_holds(sort: u8) -> u8 {
 /// @derived net/minecraft/world/entity/ai/goal/TemptGoal.stop
 priv fn ends(mut host: WorldHost, mi: u64, mut m: Mind, mut goal: Goal) {
     if goal.sort == MELEE { show_attack(mut host, mi, mut m, false) }
-    if goal.sort == MELEE || goal.sort == FOLLOW_OWNER { walk_stop(mut m.walk) }
+    if goal.sort == MELEE || goal.sort == FOLLOW_OWNER || goal.sort == STALK { walk_stop(mut m.walk) }
+    if goal.sort == STALK && m.crouching { m.crouching = false; m.changed_crouch = true }
     if goal.sort == SIT_DOWN { m.sitting = false; m.relook = true }
     goal.running = false
     if goal.sort == CELEBRATE { m.celebrating = false; m.changed_pose = true }
