@@ -153,6 +153,7 @@ priv fn function_arguments(asker: Asker, words: [str], slots: Vec<SessionSlot>, 
 struct FunctionResult {
     value: Option<(bool, i32)> = .None
     error: str = ""
+    commands: u64 = 0u64
     visible: bool = false
 }
 
@@ -168,12 +169,13 @@ priv fn call_function(asker: Asker, id: str, args: Option<anvil.NbtCompound>, cf
         match expand_line(raw, id, args) {
             .Ok(line) => lines.push(move line),
             .Err(why) => {
-                result.error = worded("commands.function.instantiationFailure", [id.clone(), why])
+                result.error = if host.profiling.tracing { why.clone() } else { worded("commands.function.instantiationFailure", [id.clone(), why]) }
                 result.value = .Some((false, 0))
                 return result
             },
         }
     }
+    result.commands = lines.len()
     let previous = host.functions.returned
     host.functions.returned = .None
     host.functions.depth += 1u64
@@ -182,7 +184,19 @@ priv fn call_function(asker: Asker, id: str, args: Option<anvil.NbtCompound>, cf
     for line in lines.view_of() {
         if host.functions.remaining == 0u64 { break }
         host.functions.remaining -= 1u64
-        let (_, vis) = run_command(source, line, cfg, mut slots, mut host)
+        if host.profiling.tracing { host.profiling.log_line(host.functions.depth, "[C] $line") }
+        let (reply, vis) = run_command(source, line, cfg, mut slots, mut host)
+        if host.profiling.tracing {
+            let ok = !is_refused(reply)
+            if !reply.is_empty() && reply != FAILED_RETURN {
+                let mark = if ok { "[M]" } else { "[E]" }
+                host.profiling.log_line(host.functions.depth + 1u64, "$mark ${reply_in_english(reply)}")
+            }
+            if host.command_value is .Some(value) {
+                host.profiling.log_line(host.functions.depth, "[R = $value] $line")
+                if host.functions.depth == 1u64 { host.profiling.results.push((ok,value)) }
+            }
+        }
         result.visible = result.visible || vis
         if host.functions.returned.is_some() { break }
     }

@@ -1,0 +1,58 @@
+namespace mc_proto
+
+test "profilers share real ticks and the perf archive can be read back" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        provide { std.sys.MemFs } {
+            let host = WorldHost.generate(0, 1u64)
+            let slots: Vec<SessionSlot> = [empty_session_slot()]
+            let cfg = ServerConfig.default()
+            let actor: Option<u64> = .Some(0u64)
+            assert execute_admin_command(actor, "perf stop", cfg, mut slots, mut host).0 == refused("commands.perf.notRunning", [])
+            assert execute_admin_command(actor, "debug start", cfg, mut slots, mut host).0 == worded("commands.debug.started", [])
+            assert execute_admin_command(actor, "debug stop", cfg, mut slots, mut host).0 == worded("commands.debug.stopped", ["0.00","0","NaN"])
+            let _ = execute_admin_command(actor, "debug start", cfg, mut slots, mut host)
+            let _ = execute_admin_command(actor, "perf start", cfg, mut slots, mut host)
+            assert execute_admin_command(actor, "perf start", cfg, mut slots, mut host).0 == refused("commands.perf.alreadyRunning", [])
+            profile_tick(mut host, mut slots, 50_000_000u64, 800u64, 90u64)
+            assert execute_admin_command(actor, "debug stop", cfg, mut slots, mut host).0 == worded("commands.debug.stopped", ["0.05","1","20.00"])
+            assert host.command_value == .Some(20)
+            profile_tick(mut host, mut slots, 9_950_000_000u64, 400u64, 70u64)
+            assert host.profiling.perf.is_none() && host.profiling.samples.is_empty()
+            let .Ok(files) = try std.sys.Fs.list("debug/profiling") else { assert false; host.release(); return }
+            assert files.len() == 1u64
+            let .Ok(raw) = try std.sys.Fs.read("debug/profiling/${files[0].name}") else { assert false; host.release(); return }
+            let .Ok(archive) = try zip.Archive.from_bytes(raw.view_of()) else { assert false; host.release(); return }
+            let .Ok(csv) = try archive.bytes("server/metrics/tickloop.csv", zip.Options.default()) else { assert false; host.release(); return }
+            let text = std.text.from_utf8_slice(csv.view_of()) catch { _ => "" }
+            assert text.contains("1,50000000,800,0,90\n2,9950000000,400,0,70")
+            host.release()
+        }
+    }
+}
+
+test "debug traces execute a function once and keep command results in order" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        provide { std.sys.MemFs } {
+            let host = WorldHost.generate(0, 1u64)
+            let slots: Vec<SessionSlot> = [empty_session_slot()]
+            slots[0].active = true
+            slots[0].conn.phase = .Play
+            slots[0].conn.username = "Alex"
+            slots[0].conn.hotbar[0] = ItemStack.empty()
+            slots[0].conn.hotbar[1] = ItemStack.empty()
+            let cfg = ServerConfig.default()
+            assert host.functions.define("demo:grant", ["give @s bread", "return 7", "give @s diamond"])
+            let (reply, _) = execute_admin_command(.Some(0u64), "debug function demo:grant", cfg, mut slots, mut host)
+            assert reply.starts_with(worded("commands.debug.function.success.single", ["3","demo:grant"]))
+            assert slots[0].conn.hotbar[0].count == 1 && slots[0].conn.hotbar[1].is_empty()
+            assert host.profiling.results.len() == 2u64
+            assert host.profiling.results[0] == (true,1) && host.profiling.results[1] == (true,7)
+            let .Ok(files) = try std.sys.Fs.list("debug") else { assert false; host.release(); return }
+            assert files.len() == 1u64
+            let .Ok(raw) = try std.sys.Fs.read("debug/${files[0].name}") else { assert false; host.release(); return }
+            let trace = std.text.from_utf8_slice(raw.view_of()) catch { _ => "" }
+            assert trace.contains("[C] give @s bread") && trace.contains("[R = 7] return 7") && !trace.contains("diamond")
+            host.release()
+        }
+    }
+}

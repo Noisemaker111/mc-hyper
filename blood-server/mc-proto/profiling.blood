@@ -1,0 +1,162 @@
+/// Measurements belong to the server, including when a different operator stops them.
+namespace mc_proto
+
+pub struct Profiling {
+    debug: Option<ProfileWindow> = .None
+    perf: Option<ProfileWindow> = .None
+    requester: Option<str> = .None
+    samples: Vec<(u64,u64,u64,u64)> = []
+    tracing: bool = false
+    trace: str = ""
+    overflowed: bool = false
+    pub results: Vec<(bool,i32)> = []
+}
+
+struct ProfileWindow {
+    ticks: u64 = 0u64
+    elapsed: u64 = 0u64
+    work: u64 = 0u64
+    plugins: u64 = 0u64
+    mobs: u64 = 0u64
+}
+
+priv fn ProfileWindow.tick(mut w: ProfileWindow, interval: u64, work: u64, plugins: u64, mobs: u64) {
+    w.ticks += 1u64
+    w.elapsed += interval
+    w.work += work
+    w.plugins += plugins
+    w.mobs += mobs
+}
+
+/// @derived net/minecraft/server/commands/DebugCommand.stop
+priv fn stopped_profile(kind: str, w: ProfileWindow) -> (str,i32) {
+    let seconds = w.elapsed.to_f64() / 1000000000.0
+    let rate = if w.elapsed == 0u64 { 0.0 } else { w.ticks.to_f64() / seconds }
+    let tps = if w.ticks == 0u64 { "NaN" } else { hundredths(rate) }
+    (worded("commands.$kind.stopped", [hundredths(seconds), "${w.ticks}", tps]), rate.to_i32())
+}
+
+/// @derived net/minecraft/Util.getFilenameFormattedDateTime
+fn recording_time() -> str needs { std.sys.Clock } {
+    let seconds = std.time.wall_ns() / 1000000000i64
+    let (y, m, d) = civil_date(seconds / 86400i64)
+    let rest = seconds % 86400i64
+    "$y-${two_digits(m)}-${two_digits(d)}_${two_digits(rest / 3600i64)}.${two_digits(rest / 60i64 % 60i64)}.${two_digits(rest % 60i64)}"
+}
+
+fn save_report(root: str, dir: str, name: str, raw: [u8]) -> bool needs { std.sys.Fs } {
+    let folder = if root.is_empty() { dir.clone() } else { std.path.join(root, dir) }
+    if (try std.sys.Fs.make_dir_all(folder)) is .Err(_) { return false }
+    (try std.sys.Fs.write_atomic(std.path.join(folder, name), raw)).is_ok()
+}
+
+/// @derived net/minecraft/server/commands/PerfCommand.saveResults
+/// @derived net/minecraft/util/profiling/metrics/storage/MetricsPersister.saveReports
+priv fn finish_perf(mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(w) = host.profiling.perf else { return refused("commands.perf.notRunning", []) }
+    host.profiling.perf = .None
+    let rows = std.mem.replace(mut host.profiling.samples, [])
+    let csv = std.bytes.Bytes.new()
+    csv.push_str("@tick,interval ns,server work ns,mob work ns,plugin work ns\n")
+    for i in 0u64..rows.len() {
+        let (interval, work, mobs, plugins) = rows[i]
+        csv.push_str("${i + 1u64},$interval,$work,$mobs,$plugins\n")
+    }
+    let name = "${recording_time()}-server-1.21.1.zip"
+    let archive = zip.Archive.new()
+    let report = "Time span: ${w.elapsed} ns\nTick span: ${w.ticks} ticks\nServer work: ${w.work} ns\nMob work within server work: ${w.mobs} ns\nPlugins: ${w.plugins} ns\n"
+    let system = "Hyper MC server\nProtocol: 1.21.1\nLoaded chunks: ${host.chunk_cache.len() + host.nether.chunk_cache.len() + host.the_end.chunk_cache.len()}\n"
+    if (try archive.put("system.txt", std.bytes.of_str(system).view_of(), .Deflated)) is .Err(_) ||
+       (try archive.put("server/profiling.txt", std.bytes.of_str(report).view_of(), .Deflated)) is .Err(_) ||
+       (try archive.put("server/metrics/tickloop.csv", csv.view_of(), .Deflated)) is .Err(_) ||
+       !save_report(host.admin_dir, "debug/profiling", name, archive.to_bytes().view_of()) { return refused("commands.perf.reportFailed", []) }
+    also(stopped_profile("perf",w).0, worded("commands.perf.reportSaved",[name]))
+}
+
+/// @derived net/minecraft/util/profiling/metrics/profiling/ActiveMetricsRecorder.endTick
+fn profile_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>, interval: u64, work: u64, plugins: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let mobs = host.metrics.last_mob_tick_ns
+    if host.profiling.debug is .Some(window) {
+        window.tick(interval, work, plugins, mobs)
+        host.profiling.debug = .Some(window)
+    }
+    let .Some(w) = host.profiling.perf else { return }
+    w.tick(interval, work, plugins, mobs)
+    let elapsed = w.elapsed
+    host.profiling.perf = .Some(w)
+    host.profiling.samples.push((interval,work,mobs,plugins))
+    if elapsed < 10_000_000_000u64 { return }
+    let report = finish_perf(mut host)
+    if host.profiling.requester is .Some(id) {
+        for i in players_in_play(slots) {
+            if account_id(slots[i].conn) == id { tell_answer(mut slots[i].conn, report); return }
+        }
+    }
+    std.sys.Stdio.eprintln(reply_in_english(report))
+}
+
+/// @derived net/minecraft/server/commands/DebugCommand
+/// @derived net/minecraft/server/commands/PerfCommand
+fn profile_command(asker: Asker, words: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let kind = words[0]
+    if words.len() != 2u64 || words[1] != "start" && words[1] != "stop" { return unknown_command(joined(words,0u64)) }
+    host.command_value = .Some(0)
+    let debug = kind == "debug"
+    if words[1] == "start" {
+        if debug {
+            if host.profiling.debug.is_some() { return refused("commands.debug.alreadyRunning", []) }
+            host.profiling.debug = .Some(ProfileWindow {})
+        } else {
+            if host.profiling.perf.is_some() { return refused("commands.perf.alreadyRunning", []) }
+            host.profiling.perf = .Some(ProfileWindow {})
+            host.profiling.requester = if asker.who is .Some(i) { .Some(account_id(slots[i].conn)) } else { .None }
+        }
+        return worded("commands.$kind.started", [])
+    }
+    if !debug { return finish_perf(mut host) }
+    let .Some(window) = host.profiling.debug else { return refused("commands.debug.notRunning", []) }
+    host.profiling.debug = .None
+    let (reply, rate) = stopped_profile(kind, window)
+    host.command_value = .Some(rate)
+    reply
+}
+
+/// @derived net/minecraft/server/commands/DebugCommand$Tracer
+fn Profiling.log_line(mut prof: Profiling, depth: u64, line: str) {
+    if prof.overflowed { return }
+    if prof.trace.len() + line.len() > 16_777_216u64 { prof.overflowed = true; return }
+    for _ in 0u64..depth { prof.trace.push("    ") }
+    prof.trace.push(line)
+    prof.trace.push("\n")
+}
+
+/// @derived net/minecraft/server/commands/DebugCommand$TraceCustomExecutor
+fn trace_functions(asker: Asker, name: str, cfg: ServerConfig, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> (str,bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    host.command_value = .Some(0)
+    if host.profiling.tracing { return (refused("commands.debug.function.noRecursion",[]), false) }
+    host.profiling.results.clear()
+    let ids = match host.functions.resolve(name) { .Err(why) => return (why,false), .Ok(names) => names }
+    let file = "debug-trace-${recording_time()}.txt"
+    host.profiling.tracing = true
+    host.profiling.overflowed = false
+    let total = 0u64
+    let visible = false
+    let reply = ""
+    for id in ids.view_of() {
+        host.profiling.log_line(0u64,id)
+        let result = call_function(asker, id, .None, cfg, mut slots, mut host)
+        visible = visible || result.visible
+        total += result.commands
+        if !result.error.is_empty() { reply = also(reply, "$REFUSED_MARK${result.error}") }
+    }
+    host.profiling.tracing = false
+    let text = std.mem.replace(mut host.profiling.trace,"")
+    host.command_value = .None
+    if host.profiling.results.len() == 1u64 { host.command_value = .Some(host.profiling.results[0].1) }
+    if host.profiling.overflowed || !save_report(host.admin_dir, "debug", file, std.bytes.of_str(text).view_of()) {
+        return (also(reply,refused("commands.debug.function.traceFailed",[])),visible)
+    }
+    let key = if ids.len() == 1u64 { "single" } else { "multiple" }
+    let what = if ids.len() == 1u64 { ids[0].clone() } else { "${ids.len()}" }
+    (also(reply, worded("commands.debug.function.success.$key",["$total",what,file])),visible)
+}
