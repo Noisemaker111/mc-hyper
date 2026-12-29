@@ -1,0 +1,42 @@
+namespace mc_proto
+
+test "world controls restore tickets, constrain movement and resume a frozen clock after sprint" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        provide { std.sys.MemFs } {
+            let host = WorldHost.generate(0, 1u64)
+            let cfg = ServerConfig.default()
+            let slots: Vec<SessionSlot> = []
+            let source = Asker { x: -0.5, y: 200.0, z: 0.5 }
+            let _ = run_command(source, "forceload add ~ ~ ~-16 ~", cfg, mut slots, mut host)
+            assert host.command_value == .Some(2)
+            assert host.forced.save("w")
+            host.forced = ForcedChunks {}
+            host.forced.load("w")
+            assert host.forced.entries.len() == 2u64
+            wake_ticks(slots.view_of(), mut host)
+            assert host.tick_sched.runs_in(DIM_OVERWORLD, mc_world.BlockPos { x: -17, y: 200, z: 0 }, 0)
+            let _ = run_command(source, "forceload remove all", cfg, mut slots, mut host)
+            assert host.forced.entries.is_empty()
+            let _ = run_command(source, "worldborder set 16", cfg, mut slots, mut host)
+            let _ = run_command(source, "worldborder set 8 2", cfg, mut slots, mut host)
+            host.border.elapse(1000000000u64)
+            let saved = anvil.NbtCompound.new()
+            host.border.save(mut saved)
+            host.border = WorldBorder.read(saved)
+            assert host.border.size == 12.0 && host.border.remaining == 1000i64
+            let body = Box { lo: [4.0, 200.0, 1.0], hi: [5.0, 202.0, 2.0] }
+            let by = moved_among(host, DIM_OVERWORLD, body, [2.0, 0.0, 0.5], false)
+            assert by[0] == 1.0 && by[2] == 0.5
+            let _ = run_command(source, "tick rate 40", cfg, mut slots, mut host)
+            assert host.tick_rate.period() == 25000000u64
+            let _ = run_command(source, "tick freeze", cfg, mut slots, mut host)
+            let _ = run_command(source, "tick sprint 1", cfg, mut slots, mut host)
+            let before = host.world_age
+            step_server_tick(mut slots, mut host, 1000000000u64, false)
+            assert host.world_age == before + 1i64
+            assert host.tick_rate.frozen && host.tick_rate.sprint == 0
+            assert host.border.size == 8.0
+            host.release()
+        }
+    }
+}
