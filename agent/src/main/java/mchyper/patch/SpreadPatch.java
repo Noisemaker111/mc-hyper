@@ -49,7 +49,7 @@ public final class SpreadPatch extends FamilyPatch implements Opcodes {
     private static String other(String pins, ClassLoader loader, String name, byte[] in) {
         for (String one : pins.split(";;(?=[\\w<])")) {
             String[] p = one.split(" ");
-            String why = Hooks.pinned(loader, in, name, p[0], p[1], Arrays.asList(p[2].split(",")));
+            String why = Hooks.verified(loader, in, name, p[0], p[1], Arrays.asList(p[2].split(",")));
             if (!why.isEmpty()) return why;
         }
         return "";

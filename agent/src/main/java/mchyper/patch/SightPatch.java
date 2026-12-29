@@ -32,7 +32,7 @@ public final class SightPatch extends FamilyPatch implements Opcodes {
         try {
             for (String one : SHAPES.get(name).split(";;(?=\\w)")) {
                 String[] p = one.split(" ");
-                String why = Hooks.pinned(loader, in, name, p[0], p[1], Arrays.asList(p[2].split(",")));
+                String why = Hooks.verified(loader, in, name, p[0], p[1], Arrays.asList(p[2].split(",")));
                 if (!why.isEmpty()) throw new Exception(why);
             }
             ClassNode c = Hooks.node(in);

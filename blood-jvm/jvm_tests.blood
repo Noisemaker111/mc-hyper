@@ -1754,3 +1754,28 @@ test "minecraft_gets_the_java_it_asks_for_or_a_reason" {
         assert(choose_java(any, "/jdks/j17", ["/jdks"]).library == "/jdks/j21")
     }
 }
+
+test "gc_requested_does_not_inflate_live_bytes" {
+    provide { std.sys.MemFs, AotBridgeC, HostLibs.None } {
+        let vm = Vm.new()
+        let before_live = vm.state.heap.gc.live_bytes
+        let before_collections = vm.state.heap.gc.collections
+        // Explicit Runtime.gc() must trigger a collection at the next safepoint without adding phantom budget bytes to live_bytes.
+        let _r = runtime_native(mut vm, "gc")
+        assert(vm.state.heap.gc.requested)
+        assert(vm.state.heap.gc.since < vm.state.heap.gc.budget)
+        gc_safepoint(mut vm.state, 0u64, 0u64)
+        assert(!vm.state.heap.gc.requested)
+        assert(vm.state.heap.gc.collections == before_collections + 1u64)
+        assert(vm.state.heap.gc.live_bytes <= before_live + 1024u64)
+
+        // Overwriting a string with set_string must count only the net byte delta, not accumulate full length.
+        let s = vm.state.heap.alloc_string("abcdefghij")
+        let .StringObj { idx } = vm.state.heap.kinds.view_of()[s.to_u64() - 1u64] else { assert(false); return }
+        let since_after_alloc = vm.state.heap.gc.since
+        vm.state.heap.set_string(idx, "0123456789")
+        assert(vm.state.heap.gc.since == since_after_alloc)
+        vm.state.heap.set_string(idx, "0123456789abcdef")
+        assert(vm.state.heap.gc.since == since_after_alloc + 6u64)
+    }
+}

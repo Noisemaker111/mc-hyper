@@ -1,0 +1,140 @@
+/// Whether one creature sees another: the ray from eye to eye through the blocks, on the bit maps in collision.blood. A straight ray never comes back to a
+/// section it left, so one section is held at a time; the game gives the next, and judges a block whose shape only it can say.
+namespace mc_engine
+
+const SIGHT_WHOLE: u64 = 3
+const SIGHT_OTHER: u64 = 4
+const SIGHT_FLUID: u64 = 5
+
+/// Flags in `s[10]`: a liquid does not stop this one; a mod answers for block shapes too, so all but air is the game's to judge; this section has no map.
+pub const SINKS: i32 = 1
+pub const STRICT: i32 = 2
+pub const UNMAPPED: i32 = 4
+
+pub const IN_SIGHT: i64 = 1
+pub const HIDDEN: i64 = 2
+pub const SECTION: i64 = 3
+pub const LOOK: i64 = 4
+
+const NO_STEP: f64 = 1.7976931348623157e308
+
+/// @derived net/minecraft/util/Mth.frac
+@inline(always)
+priv fn sight_frac(v: f64) -> f64 { v - floor_int(v).to_f64() }
+
+/// @derived net/minecraft/util/Mth.lerp
+@inline(always)
+priv fn sight_lerp(by: f64, a: f64, b: f64) -> f64 { a + by * (b - a) }
+
+/// Whether a ray crosses one face of a cube: `d` its way through that side, `e` and `f` along the other two, then the face, the cube's low corner on
+/// the other two, and where the ray starts.
+/// @derived net/minecraft/world/phys/AABB.clipPoint
+@inline(always)
+priv fn crosses(d: f64, e: f64, f: f64, face: f64, low: f64, low2: f64, s: f64, s2: f64, s3: f64) -> bool {
+    let t = (face - s) / d
+    let p = s2 + t * e
+    let q = s3 + t * f
+    0.0 < t && t < 1.0 && low - 1.0e-7 < p && p < low + 1.0 + 1.0e-7 && low2 - 1.0e-7 < q && q < low2 + 1.0 + 1.0e-7
+}
+
+/// Whether the ray in `r` (from x, y, z, to x, y, z) hits a whole cube.
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.clip
+/// @derived net/minecraft/world/phys/AABB.clip
+/// @derived net/minecraft/world/phys/AABB.getDirection
+pub fn hits_cube(r: [f64], x: i32, y: i32, z: i32) -> bool {
+    let dx = r[3] - r[0]
+    let dy = r[4] - r[1]
+    let dz = r[5] - r[2]
+    if dx * dx + dy * dy + dz * dz < 1.0e-7 { return false }
+    let cx = x.to_f64()
+    let cy = y.to_f64()
+    let cz = z.to_f64()
+    let ix = r[0] + dx * 0.001 - cx
+    let iy = r[1] + dy * 0.001 - cy
+    let iz = r[2] + dz * 0.001 - cz
+    if ix >= 0.0 && ix < 1.0 && iy >= 0.0 && iy < 1.0 && iz >= 0.0 && iz < 1.0 { return true }
+    if dx > 1.0e-7 && crosses(dx, dy, dz, cx, cy, cz, r[0], r[1], r[2]) { return true }
+    if dx < -1.0e-7 && crosses(dx, dy, dz, cx + 1.0, cy, cz, r[0], r[1], r[2]) { return true }
+    if dy > 1.0e-7 && crosses(dy, dz, dx, cy, cz, cx, r[1], r[2], r[0]) { return true }
+    if dy < -1.0e-7 && crosses(dy, dz, dx, cy + 1.0, cz, cx, r[1], r[2], r[0]) { return true }
+    if dz > 1.0e-7 && crosses(dz, dx, dy, cz, cx, cy, r[2], r[0], r[1]) { return true }
+    dz < -1.0e-7 && crosses(dz, dx, dy, cz + 1.0, cx, cy, r[2], r[0], r[1])
+}
+
+/// `r`: from, to, then how far the ray is to the next cell each way, and how far a cell is. `s`: the cell, the way it goes, the section held and its slot,
+/// flags. `go`: 0 starts, 1 goes on at the same cell (its section is there now), 2 at the next (the game let the ray through).
+/// Answers IN_SIGHT, HIDDEN, SECTION (the cell's is wanted) or LOOK (the game must judge the cell). A section's slot 0 is all air.
+/// @derived net/minecraft/world/level/BlockGetter.traverseBlocks
+/// @derived net/minecraft/world/level/BlockGetter.clip
+/// @derived net/minecraft/world/entity/LivingEntity.hasLineOfSight
+pub fn sight(maps: [u64], mut r: [f64], mut s: [i32], go: i32) -> i64 {
+    if go == 0 {
+        for i in 0u64..3u64 {
+            let to = sight_lerp(-1.0e-7, r[3 + i], r[i])
+            let from = sight_lerp(-1.0e-7, r[i], r[3 + i])
+            let d = to - from
+            s[i] = floor_int(from)
+            s[3 + i] = if d == 0.0 { 0 } else if d > 0.0 { 1 } else { -1 }
+            r[9 + i] = if s[3 + i] == 0 { NO_STEP } else { s[3 + i].to_f64() / d }
+            r[6 + i] = r[9 + i] * (if s[3 + i] > 0 { 1.0 - sight_frac(from) } else { sight_frac(from) })
+        }
+    }
+    let x = s[0]
+    let y = s[1]
+    let z = s[2]
+    let tx = r[6]
+    let ty = r[7]
+    let tz = r[8]
+    let held = go != 0
+    let slot: u64 = if held { s[9].to_u64() } else { 0 }
+    let look = go != 2
+    let out: i64 = 0
+    while true {
+        if look {
+            if !held || x >> 4 != s[6] || y >> 4 != s[7] || z >> 4 != s[8] {
+                out = SECTION
+                break
+            }
+            if s[10] & UNMAPPED != 0 {
+                out = LOOK
+                break
+            }
+            if slot != 0 {
+                let cell: u64 = (((y & 15) * 16 + (z & 15)) * 16 + (x & 15)).to_u64()
+                let at = (slot - 1) * SECTION_WORDS + cell / 64
+                let b = cell % 64
+                if (maps[at] >> b) & 1 != 0 {
+                    if s[10] & STRICT != 0 {
+                        out = LOOK
+                        break
+                    }
+                    if (maps[at + SIGHT_WHOLE * 64] >> b) & 1 != 0 {
+                        if hits_cube(r, x, y, z) { return HIDDEN }
+                    } else if (maps[at + SIGHT_OTHER * 64] >> b) & 1 != 0 || s[10] & SINKS == 0 && (maps[at + SIGHT_FLUID * 64] >> b) & 1 != 0 {
+                        out = LOOK
+                        break
+                    }
+                }
+            }
+        }
+        look = true
+        if tx > 1.0 && ty > 1.0 && tz > 1.0 { return IN_SIGHT }
+        if tx < ty && tx < tz {
+            x += s[3]
+            tx += r[9]
+        } else if tx >= ty && ty < tz {
+            y += s[4]
+            ty += r[10]
+        } else {
+            z += s[5]
+            tz += r[11]
+        }
+    }
+    s[0] = x
+    s[1] = y
+    s[2] = z
+    r[6] = tx
+    r[7] = ty
+    r[8] = tz
+    out
+}
