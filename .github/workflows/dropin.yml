@@ -4,7 +4,7 @@ name: dropin
 # `gh workflow run dropin.yml --ref hyper-v1` (a merge by the queue starts no workflow by itself).
 on:
   pull_request:
-    paths: ['agent/**', 'blood-dropin/**', '!**.md', '!agent/bench/**', '!agent/bench-client/**', '.github/workflows/dropin.yml']
+    paths: ['agent/**', 'blood-dropin/**', 'blood-engine/**', '!**.md', '!agent/bench/**', '!agent/bench-client/**', '.github/workflows/dropin.yml']
   workflow_dispatch:
     inputs:
       sessions:
@@ -16,7 +16,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: dropin-${{ github.ref }}
+  group: dropin-${{ github.ref }}-${{ inputs.sessions }}-${{ inputs.pairs }}
   cancel-in-progress: true
 env: # the recorder's machine, on both sides: the game saves dates with their time zone, and gives out work by the number of processors
   TZ: Europe/Paris
@@ -45,7 +45,7 @@ jobs:
           SESSIONS: ${{ inputs.sessions || (github.ref_name == 'hyper-v1' && '["journey", "night crowd", "base rough"]' || '["journey"]') }}
           PAIRS: ${{ inputs.pairs }}
         run: |
-          echo "jar=dropin-jar-${{ hashFiles('agent/src/**', 'agent/tools/**', 'agent/build.ts', 'blood-dropin/**', 'tools/lib/**', 'tools/manifest.toml', 'workspace.blood', 'package.lock', '.github/workflows/dropin.yml') }}" >> "$GITHUB_OUTPUT"
+          echo "jar=dropin-jar-${{ hashFiles('agent/src/**', 'agent/tools/**', 'agent/build.ts', 'blood-dropin/**', 'blood-engine/**', 'tools/lib/**', 'tools/manifest.toml', 'workspace.blood', 'package.lock', '.github/workflows/dropin.yml') }}" >> "$GITHUB_OUTPUT"
           echo "pack=dropin-pack-${{ hashFiles('agent/session/pack.json', 'agent/session/java/**', 'agent/session/base/**', 'tools/lib/**', 'tools/manifest.toml') }}" >> "$GITHUB_OUTPUT"
           bun -e 'const all = JSON.parse(process.env.SESSIONS), pairs = JSON.parse(process.env.PAIRS || "null"); console.log("matrix=" + JSON.stringify((pairs ? all.flatMap((s) => s.split(" ")) : all).flatMap((session) => (pairs || [""]).map((runner) => ({ session, runner })))))' >> "$GITHUB_OUTPUT"
       - id: jar

@@ -502,3 +502,21 @@ test "Phase 9 LootTable + Hopper NBT round-trip, mechanical block state properti
     assert nether.locate_structure("fortress", 0, 0).is_some() && nether.locate_structure("swamp_hut", 0, 0).is_none()
     assert eng.locate_biome("plains", 0, 64, 0).is_some()
 }
+
+test "mc_world shares mc_engine collision and biome_zoom_corner with dropin" {
+    let corner = biome_zoom_corner(42i64, 12, 64, -8)
+    assert corner == mc_engine.zoom_corner(42i64, 12, 64, -8)
+    let maps = Vec.with_capacity<u64>(mc_engine.SECTION_WORDS)
+    for _ in 0u64..mc_engine.SECTION_WORDS { maps.push(0u64) }
+    let ids = Vec.with_capacity<u16>(4096u64)
+    for _ in 0u64..4096u64 { ids.push(0u16) }
+    let ids_mut = ids.slice_mut(0u64, 4096u64)
+    ids_mut[(1u64 * 16u64 + 1u64) * 16u64 + 1u64] = 1u16
+    let maps_mut = maps.slice_mut(0u64, mc_engine.SECTION_WORDS)
+    let planes: [i32; 2] = [0i32, 1i32]
+    mc_engine.fill_map(mut maps_mut, 1u64, ids.view_of(), planes)
+    let q: [i32; 14] = [0, 0, 0, 3, 3, 3, 1, 0, 0, 0, 0, 0, 0, 0]
+    let out: [u64; 2] = [0u64, 0u64]
+    let hits = block_collide_map(maps.view_of(), q, mut out)
+    assert hits == 1
+}

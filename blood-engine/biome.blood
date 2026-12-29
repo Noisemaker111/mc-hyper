@@ -1,0 +1,93 @@
+/// Shared version-neutral biome Voronoi zoom and SIMD multi-noise climate R-tree search.
+/// Consumed by BOTH `blood-server` (`mc_world`) and `blood-dropin` (`dropin`).
+namespace mc_engine
+
+@inline(always)
+priv fn box_distance(bounds: [f64], i: u64, lo: simd<f64, 4>, hi: simd<f64, 4>) -> f64 {
+    let at: u64 = i * 16
+    let zero = std.simd.f64x4.splat(0.0)
+    let under = std.simd.f64x4.max(std.simd.f64x4.load_slice(bounds, at) - lo, zero)
+    let over = std.simd.f64x4.max(lo - std.simd.f64x4.load_slice(bounds, at + 8), zero)
+    let under2 = std.simd.f64x4.max(std.simd.f64x4.load_slice(bounds, at + 4) - hi, zero)
+    let over2 = std.simd.f64x4.max(hi - std.simd.f64x4.load_slice(bounds, at + 12), zero)
+    let a = under + over
+    let b = under2 + over2
+    std.simd.f64x4.reduce_add(a * a + b * b)
+}
+
+/// Preorder SIMD `f64x4` `Climate.RTree.search` with vanilla tie-breaking and last-leaf hint.
+pub fn climate_search(bounds: [f64], next: [i32], q: [f64; 8], hint: i64) -> i64 {
+    let lo = std.simd.f64x4.from_array([q[0], q[1], q[2], q[3]])
+    let hi = std.simd.f64x4.from_array([q[4], q[5], q[6], q[7]])
+    let n: u64 = next.len()
+    if n == 1 { return 0 }
+    let leaf: i64 = hint
+    let best: f64 = 1.0e300
+    if hint >= 0 {
+        best = box_distance(bounds, hint.to_u64(), lo, hi)
+        if best == 0.0 { return hint }
+    }
+    let i: u64 = 1
+    while i < n {
+        let d = box_distance(bounds, i, lo, hi)
+        let after: u64 = next[i].to_u64()
+        if best > d {
+            if after == i + 1 {
+                best = d
+                leaf = i.to_i64()
+            }
+            i += 1
+        } else {
+            i = after
+        }
+    }
+    leaf
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn zoom_next(v: u64, add: u64) -> u64 { v * (v * 6364136223846793005u64 + 1442695040888963407u64) + add }
+
+@inline(always)
+pub fn zoom_fiddle(v: u64) -> f64 { (((v >> 24) & 1023).to_i32().to_f64() / 1024.0 - 0.5) * 0.9 }
+
+@inline(always)
+priv fn zoom_least(d: f64) -> f64 {
+    let a = (if d < 0.0 { 0.0 - d } else { d }) - 0.4501
+    if a > 0.0 { a * a } else { 0.0 }
+}
+
+/// Nearest Voronoi biome corner (0..7) around `(x, y, z)` (`block - 2`), bit-exact with `BiomeManager.getBiome`.
+@overflow(wrap)
+pub fn zoom_corner(seed: i64, x: i32, y: i32, z: i32) -> i32 {
+    let s = seed.to_u64()
+    let fx = (x & 3).to_f64() / 4.0
+    let fy = (y & 3).to_f64() / 4.0
+    let fz = (z & 3).to_f64() / 4.0
+    let first = (x & 2) * 2 + (y & 2) + ((z & 2) >> 1)
+    let best: f64 = 1.0e300
+    let at: i32 = 8
+    for i in 0i32..8i32 {
+        let c = first ^ i
+        let dx = if c & 4 == 0 { fx } else { fx - 1.0 }
+        let dy = if c & 2 == 0 { fy } else { fy - 1.0 }
+        let dz = if c & 1 == 0 { fz } else { fz - 1.0 }
+        if zoom_least(dx) + zoom_least(dy) + zoom_least(dz) > best { continue }
+        let qx = ((x >> 2) + (c >> 2)).to_i64().to_u64()
+        let qy = ((y >> 2) + ((c >> 1) & 1)).to_i64().to_u64()
+        let qz = ((z >> 2) + (c & 1)).to_i64().to_u64()
+        let v = zoom_next(zoom_next(zoom_next(s, qx), qy), qz)
+        v = zoom_next(zoom_next(zoom_next(v, qx), qy), qz)
+        let ax = dx + zoom_fiddle(v)
+        v = zoom_next(v, s)
+        let ay = dy + zoom_fiddle(v)
+        v = zoom_next(v, s)
+        let az = dz + zoom_fiddle(v)
+        let d = az * az + ay * ay + ax * ax
+        if d < best || d == best && c < at {
+            best = d
+            at = c
+        }
+    }
+    at
+}
