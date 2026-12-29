@@ -1,9 +1,11 @@
 // The pack's server folder and the run of one server in it, for the recorder (stock) and the scorer (ours).
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, copyFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { delimiter, dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join, relative } from "node:path";
 import { jdk } from "../../tools/lib/fetch.ts";
-import { freePorts, installed, packs, RCON_PASSWORD, serverFolder } from "../../door-two/pack.ts";
+import { CACHE, freePorts, installed, packs, RCON_PASSWORD, serverFolder } from "../../door-two/pack.ts";
 import { resolvePack } from "../../tools/lib/pack.ts";
 import { withRequired } from "../../tools/lib/mods.ts";
 import { Rcon } from "./rcon.ts";
@@ -26,17 +28,44 @@ export async function folder(tag: string) {
   return { dir, ports };
 }
 
-/** Puts `ask/Asker.java` among the pack's mods, compiled against the game as this folder has it. */
+/** Puts `ask/Asker.java` among the pack's mods, compiled once per source+classpath hash and reused across folders and runs. */
 function beside(dir: string) {
-  const source = join(import.meta.dir, "ask"), classes = join(dir, "mhask-classes");
+  const source = join(import.meta.dir, "ask");
   // The game as NeoForge patched it, then as named; not the obfuscated jars, whose classes go by the same names.
   const rank = (jar: string) => (/neoforge-[\d.]+-server\.jar$/.test(jar) ? 0 : jar.endsWith("-srg.jar") ? 1 : 2);
   const jars = [...new Bun.Glob("libraries/**/*.jar").scanSync({ cwd: dir, absolute: true })].filter((j) => !/net\/minecraft\/server\/.*(-slim|-unpacked|server-1\.21\.1)\.jar$/.test(j)).sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1));
-  const must = (args: string[]) => { if (spawnSync(args[0]!, args.slice(1), { stdio: "inherit" }).status !== 0) throw new Error(`${args[0]} failed`); };
-  mkdirSync(classes);
-  writeFileSync(join(dir, "mhask.args"), `-nowarn -proc:none -d ${classes} -cp ${jars.join(delimiter)} ${join(source, "Asker.java")}\n`);
-  must([join(dirname(jdk(21)), "javac"), `@${join(dir, "mhask.args")}`]);
-  must([join(dirname(jdk(21)), "jar"), "cf", join(dir, "mods", "mhask.jar"), "-C", classes, ".", "-C", source, "META-INF"]);
+  const javaBin = jdk(21);
+  const h = createHash("sha256");
+  h.update(javaBin).update("\0");
+  for (const rel of [...new Bun.Glob("**/*").scanSync({ cwd: source })].sort()) {
+    const full = join(source, rel);
+    if (!statSync(full).isFile()) continue;
+    h.update(rel).update("\0").update(readFileSync(full)).update("\0");
+  }
+  for (const j of jars) {
+    const st = statSync(j);
+    h.update(relative(dir, j)).update("\0").update(`${st.size}:${st.mtimeMs}`).update("\0");
+  }
+  const cacheDir = join(CACHE, "mhask");
+  const cached = join(cacheDir, `${h.digest("hex").slice(0, 20)}.jar`);
+  if (!existsSync(cached)) {
+    mkdirSync(cacheDir, { recursive: true });
+    const tmp = mkdtempSync(join(tmpdir(), "mhask-build-"));
+    try {
+      const classes = join(tmp, "classes");
+      const argsFile = join(tmp, "mhask.args");
+      const part = `${cached}.${process.pid}.part`;
+      const must = (args: string[]) => { if (spawnSync(args[0]!, args.slice(1), { stdio: "inherit" }).status !== 0) throw new Error(`${args[0]} failed`); };
+      mkdirSync(classes);
+      writeFileSync(argsFile, `-nowarn -proc:none -d ${classes} -cp ${jars.join(delimiter)} ${join(source, "Asker.java")}\n`);
+      must([join(dirname(javaBin), "javac"), `@${argsFile}`]);
+      must([join(dirname(javaBin), "jar"), "cf", part, "-C", classes, ".", "-C", source, "META-INF"]);
+      renameSync(part, cached);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+  copyFileSync(cached, join(dir, "mods", "mhask.jar"));
 }
 
 /** GB of this machine still free (with swap) and GB swapped out, on Linux. */
