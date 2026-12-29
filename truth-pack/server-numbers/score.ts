@@ -23,9 +23,30 @@ const PRODUCT = "Hyper MC server against vanilla's own code";
 const comparer = readFileSync(import.meta.path);
 const HERE = import.meta.dir, RECORDED = join(HERE, "recorded");
 const sha = (...parts: (string | Buffer)[]) => { const h = createHash("sha256"); for (const p of parts) h.update(p); return h.digest("hex").slice(0, 20); };
-const args = process.argv.slice(2), json = args.includes("--json");
-const onlyIdx = args.indexOf("--only"), onlyList = onlyIdx >= 0 && args[onlyIdx + 1] ? args[onlyIdx + 1]!.split(",").filter(Boolean) : [];
-const wanted = args.filter((a, i) => !a.startsWith("--") && (onlyIdx < 0 || i !== onlyIdx + 1));
+const args = process.argv.slice(2);
+let json = false, diff = false, limit = 40;
+const onlyList: string[] = [];
+const wanted: string[] = [];
+for (let i = 0; i < args.length; i++) {
+  const a = args[i]!;
+  if (a === "--json") json = true;
+  else if (a === "--diff") diff = true;
+  else if (a === "--only" || a === "--family") {
+    const next = args[++i];
+    if (next) onlyList.push(...next.split(",").filter(Boolean));
+  } else if (a.startsWith("--only=") || a.startsWith("--family=")) {
+    const val = a.slice(a.indexOf("=") + 1);
+    if (val) onlyList.push(...val.split(",").filter(Boolean));
+  } else if (a === "--limit") {
+    const n = Number(args[++i]);
+    if (Number.isFinite(n) && n > 0) limit = Math.floor(n);
+  } else if (a.startsWith("--limit=")) {
+    const n = Number(a.slice("--limit=".length));
+    if (Number.isFinite(n) && n > 0) limit = Math.floor(n);
+  } else if (!a.startsWith("--")) {
+    wanted.push(a);
+  }
+}
 // Shared content-addressed caches live outside checkout-path hashing so worktrees and branch switches reuse builds and family scores.
 const CACHE_ROOT = process.env.NUMBERS_CACHE ?? join(homedir(), ".cache/mc-hyper/server-numbers");
 const BIN_DIR = join(CACHE_ROOT, "bins");
@@ -102,34 +123,94 @@ type BuildInfo = {
   familyFiles: Map<string, { hash: string; text: string; prefixes: string[]; deps: Set<string> }>;
 };
 
+const bloodBin = [join(homedir(), ".blood/bin/blood"), Bun.which("blood")].find((f) => f && existsSync(f));
+const bloodVersion = (() => {
+  if (!bloodBin) return "";
+  const r = spawnSync(bloodBin, ["--version"], { encoding: "utf8" });
+  return r.status === 0 ? r.stdout.trim() : "";
+})();
+
+function stripCommentsAndStrings(src: string): string {
+  return src
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""');
+}
+
+function cachedJarSig(jar: string): string {
+  const st = statSync(jar);
+  const stampFile = join(CACHE_ROOT, "jar-sig.json");
+  try {
+    const saved = JSON.parse(readFileSync(stampFile, "utf8")) as { jar: string; size: number; mtimeMs: number; sig: string };
+    if (saved.jar === jar && saved.size === st.size && saved.mtimeMs === st.mtimeMs && saved.sig) return saved.sig;
+  } catch { /* miss or corrupt */ }
+  const sig = sha(readFileSync(jar));
+  try {
+    mkdirSync(CACHE_ROOT, { recursive: true });
+    const tmp = `${stampFile}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ jar, size: st.size, mtimeMs: st.mtimeMs, sig }));
+    renameSync(tmp, stampFile);
+  } catch { /* best-effort */ }
+  return sig;
+}
+
 /** Build a static dependency + route-prefix map across `answer/families/*.blood` so editing one family observer only invalidates affected families. */
 export function analyzeFamilyFiles(dir: string): BuildInfo["familyFiles"] {
   const names = readdirSync(dir).filter((f) => f.endsWith(".blood")).sort();
   const files: BuildInfo["familyFiles"] = new Map();
-  const exportsByFile = new Map<string, Set<string>>();
+  const cleanByFile = new Map<string, string>();
+  const exportsByFile = new Map<string, { fns: Set<string>; methods: Set<string>; types: Set<string> }>();
   for (const file of names) {
     const text = readFileSync(join(dir, file), "utf8");
     const routeName = `route_${file.slice(0, -6)}`;
-    // Any `thing.starts_with("...")` or `thing == "..."` literal in the file indicates which recorded kinds it can answer.
+    // Any `thing.starts_with("...")`, `thing == "..."`, or `let v = thing.split("/")[0]` dispatch literal indicates which recorded kinds it can answer.
     const prefixes = new Set<string>();
     for (const m of text.matchAll(/thing\.starts_with\("([^"]+)"\)/g)) prefixes.add(m[1]!);
     for (const m of text.matchAll(/thing\s*(?:==|!=)\s*"([^"]+)"/g)) prefixes.add(m[1]!);
+    for (const m of text.matchAll(/let\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*thing\.split\("\/"\)\[0u?6?4?\]/g)) {
+      const v = m[1]!;
+      for (const cmp of text.matchAll(new RegExp(`\\b${v}\\s*(?:==|!=)\\s*"([^"]+)"`, "g"))) {
+        const p = cmp[1]!;
+        prefixes.add(p.endsWith("/") ? p : `${p}/`);
+      }
+      for (const mm of text.matchAll(new RegExp(`match\\s+${v}\\s*\\{([\\s\\S]*?)\\}`, "g"))) {
+        for (const lit of mm[1]!.matchAll(/"([^"]+)"/g)) {
+          const p = lit[1]!;
+          prefixes.add(p.endsWith("/") ? p : `${p}/`);
+        }
+      }
+    }
+    cleanByFile.set(file, stripCommentsAndStrings(text));
     files.set(file, { hash: sha(text), text, prefixes: [...prefixes].sort(), deps: new Set([file]) });
     // Non-`priv` declarations (other than `Asking.route_<name>`) may be called by sibling family files.
-    const ex = new Set<string>();
-    for (const m of text.matchAll(/^(?:pub\s+)?(?:fn|struct|enum|const)\s+(?:[A-Za-z0-9_]+\.)?([A-Za-z_][A-Za-z0-9_]*)/gm)) {
-      const sym = m[1]!;
-      if (sym !== routeName) ex.add(sym);
+    const fns = new Set<string>(), methods = new Set<string>(), types = new Set<string>();
+    for (const m of text.matchAll(/^(?:pub\s+)?fn\s+(?:([A-Za-z0-9_]+)\.)?([A-Za-z_][A-Za-z0-9_]*)/gm)) {
+      const [, recv, sym] = m;
+      if (sym === routeName) continue;
+      if (recv) methods.add(sym!);
+      else fns.add(sym!);
     }
-    exportsByFile.set(file, ex);
+    for (const m of text.matchAll(/^(?:pub\s+)?(?:struct|enum|const)\s+([A-Za-z_][A-Za-z0-9_]*)/gm)) {
+      types.add(m[1]!);
+    }
+    exportsByFile.set(file, { fns, methods, types });
   }
-  // Direct cross-file dependencies between family files.
+  // Direct cross-file dependencies between family files (comments/strings stripped; free fns vs methods vs types matched precisely).
   for (const [file, info] of files) {
-    for (const [other, syms] of exportsByFile) {
-      if (other === file || !syms.size) continue;
-      for (const sym of syms) {
-        if (new RegExp(`\\b${sym}\\b`).test(info.text)) { info.deps.add(other); break; }
+    const clean = cleanByFile.get(file)!;
+    for (const [other, ex] of exportsByFile) {
+      if (other === file) continue;
+      let hit = false;
+      for (const sym of ex.fns) {
+        if (new RegExp(`(?<![.\\w])${sym}\\s*\\(`).test(clean)) { hit = true; break; }
       }
+      if (!hit) for (const sym of ex.methods) {
+        if (new RegExp(`\\.${sym}\\s*\\(`).test(clean)) { hit = true; break; }
+      }
+      if (!hit) for (const sym of ex.types) {
+        if (new RegExp(`\\b${sym}\\b`).test(clean)) { hit = true; break; }
+      }
+      if (hit) info.deps.add(other);
     }
   }
   // Transitive closure.
@@ -182,8 +263,8 @@ async function build(): Promise<BuildInfo> {
   }
   // main.blood is the program; every other file answers for some families.
   for (const f of readdirSync(join(HERE, "answer"))) if (f.endsWith(".blood")) sources.set(f === "main.blood" ? "blood-server/app/main.blood" : `blood-server/mc-proto/asked_${f}`, readFileSync(join(HERE, "answer", f)));
-  // Core hash covers all reachable server packages + shared answer/*.blood (independent of individual answer/families/*.blood).
-  const coreHash = sha(...[...sources].sort((a, b) => (a[0] < b[0] ? -1 : 1)).flatMap(([f, text]) => [f, "\0", text]));
+  // Core hash covers compiler version + all reachable server packages + shared answer/*.blood (independent of individual answer/families/*.blood).
+  const coreHash = sha(bloodVersion, "\0", ...[...sources].sort((a, b) => (a[0] < b[0] ? -1 : 1)).flatMap(([f, text]) => [f, "\0", text]));
   // Blood collects files but cannot enumerate their functions. Assemble the dispatcher in the scorer's build copy.
   const famDir = join(HERE, "answer/families");
   const familyFiles = analyzeFamilyFiles(famDir);
@@ -200,9 +281,9 @@ ${calls.join("\n")}
     false
 }
 `));
-  const blood = [join(homedir(), ".blood/bin/blood"), Bun.which("blood")].find((f) => f && existsSync(f));
+  const blood = bloodBin;
   if (!blood) throw new Error("no blood compiler in ~/.blood/bin or on PATH");
-  const key = sha(...[...sources].sort((a, b) => (a[0] < b[0] ? -1 : 1)).flatMap(([f, text]) => [f, "\0", text]));
+  const key = sha(bloodVersion, "\0", ...[...sources].sort((a, b) => (a[0] < b[0] ? -1 : 1)).flatMap(([f, text]) => [f, "\0", text]));
   mkdirSync(BIN_DIR, { recursive: true });
   const binary = join(BIN_DIR, key);
   if (existsSync(binary)) {
@@ -291,7 +372,7 @@ export function familyCacheKey(info: BuildInfo, family: string, askedText: strin
 
 const compareDir = join(HERE, "compare");
 const compareSources = ["package.blood", "main.blood", "compare.blood"].map(name => ({ name, data: readFileSync(join(compareDir, name)) }));
-const compareKey = sha(...compareSources.flatMap(s => [s.name, "\0", s.data]));
+const compareKey = sha(bloodVersion, "\0", ...compareSources.flatMap(s => [s.name, "\0", s.data]));
 // A stand-alone judge. The program answering questions never sees vanilla's answers.
 export async function buildJudge() {
   const work = join(CACHE_ROOT, "judge"), binary = join(work, compareKey);
@@ -299,7 +380,7 @@ export async function buildJudge() {
   await publishOnce(work, binary, async () => {
     for (const { name, data } of compareSources) writeFileSync(join(work, name), data);
     const part = binary + "." + process.pid + ".part";
-    const blood = [join(homedir(), ".blood/bin/blood"), Bun.which("blood")].find(f => f && existsSync(f));
+    const blood = bloodBin;
     if (!blood) throw new Error("no Blood compiler for the answer comparer");
     const r = await run([blood, "build", "--release", "-o", part], work, 120_000);
     if (r.code !== 0) throw new Error("cannot build answer comparer: " + r.text.slice(-2000));
@@ -338,9 +419,9 @@ export function compared(data: string, qs: Buffer, expected: Buffer, actual: Buf
 }
 
 /** One family: vanilla's answers beside ours, by the thing asked about. A server that stops half way gets the rest wrong. */
-async function judge(startJudge: () => void, info: BuildInfo, jar: string, jarSig: string, family: string, out: Map<string, Result>) {
-  const askedGz = readFileSync(join(RECORDED, `${family}.asked.gz`)), saidGz = readFileSync(join(RECORDED, `${family}.said.gz`));
-  const questions = gunzipSync(askedGz), askedText = questions.toString();
+async function judge(startJudge: () => void, info: BuildInfo, jar: string, jarSig: string, family: string, out: Map<string, Result>, cachedQuestions?: { askedGz: Buffer; questions: Buffer; askedText: string }) {
+  const askedGz = cachedQuestions?.askedGz ?? readFileSync(join(RECORDED, `${family}.asked.gz`)), saidGz = readFileSync(join(RECORDED, `${family}.said.gz`));
+  const questions = cachedQuestions?.questions ?? gunzipSync(askedGz), askedText = cachedQuestions?.askedText ?? questions.toString();
   const cacheKey = familyCacheKey(info, family, askedText, askedGz, saidGz, jarSig);
   const cacheFile = join(SCORE_DIR, `${cacheKey}.json`);
   const merge = (entries: [string, Result][]) => {
@@ -424,14 +505,18 @@ async function main() {
   const out = new Map<string, Result>();
   const allFamilies = readdirSync(RECORDED).filter((f) => f.endsWith(".asked.gz")).map((f) => f.slice(0, -9));
   const filtered = !json && (onlyList.length > 0 || wanted.length > 0);
+  const preloaded = new Map<string, { askedGz: Buffer; questions: Buffer; askedText: string }>();
   const families = !filtered ? allFamilies : allFamilies.filter((f) => {
     if (onlyList.length > 0 && onlyList.some((o) => f === o || f.startsWith(o) || o.startsWith(f))) return true;
-    const text = gunzipSync(readFileSync(join(RECORDED, `${f}.asked.gz`))).toString();
-    if (onlyList.length > 0 && onlyList.some((o) => text.includes(`Q ${o}/`) || text.includes(`Q ${o}-`))) return true;
-    if (wanted.length > 0 && wanted.some((w) => text.includes(w))) return true;
-    return false;
+    const askedGz = readFileSync(join(RECORDED, `${f}.asked.gz`));
+    const questions = gunzipSync(askedGz);
+    const text = questions.toString();
+    const hit = (onlyList.length > 0 && onlyList.some((o) => text.includes(`Q ${o}/`) || text.includes(`Q ${o}-`)))
+      || (wanted.length > 0 && wanted.some((w) => text.includes(w)));
+    if (hit) preloaded.set(f, { askedGz, questions, askedText: text });
+    return hit;
   });
-  const jarSig = sha(readFileSync(jar));
+  const jarSig = cachedJarSig(jar);
   // Launch all the families in parallel once. A second full score can then read
   // each result by its normal content key. Filtered runs stay independent.
   const compare = async () => {
@@ -443,7 +528,7 @@ async function main() {
         void ready.catch(() => {}); // awaited below after the workers settle
       }
     };
-    const pending = await Promise.allSettled(families.map(f => judge(startJudge, info, jar, jarSig, f, out)));
+    const pending = await Promise.allSettled(families.map(f => judge(startJudge, info, jar, jarSig, f, out, preloaded.get(f))));
     const batches = pending.flatMap(r => r.status === "fulfilled" && r.value ? [r.value] : []);
     try {
       for (const result of pending) if (result.status === "rejected") throw result.reason;
@@ -471,8 +556,8 @@ async function main() {
     return console.log(JSON.stringify({ product: PRODUCT, matched, total: list.length, asked: out.size, families, features: Object.entries(features).map(([id, pass]) => ({ id, pass })) }));
   }
 
-  const shown = [...out].filter(([t, r]) => r.wrong && wanted.length && wanted.some((w) => t.includes(w)));
-  for (const [t, r] of shown.slice(0, 40)) {
+  const shown = [...out].filter(([t, r]) => r.wrong && (wanted.length ? wanted.some((w) => t.includes(w)) : diff && onlyList.length > 0 && onlyList.some((o) => t.startsWith(`${o}/`) || t.startsWith(`${o}-`) || t.includes(o))));
+  for (const [t, r] of shown.slice(0, limit)) {
     console.log(`\n${t}: ${r.right} of ${r.right + r.wrong} answers right`);
     for (const w of r.first.slice(0, shown.length > 3 ? 2 : 8)) console.log(`  asked   ${w.asked}   in ${w.scene}\n  vanilla ${w.vanilla || "nothing"}\n  ours    ${w.ours || "nothing"}`);
   }
