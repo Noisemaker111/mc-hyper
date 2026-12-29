@@ -1,0 +1,69 @@
+/// Named rolls and loot draw from the same persistent sequence.
+namespace mc_proto
+
+/// @derived net/minecraft/server/commands/RandomCommand.resetSequence
+/// @derived net/minecraft/server/commands/RandomCommand.resetAllSequencesAndSetNewDefaults
+priv fn reset_sequences(words: [str], mut host: WorldHost) -> str {
+    if words.len() > 6u64 { return unknown_command(joined(words, 0u64)) }
+    let specified = words.len() > 3u64
+    let seed: i32 = if specified {
+        match command_integer(words, 3u64, -2147483648, 2147483647) { .Ok(n) => n, .Err(why) => return why }
+    } else { host.loot.salt }
+    for i in 4u64..words.len() {
+        if words[i] != "true" && words[i] != "false" {
+            return argument_failure("${joined(words[0u64..i], 0u64)} ", joined(words, i), "parsing.bool.invalid", [words[i].clone()])
+        }
+    }
+    let by_world = if specified { words.len() < 5u64 || words[4] == "true" } else { host.loot.by_world }
+    let by_name = if specified { words.len() < 6u64 || words[5] == "true" } else { host.loot.by_name }
+    if words[2] == "*" {
+        let count = host.loot.sequences.len().to_i32()
+        host.loot.salt = seed
+        host.loot.by_world = by_world
+        host.loot.by_name = by_name
+        host.loot.sequences = Map.new()
+        host.command_value = .Some(count)
+        return worded("commands.random.reset.all.success", ["$count"])
+    }
+    let key = full_id(words[2])
+    let fresh = host.loot.sequence_with(key, seed, by_world, by_name)
+    host.loot.sequences.insert(key.clone(), fresh)
+    host.command_value = .Some(1)
+    worded("commands.random.reset.success", [key])
+}
+
+/// @derived net/minecraft/server/commands/RandomCommand.randomSample
+fn random_command(asker: Asker, words: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let line = joined(words, 0u64)
+    if words.len() < 3u64 { return unknown_command(line) }
+    if words[1] == "reset" { return reset_sequences(words, mut host) }
+    if words.len() > 4u64 || words[1] != "roll" && words[1] != "value" { return unknown_command(line) }
+    let bounds = words[2].split("..")
+    let prefix = "${words[0]} ${words[1]} "
+    let rest = joined(words, 2u64)
+    if bounds.len() > 2u64 || words[2] == ".." { return argument_failure(prefix, rest, "argument.range.empty", []) }
+    let lo: i64 = if bounds[0].is_empty() { -2147483648i64 } else { std.num.parse_i64(bounds[0]) catch { _ => return argument_failure(prefix, rest, "parsing.int.invalid", [bounds[0].clone()]) } }
+    let hi: i64 = if bounds.len() == 1u64 { lo } else if bounds[1].is_empty() { 2147483647i64 } else { std.num.parse_i64(bounds[1]) catch { _ => return argument_failure(prefix, rest, "parsing.int.invalid", [bounds[1].clone()]) } }
+    if lo < -2147483648i64 || hi > 2147483647i64 { return argument_failure(prefix, rest, "parsing.int.invalid", [words[2].clone()]) }
+    if hi < lo { return argument_failure(prefix, rest, "argument.range.swapped", []) }
+    host.command_value = .Some(0)
+    let key = if words.len() == 4u64 { full_id(words[3]) } else { "" }
+    let rng = host.dice
+    if !key.is_empty() {
+        let at = host.loot.sequences.lookup(key) ?? host.loot.new_sequence(key)
+        host.loot.sequences.insert(key.clone(), at)
+        rng.named = .Some(at)
+    }
+    if hi == lo { return refused("commands.random.error.range_too_small", []) }
+    if hi - lo >= 2147483647i64 { return refused("commands.random.error.range_too_large", []) }
+    let drawn = lo.to_i32() + java_next_int(mut rng, (hi - lo + 1i64).to_i32())
+    if rng.named is .Some(at) { host.loot.sequences.insert(key, at) } else { host.dice = rng }
+    host.command_value = .Some(drawn)
+    if words[1] == "value" { return worded("commands.random.sample.success", ["$drawn"]) }
+    let who = if asker.who is .Some(i) { slots[i].conn.username.clone() } else if asker.entity is .Some(p) { p.name.clone() } else { "Server" }
+    let roll = worded("commands.random.roll", [who, "$drawn", "$lo", "$hi"])
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.phase == ConnPhase.Play { tell_answer(mut slots[i].conn, roll) }
+    }
+    ""
+}

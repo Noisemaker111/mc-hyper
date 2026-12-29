@@ -32,8 +32,13 @@ public class Combat {
         }
         var own = DefaultAttributes.getSupplier(EntityType.PLAYER);
         List<String> ids = new ArrayList<>(), bases = new ArrayList<>();
+        List<String> limits = new ArrayList<>(), defaults = new ArrayList<>(), names = new ArrayList<>();
         for (var attribute : BuiltInRegistries.ATTRIBUTE) {
             var holder = BuiltInRegistries.ATTRIBUTE.wrapAsHolder(attribute);
+            var range = (net.minecraft.world.entity.ai.attributes.RangedAttribute)attribute;
+            limits.add("(" + range.getMinValue() + ", " + range.getMaxValue() + ")");
+            names.add(BuiltInRegistries.ATTRIBUTE.getKey(attribute).getPath());
+            if (own.hasAttribute(holder)) defaults.add("(" + BuiltInRegistries.ATTRIBUTE.getId(attribute) + ", " + own.getBaseValue(holder) + ")");
             if (!attribute.isClientSyncable() || !own.hasAttribute(holder)) continue;
             ids.add("" + BuiltInRegistries.ATTRIBUTE.getId(attribute));
             bases.add("" + own.getBaseValue(holder));
@@ -54,8 +59,18 @@ public class Combat {
 
                 /// @derived net/minecraft/world/entity/player/Player.createAttributes
                 const PLAYER_BASES_1211: [f64; %d] = [%s]
+
+                /// @derived net/minecraft/world/entity/ai/attributes/Attributes
+                const ATTRIBUTE_NAMES: str = "%s"
+                const ATTRIBUTE_LIMITS: [(f64, f64); %d] = [%s]
+
+                /// Includes server-only attributes such as attack damage.
+                /// @derived net/minecraft/world/entity/ai/attributes/DefaultAttributes
+                const PLAYER_DEFAULTS: [(i32, f64); %d] = [%s]
                 """.formatted(String.join("|", items),
-                    ids.size(), String.join(", ", ids), bases.size(), String.join(", ", bases));
+                    ids.size(), String.join(", ", ids), bases.size(), String.join(", ", bases),
+                    String.join(" ", names), limits.size(), String.join(", ", limits),
+                    defaults.size(), String.join(", ", defaults));
         Files.writeString(Path.of(args[0]), out);
         System.out.println(items.size() + " items");
     }

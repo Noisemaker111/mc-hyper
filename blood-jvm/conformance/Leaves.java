@@ -284,6 +284,82 @@ public class Leaves {
     static final int[] LATE = {0};
     static class Late { static { LATE[0]++; } public static int value = 77; }
     volatile Object slot = "first";
+    byte fByte; boolean fBool; short fShort; char fChar; int fInt; long fLong;
+
+    /** Primitive `Unsafe` reads and writes across `byte[]`, `int[]`, off-heap memory (both `(Object, long)` and `(long)`), and instance fields. */
+    static void unsafePrims() throws Exception {
+        var got = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        got.setAccessible(true);
+        var u = (sun.misc.Unsafe) got.get(null);
+        long bOff = sun.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
+        long iOff = sun.misc.Unsafe.ARRAY_INT_BASE_OFFSET;
+        byte[] buf = new byte[32];
+        int[] ints = new int[8];
+        long mem = u.allocateMemory(32);
+        Leaves inst = new Leaves();
+        long oByte = u.objectFieldOffset(Leaves.class.getDeclaredField("fByte"));
+        long oBool = u.objectFieldOffset(Leaves.class.getDeclaredField("fBool"));
+        long oShort = u.objectFieldOffset(Leaves.class.getDeclaredField("fShort"));
+        long oChar = u.objectFieldOffset(Leaves.class.getDeclaredField("fChar"));
+        long oInt = u.objectFieldOffset(Leaves.class.getDeclaredField("fInt"));
+        long oLong = u.objectFieldOffset(Leaves.class.getDeclaredField("fLong"));
+        try {
+            for (int i = 0; i < 16; i++) {
+                byte bv = (byte) (0x80 + i * 7);
+                short sv = (short) (-1000 + i * 131);
+                char cv = (char) (0x9000 + i * 257);
+                int iv = 0x12345678 ^ (i * 0x01010101);
+                long lv = 0x1122334455667788L ^ ((long) i << 40);
+                // Heap byte[] unaligned & aligned reads/writes
+                u.putByte(buf, bOff + i, bv);
+                see(u.getByte(buf, bOff + i));
+                u.putBoolean(buf, bOff + 1, (i & 1) != 0);
+                see(u.getBoolean(buf, bOff + 1) ? 1 : 0);
+                u.putShort(buf, bOff + 3, sv);
+                see(u.getShort(buf, bOff + 3));
+                u.putChar(buf, bOff + 5, cv);
+                see(u.getChar(buf, bOff + 5));
+                u.putInt(buf, bOff + 7, iv);
+                see(u.getInt(buf, bOff + 7));
+                see(u.getByte(buf, bOff + 7));
+                u.putLong(buf, bOff + 11, lv);
+                see((int) u.getLong(buf, bOff + 11));
+                see((int) (u.getLong(buf, bOff + 11) >>> 32));
+                // Heap int[] primitive array reads/writes
+                u.putInt(ints, iOff + (i & 7) * 4L, iv);
+                see(u.getInt(ints, iOff + (i & 7) * 4L));
+                see(u.getByte(ints, iOff + (i & 7) * 4L + 1));
+                // Off-heap (Object=null, long) and absolute (long) forms
+                u.putByte(null, mem + i, bv);
+                see(u.getByte(null, mem + i));
+                see(u.getByte(mem + i));
+                u.putByte(mem + 1, (byte) ~bv);
+                see(u.getByte(null, mem + 1));
+                u.putShort(mem + 2, sv);
+                see(u.getShort(mem + 2));
+                see(u.getShort(null, mem + 2));
+                u.putChar(mem + 4, cv);
+                see(u.getChar(mem + 4));
+                u.putInt(mem + 8, iv);
+                see(u.getInt(mem + 8));
+                see(u.getInt(null, mem + 8));
+                u.putLong(mem + 16, lv);
+                see((int) u.getLong(mem + 16));
+                see((int) (u.getLong(null, mem + 16) >>> 32));
+                // Instance fields
+                u.putByte(inst, oByte, bv); see(u.getByte(inst, oByte)); see(inst.fByte);
+                u.putBoolean(inst, oBool, (i & 1) == 0); see(u.getBoolean(inst, oBool) ? 1 : 0); see(inst.fBool ? 1 : 0);
+                u.putShort(inst, oShort, sv); see(u.getShort(inst, oShort)); see(inst.fShort);
+                u.putChar(inst, oChar, cv); see(u.getChar(inst, oChar)); see(inst.fChar);
+                u.putInt(inst, oInt, iv); see(u.getInt(inst, oInt)); see(inst.fInt);
+                u.putIntVolatile(inst, oInt, iv ^ 0x55aa); see(u.getIntVolatile(inst, oInt));
+                u.putLong(inst, oLong, lv); see((int) u.getLong(inst, oLong)); see((int) (inst.fLong >>> 32));
+                u.putLongVolatile(inst, oLong, ~lv); see((int) u.getLongVolatile(inst, oLong));
+            }
+        } finally {
+            u.freeMemory(mem);
+        }
+    }
 
     /** Hashes, equality and `Optional` at sites that see every kind of box, classes, text and null; reflected fields; `sun.misc.Unsafe`. */
     static void kinds() throws Exception {
@@ -360,6 +436,7 @@ public class Leaves {
             swaps(); out.append(sum).append(' ');
             hosts(); out.append(sum).append(' ');
             threads(); out.append(sum).append(' ');
+            unsafePrims(); out.append(sum).append(' ');
             kinds(); out.append(sum).append('|');
         }
         throw new RuntimeException(out.toString());

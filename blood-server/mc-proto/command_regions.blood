@@ -253,3 +253,33 @@ fn clone_command(asker: Asker, words: [str], mut host: WorldHost) -> str {
     host.command_value = .Some(changed)
     worded("commands.clone.success", ["$changed"])
 }
+
+/// The storage reader tolerates properties from other releases. Commands must
+/// validate what was written before changing anything in the level.
+/// @derived net/minecraft/commands/arguments/blocks/BlockStateParser.readProperties
+fn invalid_state(names: mc_world.ModBlocks, state: u32, spec: str, before: str, line: str) -> Option<str> {
+    let open = spec.find("[") catch { NotFound => return .None }
+    if !spec.ends_with("]") { return .Some(argument_failure(line, "", "argument.block.property.unclosed", [])) }
+    let id = plain_name(spec[0u64..open].trim())
+    let props = names.props_of(state)
+    let used: Vec<str> = []
+    let at = before.len() + open + 1u64
+    for piece in spec[open + 1u64..spec.len() - 1u64].clone().split(",") {
+        if piece.is_empty() && used.is_empty() { break }
+        let parts = piece.split("=")
+        let name = parts[0].trim()
+        let actual = for prop in props.view_of() { if prop.key == name { break prop.value.clone() } } else { "" }
+        if actual.is_empty() || used.contains(name) {
+            if used.contains(name) { return .Some(argument_failure(line[0u64..at], line[at..line.len()], "argument.block.property.duplicate", [name.clone(), id.clone()])) }
+            return .Some(argument_failure(line[0u64..at], line[at..line.len()], "argument.block.property.unknown", [id.clone(), name.clone()]))
+        }
+        if parts.len() != 2u64 { return .Some(argument_failure(line[0u64..at], line[at..line.len()], "argument.block.property.novalue", [name.clone(), id.clone()])) }
+        if parts[1].trim() != actual {
+            let offset = at + parts[0].len() + 1u64
+            return .Some(argument_failure(line[0u64..offset], line[offset..line.len()], "argument.block.property.invalid", [id.clone(), parts[1].trim(), name.clone()]))
+        }
+        at += piece.len() + 1u64
+        used.push(name.clone())
+    }
+    .None
+}

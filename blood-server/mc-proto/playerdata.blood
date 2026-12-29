@@ -260,6 +260,7 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
     if mc_world.compound_int_or(data, "DataVersion", 0) != DROP_IN_DATA_VERSION { books.held_back = "players' things" }
     conn.bukkit_values = bukkit_values_of(data)
     conn.command_tags = read_command_tags(data)
+    load_player_attributes(mut conn, data)
     conn.warnings = WardenWarnings.read(data)
     for t in inventory_list(data).view_of() {
         let .Some(slot) = inventory_slot(t, PLAYERDATA_SLOTS) else { continue }
@@ -685,7 +686,8 @@ priv fn stamp_stock_tags(mut data: anvil.NbtCompound, conn: ConnState) {
     let brain = anvil.NbtCompound.with_capacity(1u64)
     brain.push("memories", anvil.NbtTag.Compound { compound: anvil.NbtCompound.with_capacity(0u64) })
     keep_or(mut data, "Brain", anvil.NbtTag.Compound { compound: move brain })
-    keep_or(mut data, "attributes", attributes_tag(conn))
+    if conn.own_attributes.get_view("attributes") is .Some(tag) { data.set("attributes", tag.to_owned()) }
+    else { keep_or(mut data, "attributes", attributes_tag(conn)) }
 }
 
 /// @derived net/minecraft/nbt/CompoundTag.put

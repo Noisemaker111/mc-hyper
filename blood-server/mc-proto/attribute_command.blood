@@ -1,0 +1,91 @@
+/// Attribute commands operate on the same saved data combat and the client read.
+namespace mc_proto
+
+/// @derived net/minecraft/server/commands/AttributeCommand.register
+fn attribute_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let line = joined(t, 0u64)
+    if t.len() < 4u64 { return unknown_command(line) }
+    if many_holders(t[1]) { return argument_failure("", line, "argument.entity.toomany", []) }
+    let .Some(index) = word_at(ATTRIBUTE_NAMES, t[2]) else {
+        return argument_failure(joined(t[0u64..3u64], 0u64), " ${joined(t, 3u64)}", "argument.resource.not_found", [plain_name(t[2]), "attribute"])
+    }
+    let attr = index.to_i32()
+    let key = plain_name(t[2])
+    let label = worded("attribute.name.$key", [])
+    let base = t[3] == "base"
+    let modifier = t[3] == "modifier"
+    let at = if base || modifier { 4u64 } else { 3u64 }
+    if at >= t.len() { return unknown_command(line) }
+    let op = t[at]
+    let read = if modifier { op == "value" && t.len() >= 7u64 && t[5] == "get" } else { op == "get" }
+    let end: u64 = if modifier { 7u64 } else { at + 1u64 }
+    let added = modifier && op == "add"
+    let removed = modifier && op == "remove"
+    if read {
+        if t.len() < end || t.len() > end + 1u64 { return unknown_command(line) }
+    } else if added {
+        if t.len() != 8u64 || !"add_value add_multiplied_base add_multiplied_total".split(" ").contains(t[7]) { return unknown_command(line) }
+    } else if !(removed || base && op == "set") || t.len() != 6u64 { return unknown_command(line) }
+    let number = if read { end } else if added { 6u64 } else if base { 5u64 } else { t.len() }
+    let scale: f64 = if number < t.len() {
+        std.num.parse_f64(t[number]) catch { _ => return argument_failure("${joined(t[0u64..number], 0u64)} ", joined(t, number), "parsing.double.invalid", [t[number].clone()]) }
+    } else { 1.0 }
+    host.command_value = .Some(0)
+    let found = match entities_named(slots, t[1], asker, host) { .Ok(rows) => rows, .Err(why) => return why }
+    if found.len() != 1u64 { return refused("argument.entity.toomany", []) }
+    let p = found[0]
+    let si = p.player_slot()
+    let mi: Option<u64> = if p.among is .Mobs { host.mobs.find_index_by_id(p.id) } else { .None }
+    let kind: i32 = if mi is .Some(i) { mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[i]) }
+        else if si.is_some() { mc_world.entity_number("player") ?? -1 } else { return refused("commands.attribute.failed.entity", [p.name.clone()]) }
+    let normal: Option<f64> = if si.is_some() {
+        for (id, value) in PLAYER_DEFAULTS { if id == attr { break .Some(value) } } else { .None }
+    } else { mc_world.kind_attribute(kind, attr) }
+    let .Some(default_base) = normal else { return refused("commands.attribute.failed.no_attribute", [p.name.clone(), label.clone()]) }
+    let tags = if si is .Some(i) { slots[i].conn.own_attributes.clone() } else if mi is .Some(i) { mob_tags(host, i) } else { return refused("commands.attribute.failed.entity", [p.name.clone()]) }
+    let changes: Vec<AttributeChange> = []
+    let raw = own_attribute(tags, attr, mut changes) ?? default_base
+    let name = if modifier { full_id(t[if read { 6u64 } else { 5u64 }]) } else { "" }
+    let amount: Option<f64> = .None
+    if modifier {
+        if si is .Some(i) { changes = player_changes(slots[i].conn) }
+        else { for e in mob_effect_list(host.mech.mob_effects.view_of(), p.id).view_of() { effect_changes(mut changes, e) } }
+        for c in changes.view_of() { if c.attribute == attr && c.id == name { amount = .Some(c.amount) } }
+        if amount.is_some() == added {
+            if added { return refused("commands.attribute.failed.modifier_already_present", [name.clone(), label.clone(), p.name.clone()]) }
+            return refused("commands.attribute.failed.no_modifier", [label.clone(), p.name.clone(), name.clone()])
+        }
+    }
+    if read {
+        let v: f64 = if amount is .Some(n) { n } else if base { raw } else if si is .Some(i) { player_value(slots[i].conn, attr, default_base) }
+            else if mi is .Some(i) { bounded_attribute(attr, mob_attribute(mut host, i, attr)) } else { raw }
+        host.command_value = .Some(std.num.clamp(v * scale, -2147483648.0, 2147483647.0).to_i64().to_i32())
+        if modifier { return worded("commands.attribute.modifier.value.get.success", [name, label, p.name.clone(), java_float(v)]) }
+        return worded(if base { "commands.attribute.base_value.get.success" } else { "commands.attribute.value.get.success" }, [label, p.name.clone(), java_float(v)])
+    }
+    if base { set_own_base(mut tags, kind, attr, scale) }
+    else {
+        let operation = if added { t[7].clone() } else { "" }
+        change_attribute(mut tags, kind, attr) { mut row =>
+            row.set("base", anvil.NbtTag.Double { v: raw })
+            let all: Vec<anvil.NbtTag> = []
+            for m in mc_world.list_in(row, "modifiers").view_of() {
+                if m is .Compound { compound } && full_id(pd_str(compound, "id")) == name { continue }
+                all.push(m.clone())
+            }
+            if added { all.push(nbt_group([("id", nbt_word(name)), ("amount", anvil.NbtTag.Double { v: scale }), ("operation", nbt_word(operation))])) }
+            if !all.is_empty() { row.set("modifiers", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move all) }) }
+            else if row.find_index("modifiers") is .Some(n) { let _ = try row.entries.remove(n) }
+        }
+    }
+    if si is .Some(i) { load_player_attributes(mut slots[i].conn, tags) }
+    else if mi is .Some(i) && tags.get_view("attributes") is .Some(saved) {
+        set_mob_tag(mut host, i, "attributes", saved.to_owned())
+        host.entities_dirty = true
+        let packet = mob_attributes_packet(host, i)
+        send_to_watchers(mut slots, p.id, S2C_UPDATE_ATTRIBUTES, packet.view_of())
+    }
+    host.command_value = .Some(1)
+    if base { return worded("commands.attribute.base_value.set.success", [label, p.name.clone(), java_float(scale)]) }
+    worded("commands.attribute.modifier.$op.success", [name, label, p.name.clone()])
+}

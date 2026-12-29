@@ -587,6 +587,52 @@ priv fn jr_arith(mut g: JitRegs, pc: u64, next: u64, op: u8) -> bool {
     true
 }
 
+/// `monitorenter` (`enter`) and `monitorexit`: uncontended single-monitor cache in `CTX_LOCK_OBJ`/`CTX_LOCK_DEPTH`.
+/// Any null ref, mismatch, or second concurrent monitor bails to `jr_exit(pc)` where `jit.blood` flushes the cache
+/// into `state.green.monitors` and `monitor_at_once` runs.
+/// @derived JVMS §6.5.monitorenter, §6.5.monitorexit; Intel SDM vol. 2
+priv fn jr_monitor(mut g: JitRegs, pc: u64, enter: bool) {
+    let d = jr_depth(g, pc)
+    let obj = jr_stack(g, pc, d - 1u64, 0i32)
+    let obj_off = (CTX_LOCK_OBJ * 8u64).to_i32()
+    let depth_off = (CTX_LOCK_DEPTH * 8u64).to_i32()
+    jr_to_gpr(mut g.out, RAX, obj)
+    emit(mut g.out, [0x89u8, 0xc0u8, 0x85u8, 0xc0u8]) // mov eax, eax (zero-extend to rax); test eax, eax
+    let bails: Vec<u64> = []
+    bails.push(jcc_fwd(mut g.out, CC_E))
+    load64(mut g.out, RCX, CONTEXT, obj_off)
+    let done: Vec<u64> = []
+    if enter {
+        emit(mut g.out, [0x48u8, 0x85u8, 0xc9u8]) // test rcx, rcx
+        let held = jcc_fwd(mut g.out, CC_NE)
+        store64(mut g.out, RAX, CONTEXT, obj_off)
+        store_imm(mut g.out, true, CONTEXT, depth_off, 1i32)
+        done.push(jmp_fwd(mut g.out))
+        let at_held = g.out.len()
+        patch_rel(mut g.out, held, at_held)
+        emit(mut g.out, [0x48u8, 0x39u8, 0xc1u8]) // cmp rcx, rax
+        bails.push(jcc_fwd(mut g.out, CC_NE))
+        load32(mut g.out, RDX, CONTEXT, depth_off)
+        emit(mut g.out, [0xffu8, 0xc2u8]) // inc edx
+        store64(mut g.out, RDX, CONTEXT, depth_off)
+        done.push(jmp_fwd(mut g.out))
+    } else {
+        emit(mut g.out, [0x48u8, 0x39u8, 0xc1u8]) // cmp rcx, rax
+        bails.push(jcc_fwd(mut g.out, CC_NE))
+        load32(mut g.out, RDX, CONTEXT, depth_off)
+        emit(mut g.out, [0xffu8, 0xcau8]) // dec edx
+        store64(mut g.out, RDX, CONTEXT, depth_off)
+        done.push(jcc_fwd(mut g.out, CC_NE))
+        store_imm(mut g.out, true, CONTEXT, obj_off, 0i32)
+        done.push(jmp_fwd(mut g.out))
+    }
+    let at_bail = g.out.len()
+    for b in bails.view_of() { patch_rel(mut g.out, b, at_bail) }
+    jr_exit(mut g, pc)
+    let at_done = g.out.len()
+    for j in done.view_of() { patch_rel(mut g.out, j, at_done) }
+}
+
 /// One instruction. True when the interpreter may enter there: false for those that always leave.
 /// @derived JVMS §6.5 instructions
 priv fn jr_insn(mut g: JitRegs, code: [u8], pc: u64, len: u64, site: JitSite, has_site: bool, locals: u64) -> bool {
@@ -632,6 +678,10 @@ priv fn jr_insn(mut g: JitRegs, code: [u8], pc: u64, len: u64, site: JitSite, ha
     if jr_native(mut g, code, pc, next) { return true }
     if (op >= 0x2eu8 && op <= 0x35u8) || (op >= 0x4fu8 && op <= 0x56u8) || op == 0xbeu8 {
         if op == 0xbeu8 { jr_array_length(mut g, pc, next) } else if op <= 0x35u8 { jr_array_load(mut g, pc, next, op) } else { jr_array_store(mut g, pc, op) }
+        return true
+    }
+    if op == 0xc2u8 || op == 0xc3u8 {
+        jr_monitor(mut g, pc, op == 0xc2u8)
         return true
     }
     jr_exit(mut g, pc)

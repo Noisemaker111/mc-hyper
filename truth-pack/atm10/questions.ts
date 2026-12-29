@@ -11,6 +11,14 @@ import { network } from "./network.ts";
 export const FEW = process.argv.indexOf("--mods") < 0 ? undefined : process.argv[process.argv.indexOf("--mods") + 1]!.split(",");
 /** `--only recipes,commands`: only those families, so that a few mods with much in them fit one sitting. */
 export const ONLY = process.argv.indexOf("--only") < 0 ? undefined : process.argv[process.argv.indexOf("--only") + 1]!.split(",");
+/** `--shard i/N`: only every Nth question (starting at i) of each selected family, so large families run in parallel. */
+export const SHARD = (() => {
+  const at = process.argv.indexOf("--shard");
+  if (at < 0) return undefined;
+  const [i, n] = process.argv[at + 1]!.split("/").map(Number);
+  if (!Number.isInteger(i) || !Number.isInteger(n) || n! < 1 || i! < 0 || i! >= n!) throw new Error(`bad --shard ${process.argv[at + 1]}`);
+  return { i: i!, n: n! };
+})();
 /** A few mods' answers are a builder's own, kept out of Git. */
 export const RECORDED = FEW ? join(import.meta.dir, "../../.runs/atm10-few", FEW.join("+")) : join(import.meta.dir, "recorded");
 export type Thing = { kind: string; name: string; more: string[] };
@@ -132,7 +140,9 @@ export function families(list: Thing[]): Family[] {
     { name: "network", wait: 0, batch: 100_000, direct: network, questions: of("network").map((t) => ({ thing: `network/${t.name}`, arrange: () => [], read: () => [] })) },
     { name: "dimensions", wait: 5, batch: 1, dimension: true, questions: dimensions },
     { name: "commands", wait: 0, batch: 64, questions: commands },
-  ] as Family[]).filter((f) => !ONLY || ONLY.includes(f.name) || ONLY.includes(f.part ?? ""));
+  ] as Family[])
+    .filter((f) => !ONLY || ONLY.includes(f.name) || ONLY.includes(f.part ?? ""))
+    .map((f) => (SHARD ? { ...f, questions: f.questions.filter((_, idx) => idx % SHARD.n === SHARD.i) } : f));
 }
 
 export class Stopped extends Error {
@@ -176,13 +186,16 @@ export async function ask(rcon: Rcon, all: Family[], shift: number, said: (thing
       }
       const side = Math.ceil(Math.sqrt(family.batch));
       const cell = (i: number) => ({ x: (i % side) * 4 + shift, z: Math.floor(i / side) * 4 + shift });
+      let arranged = false;
       if (family.ticks) await of("tick freeze");
-      for (const [i, q] of batch.entries()) for (const line of q.arrange(cell(i))) await of(line);
+      for (const [i, q] of batch.entries()) for (const line of q.arrange(cell(i))) (arranged = true), await of(line);
       const due = family.ticks ?? family.after, from = due ? await gametime() : 0;
       if (family.ticks) await of(`tick step ${family.ticks}`);
       await Bun.sleep(family.wait * 1000);
       if (due) await ticked(from, due);
+      const independent = !arranged && !due && family.wait === 0;
       for (const [i, q] of batch.entries()) {
+        if (independent) stage = [q.thing];
         const answers: string[] = [];
         for (const line of q.read(cell(i))) answers.push(steady(await of(line)));
         said(q.thing, answers), n++;

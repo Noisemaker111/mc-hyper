@@ -100,3 +100,102 @@ fn say_command(mut slots: Vec<SessionSlot>, to: [u64], kind: i32, message: anvil
     if target is .Some(name) { write_wire_tag(mut out, name.clone()) }
     for i in to { send_packet(mut slots[i].conn, S2C_DISGUISED_CHAT, out.view_of()) }
 }
+
+/// Expand entity names and scores for the command source before sending a text
+/// component. Resolve nested arguments and siblings, keeping their style.
+/// @derived net/minecraft/network/chat/ComponentUtils.updateForEntity
+/// @derived net/minecraft/network/chat/contents/SelectorContents.resolve
+/// @derived net/minecraft/network/chat/contents/ScoreContents.resolve
+priv fn resolved_text(tag: anvil.NbtTag, source: Asker, viewer: u64, slots: Vec<SessionSlot>, mut host: WorldHost, depth: u64) -> anvil.NbtTag needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if depth > COMPONENT_DEPTH { return tag.clone() }
+    if tag is .List { list } {
+        let parts: Vec<anvil.NbtTag> = []
+        for part in list.items.view_of() { parts.push(resolved_text(part, source, viewer, slots, mut host, depth + 1u64)) }
+        return .List { list: uniform_list(move parts) }
+    }
+    let .Compound { compound } = tag else { return tag.clone() }
+    let out = anvil.NbtCompound.new()
+    let siblings: Vec<anvil.NbtTag> = []
+    let selector = pd_str(compound, "selector")
+    if compound.contains("nbt") {
+        // @derived net/minecraft/network/chat/contents/NbtContents.resolve
+        let roots: Vec<anvil.NbtCompound> = []
+        for field in ["storage", "block", "entity"] {
+            if !compound.contains(field) { continue }
+            let spec = pd_str(compound, field)
+            if field == "entity" {
+                if entities_named(slots, spec, source, host) is .Ok(found) {
+                    for p in found.view_of() { if entity_data(p, slots, mut host) is .Some(row) { roots.push(move row) } }
+                }
+            } else {
+                let args = "$field $spec".split(" ")
+                if data_source(source, args.view_of(), slots, mut host) is .Ok((data, _, _, _)) { roots.push(move data) }
+            }
+            break
+        }
+        let parts: Vec<str> = []
+        let interpret = (pd_int(compound, "interpret") ?? 0i64) != 0i64
+        if read_path(pd_str(compound, "nbt")) is .Some(path) {
+            for root in roots.view_of() {
+                for v in follow(root, path.view_of()).view_of() {
+                    let words = if v is .String { v: plain } { plain.clone() } else { tag_words(v) }
+                    if !interpret && !compound.contains("separator") { parts.push(words.clone()); continue }
+                    let item = if interpret { component_tag(words) ?? continue } else { nbt_word(words) }
+                    if !siblings.is_empty() {
+                        if compound.get_view("separator") is .Some(sep) { siblings.push(resolved_text(sep.to_owned(), source, viewer, slots, mut host, depth + 1u64)) }
+                        else { siblings.push(nbt_word(", ")) }
+                    }
+                    siblings.push(resolved_text(item, source, viewer, slots, mut host, depth + 1u64))
+                }
+            }
+        }
+        out.push("text", nbt_word(std.text.join(parts, ", ")))
+    } else if !selector.is_empty() {
+        if entities_named(slots, selector, source, host) is .Ok(found) {
+            for p in found.view_of() {
+                let name = message_name(Asker { who: p.player_slot(), entity: .Some(p.clone()), x: p.x, y: p.y, z: p.z }, slots, host)
+                if out.is_empty() && name is .Compound { compound: shown } { out = shown.clone() }
+                else {
+                    if compound.get_view("separator") is .Some(sep) { siblings.push(resolved_text(sep.to_owned(), source, viewer, slots, mut host, depth + 1u64)) }
+                    else { siblings.push(nbt_word(", ")) }
+                    siblings.push(name.clone())
+                }
+            }
+        }
+        if out.is_empty() { out.push("text", nbt_word("")) }
+    } else if compound.get_view("score") is .Some(.Compound { compound: score }) {
+        let holder = pd_str(score, "name")
+        if holder == "*" { holder = slots[viewer].conn.username.clone() }
+        else if holder.starts_with("@") && score_holders(holder, source, slots, host) is .Ok(names) && names.len() == 1u64 { holder = names[0].clone() }
+        let value = if host.scores.score_at(holder, pd_str(score, "objective")) is .Some(i) { "${host.scores.scores[i].value}" } else { "" }
+        out.push("text", nbt_word(value))
+    }
+    for e in compound.entries.view_of() {
+        if compound.contains("nbt") && "nbt storage block entity interpret".split(" ").contains(e.name) { continue }
+        if e.name == "score" || e.name == "selector" || e.name == "separator" { continue }
+        if e.name == "extra" && e.tag is .List { list } {
+            for part in list.items.view_of() { siblings.push(resolved_text(part, source, viewer, slots, mut host, depth + 1u64)) }
+        } else if e.name == "with" { out.set(e.name.clone(), resolved_text(e.tag, source, viewer, slots, mut host, depth + 1u64)) }
+        else { out.set(e.name.clone(), e.tag.clone()) }
+    }
+    if !siblings.is_empty() { out.set("extra", anvil.NbtTag.List { list: uniform_list(move siblings) }) }
+    if out.entries.len() == 1u64 && out.entries[0].name == "text" { return out.entries[0].tag.clone() }
+    .Compound { compound: move out }
+}
+
+/// @derived net/minecraft/server/commands/TellRawCommand
+/// @derived net/minecraft/server/commands/TitleCommand.showTitle
+fn show_text(source: Asker, targets: [u64], line: str, json: str, packet: i32, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let .Some(tag) = component_tag(json) else {
+        host.command_value = .None
+        return .Some(invalid_component(line, json))
+    }
+    for who in targets {
+        let payload = std.bytes.Bytes.with_capacity(json.len() + 16u64)
+        write_wire_tag(mut payload, resolved_text(tag, source, who, slots, mut host, 0u64))
+        if packet == S2C_SYSTEM_CHAT { payload.push_byte(0u8) }
+        send_packet(mut slots[who].conn, packet, payload.view_of())
+    }
+    host.command_value = .Some(targets.len().to_i32())
+    .None
+}

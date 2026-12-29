@@ -703,8 +703,17 @@ priv fn jit_step(mut vm: Vm, frame: JitFrame, mut pc: u64, mut sp: u64, base_sp:
         }
         vm.state.jit_context[CTX_IDS] = vm.state.heap.kinds.len() + 1u64
         vm.state.jit_context[CTX_THREAD] = vm.state.main_thread_ref.to_u64()
+        vm.state.jit_context[CTX_LOCK_OBJ] = if vm.state.green.monitors.is_empty() { 0u64 } else { 0xffffffffffffffffu64 }
+        vm.state.jit_context[CTX_LOCK_DEPTH] = 0u64
         let words = vm.state.jit_context.len()
         let at = AotBridgeC.jit_run(handle, pc.to_u32() | resume, jit.stack, sp, vm.state.jit_table, mut vm.state.jit_context.items.slice_mut(0u64, words))
+        let lock_obj = vm.state.jit_context.view_of()[CTX_LOCK_OBJ]
+        let lock_depth = vm.state.jit_context.view_of()[CTX_LOCK_DEPTH]
+        if lock_obj != 0u64 && lock_obj != 0xffffffffffffffffu64 && lock_depth != 0u64 {
+            vm.state.green.monitors.insert(lock_obj, MonitorState { owner: vm.state.green.current, count: lock_depth.to_u32() })
+            vm.state.jit_context[CTX_LOCK_OBJ] = 0u64
+            vm.state.jit_context[CTX_LOCK_DEPTH] = 0u64
+        }
         pc = at >> 32u64
         sp = at & 0xffffffffu64
         let deopt = vm.state.jit_context.view_of()[CTX_DEOPT]

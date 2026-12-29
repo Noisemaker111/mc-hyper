@@ -44,7 +44,7 @@ pub fn send_difficulty(mut conn: ConnState, difficulty: u8) {
 /// @derived net/minecraft/commands/Commands.<init>
 pub fn rule_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs } {
     if tokens[0] == "difficulty" { difficulty_command(tokens, mut slots, mut host) }
-    else if tokens[0] == "effect" { effect_command(actor_idx_opt, tokens, mut slots, host.books.pack.effects.view_of()) }
+    else if tokens[0] == "effect" { effect_command(asker_of(slots, actor_idx_opt, host), tokens, mut slots, mut host) }
     else { gamerule_command(tokens, mut slots, mut host) }
 }
 
@@ -143,7 +143,7 @@ pub fn step_hunger(mut slots: Vec<SessionSlot>, host: WorldHost) {
                 slots[si].conn.food -= 1
             }
         }
-        let hurt: bool = slots[si].conn.health < 20.0f32
+        let hurt: bool = slots[si].conn.health < player_max_health(slots[si].conn)
         let starve = false
         if regen && slots[si].conn.saturation > 0.0f32 && hurt && slots[si].conn.food >= 20 {
             slots[si].conn.food_ticks += 1u16
@@ -192,37 +192,5 @@ pub fn step_hunger(mut slots: Vec<SessionSlot>, host: WorldHost) {
 /// @derived net/minecraft/world/entity/LivingEntity.heal
 priv fn restore(mut conn: ConnState, amount: f32) {
     let next: f32 = conn.health + amount
-    conn.health = if next > 20.0f32 { 20.0f32 } else { next }
-}
-
-/// `/effect give <player> <effect> [<seconds>] [<amplifier>]` and `/effect clear [<player>]`.
-///
-/// @derived net/minecraft/server/commands/EffectCommands
-priv fn effect_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, mods: [str]) -> str {
-    let usage: str = "Usage: /effect <give <player> <effect> [seconds] [amplifier]|clear [player]>"
-    if tokens.len() < 2u64 { return usage }
-    let named: str = if tokens.len() >= 3u64 { tokens[2] } else { "@s" }
-    let target: Option<u64> = if named == "@s" || named == "@p" { actor_idx_opt } else { find_player_slot_by_name(slots.view_of(), named) }
-    let .Some(who) = target else { return "No player was found" }
-    let player: str = slots[who].conn.username.clone()
-    if tokens[1] == "clear" {
-        clear_effects(mut slots[who].conn)
-        return "Removed every effect from ${player}"
-    }
-    if tokens[1] != "give" || tokens.len() < 4u64 { return usage }
-    let wanted: str = if tokens[3].contains(":") { tokens[3] } else { "minecraft:${tokens[3]}" }
-    let .Some(id) = any_effect_by_name(wanted, mods) else { return "Unknown effect '${tokens[3]}'" }
-    let lasting: Option<u64> = try std.num.parse_u64(if tokens.len() >= 5u64 { tokens[4] } else { "30" })
-    let level: Option<u64> = try std.num.parse_u64(if tokens.len() >= 6u64 { tokens[5] } else { "0" })
-    let seconds: u64 = lasting ?? 30u64
-    let amplifier: u64 = level ?? 0u64
-    // Healing and harm come at once: what is named for them is ticks.
-    let ticks: i32 = if effect_at_once(id) { if lasting.is_none() || tokens.len() < 5u64 { 1 } else { std.num.min(seconds, 1000000u64).to_i32() } } else if seconds > 1000000u64 { 20000000 } else { seconds.to_i32() * 20 }
-    // `hideParticles` hides the swirl and the icon with it.
-    let shows: bool = !(tokens.len() >= 7u64 && tokens[6] == "true")
-    carry_effect(mut slots, who, ActiveEffect { id, amplifier: std.num.min(amplifier, 255u64).to_i32(), ticks, ambient: false, visible: shows, icon: shows })
-    let titles = EFFECT_TITLES.split("|")
-    // A mod's effect has no English name here: it is told by its own.
-    let title: str = if id.to_i64().to_u64() < titles.len() { titles[id.to_i64().to_u64()].clone() } else { any_effect_name(id, mods) }
-    "Applied effect ${title} to ${player}"
+    conn.health = std.num.min(next, player_max_health(conn))
 }

@@ -241,7 +241,7 @@ pub fn apply_effect(mut slots: Vec<SessionSlot>, target: u64, e: ActiveEffect) {
 
 /// @derived net/minecraft/world/entity/LivingEntity.getMaxAbsorption
 priv fn absorption_limit(conn: ConnState) -> f32 {
-    std.num.clamp(attribute_value(player_changes(conn), ATTR_MAX_ABSORPTION, 0.0), 0.0, 2048.0).to_f32()
+    std.num.clamp(player_value(conn, ATTR_MAX_ABSORPTION, 0.0), 0.0, 2048.0).to_f32()
 }
 
 /// @derived net/minecraft/world/effect/MobEffectInstance.isShorterDurationThan
@@ -368,8 +368,9 @@ pub fn forget_effect(mut conn: ConnState, id: i32) {
 
 /// @derived net/minecraft/world/entity/LivingEntity.heal
 pub fn heal_player(mut conn: ConnState, amount: f32) {
-    if conn.is_dead || conn.health >= 20.0f32 { return }
-    conn.health = if conn.health + amount > 20.0f32 { 20.0f32 } else { conn.health + amount }
+    let limit = player_max_health(conn)
+    if conn.is_dead || conn.health >= limit { return }
+    conn.health = std.num.min(conn.health + amount, limit)
     let hp = encode_set_health(conn.health, conn.food, conn.saturation)
     send_packet(mut conn, S2C_SET_HEALTH, hp.view_of())
 }
