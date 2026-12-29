@@ -135,8 +135,22 @@ export async function packFromPin(name: string, opts: PackOpts = {}) {
   rmSync(zip, { force: true });
   server = topOf(server);
   if (legacyForgeJar(server) && existsSync(join(server, "libraries"))) return server; // the pack ships a ready-to-run tweaker-era install
-  // The installer the pack ships, or (tweaker-era packs often ship none) the one for the Minecraft version its mods declare.
-  const installer = readdirSync(server).find((f) => /(neoforge|forge)-.*-installer\.jar$/.test(f)) ?? await fetchLegacyInstaller(server);
+  // The installer the pack ships, or a pinned Forge/NeoForge installer when the pack ships a download script instead.
+  let installer = readdirSync(server).find((f) => /(neoforge|forge)-.*-installer\.jar$/.test(f));
+  if (!installer) {
+    const hints = ["startserver.sh", "variables.txt", "run.sh"].filter((f) => existsSync(join(server, f))).map((f) => readFileSync(join(server, f), "utf8")).join("\n");
+    if (/1\.20\.1/.test(hints) && /forge/i.test(hints)) {
+      const pin = loaderPin("forge-1.20.1-47.4.28");
+      installer = "forge-1.20.1-47.4.28-installer.jar";
+      if (!existsSync(join(server, installer))) await download(pin.url, join(server, installer), pin);
+    } else if (/21\.1\./.test(hints) && /neoforge/i.test(hints)) {
+      const pin = loaderPin("neoforge-21.1.268");
+      installer = "neoforge-21.1.268-installer.jar";
+      if (!existsSync(join(server, installer))) await download(pin.url, join(server, installer), pin);
+    } else {
+      installer = await fetchLegacyInstaller(server);
+    }
+  }
   await runPackInstaller(server, installer, opts.java);
   return server;
 }

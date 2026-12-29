@@ -8,19 +8,21 @@
 //   bun agent/matrix.ts sum <dir>
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { connect } from "node:net";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { folder, installed, javaFor, stacks, type Stack } from "../truth-pack/server/folders.ts";
-import { link } from "../truth-pack/server/files.ts";
-import { resolvePack } from "../tools/lib/pack.ts";
+import { packPrepare, resolvePack } from "../tools/lib/pack.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
+const PACKS_DIR = join(homedir(), ".mmt", "packs");
 
 type TargetSpec =
   | { kind: "stack"; era: string; stack: () => Stack; heapGb: number; silenceSec: number }
-  | { kind: "pack"; era: string; pack: string; mc: string; heapGb: number; silenceSec: number };
+  | { kind: "pack"; era: string; pack: string; mc: string; heapGb: number; silenceSec: number }
+  | { kind: "mrpack"; era: string; pack: string; mc: string; url: string; sha1: string; heapGb: number; silenceSec: number };
 
 const FORGE_1_12_2: Stack = {
   mc: "1.12.2",
@@ -37,11 +39,25 @@ const FORGE_1_12_2: Stack = {
 };
 
 const TARGETS: Record<string, TargetSpec> = {
-  "forge-1.12.2": { kind: "stack", era: "RLCraft/SkyFactory (Forge 1.12.2, Java 8)", stack: () => FORGE_1_12_2, heapGb: 2, silenceSec: 180 },
-  "forge-1.20.1": { kind: "stack", era: "ATM9 era (Forge 1.20.1, Java 17, 6 mods)", stack: () => stacks()["forge-1.20.1"]!, heapGb: 3, silenceSec: 240 },
+  // Fast multi-version loader stacks (PR gate)
+  "forge-1.12.2": { kind: "stack", era: "Forge 1.12.2 (Java 8)", stack: () => FORGE_1_12_2, heapGb: 2, silenceSec: 180 },
+  "forge-1.20.1": { kind: "stack", era: "Forge 1.20.1 (Java 17, 6 mods)", stack: () => stacks()["forge-1.20.1"]!, heapGb: 3, silenceSec: 240 },
   "neoforge-1.21.1": { kind: "stack", era: "NeoForge 1.21.1 (Java 21, 13 mods)", stack: () => stacks()["neoforge-1.21.1"]!, heapGb: 3, silenceSec: 240 },
   "fabric-1.21.1": { kind: "stack", era: "Fabric 1.21.1 (Java 21, 12 mods)", stack: () => stacks()["fabric-1.21.1"]!, heapGb: 3, silenceSec: 240 },
-  "atm10-1.21.1": { kind: "pack", era: "ATM10 8.7 (NeoForge 1.21.1, Java 21)", pack: "atm10-8.7", mc: "1.21.1", heapGb: 5, silenceSec: 360 },
+  // Real full modpacks across 1.12.2 / 1.20.1 / 1.21.1 (Forge, NeoForge, Fabric)
+  "rlcraft-1.12.2": { kind: "pack", era: "RLCraft 2.9.3 (Forge 1.12.2, Java 8)", pack: "rlcraft-2.9.3", mc: "1.12.2", heapGb: 4, silenceSec: 360 },
+  "atm9-1.20.1": { kind: "pack", era: "ATM9 1.1.1 (Forge 1.20.1, Java 17)", pack: "atm9-1.1.1", mc: "1.20.1", heapGb: 6, silenceSec: 420 },
+  "atm10-1.21.1": { kind: "pack", era: "ATM10 8.7 (NeoForge 1.21.1, Java 21)", pack: "atm10-8.7", mc: "1.21.1", heapGb: 6, silenceSec: 420 },
+  "cobblemon-fabric-1.21.1": {
+    kind: "mrpack",
+    era: "Cobblemon Official [Fabric] 1.8.4 (1.21.1, Java 21)",
+    pack: "cobblemon-fabric-1.8.4",
+    mc: "1.21.1",
+    url: "https://cdn.modrinth.com/data/5FFgwNNP/versions/YQpPe5Iu/Cobblemon%20Official%20Modpack%20%5BFabric%5D%201.8.4.mrpack",
+    sha1: "1205bf29d5f7d9c33aa040f8999eb5e28189a074",
+    heapGb: 4,
+    silenceSec: 300,
+  },
 };
 
 async function freePort(): Promise<number> {
@@ -117,6 +133,56 @@ interface SideRun {
   error?: string;
 }
 
+async function fetchChecked(url: string, dest: string, sha1: string) {
+  if (existsSync(dest)) return;
+  mkdirSync(dirname(dest), { recursive: true });
+  const part = `${dest}.${crypto.randomUUID()}`;
+  const r = spawnSync("curl", ["-fsSL", "--retry", "3", "-A", "mc-hyper/1.0 (https://github.com/Noisemaker111/mc-hyper)", "-o", part, url], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`${url}: ${r.stderr}`);
+  const got = createHash("sha1").update(readFileSync(part)).digest("hex");
+  if (got !== sha1) { rmSync(part, { force: true }); throw new Error(`${url}: sha1 ${got} != ${sha1}`); }
+  cpSync(part, dest);
+  rmSync(part, { force: true });
+}
+
+/** Installs a Modrinth .mrpack Fabric server once into ~/.mmt/packs/<name>/server, verifying every file by SHA-1. */
+async function resolveMrpack(spec: Extract<TargetSpec, { kind: "mrpack" }>): Promise<string> {
+  const base = join(PACKS_DIR, spec.pack);
+  const server = join(base, "server");
+  if (existsSync(join(server, "fabric-server-launch.jar")) && existsSync(join(server, "mods"))) return server;
+  rmSync(server, { recursive: true, force: true });
+  mkdirSync(server, { recursive: true });
+  const mrpack = join(base, "pack.mrpack");
+  await fetchChecked(spec.url, mrpack, spec.sha1);
+  const unpacked = mkdtempSync(join(tmpdir(), "mchyper-mrpack-"));
+  try {
+    const uz = spawnSync("unzip", ["-q", "-o", mrpack, "-d", unpacked], { encoding: "utf8" });
+    if (uz.status !== 0) throw new Error(`unzip ${mrpack}: ${uz.stderr}`);
+    const index = JSON.parse(readFileSync(join(unpacked, "modrinth.index.json"), "utf8")) as {
+      dependencies: Record<string, string>;
+      files: { path: string; env?: { server?: string }; downloads: string[]; hashes: { sha1: string } }[];
+    };
+    const fabricVer = index.dependencies["fabric-loader"];
+    if (!fabricVer) throw new Error(`${spec.pack}: no fabric-loader dependency in modrinth.index.json`);
+    const fabricBase = stacks()["fabric-1.21.1"]!;
+    const installer = join(base, "fabric-installer.jar");
+    await fetchChecked(fabricBase.installer!.url, installer, fabricBase.installer!.hash);
+    await fetchChecked(fabricBase.server.url, join(server, "server.jar"), fabricBase.server.hash);
+    const inst = spawnSync(javaFor(spec.mc), ["-jar", installer, "server", "-dir", server, "-mcversion", spec.mc, "-loader", fabricVer], { cwd: server, encoding: "utf8" });
+    if (inst.status !== 0) throw new Error(`fabric installer failed:\n${(inst.stdout + inst.stderr).slice(-2000)}`);
+    for (const f of index.files) {
+      if (f.env?.server === "unsupported" || !f.downloads[0]) continue;
+      await fetchChecked(f.downloads[0], join(server, f.path), f.hashes.sha1);
+    }
+    for (const ov of ["overrides", "server-overrides"]) {
+      if (existsSync(join(unpacked, ov))) cpSync(join(unpacked, ov), server, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(unpacked, { recursive: true, force: true });
+  }
+  return server;
+}
+
 async function prepareDir(spec: TargetSpec, dir: string, port: number, jar?: string): Promise<{ java: string; launch: string[]; modCount: number }> {
   const settings: Record<string, string | number | boolean> = {
     "server-port": port,
@@ -141,17 +207,10 @@ async function prepareDir(spec: TargetSpec, dir: string, port: number, jar?: str
     folder(s, dir, settings, "matrixBot");
     java = javaFor(s.mc);
   } else {
-    const src = await resolvePack(spec.pack);
+    const src = spec.kind === "pack" ? await resolvePack(spec.pack) : await resolveMrpack(spec);
+    loader = spec.kind === "mrpack" ? "fabric" : "neoforge";
     mkdirSync(dir, { recursive: true });
-    for (const name of readdirSync(src)) {
-      if (name === "world" || name === "logs" || name === "crash-reports" || name === "mc-hyper") continue;
-      if (name !== "mods") { link(join(src, name), join(dir, name)); continue; }
-      mkdirSync(join(dir, "mods"), { recursive: true });
-      for (const f of readdirSync(join(src, "mods"))) {
-        const from = join(src, "mods", f), to = join(dir, "mods", f);
-        f.endsWith(".jar") ? link(from, to) : cpSync(from, to, { recursive: true });
-      }
-    }
+    await packPrepare(src)(dir);
     writeFileSync(join(dir, "eula.txt"), "eula=true\n");
     writeFileSync(join(dir, "server.properties"), Object.entries(settings).map(([k, v]) => `${k}=${v}\n`).join(""));
     java = javaFor(spec.mc);
