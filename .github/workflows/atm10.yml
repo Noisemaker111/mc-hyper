@@ -49,101 +49,51 @@ jobs:
             .runs/atm10-record/server.log
           include-hidden-files: true
           if-no-files-found: warn
-  # Build our server once so the parallel score shards never install Blood or recompile it.
-  build:
+  # The parts of the score are asked one after the other and judged together.
+  score:
     if: github.ref_name == 'hyper-v1' && inputs.job != 'record' || inputs.job == 'score'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        # Each part loads the whole pack, some 40 minutes, so there are as few as keep a lost machine from losing all.
+        part: [blocks, 'items,creatures,dimensions,commands,network,crafting,cooking,recipes,machines']
     steps:
       - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
         with:
-          persist-credentials: false
+          bun-version: 1.4.5
+      - uses: actions/cache@v4
+        with:
+          path: ~/.mmt
+          key: atm10-files-${{ hashFiles('tools/manifest.toml') }}
+      # Our answers, held while the sources of the server and of the score are unchanged: only what is missing is asked.
       - uses: actions/cache/restore@v4
         with:
-          path: ~/.cache/mc-hyper/truth/build
-          key: score-build-v2-none
-          restore-keys: score-build-v2-
+          path: .runs/atm10-kept.json
+          key: atm10-answers-${{ strategy.job-index }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-${{ github.run_id }}
+          restore-keys: atm10-answers-${{ strategy.job-index }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-
       - name: Blood
         run: |
           command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
           curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
           sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Build server binary
-        run: |
-          blood pkg fetch
-          mkdir -p "$RUNNER_TEMP/bin"
-          (cd blood-server/app && blood build mchyper_blood.main --dev --opt 1 --symbols -o "$RUNNER_TEMP/bin/mchyper-blood")
-      - uses: actions/upload-artifact@v4
-        with:
-          name: atm10-server-bin
-          path: ${{ runner.temp }}/bin/mchyper-blood
-          retention-days: 1
-  # The parts of the score run in parallel on GitHub's runners and are judged together.
-  score:
-    needs: build
-    if: github.ref_name == 'hyper-v1' && inputs.job != 'record' || inputs.job == 'score'
-    name: score (${{ matrix.name }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 330
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: blocks-0, part: blocks, shard: '0/3' }
-          - { name: blocks-1, part: blocks, shard: '1/3' }
-          - { name: blocks-2, part: blocks, shard: '2/3' }
-          - { name: items-creatures-network, part: 'items,creatures,network', shard: '' }
-          - { name: dimensions-commands, part: 'dimensions,commands', shard: '' }
-          - { name: crafting-cooking, part: 'crafting,cooking', shard: '' }
-          - { name: recipes, part: recipes, shard: '' }
-          - { name: machines, part: machines, shard: '' }
-    steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
-      - uses: actions/download-artifact@v4
-        with:
-          name: atm10-server-bin
-          path: ${{ runner.temp }}/bin
-      - name: Make binary executable
-        run: chmod +x "$RUNNER_TEMP/bin/mchyper-blood"
-      - uses: actions/cache@v4
-        with:
-          path: ~/.mmt
-          key: atm10-files-${{ hashFiles('tools/manifest.toml') }}
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/mc-hyper/door-two/atm10-compiled
-          key: atm10-aot-${{ hashFiles('blood-mod-aot/**', 'blood-mixin/**', 'blood-jvm/**', 'tools/manifest.toml') }}
-          restore-keys: atm10-aot-
-      # Our answers, held while the sources of the server and of the score are unchanged: only what is missing is asked.
-      - uses: actions/cache/restore@v4
-        with:
-          path: .runs/atm10-kept.json
-          key: atm10-answers-${{ matrix.name }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-${{ github.run_id }}
-          restore-keys: atm10-answers-${{ matrix.name }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-
       - name: Room past this machine's 16 GB
         run: sudo fallocate -l 20G /mnt/atm10-swap && sudo chmod 600 /mnt/atm10-swap && sudo mkswap -q /mnt/atm10-swap && sudo swapon /mnt/atm10-swap
       - name: Ask our server
-        env:
-          PART: ${{ matrix.part }}
-          SHARD: ${{ matrix.shard }}
-        run: |
-          mkdir -p .runs
-          args=(--bin "$RUNNER_TEMP/bin/mchyper-blood" --only "$PART" --keep .runs/atm10-kept.json)
-          [ -n "$SHARD" ] && args+=(--shard "$SHARD")
-          bun truth-pack/atm10/score.ts "${args[@]}"
+        run: mkdir -p .runs && bun truth-pack/atm10/score.ts --only "${{ matrix.part }}" --keep .runs/atm10-kept.json
       - if: always() && hashFiles('.runs/atm10-kept.json') != ''
         uses: actions/cache/save@v4
         with:
           path: .runs/atm10-kept.json
-          key: atm10-answers-${{ matrix.name }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-${{ github.run_id }}
+          key: atm10-answers-${{ strategy.job-index }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-${{ github.run_id }}
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: atm10-ours-${{ matrix.name }}
+          name: atm10-ours-${{ strategy.job-index }}
           path: |
             .runs/atm10-score/server*.log
             .runs/atm10-score/ours.json
