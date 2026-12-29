@@ -150,6 +150,12 @@ priv fn asked_command_world(host: WorldHost) -> Map<str, str> {
     }
     asked_board(host.scores, mut world)
     asked_flat("world.bar", host.bars, mut world)
+    let waiting: Vec<str> = []
+    for entry in host.functions.pending.view_of() {
+        if !waiting.contains(entry.1) { waiting.push(entry.1.clone()) }
+    }
+    waiting.sort()
+    world.insert("world.waiting", std.text.join(waiting, ","))
     world
 }
 
@@ -219,8 +225,15 @@ priv fn asked_command_tags(conn: ConnState, mut host: WorldHost, other: Option<i
     level_body(conn, mut out)
     out.insert("Rotation.1", asked_number(conn.pitch.to_f64()))
     let saved = player_tags(conn, anvil.NbtCompound.new(), mut host.books)
-    for name in ["XpLevel", "XpP", "XpTotal", "Score", "playerGameType", "abilities"] {
+    for name in ["XpLevel", "XpP", "XpTotal", "Score", "playerGameType", "abilities", "recipeBook"] {
         if saved.get_view(name) is .Some(t) { asked_flat_one(name.clone(), t, mut out) }
+    }
+    for p in conn.progress.view_of() {
+        if p.met.is_empty() { continue }
+        let met: Vec<str> = []
+        for (name, _) in p.met.view_of() { met.push(name.replace("minecraft:", "").replace(" ", "_")) }
+        met.sort()
+        out.insert("world.advancement.${plain_name(p.id)}", "${if p.done { "done," } else { "begun," }}${std.text.join(met, ",")}")
     }
     out.insert("told.16", "${conn.score}")
     if conn.game_mode == 3 { out.insert("told.0", "32") }
@@ -292,6 +305,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     host.seed = 0u64
     // The game test world disables weather and monster spawns, and Scene.open stops random ticks.
     host.storage = CommandStorage {}
+    host.functions = Functions {}
     host.scores = ScoreBoard {}
     host.bars = anvil.NbtCompound.new()
     host.rules = GameRules.new()
@@ -311,10 +325,21 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     for setup in asked_word(words, "first").split(";") {
         // The in-memory world already has active ground around the player.
         if setup.is_empty() || setup == "~loaded" { continue }
-        let (said, _) = execute_admin_command(.Some(1u64), asked_line(setup), cfg, mut slots, mut host)
-        // Setup can address a bar which does not exist. AskCommands discards that reply
+        let setup_line = asked_line(setup)
+        if setup_line.starts_with("~function ") {
+            let parts = setup_line[10u64..setup_line.len()].clone().split("|")
+            if parts.is_empty() || !host.functions.define(parts[0u64], parts[1u64..parts.len()]) {
+                a.clear_command_scene(mut host, mut slots)
+                out.push_byte(63u8)
+                return
+            }
+            continue
+        }
+        let (said, _) = execute_admin_command(.Some(1u64), setup_line, cfg, mut slots, mut host)
+        // Setup can address a bar or function which does not exist. AskCommands discards that reply
         // and still runs the question, just as for a missing entity.
         if said.starts_with("$REFUSED_MARK${WORDED_MARK}commands.bossbar.unknown$WORDED_MARK") { continue }
+        if said.starts_with("$REFUSED_MARK${WORDED_MARK}arguments.function.unknown$WORDED_MARK") { continue }
         if is_refused(said) && said != refused("argument.entity.notfound.entity", []) { a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
     }
     // AskMobs.dice resets the player and level again after setup.
@@ -339,7 +364,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     let (reply, _) = execute_admin_command(.Some(1u64), line, cfg, mut slots, mut host)
     // A plain refusal from cannot() means that the server lacks the operation. Keep a
     // translated failure from refused() as an answer, for example a genuinely missing target.
-    if is_unknown(reply) || is_refused(reply) && !reply.starts_with("$REFUSED_MARK$WORDED_MARK") { a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
+    if is_unknown(reply) || is_refused(reply) && reply != FAILED_RETURN && !reply.starts_with("$REFUSED_MARK$WORDED_MARK") { a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
     tell_answer(mut slots[1].conn, reply)
     let seen: Map<str, str> = Map.new<str, str>()
     if host.command_value is .Some(value) { seen.insert("gives", if is_refused(reply) { "no:$value" } else { "$value" }) }

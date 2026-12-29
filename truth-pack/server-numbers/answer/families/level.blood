@@ -402,6 +402,7 @@ priv fn level_ended(mut host: WorldHost, mut slots: Vec<SessionSlot>, what: str,
                 slots[1].conn.armor[1] = asked_item("elytra")
                 slots[1].conn.gliding = true
                 slots[1].conn.y = ASKED_Y.to_f64() + 8.0
+                slots[1].conn.teleport_id = 0
                 step_pace(mut slots[1].conn)
                 return .Some("")
             }
@@ -488,7 +489,21 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     let sent = std.bytes.Bytes.new()
     for i in 1u64..slots.len() { sent.push_bytes(slots[i].conn.tx.view_of()) }
     let heard = asked_messages(sent.view_of(), mut seen)
+    let blasts: Vec<str> = []
+    let at_b: u64 = 0u64
+    let sv = sent.view_of()
+    while at_b < sv.len() {
+        let .Ok((len, from)) = try read_varint(sv, at_b) else { break }
+        let end: u64 = from + len.to_i64().to_u64()
+        let .Ok((id, body)) = try read_varint(sv, from) else { break }
+        if id == S2C_EXPLODE { blasts.push("blast:${asked_number(asked_f32(sv, body + 24u64))}") }
+        at_b = end
+    }
     let sounds = heard_at_block(slots[0].conn.tx.view_of())
+    if !blasts.is_empty() {
+        let bstr = std.text.join(blasts, "+")
+        sounds = if sounds.is_empty() { bstr } else { "$sounds+$bstr" }
+    }
     if !heard.is_empty() && !sounds.is_empty() { heard = "$sounds+$heard" } else if heard.is_empty() { heard = sounds.clone() }
     if !heard.is_empty() { seen.insert("heard", heard.clone()) }
     let now = asked_wearing(slots[1].conn, mut host.books)
