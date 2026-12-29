@@ -117,7 +117,46 @@ pub fn mob_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, ti: 
     if hurt {
         let weapon: ItemStack = weapon_behind(slots, mut host, hit.cause_eid, hit.direct_eid)
         blow_follows(mut slots, mut host, Landed { victim: hit.target_eid, by: hit.cause_eid, direct: hit.direct_eid, source: hit.source, dim: DIM_OVERWORLD }, weapon)
-        if mob_with_id(host, hit.cause_eid) is .Some(now) { mob_landed(mut slots, mut host, now) }
+        if mob_with_id(host, hit.cause_eid) is .Some(now) {
+            mob_landed(mut slots, mut host, now)
+            if name == "warden" {
+                warden_hear_damage(mut host, now, ti)
+            }
+        }
     }
     hurt
+}
+
+/// Records `minecraft:entity_damage` on a warden's vibration listener selector.
+///
+/// @derived net/minecraft/world/level/gameevent/vibrations/VibrationSelector.addCandidate
+priv fn warden_hear_damage(mut host: WorldHost, wi: u64, ti: u64) {
+    let (alive, wx, wy, wz, tx, ty, tz): (u8, f64, f64, f64, f64, f64, f64) = {
+        let mv = host.mobs.mobs.view_of()
+        (mv.alive[ti], mv.x[wi], mv.y[wi] + mc_world.kind_eyes(mc_tick.mob_kind_entity_type(mv.kind[wi])), mv.z[wi], mv.x[ti], mv.y[ti], mv.z[ti])
+    }
+    if alive != mc_tick.MOB_LIVING { return }
+    let dx: f64 = tx - wx
+    let dy: f64 = ty - wy
+    let dz: f64 = tz - wz
+    let dist: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist > 16.0 { return }
+    let ev = anvil.NbtCompound.new()
+    ev.set("distance", anvil.NbtTag.Float { v: dist.to_f32() })
+    ev.set("game_event", anvil.NbtTag.String { v: "minecraft:entity_damage" })
+    ev.set("pos", anvil.NbtTag.List {
+        list: anvil.NbtList {
+            element_type: 6u8,
+            items: [anvil.NbtTag.Double { v: tx }, anvil.NbtTag.Double { v: ty }, anvil.NbtTag.Double { v: tz }],
+        },
+    })
+    if mob_tags(host, ti).get_view("UUID") is .Some(.IntArray { items }) {
+        ev.set("source", anvil.NbtTag.IntArray { items: items.clone() })
+    }
+    let sel = anvil.NbtCompound.new()
+    sel.set("event", anvil.NbtTag.Compound { compound: move ev })
+    sel.set("tick", anvil.NbtTag.Long { v: host.world_age })
+    let listener = tag_compound(mob_tags(host, wi), "listener")
+    listener.set("selector", anvil.NbtTag.Compound { compound: move sel })
+    set_mob_tag(mut host, wi, "listener", anvil.NbtTag.Compound { compound: move listener })
 }

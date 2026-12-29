@@ -210,7 +210,7 @@ priv fn recall(b: MobBrain, key: str) -> Recollection {
 priv fn behavior_built(action: str) -> bool {
     match action {
         "ArmadilloAi" | "ArmadilloPanic" | "ArmadilloBallUp" | "RandomLookAround" | "AcquirePoi" | "YieldJobSite" | "PoiCompetitorScan" | "GiveGiftToHero" | "SleepInBed" | "LocateHidingPlace" | "VillagerPanicTrigger" | "WakeUp" | "ReactToBell" | "SetRaidStatus" | "ResetRaidStatus" | "RingBell" | "SetHiddenState" | "VillagerCalmDown" |
-        "GoToPotentialJobSite" | "ResetProfession" | "AssignProfessionFromJobSite" | "LookAndFollowTradingPlayerSink" | "ShowTradesToPlayer" |
+        "GoToPotentialJobSite" | "ResetProfession" | "AssignProfessionFromJobSite" | "LookAndFollowTradingPlayerSink" | "ShowTradesToPlayer" | "CelebrateVillagersSurvivedRaid" |
         "CopyMemoryWithExpiry" | "MeleeAttack" | "StopBeingAngryIfTargetDead" | "StartCelebratingIfTargetDead" |
         "GoToWantedItem" | "StayCloseToTarget" | "GoAndGiveItemsToTarget" | "StartAdmiringItemIfSeen" | "StopAdmiringIfItemTooFarAway" | "StopAdmiringIfTiredOfTryingToReachItem" |
         "CountDownCooldownTicks" | "LookAtTargetSink" | "MoveToTargetSink" | "Swim" | "DoNothing" | "AnimalMakeLove" | "AnimalPanic" | "CamelPanic" | "FollowTemptation" |
@@ -571,9 +571,8 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             let target = recall(m.brain, "attack_target").entity
             if host.mobs.find_index_by_id(target) is .Some(ti) && host.mobs.mobs.view_of().alive[ti] != mc_tick.MOB_LIVING && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[ti]) == "hoglin" {
                 remember_number(mut host, mi, mut m.brain, "hunted_recently", 1i64, 600i64)
-                return true
             }
-            return false
+            return true
         },
         "DismountOrSkipMounting" | "ForceUnmount" => {
             if mob_vehicle(host, m.id) == 0 { return false }
@@ -583,7 +582,15 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             if mob_vehicle(host, m.id) != 0 { return false }
             let target = recall(m.brain, "ride_target")
             if target.entity == 0 { return false }
-            return false
+            let .Some(at) = sighted_again(slots, host, target.entity) else { return false }
+            let to = [at.x, at.y, at.z]
+            if far_apart(from, to) <= 1.0 {
+                host.mech.riders.push((m.id, target.entity))
+            } else {
+                m.brain.known.insert("look_target", target)
+                remember_walk(mut m.brain, target, behavior_arg(n, 0u64), 0)
+            }
+            return true
         },
         // @derived net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.triggerIf
         "BehaviorBuilder" => {
@@ -926,17 +933,30 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
                 remember_number(mut host, mi, mut m.brain, "ram_cooldown_ticks", 600i64, 0i64)
             }
         },
+        "CelebrateVillagersSurvivedRaid" => {
+            let at = feet_of(host, mi)
+            let .Some(ri) = nearby_raid(host, at, 9216) else { return false }
+            if host.mech.raids[ri].status != "victory" { return false }
+            m.brain.pose_change = "celebrate_raid"
+        },
         "FinishedDigging" | "Searching" | "FeelingHappy" | "Digging" | "Scenting" | "Sniffing" => {
             if n.action == "Digging" && m.brain.kind == "warden" {
                 if m.brain.known.contains("dig_cooldown") || m.brain.known.contains("attack_target") { return false }
                 m.brain.pose_change = "digging"
+            } else if n.action == "FeelingHappy" && m.brain.kind == "sniffer" {
+                if !m.brain.known.contains("sniffer_happy") || host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 { return false }
+                m.brain.pose_change = "feeling_happy"
+            } else if n.action == "Searching" && m.brain.kind == "sniffer" {
+                if !m.brain.known.contains("sniffer_sniffing_target") || host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 { return false }
+                m.brain.pose_change = "searching"
+                n.until = m.brain.now
             } else if n.action == "Scenting" || n.action == "Sniffing" {
                 if m.brain.kind == "warden" {
                     if !m.brain.known.contains("is_sniffing") { return false }
                     m.brain.pose_change = "sniffing"
                 } else {
                     if host.mobs.mobs.view_of().age[mi] < 0 || host.mobs.mobs.view_of().on_ground[mi] == 0u8 || m.riding || mob_vehicle(host, m.id) != 0 { return false }
-                    m.brain.pose_change = "sniffing"
+                    m.brain.pose_change = if n.action == "Scenting" { "scenting" } else { "sniffing" }
                 }
             } else {
                 return false
@@ -1079,6 +1099,7 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             if next_float(mut dice) < behavior_arg(n, 0u64).to_f32() { m.swim_jump = true }
             keep_dice(mut host, mi, dice)
         },
+        "Searching" => return false,
         "ArmadilloBallUp" => {
             let state = pd_str(mob_tags(host, mi), "state")
             if m.brain.pose_change.is_empty() && !curled(host, mi) { return false }
@@ -1157,8 +1178,19 @@ priv fn end_behavior(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior)
             m.brain.pose_change = if m.brain.kind == "goat" { "land_goat" } else { "land_frog" }
         },
         "LongJumpToPreferredBlock" => {
-            let cd: i64 = ((100 + java_next_int(mut host.dice, 41)) / 2).to_i64()
+            let dice = mob_dice(host, mi)
+            let cd: i64 = ((100 + java_next_int(mut dice, 41)) / 2).to_i64()
+            keep_dice(mut host, mi, dice)
             remember_number(mut host, mi, mut m.brain, "long_jump_cooling_down", cd, 0i64)
+        },
+        "LongJumpToRandomPos" => {
+            let dice = mob_dice(host, mi)
+            let cd: i64 = ((600 + java_next_int(mut dice, 601)) / 2).to_i64()
+            keep_dice(mut host, mi, dice)
+            remember_number(mut host, mi, mut m.brain, "long_jump_cooling_down", cd, 0i64)
+        },
+        "PrepareRamNearestTarget" => {
+            remember_number(mut host, mi, mut m.brain, "ram_cooldown_ticks", 600i64, 0i64)
         },
         "SlideToTargetSink" => if m.brain.known.contains("attack_target") { remember_number(mut host, mi, mut m.brain, "breeze_shoot", 1i64, 60i64) },
         "SleepInBed" => {
@@ -1190,6 +1222,7 @@ priv fn end_behavior(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior)
         "RunOne" | "GateBehavior" => {
             for i in 2u64..n.args.len() { if !n.args[i].is_empty() { forget(mut host, mi, mut m.brain, n.args[i]) } }
         },
+        "Searching" => forget(mut host, mi, mut m.brain, "sniffer_sniffing_target"),
         _ => {},
     }
 }
@@ -1256,6 +1289,9 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
         m.brain.pose_ticks += 1
         if m.brain.now % 5i64 == 0i64 { armadillo_danger(slots.view_of(), mut host, mi, mut m) }
     }
+    let piglin_was_non_idle: bool = kind == "piglin" && (m.brain.active.contains("avoid") || m.brain.active.contains("admire_item") || m.brain.active.contains("celebrate") || m.brain.active.contains("ride") || m.brain.active.contains("fight"))
+    let hoglin_was_avoid: bool = kind == "hoglin" && m.brain.active.contains("avoid")
+    let piglin_roll: bool = kind == "piglin" && next_float(mut host.dice).to_f64() < 0.0125
     for i in 0u64..m.brain.roots.len() {
         let at = m.brain.roots[i]
         if !m.alone && !m.brain.active.contains(m.brain.nodes[at].activity) { continue }
@@ -1336,10 +1372,16 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             play_named(mut slots, DIM_OVERWORLD, "entity.breeze.slide", SOURCE_HOSTILE, mv_bz.x[mi], mv_bz.y[mi], mv_bz.z[mi], 1.0f32, 1.0f32, 0)
         }
     }
-    if kind == "sniffer" && m.brain.pose_change == "sniffing" {
+    if kind == "villager" && m.brain.pose_change == "celebrate_raid" && m.brain.pose_voiced != "celebrate_raid" {
+        m.brain.pose_voiced = "celebrate_raid"
+        mob_says(mut slots, mut host, mi, "entity.villager.celebrate")
+    }
+    if kind == "sniffer" && (m.brain.pose_change == "sniffing" || m.brain.pose_change == "scenting" || m.brain.pose_change == "feeling_happy") && m.brain.pose_voiced != m.brain.pose_change {
+        m.brain.pose_voiced = m.brain.pose_change.clone()
         let mv_s = host.mobs.mobs.view_of()
         if mv_s.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
-            play_named(mut slots, DIM_OVERWORLD, "entity.sniffer.sniffing", SOURCE_NEUTRAL, mv_s.x[mi], mv_s.y[mi], mv_s.z[mi], 1.0f32, 1.0f32, 0)
+            let ssnd: str = if m.brain.pose_change == "scenting" { "entity.sniffer.scenting" } else if m.brain.pose_change == "feeling_happy" { "entity.sniffer.happy" } else { "entity.sniffer.sniffing" }
+            play_named(mut slots, DIM_OVERWORLD, ssnd, SOURCE_NEUTRAL, mv_s.x[mi], mv_s.y[mi], mv_s.z[mi], 1.0f32, 1.0f32, 0)
         }
     }
     if kind == "warden" && (m.brain.pose_change == "digging" || m.brain.pose_change == "emerging" || m.brain.pose_change == "sniffing") && m.brain.pose_voiced != m.brain.pose_change {
@@ -1367,17 +1409,25 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
         deliver_item(mut slots, mut host, mi, mut m.brain)
     }
     choose_activity(mut host, mi, mut m.brain)
+    if kind == "piglin" {
+        let now_non_idle: bool = m.brain.active.contains("avoid") || m.brain.active.contains("admire_item") || m.brain.active.contains("celebrate") || m.brain.active.contains("ride")
+        if now_non_idle && !piglin_was_non_idle { m.piglin_voice = true }
+    }
+    if kind == "hoglin" && !hoglin_was_avoid && m.brain.active.contains("avoid") {
+        m.fight_voice = true
+    }
     expire_memories(mut host, mi, mut m.brain)
     host.mech.minds[mi] = m
     if kind == "piglin" || kind == "villager" || kind == "allay" { gather_items(mut slots, mut host, mi, kind) }
 }
 
 /// @derived net/minecraft/world/entity/monster/warden/AngerManagement.increaseAnger
-pub fn warden_add_anger(mut host: WorldHost, mi: u64, words: Vec<i32>, add: i32) {
+pub fn warden_add_anger(mut host: WorldHost, mi: u64, words: Vec<i32>, add: i32) -> i32 {
     let tags = mob_tags(host, mi)
     let anger = if tags.get_view("anger") is .Some(.Compound { compound }) { compound.clone() } else { anvil.NbtCompound.new() }
     let suspects: Vec<anvil.NbtTag> = []
     let found = false
+    let result: i32 = std.num.min(add, 150)
     if anger.get_view("suspects") is .Some(.List { list }) {
         for item in list.items.view_of() {
             if item is .Compound { compound } {
@@ -1385,6 +1435,7 @@ pub fn warden_add_anger(mut host: WorldHost, mi: u64, words: Vec<i32>, add: i32)
                 if c.get_view("uuid") is .Some(.IntArray { items }) && items.view_of() == words.view_of() {
                     let cur: i32 = (pd_int(c, "anger") ?? 0i64).to_i32()
                     let next: i32 = std.num.min(cur + add, 150)
+                    result = next
                     c.set("anger", anvil.NbtTag.Int { v: next })
                     found = true
                 }
@@ -1395,12 +1446,13 @@ pub fn warden_add_anger(mut host: WorldHost, mi: u64, words: Vec<i32>, add: i32)
     if !found {
         let entry = anvil.NbtCompound.new()
         entry.set("uuid", anvil.NbtTag.IntArray { items: words.clone() })
-        entry.set("anger", anvil.NbtTag.Int { v: std.num.min(add, 150) })
+        entry.set("anger", anvil.NbtTag.Int { v: result })
         suspects.push(anvil.NbtTag.Compound { compound: move entry })
     }
     anger.set("suspects", anvil.NbtTag.List { list: anvil.NbtList { element_type: 10u8, items: move suspects } })
     tags.set("anger", anvil.NbtTag.Compound { compound: move anger })
     be_as_tagged(mut host, mi, move tags)
+    result
 }
 
 /// @derived net/minecraft/world/entity/monster/warden/AngerManagement.tick

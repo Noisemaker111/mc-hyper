@@ -331,7 +331,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
                 e.splash_pitch = splash_pitch(mut host, mi)
             }
             let strokes = host.mobs.mobs.view_of_mut()
-            if strokes.walked[mi] > strokes.next_step[mi] && !lands && mob_step(kind) != .Some(("", 0.0f32)) {
+            if strokes.walked[mi] > strokes.next_step[mi] && !lands && (mob_step(kind) != .Some(("", 0.0f32)) || is_fish(name)) {
                 strokes.next_step[mi] = floor_f64_i32(strokes.walked[mi].to_f64()).to_f32() + 1.0f32
                 e.stroke_pitch = water_pitch(mut host, mi, 1.0f32)
             }
@@ -397,7 +397,8 @@ priv fn pushable_mob(host: WorldHost, mi: u64) -> Option<Shoved> {
     if !mc_world.kind_is(mc_tick.mob_kind_entity_type(mv.kind[mi]), mc_world.KIND_PUSHED) { return .None }
     // Nobody bumps into a dragon, and nobody shifts a shulker.
     if mc_tick.mob_kind_name(mv.kind[mi]) == "ender_dragon" || never_moves(mc_tick.mob_kind_name(mv.kind[mi])) { return .None }
-    .Some(Shoved { at: mi, player: false, x: mv.x[mi], y: mv.y[mi], z: mv.z[mi], half: mob_width(mv.kind[mi]) / 2.0, tall: mob_height(mv.kind[mi]) })
+    let scale: f64 = age_scale(host, mi)
+    .Some(Shoved { at: mi, player: false, x: mv.x[mi], y: mv.y[mi], z: mv.z[mi], half: mob_width(mv.kind[mi]) * scale / 2.0, tall: mob_height(mv.kind[mi]) * scale })
 }
 
 /// @derived net/minecraft/world/entity/LivingEntity.isPushable
@@ -472,8 +473,14 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             if abs_f64(dx) >= a.half + b.half || abs_f64(dz) >= a.half + b.half || a.y >= b.y + b.tall || b.y >= a.y + a.tall { continue }
             if !host.scores.teams.is_empty() && !host.scores.shoves(board_name(slots, host, a), board_name(slots, host, b)) { continue }
             // Entity.push ignores passengers sharing the same vehicle.
-            if a.player && slots[a.at].conn.seated_on != 0 && !b.player && slots[a.at].conn.seated_on == host.mobs.mobs.view_of().id[b.at] { continue }
-            if b.player && slots[b.at].conn.seated_on != 0 && !a.player && slots[b.at].conn.seated_on == host.mobs.mobs.view_of().id[a.at] { continue }
+            if a.player && slots[a.at].conn.seated_on != 0 && !b.player && slots[a.at].conn.seated_on == host.mobs.mobs.view_of().id[b.at] {
+                if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[b.at]) == "warden" { warden_do_push(mut slots, mut host, b.at, a) }
+                continue
+            }
+            if b.player && slots[b.at].conn.seated_on != 0 && !a.player && slots[b.at].conn.seated_on == host.mobs.mobs.view_of().id[a.at] {
+                if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[a.at]) == "warden" { warden_do_push(mut slots, mut host, a.at, b) }
+                continue
+            }
             if !a.player && !b.player && !host.mech.riders.is_empty() {
                 let mv = host.mobs.mobs.view_of()
                 let av = mob_vehicle(host, mv.id[a.at])
@@ -486,6 +493,8 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             if a.player && b.player { continue }
             let a_no_ai: bool = !a.player && host.mobs.mobs.view_of().no_ai[a.at] & mc_tick.STILL_TOLD != 0u8
             let b_no_ai: bool = !b.player && host.mobs.mobs.view_of().no_ai[b.at] & mc_tick.STILL_TOLD != 0u8
+            if !a.player && !a_no_ai && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[a.at]) == "warden" { warden_do_push(mut slots, mut host, a.at, b) }
+            if !b.player && !b_no_ai && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[b.at]) == "warden" { warden_do_push(mut slots, mut host, b.at, a) }
             if a_no_ai && b_no_ai { continue }
             let .Some((px, pz)) = shove_apart(dx, dz) else { continue }
             // Every active mob pushes once a tick, so two active mobs push each other twice; a player's own push is `player_shoves`, and a NoAI mob doesn't call pushEntities.
@@ -510,6 +519,44 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if !squeezed { continue }
         let id: i32 = host.mobs.mobs.view_of().id[mi]
         if host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_LIVING { hurt_mob(mut slots, mut host, mi, id, 6.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_CRAMMING, 0, 0, .None) }
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/Warden.doPush
+priv fn warden_do_push(mut slots: Vec<SessionSlot>, mut host: WorldHost, wi: u64, other: Shoved) {
+    if wi >= host.mech.minds.len() || host.mech.minds[wi].id != host.mobs.mobs.view_of().id[wi] { return }
+    if host.mech.minds[wi].brain.known.contains("touch_cooldown") { return }
+    let words: Vec<i32> = []
+    if other.player {
+        let u = slots[other.at].conn.uuid.view_of()
+        if u.len() != 16u64 { return }
+        for w in 0u64..4u64 {
+            let b = w * 4u64
+            let v: u32 = (u[b].to_u32() << 24u32) | (u[b + 1u64].to_u32() << 16u32) | (u[b + 2u64].to_u32() << 8u32) | u[b + 3u64].to_u32()
+            words.push(v.to_i32())
+        }
+    } else {
+        let mv_o = host.mobs.mobs.view_of()
+        if mc_tick.mob_kind_name(mv_o.kind[other.at]) == "warden" { return }
+        words = mob_uuid_words(host, mv_o.id[other.at])
+        if words.len() != 4u64 { return }
+    }
+    let total: i32 = warden_add_anger(mut host, wi, words, 35)
+    let mv_w = host.mobs.mobs.view_of()
+    if mv_w.no_ai[wi] & mc_tick.STILL_SILENT == 0u8 {
+        let sound: str = if total >= 40 { "entity.warden.listening_angry" } else { "entity.warden.listening" }
+        play_named(mut slots, DIM_OVERWORLD, sound, SOURCE_HOSTILE, mv_w.x[wi], mv_w.y[wi], mv_w.z[wi], 10.0f32, blow_pitch(mut host, wi), 0)
+    }
+    let now = host.mech.minds[wi].brain.now
+    host.mech.minds[wi].brain.known.insert("touch_cooldown", Recollection { value: 1i64, until: now + 21i64 })
+    brain_remember(mut host, wi, "minecraft:touch_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 21i64)
+    if !host.mech.minds[wi].brain.known.contains("attack_target") {
+        let ox: i32 = floor_f64_i32(other.x)
+        let oy: i32 = floor_f64_i32(other.y)
+        let oz: i32 = floor_f64_i32(other.z)
+        host.mech.minds[wi].brain.known.insert("disturbance_location", Recollection { at: [ox.to_f64(), oy.to_f64(), oz.to_f64()], until: now + 101i64 })
+        host.mech.minds[wi].brain.known.insert("sniff_cooldown", Recollection { value: 1i64, until: now + 101i64 })
+        brain_remember(mut host, wi, "minecraft:sniff_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 101i64)
     }
 }
 
@@ -648,7 +695,6 @@ priv fn after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         "bat" => bat_after_travel(mut host, mi),
         "dolphin" => dolphin_after_travel(mut slots, mut host, mi),
         "vex" => vex_after_travel(mut host, mi),
-        "strider" => strider_float(mut host, mi),
         _ => {},
     }
 }

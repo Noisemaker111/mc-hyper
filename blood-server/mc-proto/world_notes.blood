@@ -31,6 +31,8 @@ pub struct WorldNote {
     pitch: f32 = 1.0f32
     /// The player who already knows, 0 for nobody.
     except: i32 = 0
+    seed: i64 = 0i64
+    seeded: bool = false
 }
 
 /// The registry number of a sound event, by its name without `minecraft:`; -1, which is never
@@ -54,6 +56,16 @@ pub fn note_sound(mut host: WorldHost, dim: u8, at: (f64, f64, f64), sound: i32,
     let (volume, pitch) = loud
     if sound < 0 { return }
     host.updates.notes.push(WorldNote { kind: NOTE_SOUND, dim, x, y, z, a: sound, b: source, volume, pitch, except })
+}
+
+/// A sound at a point with an explicit PRNG seed.
+///
+/// @derived net/minecraft/server/level/ServerLevel.playSeededSound
+pub fn note_seeded_sound(mut host: WorldHost, dim: u8, at: (f64, f64, f64), sound: i32, source: i32, loud: (f32, f32), except: i32, seed: i64) {
+    let (x, y, z) = at
+    let (volume, pitch) = loud
+    if sound < 0 { return }
+    host.updates.notes.push(WorldNote { kind: NOTE_SOUND, dim, x, y, z, a: sound, b: source, volume, pitch, except, seed, seeded: true })
 }
 
 /// A sound in the middle of a block, in the dimension swapped in.
@@ -179,7 +191,8 @@ pub fn send_world_notes(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for n in notes.view_of() {
         if n.kind == NOTE_SOUND {
             let heard: f64 = if n.volume > 1.0f32 { 16.0 * n.volume.to_f64() } else { 16.0 }
-            send_note(mut slots, n, S2C_SOUND, encode_sound(n.a, n.b, n.x, n.y, n.z, n.volume, n.pitch, sound_seed(slots, n.x)).view_of(), heard)
+            let seed: i64 = if n.seeded { n.seed } else { sound_seed(slots, n.x) }
+            send_note(mut slots, n, S2C_SOUND, encode_sound(n.a, n.b, n.x, n.y, n.z, n.volume, n.pitch, seed).view_of(), heard)
         } else if n.kind == NOTE_DROP {
             tell_drop(mut slots, mut host, n.a)
         } else {

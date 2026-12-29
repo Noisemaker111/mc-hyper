@@ -118,6 +118,66 @@ pub fn villager_hurt_by(mut host: WorldHost, mi: u64, by_eid: i32, about: [i32; 
     v.thinks(about, "villager_hurt")
 }
 
+/// @derived net/minecraft/world/entity/npc/Villager.wantsToSpawnGolem
+priv fn villager_wants_golem(host: WorldHost, mi: u64, now: i64) -> bool {
+    let mems = memories(host, mi)
+    if mems.contains("minecraft:golem_detected_recently") { return false }
+    let slept = tag_compound(mems, "minecraft:last_slept")
+    if pd_int(slept, "value") is .Some(t) { now - t < 24000i64 } else { false }
+}
+
+/// @derived net/minecraft/world/entity/npc/Villager.spawnGolemIfNeeded
+/// @derived net/minecraft/util/SpawnUtil.trySpawnMob
+pub fn villager_spawn_golem_if_needed(mut host: WorldHost, mi: u64, now: i64, want: i32) {
+    if mi >= host.mobs.len() || !villager_wants_golem(host, mi, now) { return }
+    let (vx, vy, vz): (f64, f64, f64) = {
+        let mv = host.mobs.mobs.view_of()
+        (mv.x[mi], mv.y[mi], mv.z[mi])
+    }
+    let nearby: Vec<u64> = []
+    let willing: i32 = 0
+    {
+        let mv = host.mobs.mobs.view_of()
+        for oi in 0u64..host.mobs.len() {
+            if mv.alive[oi] != mc_tick.MOB_LIVING || mv.kind[oi] != mc_tick.MOB_KIND_VILLAGER { continue }
+            if std.f64.abs(mv.x[oi] - vx) > 10.6 || std.f64.abs(mv.y[oi] - vy) > 11.95 || std.f64.abs(mv.z[oi] - vz) > 10.6 { continue }
+            nearby.push(oi)
+            if villager_wants_golem(host, oi, now) { willing += 1 }
+        }
+    }
+    if willing < want { return }
+    let ox: i32 = floor_f64_i32(vx)
+    let oy: i32 = floor_f64_i32(vy)
+    let oz: i32 = floor_f64_i32(vz)
+    let spot: Option<mc_world.BlockPos> = .None
+    for _ in 0i32..10i32 {
+        let dx: i32 = java_next_int(mut host.dice, 17) - 8
+        let dz: i32 = java_next_int(mut host.dice, 17) - 8
+        let sx: i32 = ox + dx
+        let sz: i32 = oz + dz
+        let sy: i32 = oy + 6
+        while sy >= oy - 6 {
+            let p = mc_world.BlockPos { x: sx, y: sy, z: sz }
+            let here: u32 = get_block_or_air(host, p)
+            let below: u32 = get_block_or_air(host, mc_world.BlockPos { x: sx, y: sy - 1, z: sz })
+            let above1: u32 = get_block_or_air(host, mc_world.BlockPos { x: sx, y: sy + 1, z: sz })
+            let above2: u32 = get_block_or_air(host, mc_world.BlockPos { x: sx, y: sy + 2, z: sz })
+            if mc_world.is_air_state(here) && mc_world.is_air_state(above1) && mc_world.is_air_state(above2) && !mc_world.is_air_state(below) && !mc_world.is_fluid_state(below) {
+                spot = .Some(p)
+                break
+            }
+            sy -= 1
+        }
+        if spot.is_some() { break }
+    }
+    let .Some(at) = spot else { return }
+    let gid: i32 = host.spawn_mob(mc_tick.MOB_KIND_IRON_GOLEM, at.x.to_f64() + 0.5, at.y.to_f64(), at.z.to_f64() + 0.5, 0)
+    if host.mob_spawns_heard { host.born_mobs.push((gid, 0)) }
+    for ni in nearby.view_of() {
+        brain_remember(mut host, ni, "minecraft:golem_detected_recently", anvil.NbtTag.Byte { v: 1i8 }, 599i64)
+    }
+}
+
 priv fn villager_ready(mut host: WorldHost, mi: u64) -> bool {
     let mv = host.mobs.mobs.view_of()
     if mv.kind[mi] != mc_tick.MOB_KIND_VILLAGER || mv.alive[mi] != mc_tick.MOB_LIVING || mv.age[mi] != 0 { return false }
