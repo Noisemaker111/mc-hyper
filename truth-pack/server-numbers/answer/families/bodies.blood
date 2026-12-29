@@ -2,6 +2,17 @@
 /// operation is invoked. A body the server cannot make leaves the rule unknown.
 namespace mc_proto
 
+priv fn asked_java_hash(s: str) -> i32 {
+    let h: u32 = 0u32
+    for b in std.bytes.of_str(s) { h = h.wrapping_mul(31u32).wrapping_add(b.to_u32()) }
+    h.to_i32()
+}
+
+priv fn asked_resource_hash(path: str) -> i64 {
+    let ns: u32 = asked_java_hash("minecraft").to_u32()
+    ns.wrapping_mul(31u32).wrapping_add(asked_java_hash(path).to_u32()).to_i32().to_i64()
+}
+
 priv fn asked_body(mut host: WorldHost, mut slots: Vec<SessionSlot>, who: str, enters: bool, burns: bool, sneaks: bool, seed: i64) -> Option<Standing> {
     let dx = if enters { 0.05 } else { 0.0 }
     let dz = if enters { 0.1 } else { 0.0 }
@@ -10,6 +21,7 @@ priv fn asked_body(mut host: WorldHost, mut slots: Vec<SessionSlot>, who: str, e
     let z = ASKED_Z.to_f64() + 0.5 + dz
     host.mech.people.clear()
     if who == "player" {
+        asked_block_player(mut slots, 5i64)
         slots[1].conn.x = x
         slots[1].conn.y = y
         slots[1].conn.z = z
@@ -34,6 +46,10 @@ priv fn asked_body(mut host: WorldHost, mut slots: Vec<SessionSlot>, who: str, e
     }
     let eid = asked_helper(mut host, who, dx, dz)
     let .Some(mi) = host.mobs.find_index_by_id(eid) else { return .None }
+    let u = std.bytes.Bytes.with_capacity(16u64)
+    write_i64_be(mut u, 7i64)
+    write_i64_be(mut u, 5i64 ^ asked_resource_hash(who))
+    set_mob_tag(mut host, mi, "UUID", anvil.NbtTag.IntArray { items: uuid_ints(u.view_of()) })
     keep_dice(mut host, mi, JavaRandom.from_long(seed))
     set_mob_alight(mut host, mi, if burns { 100 } else { 0 })
     host.mech.mob_exposure[mi].fallen = if enters { 3.0f32 } else { 0.0f32 }
@@ -54,9 +70,17 @@ priv fn asked_body_state(mut host: WorldHost, slots: Vec<SessionSlot>, b: Standi
         // The saved Fire counter and active effects are observed independently.
         let _ = result.remove("told.0")
         if host.mech.swirls_due.contains(host.mobs.mobs.view_of().id[mi]) { let _ = result.remove("told.10") }
+        let kind_name = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+        if kind_name == "boat" || kind_name == "chest_boat" { result.insert("told.14", "${bubble_time(host, mi)}") }
     }
-    if b.player is .Some(si) { result = asked_wearing(slots[si].conn, mut host.books) }
-    if b.drop is .Some(i) { result.insert("FallDistance", asked_number(host.drops.items[i].fallen.to_f64())) }
+    if b.player is .Some(si) {
+        result = asked_wearing(slots[si].conn, mut host.books)
+        asked_flat_one("warden_spawn_tracker", slots[si].conn.warnings.saved(), mut result)
+    }
+    if b.drop is .Some(i) {
+        result.insert("FallDistance", asked_number(host.drops.items[i].fallen.to_f64()))
+        result.insert("Health", "${host.drops.items[i].health}")
+    }
     if b.shot is .Some(i) { result.insert("FallDistance", asked_number(host.mech.arrows[i].fallen.to_f64())) }
     result.insert("Fire", "${body_fire(slots, host, b)}")
     let speed = body_speed(slots, host, b)
@@ -73,7 +97,7 @@ fn Asking.route_bodies(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     let name = short_name(state)
     let surface = landing_surface(state_around(host.books.pack.facts, state))
     let known = if enters { feels_bodies(state) } else if op == "block-stepOn" {
-        name == "slime_block" || name == "magma_block" || name == "turtle_egg" || name == "redstone_ore" || name == "deepslate_redstone_ore"
+        name == "slime_block" || name == "magma_block" || name == "turtle_egg" || name == "redstone_ore" || name == "deepslate_redstone_ore" || name == "sculk_sensor" || name == "calibrated_sculk_sensor" || name == "sculk_shrieker"
     } else if op == "block-updateEntityAfterFallOn" { surface == .Bed || surface == .Slime } else {
         surface == .Bed || surface == .Slime || mc_world.is_farmland_state(state) || name == "powder_snow" || name == "pointed_dripstone" || name == "turtle_egg" || state_around(host.books.pack.facts, state) & FACT_SOFT != 0u16
     }
@@ -85,8 +109,12 @@ fn Asking.route_bodies(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     let sneaks = asked_word(words, "sneaks") == "1"
     if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
     asked_scene(mut host, mut slots, seed)
-    let .Some(b) = asked_body(mut host, mut slots, who, enters, asked_word(words, "burning") == "1", sneaks, seed) else { asked_clear(mut host, mut slots); out.push_byte(63u8); return true }
+    host.world_age = 0i64
+    host.block_entities = BlockEntityStore.new()
+    if block_entity_kind_for_state(state) is .Some(kind) { let _ = host.block_entities.ensure_at(pos, kind) }
+    let .Some(b) = asked_body(mut host, mut slots, who, enters, asked_word(words, "burning") == "1", sneaks, seed) else { host.block_entities = BlockEntityStore.new(); asked_clear(mut host, mut slots); out.push_byte(63u8); return true }
     let seen: Map<str, str> = Map.new()
+    let held = command_holders(mut host)
     let before = asked_body_state(mut host, slots, b)
     if enters {
         body_enters(mut slots, mut host, b, pos, state)
@@ -97,6 +125,8 @@ fn Asking.route_bodies(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
             step_on_slime(mut velocity, sneaks)
             if velocity[0] != 0.1 { seen.insert("other.Motion.0", asked_number(velocity[0])) }
             if velocity[2] != 0.05 { seen.insert("other.Motion.2", asked_number(velocity[2])) }
+        } else if name == "sculk_sensor" || name == "calibrated_sculk_sensor" || name == "sculk_shrieker" {
+            sculk_step(mut slots, mut host, b, pos, state)
         } else { step_on_ground(mut host, b, pos, state, sneaks) }
     } else if op == "block-updateEntityAfterFallOn" {
         let after = mc_rules.landing_speed(surface, -0.8, sneaks, b.living)
@@ -110,9 +140,14 @@ fn Asking.route_bodies(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
             player_lands_on(mut slots, si, far.to_f32(), ground, state)
         }
     }
+    asked_difference(held, command_holders(mut host), mut seen)
     let changes: Map<str, str> = Map.new()
     asked_difference(before, asked_body_state(mut host, slots, b), mut changes)
-    for k in changes.keys_view() { seen.insert("other.$k", changes.lookup(k) ?? "") }
+    for k in changes.keys_view() {
+        let v = changes.lookup(k) ?? ""
+        seen.insert("other.$k", v.clone())
+        if b.player.is_some() && k.starts_with("warden_spawn_tracker.") { seen.insert(k.clone(), v) }
+    }
     if b.mob is .Some(mi) { host.mobs.discard(mi) }
     if b.drop is .Some(i) { let _ = try host.drops.items.remove(i) }
     if b.shot is .Some(i) { let _ = try host.mech.arrows.remove(i) }
@@ -131,6 +166,7 @@ fn Asking.route_bodies(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
         seen.insert("blocks", blocks.replace(" ", "+"))
     }
     asked_say(seen, mut out)
+    host.block_entities = BlockEntityStore.new()
     asked_clear(mut host, mut slots)
     true
 }
