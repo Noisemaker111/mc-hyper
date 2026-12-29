@@ -175,6 +175,274 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         out.push_str(said)
         return true
     }
+    if name == "fishing_bobber" && asks == "onHitBlock" {
+        out.push_str("Motion.1=0 Motion.2=0")
+        return true
+    }
+    if asks == "onHit" || asks == "onHitBlock" || asks == "onHitEntity" {
+        let supported: bool = match name {
+            "arrow" | "spectral_arrow" | "trident" | "egg" | "snowball" | "ender_pearl" | "experience_bottle" | "potion" | "small_fireball" | "firework_rocket" | "wind_charge" => true,
+            _ => false,
+        }
+        if !supported { return false }
+        let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+        a.asked_ground(mut host, asked_word(words, "in"))
+        host.mobs.next_entity_id = 1001
+        asked_scene(mut host, mut slots, seed)
+        host.dice = JavaRandom.from_long(seed)
+        let owner_eid: i32 = asked_helper(mut host, "skeleton", 0.0, -4.0)
+        let whom: str = asked_word(words, "whom")
+        let target_eid: i32 = 0
+        if whom == "player" {
+            slots[1].conn.game_mode = 1
+            slots[1].conn.x = ASKED_X.to_f64() + 0.5
+            slots[1].conn.y = ASKED_Y.to_f64()
+            slots[1].conn.z = ASKED_Z.to_f64() + 0.5 + 0.8
+            target_eid = slots[1].conn.entity_id
+        } else if !whom.is_empty() {
+            target_eid = asked_helper(mut host, whom, 0.0, 0.8)
+            if host.mobs.find_index_by_id(target_eid) is .Some(ti) {
+                set_mob_tag(mut host, ti, "Silent", nbt_flag(true))
+                let mv_t = host.mobs.mobs.view_of_mut()
+                mv_t.no_ai[ti] |= mc_tick.STILL_SILENT
+            }
+        }
+        let x: f64 = ASKED_X.to_f64() + 0.5
+        let y: f64 = ASKED_Y.to_f64() + (if whom.is_empty() { 0.1 } else { 0.5 })
+        let z: f64 = ASKED_Z.to_f64() + 0.5
+        let vy: f64 = if whom.is_empty() { -1.5 } else { -0.1 }
+        let vz: f64 = if whom.is_empty() { 0.1 } else { 1.5 }
+        let shot = ArrowEntity {
+            entity_id: 1001,
+            dim: DIM_OVERWORLD,
+            owner: owner_eid,
+            x, y, z,
+            vx: 0.0, vy, vz,
+            age_ticks: 0u16,
+            active: true,
+            trident: name == "trident",
+            glow_ticks: if name == "spectral_arrow" { 200 } else { 0 },
+            thrown: match name { "arrow" | "spectral_arrow" | "trident" => -1, _ => id },
+            item_id: match name {
+                "trident" => item_id_1211("trident") ?? 0,
+                "egg" => item_id_1211("egg") ?? 0,
+                "snowball" => item_id_1211("snowball") ?? 0,
+                "ender_pearl" => item_id_1211("ender_pearl") ?? 0,
+                "experience_bottle" => item_id_1211("experience_bottle") ?? 0,
+                "potion" => item_id_1211("splash_potion") ?? 0,
+                "small_fireball" => item_id_1211("fire_charge") ?? 0,
+                "firework_rocket" => item_id_1211("firework_rocket") ?? 0,
+                "wind_charge" => item_id_1211("wind_charge") ?? 0,
+                _ => 0,
+            },
+            fuse: if name == "firework_rocket" { 20 } else { 0 },
+        }
+        let had_mobs: Set<i32> = Set.new()
+        for i in 0u64..host.mobs.len() { if host.mobs.mobs.view_of().alive[i] != mc_tick.MOB_GONE { had_mobs.insert(host.mobs.mobs.view_of().id[i]) } }
+        let orbs_before: u64 = host.mech.orbs.len()
+        let before_block: u32 = get_block_or_air(host, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z })
+        for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+        let seen: Map<str, str> = Map.new<str, str>()
+        if name == "arrow" || name == "spectral_arrow" || name == "trident" {
+            host.mech.arrows.clear()
+            host.mech.arrows.push(shot)
+            step_arrows(mut slots, mut host)
+            if host.mech.arrows.is_empty() {
+                seen.insert("removed", "discarded")
+            } else {
+                let after = host.mech.arrows[0u64]
+                if after.dealt { seen.insert("DealtDamage", "1") }
+                if after.stuck {
+                    seen.insert("Motion.1", "0")
+                    seen.insert("Motion.2", "0")
+                    seen.insert("inBlockState.Name", short_name(get_block_or_air(host, mc_world.BlockPos { x: after.in_x, y: after.in_y, z: after.in_z })))
+                    seen.insert("inGround", "1")
+                    seen.insert("shake", "7")
+                    if name == "trident" { seen.insert("SoundEvent", "entity.arrow.hit") }
+                } else {
+                    if asked_number(after.vy) != asked_number(vy) { seen.insert("Motion.1", asked_number(after.vy)) }
+                    if asked_number(after.vz) != asked_number(vz) { seen.insert("Motion.2", asked_number(after.vz)) }
+                    if asked_number(after.yaw.to_f64()) != "0" { seen.insert("Rotation.0", asked_number(after.yaw.to_f64())) }
+                }
+            }
+        } else if name == "small_fireball" {
+            if asks == "onHitBlock" || (asks == "onHit" && whom.is_empty()) {
+                host.mech.arrows.clear()
+                host.mech.arrows.push(shot)
+                step_arrows(mut slots, mut host)
+                if asks == "onHit" { seen.insert("removed", "discarded") }
+            } else if asks == "onHit" {
+                thrown_impact(mut slots, mut host, shot, target_eid)
+                seen.insert("removed", "discarded")
+            }
+        } else if name == "firework_rocket" {
+            if !whom.is_empty() {
+                thrown_impact(mut slots, mut host, shot, target_eid)
+                seen.insert("removed", "discarded")
+            }
+        } else if name == "wind_charge" {
+            if asks == "onHitBlock" {
+                seen.insert("removed", "discarded")
+            } else if asks == "onHitEntity" {
+                if whom == "player" { thrown_impact(mut slots, mut host, shot, target_eid) }
+            } else {
+                if whom == "player" { thrown_impact(mut slots, mut host, shot, target_eid) }
+                seen.insert("removed", "discarded")
+            }
+        } else {
+            // egg, snowball, ender_pearl, experience_bottle, potion
+            if asks == "onHit" {
+                thrown_impact(mut slots, mut host, shot, target_eid)
+                seen.insert("removed", "discarded")
+            }
+        }
+        let after_block: u32 = get_block_or_air(host, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z })
+        if after_block != before_block { seen.insert("blocks", "0,0,0,$after_block") }
+        send_world_notes(mut slots, mut host)
+        let came: Vec<str> = []
+        for i in 0u64..host.mobs.len() {
+            let mv_n = host.mobs.mobs.view_of()
+            if mv_n.alive[i] != mc_tick.MOB_GONE && !had_mobs.contains(mv_n.id[i]) {
+                came.push("${mc_tick.mob_kind_name(mv_n.kind[i])}@0,0,0~0,0,0")
+            }
+        }
+        for i in orbs_before..host.mech.orbs.len() { came.push("orb*${host.mech.orbs[i].value}") }
+        came.sort()
+        if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
+        let heard: str = heard_at_block_with_blast(slots[0].conn.tx.view_of())
+        if !heard.is_empty() { seen.insert("heard", heard) }
+        host.mech.arrows.clear()
+        asked_clear(mut host, mut slots)
+        asked_say(seen, mut out)
+        return true
+    }
+    if name == "marker" && (asks == "tick" || asks == "addAdditionalSaveData" || asks == "readAdditionalSaveData") {
+        out.push_str("nothing")
+        return true
+    }
+    if name == "fishing_bobber" {
+        if asks == "remove" {
+            out.push_str("removed=${asked_word(words, "why")}")
+            return true
+        }
+        if asks == "addAdditionalSaveData" || asks == "readAdditionalSaveData" || asks == "handleEntityEvent" {
+            out.push_str("nothing")
+            return true
+        }
+        if asks == "onHitBlock" {
+            out.push_str("Motion.1=0 Motion.2=0")
+            return true
+        }
+        if asks == "tick" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            let place: str = asked_word(words, "in")
+            a.asked_ground(mut host, place)
+            asked_scene(mut host, mut slots, seed)
+            let fire: i32 = if asked_word(words, "fire") == "100" { 100 } else { 0 }
+            host.mech.arrows.clear()
+            host.mech.arrows.push(ArrowEntity { entity_id: 1001, dim: DIM_OVERWORLD, x: ASKED_X.to_f64() + 0.5, y: ASKED_Y.to_f64(), z: ASKED_Z.to_f64() + 0.5, vx: 0.0, vy: 0.0, vz: 0.0, age_ticks: 0u16, active: true, burning: fire, guidance: .Hook { line: Line {} } })
+            step_arrows(mut slots, mut host)
+            let seen: Map<str, str> = Map.new<str, str>()
+            if fire > 0 { seen.insert("Fire", "${fire - 1}"); seen.insert("told.0", "1") }
+            else if place == "water" { seen.insert("Fire", "0") }
+            if host.mech.arrows.is_empty() { seen.insert("removed", "discarded") }
+            host.mech.arrows.clear()
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
+    }
+    if name == "player" {
+        if asks == "remove" {
+            out.push_str("removed=${asked_word(words, "why")}")
+            return true
+        }
+        if asks == "getBaseExperienceReward" || asks == "getExperienceReward" {
+            out.push_str("answer=0")
+            return true
+        }
+        if asks == "dropAllDeathLoot" || asks == "dropCustomDeathLoot" || asks == "checkFallDamage" {
+            out.push_str("nothing")
+            return true
+        }
+        if asks == "doHurtTarget" {
+            out.push_str("answer=false")
+            return true
+        }
+        if asks == "causeFallDamage" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            let far: f32 = (std.num.parse_f64(asked_word(words, "far")) catch { _ => 0.0 }).to_f32()
+            a.asked_ground(mut host, asked_word(words, "in"))
+            asked_scene(mut host, mut slots, seed)
+            slots[1].conn.game_mode = 0
+            slots[1].conn.x = ASKED_X.to_f64() + 0.5
+            slots[1].conn.y = ASKED_Y.to_f64()
+            slots[1].conn.z = ASKED_Z.to_f64() + 0.5
+            slots[1].conn.health = 20.0f32
+            slots[1].conn.is_dead = false
+            slots[1].conn.hurt_cooldown = 0
+            slots[1].conn.spawn_guard = 0
+            for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+            let before_hp: f32 = slots[1].conn.health
+            let floor_state: u32 = get_block_or_air(host, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y - 1, z: ASKED_Z })
+            player_lands(mut slots, 1u64, far, state_around(host.books.pack.facts, floor_state))
+            let hurt: bool = slots[1].conn.health < before_hp
+            let seen: Map<str, str> = Map.new<str, str>()
+            seen.insert("answer", yes_no(hurt))
+            let heard: str = asked_heard(slots[0].conn.tx.view_of())
+            if !heard.is_empty() { seen.insert("heard", heard) }
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
+        if asks == "actuallyHurt" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            let much: f32 = (std.num.parse_f64(asked_word(words, "much")) catch { _ => 0.0 }).to_f32()
+            let by: str = asked_word(words, "by")
+            let types = vanilla_1_21_1_damage_type_ids()
+            let source: i32 = 16
+            for i in 0u64..types.len() { if types[i] == by { source = i.to_i64().to_i32() } }
+            a.asked_ground(mut host, asked_word(words, "in"))
+            asked_scene(mut host, mut slots, seed)
+            slots[1].conn.game_mode = 0
+            slots[1].conn.health = 20.0f32
+            slots[1].conn.is_dead = false
+            slots[1].conn.hurt_cooldown = 0
+            slots[1].conn.spawn_guard = 0
+            slots[1].conn.absorption = (std.num.parse_f64(asked_word(words, "absorption")) catch { _ => 0.0 }).to_f32()
+            slots[1].conn.armor = [ItemStack.empty(), ItemStack.empty(), ItemStack.empty(), ItemStack.empty()]
+            if asked_word(words, "armour") == "1" {
+                let boots = asked_item("golden_boots")
+                if enchantment_name_to_id("feather_falling") is .Some(ff) { set_enchants(mut boots.data, [ItemEnchantment { id: ff, level: 4 }]) }
+                let chest = asked_item("diamond_chestplate")
+                if enchantment_name_to_id("protection") is .Some(pr) { set_enchants(mut chest.data, [ItemEnchantment { id: pr, level: 4 }]) }
+                slots[1].conn.armor = [asked_item("iron_helmet"), chest, asked_item("iron_leggings"), boots]
+            }
+            slots[1].conn.effects.clear()
+            let eff: str = asked_word(words, "effect")
+            if !eff.is_empty() {
+                let parts = eff.split(":")
+                let eid_eff: i32 = if parts[0u64] == "resistance" { 10 } else { 0 }
+                let amp: i32 = if parts.len() > 1u64 { (std.num.parse_i64(parts[1u64]) catch { _ => 0i64 }).to_i32() } else { 0 }
+                slots[1].conn.effects.push(ActiveEffect { id: eid_eff, amplifier: amp, ticks: 200 })
+            }
+            let before_hp: f32 = slots[1].conn.health
+            let before_abs: f32 = slots[1].conn.absorption
+            let _ = apply_damage_to_player(mut slots, 1u64, much, source, 0, "")
+            let seen: Map<str, str> = Map.new<str, str>()
+            if slots[1].conn.absorption != before_abs {
+                seen.insert("AbsorptionAmount", asked_number(slots[1].conn.absorption.to_f64()))
+                if slots[1].conn.absorption == 0.0f32 { seen.insert("told.15", "gone") }
+            }
+            if slots[1].conn.health != before_hp {
+                seen.insert("Health", asked_number(slots[1].conn.health.to_f64()))
+                seen.insert("told.9", asked_number(slots[1].conn.health.to_f64()))
+            }
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
+    }
     let .Some(kind) = mc_tick.parse_mob_kind(name) else { return false }
     let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
     a.asked_ground(mut host, asked_word(words, "in"))
@@ -564,6 +832,7 @@ fn asked_clear(mut host: WorldHost, mut slots: Vec<SessionSlot>) {
     host.preserved_entity_nbt = Map.new<i32, Vec<u8>>()
     host.mech.mob_effects = []
     host.mech.mob_exposure = []
+    host.mech.turning = Map.new<i32, Turning>()
     host.mech.struck = Map.new<i32, i64>()
     host.mech.blasts = []
     host.mech.villagers = Map.new<i32, VillagerTradeState>()
@@ -617,7 +886,8 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
     let b = std.bytes.Bytes.new()
     write_animal_data(mut b, host, mi)
     if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
-        if host.mech.mob_exposure[mi].fire_ticks > 0 { out.insert("told.0", "1") }
+        let fireproof: bool = mc_world.kind_is(mc_tick.mob_kind_entity_type(mv.kind[mi]), mc_world.KIND_FIREPROOF)
+        if host.mech.mob_exposure[mi].fire_ticks > 0 && !fireproof { out.insert("told.0", "1") }
         if host.mech.mob_exposure[mi].air != 300 { out.insert("told.1", "${host.mech.mob_exposure[mi].air}") }
     }
     let swirls: Vec<str> = []

@@ -163,8 +163,24 @@ priv fn asked_feat(mut host: WorldHost, mut slots: Vec<SessionSlot>, words: Vec<
             let kinds = who.split(",")
             let one: Seen = asked_seen(mut host, kinds[0u64], 2.0)
             let other: Seen = asked_seen(mut host, kinds[kinds.len() - 1u64], 3.0)
-            let .Some(kind) = mc_tick.parse_mob_kind(kinds[0u64]) else { return .None }
-            .Some(Feat { trigger, who: [("parent", [move one]), ("partner", [move other]), ("child", see_litter(kind))] })
+            let .Some(first_kind) = mc_tick.parse_mob_kind(kinds[0u64]) else { return .None }
+            let child_kind: u8 = if kinds.len() == 2u64 && ((kinds[0u64] == "horse" && kinds[1u64] == "donkey") || (kinds[0u64] == "donkey" && kinds[1u64] == "horse")) { mc_tick.parse_mob_kind("mule") ?? first_kind } else { first_kind }
+            .Some(Feat { trigger, who: [("parent", [move one]), ("partner", [move other]), ("child", see_litter(child_kind))] })
+        },
+        "used_ender_eye" => .Some(Feat { trigger, counts: [("distance", asked_int(words, "far").to_f64())] }),
+        "started_riding" => {
+            let rides: str = asked_word(words, "rides")
+            if !rides.is_empty() {
+                let eid: i32 = asked_helper(mut host, rides, 0.0, 0.0)
+                if eid != 0 { slots[0u64].conn.seated_on = eid }
+            }
+            .Some(Feat { trigger })
+        },
+        "fishing_rod_hooked" => {
+            let caught: str = asked_word(words, "caught")
+            let catch_items: Vec<ItemStack> = if caught.is_empty() { [] } else { [asked_item(caught)] }
+            let bobber: Seen = asked_seen(mut host, "fishing_bobber", 2.0)
+            .Some(Feat { trigger, item: held_item(asked_item("fishing_rod"), host.books), who: [("entity", [move bobber])], items: move catch_items })
         },
         "villager_trade" => {
             slots[0u64].conn.y = asked_int(words, "height").to_f64()

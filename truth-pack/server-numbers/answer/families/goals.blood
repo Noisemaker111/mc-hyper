@@ -2,7 +2,7 @@
 namespace mc_proto
 
 /// Somebody in the scene besides the mob: a player who can be looked at, or a still and silent mob.
-fn asked_somebody(mut host: WorldHost, mut slots: Vec<SessionSlot>, one: str) -> bool {
+fn asked_somebody(mut host: WorldHost, mut slots: Vec<SessionSlot>, one: str, young: bool, idx: i32) -> bool {
     let at = one.split("@")
     if at.len() != 2u64 { return false }
     let place = at[1u64].split(":")[0u64].split(",")
@@ -10,6 +10,10 @@ fn asked_somebody(mut host: WorldHost, mut slots: Vec<SessionSlot>, one: str) ->
     let x: f64 = std.num.parse_f64(place[0u64]) catch { _ => return false }
     let z: f64 = std.num.parse_f64(place[1u64]) catch { _ => return false }
     if at[0u64] == "player" {
+        let u = std.bytes.Bytes.with_capacity(16u64)
+        write_i64_be(mut u, 9i64)
+        write_i64_be(mut u, idx.to_i64())
+        slots[1].conn.uuid = std.bytes.Bytes.into_vec(move u)
         slots[1].conn.game_mode = 0
         // The others in the scene are turned about, the player with them.
         slots[1].conn.yaw = 180.0f32
@@ -26,6 +30,8 @@ fn asked_somebody(mut host: WorldHost, mut slots: Vec<SessionSlot>, one: str) ->
     }
     let other: i32 = asked_helper(mut host, at[0u64], x, z)
     let .Some(oi) = host.mobs.find_index_by_id(other) else { return false }
+    set_mob_tag(mut host, oi, "UUID", anvil.NbtTag.IntArray { items: [0i32, 9, 0, idx] })
+    if young { make_young(mut host, oi) }
     set_mob_tag(mut host, oi, "Silent", nbt_flag(true))
     let hushed = host.mobs.mobs.view_of_mut()
     hushed.no_ai[oi] |= mc_tick.STILL_SILENT
@@ -95,12 +101,62 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     keep_dice(mut host, mi, JavaRandom.from_long(seed))
     set_mob_alight(mut host, mi, 0)
     host.rules.difficulty = DIFFICULTY_EASY
+    host.weather_rain = false
+    host.rain_level = 0.0f32
+    let flags = asked_word(words, "is").split(",")
+    let others_young: bool = flags.contains("others-young")
     let known = true
-    for one in asked_word(words, "with").split("+") { if one != "" && !asked_somebody(mut host, mut slots, one) { known = false } }
+    let idx: i32 = 0
+    for one in asked_word(words, "with").split("+") {
+        if one != "" {
+            if !asked_somebody(mut host, mut slots, one, others_young, idx) { known = false }
+            idx += 1
+        }
+    }
     let night = false
-    for is in asked_word(words, "is").split(",") {
+    let snow_before: Option<u32> = .None
+    for is in flags.view_of() {
         match is {
-            "" | "stared" => {},
+            "" | "stared" | "others-young" | "owner-hits" | "owner-hit" | "trades" | "patrol" | "leashed" | "raid" | "raid-won" | "raid-banner" => {},
+            "air" => {
+                if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].air = 20 }
+            },
+            "snowed" => {
+                let origin = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+                snow_before = .Some(get_block_or_air(host, origin))
+                let _ = try host.set_block(origin, block_named("powder_snow"))
+            },
+            "rain" => {
+                host.weather_rain = true
+                host.rain_level = 1.0f32
+            },
+            "tame" => {
+                let kind_name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+                if slots[1].conn.uuid.len() != 16u64 {
+                    let uuid: Vec<u8> = []
+                    for v in [0i32, 9, 0, 0] { for shift in [24i32, 16, 8, 0] { uuid.push((v >> shift & 255).to_u32().to_u8()) } }
+                    slots[1].conn.uuid = move uuid
+                }
+                match kind_name {
+                    "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "skeleton_horse" | "zombie_horse" | "camel" => {
+                        set_mob_tag(mut host, mi, "Tame", nbt_flag(true))
+                        set_mob_tag(mut host, mi, "Owner", anvil.NbtTag.IntArray { items: uuid_ints(slots[1].conn.uuid.view_of()) })
+                    },
+                    _ => {
+                        set_mob_tag(mut host, mi, "Owner", anvil.NbtTag.IntArray { items: uuid_ints(slots[1].conn.uuid.view_of()) })
+                    },
+                }
+            },
+            "sit" => {
+                set_mob_tag(mut host, mi, "Sitting", nbt_flag(true))
+            },
+            "ridden" => {
+                slots[1].conn.seated_on = eid
+            },
+            "owner-sleeps" => {
+                slots[1].conn.x = (ASKED_X + 4).to_f64() + 0.5
+                slots[1].conn.z = (ASKED_Z - 4).to_f64() + 0.5
+            },
             "own" => {
                 // As vanilla's asker sets up each kind: most that walk are given a home nine blocks off.
                 let kind: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
@@ -116,14 +172,20 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
             "night" => { night = true },
             "young" => { make_young(mut host, mi) },
             "love" => {
-                // The mob and the first of the others are grown and have been fed.
-                let mut_love = host.mobs.mobs.view_of_mut()
-                mut_love.age[mi] = 0
-                mut_love.in_love[mi] = 600u16
-                if host.mobs.find_index_by_id(asked_first(host, slots, words)) is .Some(oi) {
-                    let both = host.mobs.mobs.view_of_mut()
-                    both.age[oi] = 0
-                    both.in_love[oi] = 600u16
+                // The mob and the first of the others are grown, have been fed, and tameable/horse kinds are tamed.
+                let targets: Vec<u64> = [mi]
+                if host.mobs.find_index_by_id(asked_first(host, slots, words)) is .Some(oi) { targets.push(oi) }
+                for ti in targets.view_of() {
+                    let ml = host.mobs.mobs.view_of_mut()
+                    ml.age[ti] = 0
+                    ml.in_love[ti] = 600u16
+                    let kname: str = mc_tick.mob_kind_name(ml.kind[ti])
+                    match kname {
+                        "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "skeleton_horse" | "zombie_horse" | "camel" | "cat" | "wolf" | "parrot" => {
+                            set_mob_tag(mut host, ti, "Tame", nbt_flag(true))
+                        },
+                        _ => {},
+                    }
                 }
             },
             "fire" => {
@@ -157,6 +219,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     }
     host.day_time = if night { 18000i64 } else { 1000i64 }
     if !known {
+        if snow_before is .Some(prev) { let _ = try host.set_block(mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, prev) }
         asked_clear(mut host, mut slots)
         return false
     }
@@ -173,6 +236,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         mv_tick.lived[mi] += 1u32
         if mv_tick.hurt_cooldown[mi] > 0u8 { mv_tick.hurt_cooldown[mi] -= 1u8 }
         step_mob_environment(mut slots, mut host)
+        step_turning(mut slots, mut host)
         step_mob_effects(mut slots, mut host)
         step_mob_life(mut slots, mut host)
         step_minds(slots.view_of(), mut host)
@@ -188,13 +252,15 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         // What the world does comes within the tick, ahead of that tick's count down.
         let types = vanilla_1_21_1_damage_type_ids()
         let by: str = if mv_safe.harm[mi] >= 0 && mv_safe.harm[mi].to_u64() < types.len() { types[mv_safe.harm[mi].to_u64()] } else { "" }
-        let whole: u32 = if by == "on_fire" || by == "in_fire" || by == "lava" || by == "drown" || by == "cactus" || by == "hot_floor" { 19u32 } else { 20u32 }
+        let whole: u32 = if by == "on_fire" || by == "in_fire" || by == "lava" || by == "drown" || by == "cactus" || by == "hot_floor" || by == "in_wall" { 19u32 } else { 20u32 }
         if by != "" && since < whole { now.insert("safe-ticks", "${whole - since}") }
     }
     // One that was never alight says nothing of fire.
-    if (now.lookup("Fire") ?? "") == "0" {
+    let f_now: str = now.lookup("Fire") ?? ""
+    let f_was: str = before.lookup("Fire") ?? ""
+    if (f_now == "0" || f_now == "-1") && (f_was == "0" || f_was == "-1") {
         let _ = now.remove("Fire")
-        if (before.lookup("Fire") ?? "") == "0" { let _ = before.remove("Fire") }
+        let _ = before.remove("Fire")
     }
     for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
     if !now.contains("removed") { for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } } }
@@ -215,6 +281,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     seen.insert("looks", "${asked_number(std.f32.to_f64(head))},${asked_number(std.f32.to_f64(host.mobs.mobs.view_of().pitch[mi]))}")
     let heard: str = asked_heard(slots[0].conn.tx.view_of())
     if !heard.is_empty() { seen.insert("heard", heard) }
+    if snow_before is .Some(prev) { let _ = try host.set_block(mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, prev) }
     asked_clear(mut host, mut slots)
     host.mech.minds = []
     asked_say(seen, mut out)
