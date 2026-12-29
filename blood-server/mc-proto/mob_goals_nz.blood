@@ -734,16 +734,6 @@ pub fn nz_tick_extras(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
         nz_warden_touch_check(mut slots, mut host, mi, mut mind)
         host.mech.minds[mi] = mind
     }
-    // @derived net/minecraft/world/entity/monster/piglin/PiglinAi.updateActivity
-    // @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.updateActivity
-    if (kname == "piglin" || kname == "hoglin") && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid && host.mech.minds[mi].brain.now == 1i64 {
-        let act = host.mech.minds[mi].brain.active.clone()
-        if kname == "piglin" && (act.contains("avoid") || act.contains("ride") || act.contains("admire_item") || act.contains("celebrate")) && !tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") {
-            mob_says(mut slots, mut host, mi, "entity.piglin.retreat")
-        } else if kname == "hoglin" && act.contains("avoid") && !tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") {
-            mob_says(mut slots, mut host, mi, "entity.hoglin.retreat")
-        }
-    }
     if kname == "glow_squid" {
         let dark: i32 = (pd_int(mob_tags(host, mi), "DarkTicksRemaining") ?? 0i64).to_i32()
         if dark > 0 {
@@ -811,13 +801,16 @@ pub fn nz_cat_relax_can_use(slots: [SessionSlot], host: WorldHost, mi: u64, mut 
         let bed_pos = slots[si].conn.sleep_pos
         let state = get_block_or_air(host, bed_pos)
         if !short_name(state).ends_with("_bed") { return false }
-        let facing = shape_prop(state, "facing")
-        let (dx, dz): (i32, i32) = match facing {
-            "north" => (0, 1),
-            "south" => (0, -1),
-            "west" => (1, 0),
-            "east" => (-1, 0),
-            _ => (0, 0),
+        let (dx, dz): (i32, i32) = if shape_prop(state, "part") == "head" {
+            match shape_prop(state, "facing") {
+                "north" => (0, 1),
+                "south" => (0, -1),
+                "west" => (1, 0),
+                "east" => (-1, 0),
+                _ => (0, 0),
+            }
+        } else {
+            (0, 0)
         }
         g.point = mc_world.BlockPos { x: bed_pos.x + dx, y: bed_pos.y, z: bed_pos.z + dz }
         g.seen = slots[si].conn.entity_id
@@ -832,7 +825,7 @@ pub fn nz_cat_relax_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
     let .Some(si) = found else { return }
     let p = g.point
     if !m.cat_lying {
-        let _ = walk_within(mut host, mut m.walk, mi, [p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5], 1.100000023841858, 0)
+        let _ = walk_to(mut host, mut m.walk, mi, [p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5], 1.100000023841858)
     }
     let me = brain_feet(host, mi)
     let owner = [slots[si].conn.x, slots[si].conn.y, slots[si].conn.z]
