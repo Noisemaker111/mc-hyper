@@ -139,6 +139,19 @@ pub fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
     let item: str = if held.is_empty() { "" } else { item_name_1211(held.item_id) }
     let dim: u8 = slots[actor_idx].conn.dimension
     let name: str = short_name(state)
+    if name == "jukebox" {
+        if is_on(state, "has_record") || disc_number(held).is_none() { return .Pass }
+        host.swap_dim(dim)
+        let i = host.block_entities.ensure_at(pos, .Jukebox)
+        let one = held
+        one.count = 1
+        host.block_entities.entries[i].slots[0] = one
+        disc_changed(mut host, i)
+        host.swap_dim(dim)
+        spend_held(mut slots[actor_idx].conn, host.books)
+        count(mut slots[actor_idx].conn, "play_record", 1)
+        return .Consume
+    }
     if name == "vault" {
         if held.is_empty() || !mc_rules.vault_accepts_click(state) { return .Pass }
         host.swap_dim(dim)
@@ -195,10 +208,8 @@ pub fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
             let .Some(odds) = compost_odds(held) else { return .Pass }
             if level >= 8 { return .Pass }
             if level < 7 {
-                let rises: bool = level == 0 && odds > 0.0f32 || next_double(mut host.dice) < odds.to_f64()
-                if rises { change_in(mut host, dim, pos, shape_with(state, "level", "${level + 1}"), 3u32) }
                 host.swap_dim(dim)
-                note_level_event(mut host, 1500, pos, if rises { 1 } else { 0 })
+                add_compost(mut host, pos, state, level, odds)
                 host.swap_dim(dim)
                 spend_held(mut slots[actor_idx].conn, host.books)
             }
@@ -391,6 +402,13 @@ priv fn touch_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.B
     let name: str = short_name(state)
     let dim: u8 = slots[actor_idx].conn.dimension
     let mode: i32 = slots[actor_idx].conn.game_mode
+    if name == "jukebox" {
+        if !is_on(state, "has_record") { return .Some(false) }
+        host.swap_dim(dim)
+        eject_disc(mut host, pos)
+        host.swap_dim(dim)
+        return .Some(true)
+    }
     if name == "chiseled_bookshelf" { return .Some(shelved_book(mut slots[actor_idx].conn, mut host, pos, state, face, cursor)) }
     if mc_world.is_sign_state(state) { return .Some(use_sign(mut slots, actor_idx, pos, state, mut host)) }
     if name.ends_with("_fence") {

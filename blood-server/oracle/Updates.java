@@ -36,6 +36,7 @@ public class Updates {
         SpongeBlock.class, SnowyDirtBlock.class, CampfireBlock.class, VineBlock.class, TripWireBlock.class, AttachedStemBlock.class,
         NetherPortalBlock.class, BrushableBlock.class, MultifaceBlock.class, HugeMushroomBlock.class, SculkCatalystBlock.class,
         SculkShriekerBlock.class, MushroomBlock.class, TallSeagrassBlock.class, WetSpongeBlock.class,
+        JukeboxBlock.class, CarvedPumpkinBlock.class, TurtleEggBlock.class, AbstractCauldronBlock.class, ComposterBlock.class,
     };
 
     static Object get(Class<?> owner, Object from, Class<?> type) throws Exception {

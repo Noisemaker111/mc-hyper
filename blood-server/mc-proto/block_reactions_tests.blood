@@ -1,0 +1,114 @@
+namespace mc_proto
+
+test "a drip checks its path again and a pumpkin needs a clear iron cross" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let pos = mc_world.BlockPos { x: 6, y: 197, z: 6 }
+        let tip = shape_with(block_named("pointed_dripstone"), "vertical_direction", "down")
+        let empty = block_named("cauldron")
+        let _ = try host.set_block(pos, empty)
+        let _ = try host.set_block(off(pos, 0, 2, 0), tip)
+        let _ = try host.set_block(off(pos, 0, 3, 0), block_named("stone"))
+        let _ = try host.set_block(off(pos, 0, 4, 0), mc_world.WATER_STATE)
+        let _ = try host.set_block(step(pos, UP), block_named("oak_fence"))
+        block_tick(mut host, pos, empty)
+        assert get_block_or_air(host, pos) == empty
+        let _ = try host.set_block(step(pos, UP), mc_world.AIR_STATE)
+        block_tick(mut host, pos, empty)
+        assert get_block_or_air(host, pos) == block_named("water_cauldron")
+        let _ = try host.set_block(off(pos, 0, 4, 0), block_named("lava"))
+        block_tick(mut host, pos, get_block_or_air(host, pos))
+        assert get_block_or_air(host, pos) == block_named("water_cauldron")
+
+        let head = off(pos, 5, 3, 0)
+        let body = step(head, DOWN)
+        for at in [body, step(body, DOWN), step(body, WEST), step(body, EAST)] {
+            let _ = put_state(mut host, at, block_named("iron_block"), SET_NOW)
+        }
+        let before = host.mobs.len()
+        let _ = put_state(mut host, step(head, WEST), block_named("stone"), SET_NOW)
+        let _ = put_state(mut host, head, block_named("carved_pumpkin"), SET_NOW)
+        assert host.mobs.len() == before
+        let _ = put_state(mut host, step(head, WEST), mc_world.AIR_STATE, SET_NOW)
+        let _ = put_state(mut host, head, block_named("jack_o_lantern"), SET_NOW)
+        assert get_block_or_air(host, body) == mc_world.AIR_STATE
+        assert host.mobs.len() == before + 1u64
+        assert tag_is_on(mob_tags(host, before), "PlayerCreated")
+        host.release()
+    }
+}
+
+test "a hopper feeds a hot furnace and empties a ready composter" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        host.use_recipes(RecipeBook.stock())
+        let slots: Vec<SessionSlot> = []
+        let pos = mc_world.BlockPos { x: 6, y: 196, z: 6 }
+        let _ = put_state(mut host, pos, block_named("hopper"), SET_NOW)
+        let hopper = host.block_entities.ensure_at(pos, .Hopper)
+        let below = step(pos, DOWN)
+        let _ = put_state(mut host, below, block_named("blast_furnace"), SET_NOW)
+        let oven = host.block_entities.ensure_at(below, .BlastFurnace)
+        let _ = put_state(mut host, step(pos, UP), shape_with(block_named("composter"), "level", "8"), SET_NOW)
+        assert insert_at_block(mut host, oven, stack_named("coal", 1), WEST)
+        assert insert_at_block(mut host, hopper, stack_named("raw_iron", 1), UP)
+        assert step_hopper_ticks(mut slots, mut host) == 2u64
+        assert item_name_1211(host.block_entities.entries[hopper].slots[0].item_id) == "bone_meal"
+        assert composter_level(get_block_or_air(host, step(pos, UP))) == 0
+        assert host.block_entities.entries[oven].cook_time_total == 100i16
+        for _ in 0i32..100i32 { let _ = step_furnace_ticks(mut slots, mut host) }
+        assert item_name_1211(host.block_entities.entries[oven].slots[2].item_id) == "iron_ingot"
+        assert host.block_entities.entries[oven].burn_time == 701i16
+        host.release()
+    }
+}
+
+test "a disc keeps its comparator value after the neighbour signal ends" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let pos = mc_world.BlockPos { x: 6, y: 196, z: 6 }
+        let _ = put_state(mut host, pos, block_named("jukebox"), SET_NOW)
+        let at = host.block_entities.ensure_at(pos, .Jukebox)
+        assert !insert_at_block(mut host, at, stack_named("stone", 1), UP)
+        for key in DISC_KEYS {
+            let disc = stack_named("music_disc_$key", 1)
+            assert insert_at_block(mut host, at, disc, UP)
+            let playing = get_block_or_air(host, pos)
+            let value = analog_signal(host, pos, playing)
+            assert value > 0 && weak_signal(host, pos, playing, EAST, true) == 15
+            host.block_entities.entries[at].named.set(DISC_ELAPSED.clone(), anvil.NbtTag.Long { v: 90000i64 })
+            assert tick_disc(mut host, at, pos, playing)
+            assert weak_signal(host, pos, playing, EAST, true) == 0
+            assert analog_signal(host, pos, playing) == value
+            eject_disc(mut host, pos)
+            assert analog_signal(host, pos, get_block_or_air(host, pos)) == 0
+        }
+        host.release()
+    }
+}
+
+test "a command block remembers power and checks its predecessor on the rising edge" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let pos = mc_world.BlockPos { x: 8, y: 200, z: 8 }
+        let state = with_flag(shape_with(block_named("command_block"), "facing", "east"), "conditional", true)
+        let behind = step(pos, WEST)
+        let _ = put_state(mut host, behind, block_named("chain_command_block"), SET_NOW)
+        let data = anvil.NbtCompound.new()
+        data.set("SuccessCount", anvil.NbtTag.Int { v: 3 })
+        assert install_block_data(data, get_block_or_air(host, behind), DIM_OVERWORLD, behind, mut host)
+        assert analog_signal(host, behind, get_block_or_air(host, behind)) == 3
+        let _ = put_state(mut host, pos, state, SET_NOW)
+        let _ = put_state(mut host, step(pos, UP), block_named("redstone_block"), SET_NOW)
+        let at = host.block_entities.ensure_at(pos, .CommandBlock)
+        assert tag_is_on(host.block_entities.entries[at].named, "powered")
+        assert tag_is_on(host.block_entities.entries[at].named, "conditionMet")
+        assert waits_for_tick(host, pos, state)
+        let saved = host.block_entities.nbt_at(pos, host.books)
+        assert host.block_entities.load_at(pos, saved.view_of(), mut host.books)
+        let _ = put_state(mut host, step(pos, UP), mc_world.AIR_STATE, SET_NOW)
+        let again = host.block_entities.ensure_at(pos, .CommandBlock)
+        assert !tag_is_on(host.block_entities.entries[again].named, "powered")
+        host.release()
+    }
+}

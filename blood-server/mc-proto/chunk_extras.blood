@@ -17,6 +17,7 @@ priv fn client_sees(type_id: u8, key: str) -> bool {
     if type_id == 7u8 || type_id == 8u8 { return SIGN_KEYS.split(" ").contains(key) }
     if type_id == 19u8 { return BANNER_KEYS.split(" ").contains(key) }
     if type_id == 15u8 { return SKULL_KEYS.split(" ").contains(key) }
+    if type_id == 39u8 { return key == "item" }
     if type_id == 43u8 { return key == "shared_data" }
     // A campfire shows what lies on it, not how done it is.
     if type_id == 32u8 { return key == "Items" }
@@ -66,6 +67,14 @@ fn told_of_block(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> Option
     let .Some(tag) = untouched_tag(type_id, host.books.pack.blocks.release) else { return .None }
     if tile_data(dim, pos, mut host) is .Some(kept) {
         for e in kept.entries.view_of() { if client_sees(type_id, e.name) { tag.set(e.name.clone(), e.tag.clone()) } }
+    }
+    if type_id == 39u8 {
+        host.swap_dim(dim)
+        if host.block_entities.get_index(pos) is .Some(i) {
+            let face = host.block_entities.entries[i].busy.brushed_from
+            if face >= 0 { tag.set("hit_direction", anvil.NbtTag.Int { v: face }) }
+        }
+        host.swap_dim(dim)
     }
     // 1.18 to 1.18.2 gave a spawner told nothing a pig to make, and said so.
     if type_id == 9u8 && host.begun_in >= SPAWN_DATA_WRAPPED_SINCE && host.begun_in < SPAWNS_NOTHING_SINCE && !tag.contains("SpawnData") {
