@@ -1,0 +1,603 @@
+/// N-Z mob goal implementations and helpers, extracted to keep parity work modular.
+namespace mc_proto
+
+pub const SILVERFISH_MERGE: u8 = 110u8
+pub const USE_ITEM: u8 = 111u8
+
+/// @derived net/minecraft/world/entity/monster/Vindicator$VindicatorJohnnyAttackGoal
+pub fn nz_is_johnny(host: WorldHost, mi: u64) -> bool {
+    let tags = mob_tags(host, mi)
+    if tag_is_on(tags, "Johnny") { return true }
+    let cname: str = pd_str(tags, "CustomName")
+    cname == "\"Johnny\"" || cname == "Johnny"
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/target/NearestHealableRaiderTargetGoal.canUse
+pub fn nz_witch_heal_can_use(host: WorldHost, mi: u64, mut aim: Aim, mut dice: JavaRandom) -> bool {
+    if aim.unseen > 0 { return false }
+    if !next_bool(mut dice) { return false }
+    raid_of(host, mi).is_some()
+}
+
+/// @derived net/minecraft/world/entity/monster/Spider$SpiderAttackGoal.canContinueToUse
+pub fn nz_spider_attack_continues(host: WorldHost, mi: u64, mut m: Mind, mut dice: JavaRandom) -> bool {
+    let sky_base: i32 = overworld_sky_light_for_time(host.day_time).to_i32()
+    if sky_base >= 12 {
+        let mv = host.mobs.mobs.view_of()
+        let bx: i32 = floor_f64_i32(mv.x[mi])
+        let bz: i32 = floor_f64_i32(mv.z[mi])
+        let eye_y: i32 = floor_f64_i32(mv.y[mi] + m.eyes)
+        let top_y: i32 = std.num.max(host.surface_y_at(bx, bz), eye_y + 16)
+        let sky: i32 = sky_base
+        let cur_y: i32 = eye_y
+        while cur_y < top_y && sky >= 12 {
+            let st: u32 = get_block_or_air(host, mc_world.BlockPos { x: bx, y: cur_y, z: bz })
+            if mc_world.is_water_state(st) { sky -= 1 }
+            else if !mc_world.is_air_state(st) && !mc_world.is_fluid_state(st) { sky = 0 }
+            cur_y += 1
+        }
+        if sky >= 12 && java_next_int(mut dice, 100) == 0 {
+            m.target = 0
+            return false
+        }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/block/InfestedBlock.isCompatibleHostBlock
+priv fn nz_infested_host_replacement(bname: str) -> Option<str> {
+    match bname {
+        "stone" => .Some("infested_stone"),
+        "cobblestone" => .Some("infested_cobblestone"),
+        "stone_bricks" => .Some("infested_stone_bricks"),
+        "mossy_stone_bricks" => .Some("infested_mossy_stone_bricks"),
+        "cracked_stone_bricks" => .Some("infested_cracked_stone_bricks"),
+        "chiseled_stone_bricks" => .Some("infested_chiseled_stone_bricks"),
+        "deepslate" => .Some("infested_deepslate"),
+        _ => .None,
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/Silverfish$SilverfishMergeWithStoneGoal.canUse
+pub fn nz_silverfish_merge_can_use(mut host: WorldHost, mut m: Mind, mut goal: Goal, mut dice: JavaRandom, mi: u64) -> bool {
+    if m.target != 0 { return false }
+    if !walk_done(m.walk) { return false }
+    if host.rules.is_on("mobGriefing") && java_next_int(mut dice, 5) == 0 {
+        let dir_idx: i32 = java_next_int(mut dice, 6)
+        let mv = host.mobs.mobs.view_of()
+        let base = mc_world.BlockPos { x: floor_f64_i32(mv.x[mi]), y: floor_f64_i32(mv.y[mi] + 0.5), z: floor_f64_i32(mv.z[mi]) }
+        let target_pos = match dir_idx {
+            0 => mc_world.BlockPos { x: base.x, y: base.y - 1, z: base.z },
+            1 => mc_world.BlockPos { x: base.x, y: base.y + 1, z: base.z },
+            2 => mc_world.BlockPos { x: base.x, y: base.y, z: base.z - 1 },
+            3 => mc_world.BlockPos { x: base.x, y: base.y, z: base.z + 1 },
+            4 => mc_world.BlockPos { x: base.x - 1, y: base.y, z: base.z },
+            _ => mc_world.BlockPos { x: base.x + 1, y: base.y, z: base.z },
+        }
+        let bname: str = short_name(get_block_or_air(host, target_pos))
+        if nz_infested_host_replacement(bname).is_some() {
+            goal.level = true
+            goal.point = target_pos
+            return true
+        }
+    }
+    goal.level = false
+    sets_out(mut host, mut m, Goal { sort: STROLL, priority: goal.priority, reach: 1.0, left: 5, chance: -1.0f32 }, mut dice, mi)
+}
+
+/// @derived net/minecraft/world/entity/monster/Silverfish$SilverfishMergeWithStoneGoal.start
+pub fn nz_silverfish_merge_start(mut host: WorldHost, mut m: Mind, goal: Goal, mi: u64) {
+    if !goal.level {
+        let to: [f64; 3] = m.stroll_to
+        let _ = walk_to(mut host, mut m.walk, mi, to, 1.0)
+        return
+    }
+    let bname: str = short_name(get_block_or_air(host, goal.point))
+    if nz_infested_host_replacement(bname) is .Some(infested) {
+        let _ = try host.set_block(goal.point, block_named(infested))
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.alive[mi] = mc_tick.MOB_GONE
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/Strider$StriderGoToLavaGoal
+pub fn nz_strider_lava_approaches(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let in_lava: bool = mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0
+    if g.running {
+        if in_lava { return false }
+        if g.age >= -g.left || g.age > 1200 { return false }
+        let st = get_block_or_air(host, g.point)
+        let above = get_block_or_air(host, step(g.point, UP))
+        return mc_world.is_lava_state(st) && mc_world.is_air_state(above)
+    }
+    if in_lava { return false }
+    if g.cooldown > 0 { g.cooldown -= 1; return false }
+    // MoveToBlockGoal.findNearestBlock: searchRange = 8, verticalSearchRange = 2
+    let origin = feet_of(host, mi)
+    let k: i32 = 0
+    while k <= 2 {
+        let l: i32 = 0
+        while l < 8 {
+            let i1: i32 = 0
+            while i1 <= l {
+                let j1: i32 = if i1 < l && i1 > -l { l } else { 0 }
+                while j1 <= l {
+                    let p = mc_world.BlockPos { x: origin.x + i1, y: origin.y + k - 1, z: origin.z + j1 }
+                    if mc_world.is_lava_state(get_block_or_air(host, p)) && mc_world.is_air_state(get_block_or_air(host, step(p, UP))) {
+                        g.point = p
+                        g.cooldown = 0
+                        g.age = 0
+                        g.left = java_next_int(mut dice, java_next_int(mut dice, 1200) + 1200) + 1200
+                        let to = [p.x.to_f64() + 0.5, (p.y + 1).to_f64(), p.z.to_f64() + 0.5]
+                        let _ = walk_to(mut host, mut m.walk, mi, to, 1.0)
+                        return true
+                    }
+                    j1 = if j1 > 0 { -j1 } else { 1 - j1 }
+                }
+                i1 = if i1 > 0 { -i1 } else { 1 - i1 }
+            }
+            l += 1
+        }
+        k = if k > 0 { -k } else { 1 - k }
+    }
+    g.cooldown = (200 + java_next_int(mut dice, 200) + 1) / 2
+    false
+}
+
+/// @derived net/minecraft/world/entity/monster/Strider$StriderGoToLavaGoal.tick
+pub fn nz_strider_lava_tick(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    let to = [g.point.x.to_f64() + 0.5, (g.point.y + 1).to_f64(), g.point.z.to_f64() + 0.5]
+    let d2 = far_apart(brain_feet(host, mi), to)
+    if d2 >= 1.0 {
+        g.age += 1
+        if g.age % 40 == 0 { let _ = walk_to(mut host, mut m.walk, mi, to, 1.0) }
+    } else {
+        g.age -= 1
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Pufferfish$PufferfishPuffGoal
+pub fn nz_puffer_puff_approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let (px, py, pz): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let cur_puff: i64 = pd_int(mob_tags(host, mi), "PuffState") ?? 0i64
+    let puff_scale: f64 = if cur_puff == 0i64 { 0.5 } else if cur_puff == 1i64 { 0.7 } else { 1.0 }
+    let half_w: f64 = mob_width(mv.kind[mi]) * puff_scale * 0.5
+    let h: f64 = mob_height(mv.kind[mi]) * puff_scale
+    let found = false
+    for si in 0u64..slots.len() {
+        let .Some(s) = sighted_player(slots, si) else { continue }
+        if slots[si].conn.game_mode == 1 { continue }
+        if std.f64.abs(s.x - px) < half_w + 2.0 + 0.3 && std.f64.abs(s.z - pz) < half_w + 2.0 + 0.3 && s.y < py + h + 2.0 && s.y + 1.8 > py - 2.0 {
+            found = true
+            break
+        }
+    }
+    if !found {
+        for oi in 0u64..host.mobs.len() {
+            if oi == mi || mv.alive[oi] != mc_tick.MOB_LIVING { continue }
+            let oname = mc_tick.mob_kind_name(mv.kind[oi])
+            if oname == "pufferfish" || oname == "cod" || oname == "salmon" || oname == "tropical_fish" || oname == "tadpole" || oname == "squid" || oname == "glow_squid" || oname == "dolphin" || oname == "turtle" || oname == "guardian" || oname == "elder_guardian" || oname == "axolotl" { continue }
+            let ow: f64 = mob_width(mv.kind[oi]) * 0.5
+            let oh: f64 = mob_height(mv.kind[oi])
+            if std.f64.abs(mv.x[oi] - px) < half_w + 2.0 + ow && std.f64.abs(mv.z[oi] - pz) < half_w + 2.0 + ow && mv.y[oi] < py + h + 2.0 && mv.y[oi] + oh > py - 2.0 {
+                found = true
+                break
+            }
+        }
+    }
+    if found {
+        if cur_puff == 0i64 {
+            set_mob_tag(mut host, mi, "PuffState", anvil.NbtTag.Int { v: 1 })
+            host.mech.looks.insert(mv.id[mi], look_from_tags(mv.kind[mi], mob_tags(host, mi), mut host.books))
+            m.puff_sound = true
+        }
+    }
+    found
+}
+
+/// Extra synched metadata for N-Z mob goals and behaviors (warden anger, camel pose tick, axolotl play dead).
+///
+/// @derived net/minecraft/world/entity/monster/warden/Warden.defineSynchedData
+/// @derived net/minecraft/world/entity/animal/camel/Camel.defineSynchedData
+/// @derived net/minecraft/world/entity/animal/axolotl/Axolotl.defineSynchedData
+pub fn nz_write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let kname: str = mc_tick.mob_kind_name(mv.kind[mi])
+    if kname == "warden" {
+        let tags = mob_tags(host, mi)
+        let best: i32 = 0
+        if tags.get_view("anger") is .Some(.Compound { compound }) {
+            if compound.get_view("suspects") is .Some(.List { list }) {
+                for item in list.items.view_of() {
+                    if item is .Compound { compound: sc } {
+                        let a: i32 = (pd_int(sc, "anger") ?? 0i64).to_i32()
+                        if a > best { best = a }
+                    }
+                }
+            }
+        }
+        if best > 0 { say_int(mut out, 16u8, best, 0) }
+    } else if kname == "camel" {
+        let pose_tick: i64 = pd_int(mob_tags(host, mi), "LastPoseTick") ?? 0i64
+        if pose_tick != 0i64 {
+            out.push_byte(19u8)
+            write_varint(mut out, 1)
+            write_varint(mut out, pose_tick.to_i32())
+        }
+    } else if kname == "axolotl" {
+        if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.now > 0i64 && host.mech.minds[mi].brain.known.contains("play_dead_ticks") {
+            say_yes(mut out, 18u8)
+        }
+    }
+    if mob_effect_level(host.mech.mob_effects.view_of(), mv.id[mi], EFFECT_INVISIBILITY) > 0 {
+        let burning: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].fire_ticks > 0
+        out.push_byte(0u8)
+        write_varint(mut out, 0)
+        out.push_byte(32u8 | (if burning { 1u8 } else { 0u8 }))
+    }
+    if kname == "panda" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
+        for g in host.mech.minds[mi].goals.view_of() {
+            if g.sort == PANDA_SIT && g.running && g.level {
+                out.push_byte(22u8)
+                write_varint(mut out, 0)
+                out.push_byte(8u8)
+                break
+            }
+        }
+    }
+    if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
+        if host.mech.minds[mi].crouching {
+            out.push_byte(6u8)
+            write_varint(mut out, 21)
+            write_varint(mut out, 5)
+        }
+        for g in host.mech.minds[mi].goals.view_of() {
+            if g.sort == USE_ITEM && g.running {
+                out.push_byte(8u8)
+                write_varint(mut out, 0)
+                out.push_byte(1u8)
+                break
+            }
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/Shulker$ShulkerPeekGoal
+pub fn nz_shulker_peek_approaches(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    if m.target != 0 { return false }
+    if g.running { return g.left > 0 }
+    if java_next_int(mut dice, 20) != 0 { return false }
+    g.left = (20 * (1 + java_next_int(mut dice, 3)) + 1) / 2
+    set_mob_tag(mut host, mi, "Peek", anvil.NbtTag.Byte { v: 30i8 })
+    let mv = host.mobs.mobs.view_of()
+    host.mech.looks.insert(mv.id[mi], look_from_tags(mv.kind[mi], mob_tags(host, mi), mut host.books))
+    m.spell_cast = 10u8
+    true
+}
+
+/// @derived net/minecraft/world/entity/monster/Shulker$ShulkerPeekGoal.tick
+pub fn nz_shulker_peek_tick(mut g: Goal) {
+    g.left -= 1
+}
+
+/// @derived net/minecraft/world/entity/monster/Shulker$ShulkerPeekGoal.stop
+pub fn nz_shulker_peek_stop(mut host: WorldHost, mi: u64, m: Mind) {
+    if m.target == 0 {
+        set_mob_tag(mut host, mi, "Peek", anvil.NbtTag.Byte { v: 0i8 })
+        let mv = host.mobs.mobs.view_of()
+        host.mech.looks.insert(mv.id[mi], look_from_tags(mv.kind[mi], mob_tags(host, mi), mut host.books))
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/Warden.doPush
+pub fn nz_warden_touch_check(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
+    if m.brain.known.contains("touch_cooldown") { return }
+    let mv = host.mobs.mobs.view_of()
+    let (wx, wy, wz): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let touched_si: Option<u64> = .None
+    for si in 0u64..slots.len() {
+        let c = slots[si].conn
+        if !slots[si].active || c.phase != ConnPhase.Play || c.game_mode == 3 || c.game_mode == 1 || c.is_dead { continue }
+        if std.f64.abs(c.x - wx) < 0.75 && std.f64.abs(c.z - wz) < 0.75 && std.f64.abs(c.y - wy) < 2.9 {
+            touched_si = .Some(si)
+            break
+        }
+    }
+    let .Some(si) = touched_si else { return }
+    let words = uuid_ints(slots[si].conn.uuid.view_of())
+    let px: f64 = slots[si].conn.x
+    let py: f64 = slots[si].conn.y
+    let pz: f64 = slots[si].conn.z
+    remember_number(mut host, mi, mut m.brain, "touch_cooldown", 1i64, 21i64)
+    m.brain.known.insert("disturbance_location", Recollection { at: [std.f64.floor(px), std.f64.floor(py), std.f64.floor(pz)] })
+    warden_add_anger(mut host, mi, words, 35)
+    let tags = mob_tags(host, mi)
+    let best: i32 = 0
+    if tags.get_view("anger") is .Some(.Compound { compound }) {
+        if compound.get_view("suspects") is .Some(.List { list }) {
+            for item in list.items.view_of() {
+                if item is .Compound { compound: sc } {
+                    let a: i32 = (pd_int(sc, "anger") ?? 0i64).to_i32()
+                    if a > best { best = a }
+                }
+            }
+        }
+    }
+    let snd: str = if best >= 40 { "entity.warden.listening_angry" } else { "entity.warden.listening" }
+    let (_, pitch): (f32, f32) = mob_pitch(mut host, mi)
+    let eid = host.mobs.mobs.view_of().id[mi]
+    play_named_on(mut slots, DIM_OVERWORLD, eid, snd, SOURCE_HOSTILE, wx, wy, wz, 10.0f32, pitch, 0)
+}
+
+/// @derived net/minecraft/world/entity/raid/Raider$RaiderCelebration.tick
+pub fn nz_play_celebrate(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, kind: u8) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    let pitch: f32 = 1.0f32
+    for g in host.mech.minds[mi].goals.view_of() {
+        if g.sort == CELEBRATE && g.reach > 0.0 { pitch = g.reach.to_f32(); break }
+    }
+    let (loud, _): (f32, i32) = mc_world.kind_loudness(mc_tick.mob_kind_entity_type(kind))
+    let name = mc_tick.mob_kind_name(kind)
+    play_named(mut slots, DIM_OVERWORLD, "entity.${name}.celebrate", mob_sound_source(kind), mv.x[mi], mv.y[mi], mv.z[mi], loud, pitch, 0)
+}
+
+/// @derived net/minecraft/world/entity/monster/Shulker$ShulkerAttackGoal
+pub fn nz_shulker_attack_approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) -> bool {
+    if host.rules.difficulty == DIFFICULTY_PEACEFUL || m.target == 0 || sighted_again(slots, host, m.target).is_none() { return false }
+    if g.running { return true }
+    g.left = 20
+    set_mob_tag(mut host, mi, "Peek", anvil.NbtTag.Byte { v: 100i8 })
+    let mv = host.mobs.mobs.view_of()
+    host.mech.looks.insert(mv.id[mi], look_from_tags(mv.kind[mi], mob_tags(host, mi), mut host.books))
+    m.spell_cast = 10u8
+    true
+}
+
+/// @derived net/minecraft/world/entity/monster/Shulker$ShulkerAttackGoal.tick
+pub fn nz_shulker_attack_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) {
+    if host.rules.difficulty == DIFFICULTY_PEACEFUL { return }
+    let .Some(at) = sighted_again(slots, host, m.target) else { return }
+    let d2: f64 = far_apart(brain_feet(host, mi), [at.x, at.y, at.z])
+    if d2 >= 400.0 { m.target = 0; return }
+    g.left -= 1
+    if g.left <= 0 {
+        g.left = 20 + java_next_int(mut dice, 10) * 20 / 2
+        let pitch: f32 = (next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32
+        g.reach = pitch.to_f64()
+        m.spell_cast = 11u8
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/Shulker$ShulkerAttackGoal.stop
+pub fn nz_shulker_attack_stop(mut host: WorldHost, mi: u64) {
+    set_mob_tag(mut host, mi, "Peek", anvil.NbtTag.Byte { v: 0i8 })
+    let mv = host.mobs.mobs.view_of()
+    host.mech.looks.insert(mv.id[mi], look_from_tags(mv.kind[mi], mob_tags(host, mi), mut host.books))
+}
+
+/// @derived net/minecraft/world/entity/monster/Shulker$ShulkerAttackGoal.tick
+pub fn nz_shulker_shoot(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, kind, sx, sy, sz): (i32, u8, f64, f64, f64) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    let quiet: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
+    let pitch: f32 = 1.0f32
+    for g in host.mech.minds[mi].goals.view_of() {
+        if g.sort == SHULKER_ATTACK && g.reach > 0.0 { pitch = g.reach.to_f32(); break }
+    }
+    if mc_world.entity_number("shulker_bullet") is .Some(sb) {
+        let shot = ArrowEntity { entity_id: 0, owner: eid, x: sx, y: sy + 0.5, z: sz,
+            vx: 0.0, vy: 0.0, vz: 0.0, age_ticks: 0u16, active: true, pickup: ARROW_PICKUP_NONE, thrown: sb }
+        shoot_arrow(mut slots, mut host, shot)
+    }
+    if !quiet {
+        play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.shulker.shoot", mob_sound_source(kind), sx, sy, sz, 2.0f32, pitch, 0)
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/UseItemGoal.canUse
+pub fn nz_use_item_can_use(host: WorldHost, m: Mind, g: Goal, mi: u64) -> bool {
+    let day_t: i64 = ((host.day_time % 24000i64) + 24000i64) % 24000i64
+    let is_day: bool = day_t < 12000i64
+    let invis: bool = mob_effect_level(host.mech.mob_effects.view_of(), m.id, EFFECT_INVISIBILITY) > 0
+    if !g.level { !is_day && !invis } else { is_day && invis }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/UseItemGoal.start
+pub fn nz_use_item_start(mut host: WorldHost, mut g: Goal, mi: u64) {
+    g.left = 33
+    let tags = mob_tags(host, mi)
+    let item = anvil.NbtCompound.new()
+    if !g.level {
+        item.set("id", anvil.NbtTag.String { v: "minecraft:potion" })
+        item.set("count", anvil.NbtTag.Int { v: 1 })
+        let pc = anvil.NbtCompound.new()
+        pc.set("potion", anvil.NbtTag.String { v: "minecraft:invisibility" })
+        let comps = anvil.NbtCompound.new()
+        comps.set("minecraft:potion_contents", anvil.NbtTag.Compound { compound: move pc })
+        item.set("components", anvil.NbtTag.Compound { compound: move comps })
+    } else {
+        item.set("id", anvil.NbtTag.String { v: "minecraft:milk_bucket" })
+        item.set("count", anvil.NbtTag.Int { v: 1 })
+    }
+    set_gear(mut tags, MAIN_HAND, anvil.NbtTag.Compound { compound: move item })
+    be_as_tagged(mut host, mi, move tags)
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/UseItemGoal.tick
+pub fn nz_use_item_tick(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) {
+    if g.left <= 0 { return }
+    g.left -= 1
+    if g.left <= 25 && g.left % 4 == 0 && g.left > 0 {
+        let pitch: f32 = next_float(mut host.dice) * 0.1f32 + 0.9f32
+        g.reach = pitch.to_f64()
+        m.spell_cast = 12u8
+    } else if g.left == 0 {
+        let pitch: f32 = next_float(mut host.dice) * 0.1f32 + 0.9f32
+        g.reach = pitch.to_f64()
+        m.spell_cast = 13u8
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/UseItemGoal.stop
+pub fn nz_use_item_sound(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, sc: u8) {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, kind, sx, sy, sz): (i32, u8, f64, f64, f64) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    let quiet: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
+    let pitch: f32 = 1.0f32
+    let is_milk: bool = false
+    for g in host.mech.minds[mi].goals.view_of() {
+        if g.sort == USE_ITEM && g.running { pitch = g.reach.to_f32(); is_milk = g.level; break }
+    }
+    if !quiet {
+        let dsnd: str = if is_milk { "entity.wandering_trader.drink_milk" } else { "entity.wandering_trader.drink_potion" }
+        play_named_on(mut slots, DIM_OVERWORLD, eid, dsnd, mob_sound_source(kind), sx, sy, sz, 0.5f32, pitch, 0)
+    }
+    if sc == 13u8 {
+        if !is_milk {
+            host.mech.mob_effects.push(MobEffect { mob_id: eid, e: ActiveEffect { id: EFFECT_INVISIBILITY, amplifier: 0, ticks: 3600 } })
+            show_animal(mut slots, host, mi, 0u8, 0, 32u8)
+            if !quiet {
+                let dice = mob_dice(host, mi)
+                let fpitch: f32 = next_float(mut dice) * 0.2f32 + 0.9f32
+                keep_dice(mut host, mi, dice)
+                play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.wandering_trader.disappeared", mob_sound_source(kind), sx, sy, sz, 1.0f32, fpitch, 0)
+            }
+        } else {
+            host.mech.mob_effects.retain({ row => row.mob_id != eid })
+            show_animal(mut slots, host, mi, 0u8, 0, 0u8)
+            if !quiet {
+                let dice = mob_dice(host, mi)
+                let fpitch: f32 = next_float(mut dice) * 0.2f32 + 0.9f32
+                keep_dice(mut host, mi, dice)
+                play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.wandering_trader.reappeared", mob_sound_source(kind), sx, sy, sz, 1.0f32, fpitch, 0)
+            }
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Panda$PandaSitGoal.tick
+pub fn nz_panda_sit_tick(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    if g.level { return }
+    let me = brain_feet(host, mi)
+    let best: Option<u64> = .None
+    let best_d2: f64 = 64.0
+    for i in 0u64..host.drops.items.len() {
+        let d = host.drops.items[i]
+        let iname = item_name_1211(d.item_id)
+        if iname != "bamboo" && iname != "cake" { continue }
+        let d2 = far_apart(me, [d.x, d.y, d.z])
+        if d2 < best_d2 { best_d2 = d2; best = .Some(i) }
+    }
+    let .Some(idx) = best else { return }
+    let d = host.drops.items[idx]
+    if best_d2 < 3.5 {
+        let tags = mob_tags(host, mi)
+        let item = anvil.NbtCompound.new()
+        item.set("id", anvil.NbtTag.String { v: "minecraft:${item_name_1211(d.item_id)}" })
+        item.set("count", anvil.NbtTag.Int { v: d.count })
+        set_gear(mut tags, MAIN_HAND, anvil.NbtTag.Compound { compound: move item })
+        set_gear_drops(mut tags, MAIN_HAND, 2.0f32)
+        be_as_tagged(mut host, mi, move tags)
+        let _ = try host.drops.items.remove(idx)
+        walk_stop(mut m.walk)
+        g.level = true
+        return
+    }
+    let _ = walk_to(mut host, mut m.walk, mi, [d.x, d.y, d.z], 1.2)
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/RangedCrossbowAttackGoal.tick
+pub fn nz_crossbow_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    let .Some(at) = sighted_again(slots, host, m.target) else { return }
+    let to = [at.x, at.y, at.z]
+    look_at(mut m, at.x, at.y + at.eyes, at.z, 30.0f32, 30.0f32)
+    let sees = aim_sees(host, mi, m.eyes, at)
+    let d2 = far_apart(brain_feet(host, mi), to)
+    if sees { g.cooldown += 1 } else { g.cooldown = 0 }
+    if !sees || d2 > 64.0 || g.cooldown < 5 {
+        if g.left <= 0 {
+            let _ = walk_to(mut host, mut m.walk, mi, to, g.reach)
+            g.left = 20
+        }
+    } else {
+        walk_stop(mut m.walk)
+    }
+    if g.left > 0 { g.left -= 1 }
+    if !g.level {
+        g.age += 1
+        if g.age == 1 { m.spell_cast = 14u8 }
+        else if g.age == 13 { m.spell_cast = 15u8 }
+        else if g.age >= 25 {
+            g.level = true
+            g.age = 0
+            let tags = mob_tags(host, mi)
+            let item = anvil.NbtCompound.new()
+            item.set("id", anvil.NbtTag.String { v: "minecraft:crossbow" })
+            item.set("count", anvil.NbtTag.Int { v: 1 })
+            let arrow = anvil.NbtCompound.new()
+            arrow.set("id", anvil.NbtTag.String { v: "minecraft:arrow" })
+            arrow.set("count", anvil.NbtTag.Int { v: 1 })
+            let comps = anvil.NbtCompound.new()
+            comps.set("minecraft:charged_projectiles", anvil.NbtTag.List { list: anvil.NbtList { element_type: 10u8, items: [anvil.NbtTag.Compound { compound: move arrow }] } })
+            item.set("components", anvil.NbtTag.Compound { compound: move comps })
+            set_gear(mut tags, MAIN_HAND, anvil.NbtTag.Compound { compound: move item })
+            be_as_tagged(mut host, mi, move tags)
+            m.spell_cast = 16u8
+        }
+    } else {
+        g.age += 1
+        if g.age >= 20 && sees {
+            g.level = false
+            g.age = 0
+            m.fire_at = at.id
+            m.fire_power = 1.0f32
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/RangedCrossbowAttackGoal.tick
+pub fn nz_crossbow_sound(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, sc: u8) {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, kind, sx, sy, sz): (i32, u8, f64, f64, f64) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    if sc == 14u8 {
+        play_named_on(mut slots, DIM_OVERWORLD, eid, "item.crossbow.loading_start", mob_sound_source(kind), sx, sy, sz, 0.5f32, 1.0f32, 0)
+    } else if sc == 15u8 {
+        play_named_on(mut slots, DIM_OVERWORLD, eid, "item.crossbow.loading_middle", mob_sound_source(kind), sx, sy, sz, 0.5f32, 1.0f32, 0)
+    } else if sc == 16u8 {
+        let pitch: f32 = 1.0f32 / (next_float(mut host.dice) * 0.5f32 + 1.0f32) + 0.2f32
+        play_named_on(mut slots, DIM_OVERWORLD, eid, "item.crossbow.loading_end", mob_sound_source(kind), sx, sy, sz, 1.0f32, pitch, 0)
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Wolf$WolfAvoidEntityGoal.canUse
+pub fn nz_wolf_avoid_llama(host: WorldHost, mi: u64, mut dice: JavaRandom, other_id: i32) -> bool {
+    if mob_tags(host, mi).contains("Owner") || has_tag(host, mi, "Tame") { return false }
+    let .Some(oi) = host.mobs.find_index_by_id(other_id) else { return false }
+    let strength: i32 = (pd_int(mob_tags(host, oi), "Strength") ?? 0i64).to_i32()
+    strength >= java_next_int(mut dice, 5)
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/RangedBowAttackGoal.tick
+pub fn nz_bow_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    let .Some(at) = sighted_again(slots, host, m.target) else { return }
+    let to = [at.x, at.y, at.z]
+    look_at(mut m, at.x, at.y + at.eyes, at.z, 30.0f32, 30.0f32)
+    let sees = aim_sees(host, mi, m.eyes, at)
+    let d2 = far_apart(brain_feet(host, mi), to)
+    if d2 > 225.0 || !sees {
+        let _ = walk_to(mut host, mut m.walk, mi, to, g.reach)
+    } else {
+        walk_stop(mut m.walk)
+    }
+    show_attack(mut host, mi, mut m, true)
+    g.age += 1
+    if g.age >= 20 && sees {
+        g.age = 0
+        m.fire_at = at.id
+        m.fire_power = 1.0f32
+    }
+}

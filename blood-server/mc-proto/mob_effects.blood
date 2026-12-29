@@ -103,11 +103,14 @@ pub fn mob_pairing_packet(host: WorldHost, mi: u64) -> Vec<u8> {
     if !says_all { write_kind_values(mut own, mv.kind[mi], host.begun_in) }
     if still & mc_tick.STILL_LIFELESS == 0u8 { write_animal_data(mut own, host, mi) }
     if host.mech.looks.get_view(mv.id[mi]) is .Some(look) { own.push_bytes(look.values.view_of()) }
-    // Who comes near one that burns sees it burn.
-    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].fire_ticks > 0 {
+    // Who comes near one that burns or is invisible sees it.
+    let burning: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].fire_ticks > 0
+    let invis: bool = mob_effect_level(host.mech.mob_effects.view_of(), mv.id[mi], EFFECT_INVISIBILITY) > 0
+    let shared_flags: u8 = (if burning { 1u8 } else { 0u8 }) | (if invis { 32u8 } else { 0u8 })
+    if shared_flags != 0u8 {
         own.push_byte(0u8)
         write_varint(mut own, 0)
-        own.push_byte(1u8)
+        own.push_byte(shared_flags)
     }
     if still & mc_tick.STILL_LIFELESS != 0u8 {
         if own.is_empty() { return [] }

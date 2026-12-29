@@ -130,7 +130,7 @@ priv fn remember_number(mut host: WorldHost, mi: u64, mut b: MobBrain, key: str,
     if !saved_memory(key) { return }
     let tag: anvil.NbtTag = match key {
         "last_woken" | "last_slept" | "last_worked_at_poi" => .Long { v: value },
-        "is_pregnant" | "is_emerging" | "is_in_water" | "is_sniffing" | "dig_cooldown" | "breeze_shoot" | "breeze_leaving_water" | "recent_projectile" => .Compound { compound: anvil.NbtCompound.new() },
+        "is_pregnant" | "is_emerging" | "is_in_water" | "is_sniffing" | "dig_cooldown" | "touch_cooldown" | "breeze_shoot" | "breeze_leaving_water" | "recent_projectile" => .Compound { compound: anvil.NbtCompound.new() },
         _ => if key.ends_with("_ticks") || key == "long_jump_cooling_down" { anvil.NbtTag.Int { v: value.to_i32() } } else { anvil.NbtTag.Byte { v: value.to_i8() } },
     }
     brain_remember(mut host, mi, "minecraft:${key}", move tag, ttl)
@@ -571,9 +571,8 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             let target = recall(m.brain, "attack_target").entity
             if host.mobs.find_index_by_id(target) is .Some(ti) && host.mobs.mobs.view_of().alive[ti] != mc_tick.MOB_LIVING && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[ti]) == "hoglin" {
                 remember_number(mut host, mi, mut m.brain, "hunted_recently", 1i64, 600i64)
-                return true
             }
-            return false
+            return true
         },
         "DismountOrSkipMounting" | "ForceUnmount" => {
             if mob_vehicle(host, m.id) == 0 { return false }
@@ -583,7 +582,11 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             if mob_vehicle(host, m.id) != 0 { return false }
             let target = recall(m.brain, "ride_target")
             if target.entity == 0 { return false }
-            return false
+            let .Some(here) = tracked(slots, host, target, false) else { return false }
+            if far_apart(from, here) < 1.0 { return true }
+            m.brain.known.insert("look_target", target)
+            remember_walk(mut m.brain, Recollection { entity: target.entity, at: here }, behavior_arg(n, 0u64), 1)
+            return true
         },
         // @derived net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.triggerIf
         "BehaviorBuilder" => {
@@ -668,8 +671,9 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             return true
         },
         "WardenAi" => {
-            if !m.brain.known.contains("dig_cooldown") { return false }
-            remember_number(mut host, mi, mut m.brain, "dig_cooldown", 1i64, 1200i64)
+            if m.brain.known.contains("dig_cooldown") {
+                remember_number(mut host, mi, mut m.brain, "dig_cooldown", 1i64, 1200i64)
+            }
             return true
         },
         "TryToSniff" => {
@@ -876,6 +880,7 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         "PlayDead" => {
             if mob_fluid_height(host, mi, FLUID_WATER_KIND) <= 0.0 { return false }
             if !m.brain.known.contains("play_dead_ticks") { return false }
+            host.mech.mob_effects.push(MobEffect { mob_id: m.id, e: ActiveEffect { id: 9, amplifier: 0, ticks: 200 } })
         },
         "LongJumpMidJump" => {
             if !m.brain.known.contains("long_jump_mid_jump") { return false }
@@ -922,8 +927,18 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         },
         "PrepareRamNearestTarget" => {
             if m.brain.known.contains("ram_cooldown_ticks") { return false }
-            if !m.brain.known.contains("visible_mobs") {
+            let has_prey = false
+            for s in slots {
+                if s.active && s.conn.phase == ConnPhase.Play && s.conn.game_mode != 3 && s.conn.game_mode != 1 && !s.conn.is_dead {
+                    let d2 = far_apart(brain_feet(host, mi), [s.conn.x, s.conn.y, s.conn.z])
+                    if d2 >= 16.0 && d2 <= 49.0 { has_prey = true; break }
+                }
+            }
+            if !has_prey {
                 remember_number(mut host, mi, mut m.brain, "ram_cooldown_ticks", 600i64, 0i64)
+            } else {
+                n.delay = 22
+                m.brain.pose_change = "prepare_ram"
             }
         },
         "FinishedDigging" | "Searching" | "FeelingHappy" | "Digging" | "Scenting" | "Sniffing" => {
@@ -936,7 +951,7 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
                     m.brain.pose_change = "sniffing"
                 } else {
                     if host.mobs.mobs.view_of().age[mi] < 0 || host.mobs.mobs.view_of().on_ground[mi] == 0u8 || m.riding || mob_vehicle(host, m.id) != 0 { return false }
-                    m.brain.pose_change = "sniffing"
+                    m.brain.pose_change = if n.action == "Scenting" { "scenting" } else { "sniffing" }
                 }
             } else {
                 return false
@@ -1132,7 +1147,12 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             n.delay -= 1
             if n.delay == 11 { m.brain.pose_change = "breeze_shoot" }
         },
-        "PrepareRamNearestTarget" => return m.brain.known.contains("visible_mobs"),
+        "PlayDead" => return mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 && m.brain.known.contains("play_dead_ticks"),
+        "PrepareRamNearestTarget" => {
+            if m.brain.known.contains("ram_cooldown_ticks") { return false }
+            n.delay -= 1
+            return n.delay > 0
+        },
         "DoNothing" => {},
         _ => return false,
     }
@@ -1336,10 +1356,12 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             play_named(mut slots, DIM_OVERWORLD, "entity.breeze.slide", SOURCE_HOSTILE, mv_bz.x[mi], mv_bz.y[mi], mv_bz.z[mi], 1.0f32, 1.0f32, 0)
         }
     }
-    if kind == "sniffer" && m.brain.pose_change == "sniffing" {
+    if kind == "sniffer" && (m.brain.pose_change == "sniffing" || m.brain.pose_change == "scenting") && m.brain.pose_voiced != m.brain.pose_change {
+        m.brain.pose_voiced = m.brain.pose_change.clone()
         let mv_s = host.mobs.mobs.view_of()
         if mv_s.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
-            play_named(mut slots, DIM_OVERWORLD, "entity.sniffer.sniffing", SOURCE_NEUTRAL, mv_s.x[mi], mv_s.y[mi], mv_s.z[mi], 1.0f32, 1.0f32, 0)
+            let ssnd: str = if m.brain.pose_change == "scenting" { "entity.sniffer.scenting" } else { "entity.sniffer.sniffing" }
+            play_named(mut slots, DIM_OVERWORLD, ssnd, SOURCE_NEUTRAL, mv_s.x[mi], mv_s.y[mi], mv_s.z[mi], 1.0f32, 1.0f32, 0)
         }
     }
     if kind == "warden" && (m.brain.pose_change == "digging" || m.brain.pose_change == "emerging" || m.brain.pose_change == "sniffing") && m.brain.pose_voiced != m.brain.pose_change {
@@ -1349,6 +1371,11 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             let wsnd: str = if m.brain.pose_change == "digging" { "entity.warden.dig" } else if m.brain.pose_change == "emerging" { "entity.warden.emerge" } else { "entity.warden.sniff" }
             play_named(mut slots, DIM_OVERWORLD, wsnd, SOURCE_HOSTILE, mv_w.x[mi], mv_w.y[mi], mv_w.z[mi], 5.0f32, 1.0f32, 0)
         }
+    }
+    if kind == "goat" && m.brain.pose_change == "prepare_ram" {
+        m.brain.pose_change = ""
+        let gsnd: str = if tag_is_on(mob_tags(host, mi), "IsScreamingGoat") { "entity.goat.screaming.prepare_ram" } else { "entity.goat.prepare_ram" }
+        mob_says(mut slots, mut host, mi, gsnd)
     }
     if kind == "warden" && m.brain.now > 0i64 && m.brain.now % 20i64 == 0i64 {
         warden_decay_anger(mut host, mi)
@@ -1368,6 +1395,9 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     }
     choose_activity(mut host, mi, mut m.brain)
     expire_memories(mut host, mi, mut m.brain)
+    if kind == "warden" {
+        nz_warden_touch_check(mut slots, mut host, mi, mut m)
+    }
     host.mech.minds[mi] = m
     if kind == "piglin" || kind == "villager" || kind == "allay" { gather_items(mut slots, mut host, mi, kind) }
 }

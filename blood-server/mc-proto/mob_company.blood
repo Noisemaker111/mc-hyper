@@ -243,6 +243,14 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
                     if host.mobs.find_index_by_id(nid) is .Some(nmi) { make_new(mut host, nmi) }
                 }
                 keep_dice(mut host, mi, dice)
+            } else if sc == 10u8 {
+                if !quiet { play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.shulker.open", mob_sound_source(kind), sx, sy, sz, 1.0f32, 1.0f32, 0) }
+            } else if sc == 11u8 {
+                nz_shulker_shoot(mut slots, mut host, mi)
+            } else if sc == 12u8 || sc == 13u8 || sc == 17u8 {
+                nz_use_item_sound(mut slots, mut host, mi, sc)
+            } else if sc >= 14u8 && sc <= 16u8 {
+                nz_crossbow_sound(mut slots, mut host, mi, sc)
             }
         }
         let st_ticks: i64 = pd_int(mob_tags(host, mi), "SpellTicks") ?? 0i64
@@ -264,7 +272,7 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             let out = std.bytes.Bytes.with_capacity(12u64)
             write_varint(mut out, host.mobs.mobs.view_of().id[mi])
             out.push_byte(6u8)
-            write_varint(mut out, 20)
+            write_varint(mut out, 21)
             write_varint(mut out, pose.to_i32())
             out.push_byte(0xffu8)
             send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
@@ -282,13 +290,16 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
         }
         if host.mech.minds[mi].celebrate_voice {
             host.mech.minds[mi].celebrate_voice = false
-            let name = mc_tick.mob_kind_name(kind)
-            mob_says(mut slots, mut host, mi, "entity.${name}.celebrate")
+            nz_play_celebrate(mut slots, mut host, mi, kind)
         }
         if host.mech.minds[mi].stand_sound {
             host.mech.minds[mi].stand_sound = false
             let sound: str = mob_idle_voice(mut host, mi)
             mob_says(mut slots, mut host, mi, sound)
+        }
+        if host.mech.minds[mi].puff_sound {
+            host.mech.minds[mi].puff_sound = false
+            mob_says(mut slots, mut host, mi, "entity.puffer_fish.blow_up")
         }
         if host.mech.minds[mi].anger_sound {
             host.mech.minds[mi].anger_sound = false

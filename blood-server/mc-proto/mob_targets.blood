@@ -53,6 +53,8 @@ priv const WHOM_RABBIT: u8 = 12u8
 priv const WHOM_WOLF_PREY: u8 = 13u8
 priv const WHOM_GUARDIAN_PREY: u8 = 14u8
 priv const WHOM_WITHER_PREY: u8 = 15u8
+priv const WHOM_JOHNNY_PREY: u8 = 16u8
+priv const WHOM_RAIDER: u8 = 17u8
 
 /// A stable discriminator for registered subclasses, kept separately from their common selector rules.
 priv fn target_variant(class: str) -> u8 {
@@ -128,7 +130,8 @@ pub fn aim_of(kind: str, priority: i32, class: str, told: str) -> Option<Aim> {
         "Chicken" => WHOM_CHICKEN,
         "Rabbit" => WHOM_RABBIT,
         "Animal" => if kind == "wolf" { WHOM_WOLF_PREY } else { return .None },
-        "LivingEntity" => if kind == "shulker" { WHOM_ENEMY } else if kind == "guardian" || kind == "elder_guardian" { WHOM_GUARDIAN_PREY } else if kind == "wither" { WHOM_WITHER_PREY } else { return .None },
+        "LivingEntity" => if kind == "shulker" { WHOM_ENEMY } else if kind == "guardian" || kind == "elder_guardian" { WHOM_GUARDIAN_PREY } else if kind == "wither" { WHOM_WITHER_PREY } else if kind == "vindicator" { WHOM_JOHNNY_PREY } else { return .None },
+        "Raider" => WHOM_RAIDER,
         "Endermite" => WHOM_ENDERMITE,
         "Axolotl" => WHOM_AXOLOTL,
         "AbstractPiglin" => WHOM_PIGLIN,
@@ -174,6 +177,8 @@ priv fn whom_is(whom: u8, other: str, id: i32) -> bool {
         // @derived net/minecraft/world/entity/monster/Enemy
         WHOM_ENEMY => mc_world.entity_is(id, "h") && other != "creeper",
         WHOM_WITHER_PREY => !mc_world.entity_is(id, "u") && other != "armor_stand",
+        WHOM_JOHNNY_PREY => other != "armor_stand",
+        WHOM_RAIDER => mc_world.entity_is(id, "r"),
         _ => false,
     }
 }
@@ -236,7 +241,7 @@ priv fn nearest_prey(slots: [SessionSlot], mut host: WorldHost, aim: Aim, mi: u6
     let least: f64 = -1.0
     let kind_name: str = mc_tick.mob_kind_name(mv.kind[mi])
     if aim_is(aim, "Llama$$LlamaAttackWolfGoal") { reach *= 0.25 }
-    if aim.whom == WHOM_PLAYER || aim.whom == WHOM_GUARDIAN_PREY {
+    if aim.whom == WHOM_PLAYER || aim.whom == WHOM_GUARDIAN_PREY || aim.whom == WHOM_JOHNNY_PREY {
         for si in 0u64..slots.len() {
             let .Some(s) = sighted_player(slots, si) else { continue }
             if !may_attack(slots, host, s.id) { continue }
@@ -322,8 +327,12 @@ priv fn aim_begins(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut 
             if sky >= 12 { return false }
         }
         if aim_is(aim, "PolarBear$$PolarBearAttackPlayersGoal") && mv.age[mi] < 0 { return false }
-        if aim_is(aim, "Vindicator$$VindicatorJohnnyAttackGoal") && !has_tag(host, mi, "Johnny") { return false }
-        if aim_is(aim, "NearestHealableRaiderTargetGoal") && raid_of(host, mi).is_none() { return false }
+        if aim_is(aim, "Vindicator$$VindicatorJohnnyAttackGoal") && !nz_is_johnny(host, mi) { return false }
+        if aim_is(aim, "NearestHealableRaiderTargetGoal") {
+            if !nz_witch_heal_can_use(host, mi, mut aim, mut dice) { return false }
+            aim.found = nearest_prey(slots, mut host, aim, mi, eyes)
+            return aim.found != 0
+        }
         if aim_is(aim, "EnderMan$$EndermanLookForPlayerGoal") { return false }
         if aim_is(aim, "Phantom$$PhantomAttackPlayerTargetGoal") {
             if aim.unseen > 0 { aim.unseen -= 1; return false }
