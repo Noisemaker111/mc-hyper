@@ -1106,7 +1106,7 @@ priv fn run_interactive_window_client(
     width: u32,
     height: u32,
     mut puppet: Puppet,
-) -> u8 needs { std.sys.Random, std.sys.Dns, http.Client, http.ClientFetchCtrl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost, Win32Host } {
+) -> u8 needs { std.sys.Random, std.sys.Dns, http.Client, http.ClientFetchCtrl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost, Win32Host } {
     if host.is_empty() {
         write_line("error: --connect <host:port> is required (no synthetic toy worlds)")
         return 14u8
@@ -1207,7 +1207,7 @@ priv fn run_interactive_window_client(
     sounds.ready("weather.rain")
     let draft = BookDraft.closed()
     let author: str = username.clone()
-    let settings = settings_kept_in(own_folder()); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}; let commanding = CommandEdit {}; let editing = AreaEdit.new(false, 0, 0, 0); let switcher = GameModeSwitcher {}; let f4_was = false; let credits = WinScreen {}; let credits_ns: u64 = 0u64
+    let settings = settings_kept_in(own_folder()); sounds.volumes = SoundVolumes.from_settings(settings.view_of()); let integrated = IntegratedServer.none(); defer { integrated.close() }; let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}; let commanding = CommandEdit {}; let editing = AreaEdit.new(false, 0, 0, 0); let switcher = GameModeSwitcher {}; let f4_was = false; let credits = WinScreen {}; let credits_ns: u64 = 0u64
     if connected { let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of())) }
     let eye_clock = EyeClock {}
     let trims_told: u64 = 0u64
@@ -1226,7 +1226,7 @@ priv fn run_interactive_window_client(
     loop {
         let st = if puppet.on { puppet.next() } else { poll_win32_window() }
         if own_look is .Some((yaw, pitch)) { cam.yaw_deg = yaw; cam.pitch_deg = pitch; own_look = .None }
-        if !st.open { break }; if leave || (!connected && placed_from_server) { conn.close(); leave = false; paused = false; placed_from_server = false; if run_multiplayer_picker_screen(assets, cur_w, cur_h) is .Some((nh, np)) && (try McClientConn.join(nh, np, username, Account.from_outside())) is .Ok(nc) { conn = nc; connected = true; world = VoxelWorld.new(); world.video = VideoOptions.kept(); world.learn_colliders(assets.registry); let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of())) } else { return 0u8 } }
+        if !st.open { break }; if leave || (!connected && placed_from_server) { conn.close(); integrated.stop(); leave = false; paused = false; placed_from_server = false; if run_multiplayer_picker_screen(assets, cur_w, cur_h) is .Some((nh, np)) && (try McClientConn.join(nh, np, username, Account.from_outside())) is .Ok(nc) { conn = nc; connected = true; world = VoxelWorld.new(); world.video = VideoOptions.kept(); world.learn_colliders(assets.registry); let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of())) } else { return 0u8 } }
         if st.resized && st.width > 0u32 && st.height > 0u32 {
             let _ = WgpuHost.resize(st.width, st.height); cam.set_viewport(st.width, st.height); cur_w = st.width; cur_h = st.height
         }
@@ -1385,6 +1385,24 @@ priv fn run_interactive_window_client(
                 }
                 // The statistics screen asks for its figures as it opens.
                 if action == ACTION_OPEN && opens == "StatsScreen" && connected { connected = conn.send_stats_request() }
+                if action == ACTION_OPEN && opens == "SelectWorldScreen" { menu_words = list_saved_worlds("${own_folder()}/saves") }
+                if action == ACTION_LAUNCH_SINGLEPLAYER {
+                    let wname = if opens.is_empty() { "New World" } else { opens.clone() }
+                    let wdir = "${own_folder()}/saves/${sanitize_world_folder(wname.clone())}"
+                    integrated.stop()
+                    let sp_cfg = IntegratedServerConfig { world_name: wname, world_dir: wdir, seed: 123_456_789i64, port: 25_691u16, server_bin: "" }
+                    if (try IntegratedServer.start(sp_cfg)) is .Ok(started) {
+                        integrated.replace(move started)
+                        if (try McClientConn.join("127.0.0.1", integrated.port, username, Account.from_outside())) is .Ok(nc) {
+                            conn.close(); conn = nc; connected = true; placed_from_server = false
+                            world = VoxelWorld.new(); world.video = VideoOptions.kept(); world.learn_colliders(assets.registry)
+                            let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of()))
+                            paused = false; menu_name = ""; menu_scroll = 0
+                        }
+                    } else {
+                        write_line("error: could not start integrated pure-Blood server (build mchyper-blood first)")
+                    }
+                }
                 if action == ACTION_OPEN { menu_name = opens; menu_scroll = 0 }
                 if action == ACTION_DONE && is_sign_screen(menu_name) {
                     if connected { connected = conn.send_sign_edit() }
@@ -1408,6 +1426,7 @@ priv fn run_interactive_window_client(
                 }
                 let line = setting_slid(sliding, at)
                 if setting_taken(mut settings, video.lines(), line) && !settings_keep_in(own_folder(), [line.clone()]) { write_line("the settings could not be kept for next time") }
+                sounds.volumes = SoundVolumes.from_settings(settings.view_of())
                 if connected { let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of())) }
             }
         }
@@ -1939,6 +1958,10 @@ pub fn main() -> u8 {
         let window_mode = false
         let puppeted = false
         let force_headless = false
+        let gpu_bench_frames: u64 = 0u64
+        let singleplayer_world: str = ""
+        let singleplayer_seed: i64 = 123_456_789i64
+        let server_bin_path: str = ""
 
         let i: u64 = 0u64
         while i < args.len() {
@@ -2098,6 +2121,25 @@ pub fn main() -> u8 {
                 let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
                 bench_cpu_frames = parsed
                 i += 2u64
+            } else if a == "--gpu-bench" {
+                if i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
+                    let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 120u64, std.Overflow { .. } => 120u64 }
+                    gpu_bench_frames = if parsed == 0u64 { 120u64 } else { parsed }
+                    i += 2u64
+                } else {
+                    gpu_bench_frames = 120u64
+                    i += 1u64
+                }
+            } else if a == "--singleplayer" && i + 1u64 < args.len() {
+                singleplayer_world = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--seed" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => 123_456_789i64, std.Overflow { .. } => 123_456_789i64 }
+                singleplayer_seed = parsed
+                i += 2u64
+            } else if a == "--server-bin" && i + 1u64 < args.len() {
+                server_bin_path = args[i + 1u64].clone()
+                i += 2u64
             } else if a == "--crack-stage" && i + 1u64 < args.len() {
                 let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
                 crack_stage_in = parsed.to_i32()
@@ -2109,6 +2151,30 @@ pub fn main() -> u8 {
 
         if bench_cpu_frames > 0u64 {
             return run_cpu_frame_bench(assets_path, bench_cpu_frames)
+        }
+        if gpu_bench_frames > 0u64 {
+            let bw = if width_set { width } else { 1_920u32 }
+            let bh = if height_set { height } else { 1_080u32 }
+            return run_headless_gpu_benchmark(assets_path, bw, bh, 10u64, gpu_bench_frames)
+        }
+        let sp_server = IntegratedServer.none()
+        defer { sp_server.close() }
+        if !singleplayer_world.is_empty() {
+            let wdir = if !world_dir.is_empty() { world_dir.clone() } else { "${own_folder()}/saves/${sanitize_world_folder(singleplayer_world.clone())}" }
+            let sp_port = if connect_port != 25565u16 { connect_port } else { 25_691u16 }
+            let .Ok(started) = try IntegratedServer.start(IntegratedServerConfig {
+                world_name: singleplayer_world.clone(),
+                world_dir: wdir,
+                seed: singleplayer_seed,
+                port: sp_port,
+                server_bin: server_bin_path.clone(),
+            }) else {
+                write_line("error: failed to start integrated pure-Blood server for singleplayer world '${singleplayer_world}'")
+                return 16u8
+            }
+            sp_server.replace(move started)
+            connect_host = "127.0.0.1"
+            connect_port = sp_port
         }
         if verify_audio_only && connect_host.is_empty() {
             let .Some(arep) = verify_local_mojang_ogg_sounds(assets_dir) else {

@@ -1,0 +1,257 @@
+/// Reproducible headless/offscreen GPU frame-time and FPS benchmark harness for `blood-client/`.
+/// Renders a fixed deterministic 1.21.1 world scene (fixed seed, camera, render distance,
+/// settings, warm GPU cache) and reports real measured FPS, mean, min, p50, p95, and p99 ms.
+namespace voxel_client
+
+pub const BENCH_FIXED_SEED: i64 = 123_456_789i64
+pub const BENCH_FIXED_RADIUS: i32 = 3i32 // 7x7 = 49 chunks
+
+pub struct GpuBenchSummary {
+    pub adapter: str
+    pub width: u32
+    pub height: u32
+    pub seed: i64
+    pub chunks: u64
+    pub opaque_tris: u64
+    pub cutout_tris: u64
+    pub translucent_tris: u64
+    pub warmup_frames: u64
+    pub measured_frames: u64
+    pub mean_ms: f64
+    pub fps: f64
+    pub min_ms: f64
+    pub p50_ms: f64
+    pub p95_ms: f64
+    pub p99_ms: f64
+}
+
+/// Computes `(mean_ms, fps, min_ms, p50_ms, p95_ms, p99_ms)` from raw per-frame millisecond timings.
+pub fn compute_frame_percentiles(mut samples_ms: Vec<f64>) -> (f64, f64, f64, f64, f64, f64) {
+    let n = samples_ms.len()
+    if n == 0u64 { return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0) }
+    // Deterministic insertion sort (N <= a few thousand frames).
+    for i in 1u64..n {
+        let key = samples_ms[i]
+        let j = i
+        while j > 0u64 && samples_ms[j - 1u64] > key {
+            samples_ms[j] = samples_ms[j - 1u64]
+            j -= 1u64
+        }
+        samples_ms[j] = key
+    }
+    let sum = 0.0
+    for i in 0u64..n { sum += samples_ms[i] }
+    let mean_ms = sum / n.to_f64()
+    let fps = if mean_ms > 0.0001 { 1000.0 / mean_ms } else { 0.0 }
+    let min_ms = samples_ms[0u64]
+    let p50_idx = (n - 1u64) * 50u64 / 100u64
+    let p95_idx = (n - 1u64) * 95u64 / 100u64
+    let p99_idx = (n - 1u64) * 99u64 / 100u64
+    (mean_ms, fps, min_ms, samples_ms[p50_idx], samples_ms[p95_idx], samples_ms[p99_idx])
+}
+
+priv fn bench_height(seed: i64, wx: i32, wz: i32) -> i32 {
+    let fx = wx.to_f32() * 0.08f32 + (seed % 97i64).to_f32() * 0.01f32
+    let fz = wz.to_f32() * 0.08f32
+    let h = 64.0f32 + std.f32.sin(fx) * 5.0f32 + std.f32.cos(fz) * 4.5f32 + std.f32.sin((fx + fz) * 0.5f32) * 3.0f32
+    h.to_i32()
+}
+
+/// Builds a deterministic 1.21.1 Overworld benchmark scene (`(2*radius+1)^2` chunks) covering
+/// opaque terrain, cutout trees/grass/redstone/repeaters, translucent lakes & sloped flowing water,
+/// and block entities (double chest, sign with text, bed, banner).
+pub fn build_benchmark_world(seed: i64, radius: i32) -> VoxelWorld {
+    let world = VoxelWorld.new()
+    let sea_y = 63i32
+    for cz in -radius..=radius {
+        for cx in -radius..=radius {
+            let _ = world.loaded_chunks.insert(ChunkColKey { cx, cz })
+            for sy in 3i32..6i32 {
+                let sec = Chunk.new_empty()
+                let base_y = sy * 16i32
+                for lz in 0i64..16i64 {
+                    for lx in 0i64..16i64 {
+                        let wx = cx * 16i32 + lx.to_i32()
+                        let wz = cz * 16i32 + lz.to_i32()
+                        let top_y = bench_height(seed, wx, wz)
+                        for ly in 0i64..16i64 {
+                            let wy = base_y + ly.to_i32()
+                            if wy <= top_y - 3i32 {
+                                sec.set(lx, ly, lz, STATE_STONE)
+                            } else if wy < top_y {
+                                sec.set(lx, ly, lz, STATE_DIRT)
+                            } else if wy == top_y {
+                                sec.set(lx, ly, lz, if top_y <= sea_y { STATE_SAND } else { STATE_GRASS_BLOCK })
+                            } else if wy <= sea_y {
+                                sec.set(lx, ly, lz, STATE_WATER)
+                            }
+                        }
+                    }
+                }
+                // Sparse oak trees & tall grass in section sy=4 for realistic cutout overdraw.
+                if sy == 4i32 {
+                    let tx = ((cx * 7 + cz * 13) & 7) + 4
+                    let tz = ((cx * 11 + cz * 5) & 7) + 4
+                    let ty = bench_height(seed, cx * 16i32 + tx, cz * 16i32 + tz)
+                    if ty > sea_y + 1i32 && ty < 72i32 {
+                        let base_ly = (ty - 64i32).to_i64()
+                        if base_ly >= 0i64 && base_ly <= 8i64 {
+                            for dy in 1i64..5i64 { sec.set(tx.to_i64(), base_ly + dy, tz.to_i64(), STATE_OAK_LOG) }
+                            for dz in -2i64..3i64 {
+                                for dx in -2i64..3i64 {
+                                    for dy in 3i64..6i64 {
+                                        let px = tx.to_i64() + dx; let pz = tz.to_i64() + dz; let py = base_ly + dy
+                                        if px >= 0i64 && px < 16i64 && pz >= 0i64 && pz < 16i64 && py < 16i64 {
+                                            if !(dx == 0i64 && dz == 0i64 && dy < 5i64) { sec.set(px, py, pz, STATE_OAK_LEAVES) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                world.sections.insert(SectionKey { cx, sy, cz }, move sec)
+            }
+        }
+    }
+    // Place showcase block entities + redstone + sloped water near origin so all renderers run every frame.
+    let oy = bench_height(seed, 4, 4)
+    world.set_block(4, oy, 4, STATE_STONE)
+    world.set_block(5, oy, 4, STATE_STONE)
+    world.set_block(4, oy + 1, 4, 2_956u16) // double chest left
+    world.set_block(5, oy + 1, 4, 2_958u16) // double chest right
+    world.set_block(6, oy + 1, 4, 4_302u16) // oak sign
+    world.block_entities.insert(mc_pack_block_pos_1211(6, oy + 1, 4), BlockEntityData {
+        sign_front: ["Hyper MC", "RTX 3070"],
+        sign_front_dye: "yellow",
+        sign_front_glows: true,
+    })
+    world.set_block(7, oy + 1, 4, 5_881u16) // powered locked repeater
+    world.set_block(8, oy + 1, 4, 2_978u16 + 15u16 * 9u16) // lit redstone wire
+    world.set_block(9, oy + 1, 4, 80u16) // water source -> sloped stream
+    world.set_block(10, oy + 1, 4, 81u16)
+    world.set_block(11, oy + 1, 4, 82u16)
+    world
+}
+
+/// Runs the reproducible headless/offscreen RTX 3070 GPU benchmark and prints FPS / p50 / p95 / p99.
+pub fn run_headless_gpu_benchmark(
+    assets_path: str, width: u32, height: u32, warmup_frames: u64, measured_frames: u64,
+) -> u8 needs { std.sys.Host, std.tasks.Tasks, WgpuHost } {
+    let .Some(jar_path) = discover_mc_1211_jar(assets_path) else {
+        write_line("error: no local Mojang 1.21.1 client.jar found for --gpu-bench")
+        return 11u8
+    }
+    let t_a0 = std.sys.Clock.now()
+    let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else {
+        write_line("error: failed to load 1.21.1 client.jar for --gpu-bench")
+        return 12u8
+    }
+    let t_a1 = std.sys.Clock.now()
+
+    let world = build_benchmark_world(BENCH_FIXED_SEED, BENCH_FIXED_RADIUS)
+    let rc_init = init_wgpu_renderer(width, height)
+    if rc_init != 0 {
+        write_line("error: init_wgpu_renderer failed with code $rc_init")
+        return 13u8
+    }
+    defer { let _ = WgpuHost.shutdown() }
+    let adapter = query_adapter_name()
+    let rc_atlas = WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h)
+    if rc_atlas != 0 {
+        write_line("error: upload_atlas failed with code $rc_atlas")
+        return 14u8
+    }
+
+    let t_m0 = std.sys.Clock.now()
+    let op_slots: Vec<u32> = []
+    let cut_slots: Vec<u32> = []
+    let tr_slots: Vec<u32> = []
+    let op_tris = 0u64; let cut_tris = 0u64; let tr_tris = 0u64
+    let next_slot: u32 = 1u32
+    let skeys = world.sections.keys_view().clone()
+    for si in 0u64..skeys.len() {
+        let sk = skeys[si]
+        if build_section_mesh_job(world.sections, sk, false) is .Some(job) {
+            let sm = mesh_section_job(job, assets.registry)
+            if !sm.opaque.indices.is_empty() && next_slot < 4_070u32 {
+                op_tris += sm.opaque.indices.len() / 3u64
+                upload_or_clear_slot(next_slot, sm.opaque)
+                op_slots.push(next_slot); next_slot += 1u32
+            }
+            if !sm.cutout.indices.is_empty() && next_slot < 4_070u32 {
+                cut_tris += sm.cutout.indices.len() / 3u64
+                upload_or_clear_slot(next_slot, sm.cutout)
+                cut_slots.push(next_slot); next_slot += 1u32
+            }
+            if !sm.translucent.indices.is_empty() && next_slot < 4_070u32 {
+                tr_tris += sm.translucent.indices.len() / 3u64
+                upload_or_clear_slot(next_slot, sm.translucent)
+                tr_slots.push(next_slot); next_slot += 1u32
+            }
+        }
+    }
+    let be_mesh = ChunkMesh.empty()
+    let be_layers = ChunkMesh.empty()
+    append_block_entities_mesh(mut be_mesh, mut be_layers, world, assets.registry)
+    if !be_mesh.indices.is_empty() {
+        cut_tris += be_mesh.indices.len() / 3u64
+        upload_or_clear_slot(AVATAR_GPU_SLOT, be_mesh)
+        cut_slots.push(AVATAR_GPU_SLOT)
+    }
+    if !be_layers.indices.is_empty() {
+        tr_tris += be_layers.indices.len() / 3u64
+        upload_or_clear_slot(4_083u32, be_layers)
+        tr_slots.push(4_083u32)
+    }
+    let op_bytes = std.bytes.Bytes.with_capacity(op_slots.len() * 4u64)
+    for i in 0u64..op_slots.len() { op_bytes.push_u32_le(op_slots[i]) }
+    let cut_bytes = std.bytes.Bytes.with_capacity(cut_slots.len() * 4u64)
+    for i in 0u64..cut_slots.len() { cut_bytes.push_u32_le(cut_slots[i]) }
+    let tr_bytes = std.bytes.Bytes.with_capacity(tr_slots.len() * 4u64)
+    for i in 0u64..tr_slots.len() { tr_bytes.push_u32_le(tr_slots[i]) }
+    let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_OPAQUE, op_bytes.view_of(), op_slots.len().to_u32())
+    let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_CUTOUT, cut_bytes.view_of(), cut_slots.len().to_u32())
+    let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_TRANSLUCENT, tr_bytes.view_of(), tr_slots.len().to_u32())
+    let _ = WgpuHost.flush_uploads()
+    let t_m1 = std.sys.Clock.now()
+
+    // Fixed camera overlooking the 7x7 Overworld scene at noon.
+    let cam = Camera.from_angles(math.Vec3.new(-14.0f32, 86.0f32, -14.0f32), 0.785398f32, 0.35f32, width, height)
+    let moment = SkyMoment.clear_noon()
+    moment.chunks = 7u32
+    let sky = frame_sky(cam, moment)
+    let uni = frame_uniforms(cam, moment, sky, 0.0f32)
+    let bpr = ((width * 4u32 + 255u32) / 256u32) * 256u32
+    let readback_bytes = bpr.to_u64() * height.to_u64()
+    let bgra: Vec<u8> = Vec.filled<u8>(readback_bytes, 0u8)
+
+    // Warmup GPU pipelines & caches.
+    for _ in 0u64..warmup_frames {
+        let rc = WgpuHost.render_only(uni.view_of(), 0u32)
+        if rc != 0 { write_line("error: warmup render_only failed ($rc)"); return 15u8 }
+    }
+    // Synchronize after warmup via one readback.
+    let _ = WgpuHost.render_frame(uni.view_of(), 0u32, mut bgra.items.slice_mut(0u64, readback_bytes), bpr)
+
+    // Measured frames (each frame timed with synchronous GPU completion via readback for honest p50/p99).
+    let samples: Vec<f64> = Vec.with_capacity(measured_frames)
+    let t_all0 = std.sys.Clock.now()
+    for _ in 0u64..measured_frames {
+        let tf0 = std.sys.Clock.now()
+        let rc = WgpuHost.render_frame(uni.view_of(), 0u32, mut bgra.items.slice_mut(0u64, readback_bytes), bpr)
+        let tf1 = std.sys.Clock.now()
+        if rc != 0 { write_line("error: bench render_frame failed ($rc)"); return 16u8 }
+        samples.push((tf1 - tf0).to_f64() / 1_000_000.0)
+    }
+    let t_all1 = std.sys.Clock.now()
+    let (mean_ms, fps, min_ms, p50_ms, p95_ms, p99_ms) = compute_frame_percentiles(mut samples)
+    let total_tris = op_tris + cut_tris + tr_tris
+    write_line("MC Hyper Pure-Blood 1.21.1 Reproducible Headless GPU Benchmark")
+    write_line("  adapter:   ${adapter} (${width}x${height})")
+    write_line("  scene:     seed=${BENCH_FIXED_SEED} chunks=${world.loaded_chunks.len()} (7x7) tris=${total_tris} (opaque=${op_tris} cutout=${cut_tris} translucent=${tr_tris})")
+    write_line("  setup_ms:  assets=${(t_a1 - t_a0).to_f64() / 1_000_000.0} mesh_upload=${(t_m1 - t_m0).to_f64() / 1_000_000.0}")
+    write_line("  frames:    warmup=${warmup_frames} measured=${measured_frames} wall_ms=${(t_all1 - t_all0).to_f64() / 1_000_000.0}")
+    write_line("  results:   fps=${fps} mean_ms=${mean_ms} min_ms=${min_ms} p50_ms=${p50_ms} p95_ms=${p95_ms} p99_ms=${p99_ms}")
+    0u8
+}

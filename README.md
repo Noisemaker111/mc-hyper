@@ -50,6 +50,7 @@ Builders' notes on what works and what is missing (not checked) are in [scoreboa
 
 | Path | Role |
 | --- | --- |
+| [`blood-client/`](blood-client/README.md) | The pure-Blood 1.21.1 3D client (integrated Singleplayer -> `blood-server`, 3D spatial audio, 4x anisotropic atlas mipmaps, and reproducible headless GPU benchmark `--gpu-bench`) |
 | [`blood-server/`](blood-server/README.md) | The 1.21.1 (protocol 767) server, including [mob selectors, brain registrations and entity lifecycle data](blood-server/oracle/README.md) with direct lookup in generated rows, villager jobs and gifts, raid waves, player progress and shared projectile impacts |
 | [`truth-pack/`](truth-pack/README.md) | What stock Minecraft does, recorded, and the locked scorer |
 | [`blood-jvm/`](blood-jvm/README.md) | Java class loader, interpreter (fallback only), x86-64 compiler for hot methods, garbage collector and JDK boundary |
