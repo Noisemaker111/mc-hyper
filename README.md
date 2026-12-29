@@ -14,5 +14,5 @@ Written by the merge queue from the locked scorer's own output at [`59277810d`](
 Trunk is missing, and still expected to have:
 
 - version-1-8-9.mobs-3-appear#entities, version-1-8-9.mobs-3-appear#player, since #486
-- version-1-21-11.mobs-5-appear#entities, version-1-21-11.mobs-7-appear#entities, version-26-4-1.mobs-5-appear#entities, version-26-4-1.mobs-7-appear#entities, since a merge that is being looked for
+- version-1-21-11.mobs-5-appear#entities, version-1-21-11.mobs-7-appear#entities, version-26-4-1.mobs-5-appear#entities, version-26-4-1.mobs-7-appear#entities, since #637
 - truth-pack/server-numbers/score.ts: goal/polar_bear does 4 FollowParentGoal, truth-pack/server-numbers/score.ts: entity-aiStep/phantom, truth-pack/server-numbers/score.ts: entity-rideTick/phantom, truth-pack/server-numbers/score.ts: entity-tick/strider, since #639
