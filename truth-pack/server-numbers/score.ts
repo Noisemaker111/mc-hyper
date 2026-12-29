@@ -30,6 +30,9 @@ const wanted = args.filter((a, i) => !a.startsWith("--") && (onlyIdx < 0 || i !=
 const CACHE_ROOT = process.env.NUMBERS_CACHE ?? join(homedir(), ".cache/mc-hyper/server-numbers");
 const BIN_DIR = join(CACHE_ROOT, "bins");
 const SCORE_DIR = join(CACHE_ROOT, "family-scores");
+// The compiler sees a synchronized snapshot under a stable path. A new checkout
+// must not make the same dependency graph cold again. Reports belong to one checkout.
+const COMPILER = join(CACHE_ROOT, "compiler");
 const WORK = join(CACHE_ROOT, "work", sha(ROOT));
 
 function run(cmd: string[], cwd: string, patience: number): Promise<{ code: number | null; text: string }> {
@@ -206,8 +209,9 @@ ${calls.join("\n")}
     try { const now = new Date(); utimesSync(binary, now, now); } catch { /* ignore */ }
     return { binary, coreHash, familyFiles };
   }
-  await publishOnce(WORK, binary, async () => {
-    const src = join(WORK, "src");
+  mkdirSync(COMPILER, { recursive: true });
+  await publishOnce(COMPILER, binary, async () => {
+    const src = join(COMPILER, "src");
     mkdirSync(src, { recursive: true });
     if (!existsSync(join(src, ".git"))) spawnSync("git", ["init", "-q", src]);
     for (const f of listed(src, ["blood-*", "workspace.blood", "package.lock"])) if (!sources.has(f)) rmSync(join(src, f));
@@ -224,7 +228,7 @@ ${calls.join("\n")}
       if (fetched.code !== 0) throw new Error(`the server's Blood packages do not arrive:\n${fetched.text.slice(-2000)}`);
       writeFileSync(pkgStampFile, pkgStamp);
     }
-    const part = `${binary}.${process.pid}.part`, r = await run([blood, "--db", join(WORK, "db"), "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", part], join(src, "blood-server/app"), 290_000);
+    const part = `${binary}.${process.pid}.part`, r = await run([blood, "--db", join(COMPILER, "db"), "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", part], join(src, "blood-server/app"), 290_000);
     if (r.code !== 0 || !existsSync(part)) throw new Error(`the server does not build with the answering program (${r.code ?? "out of time"}):\n${r.text.slice(-4000)}`);
     renameSync(part, binary);
     pruneLru(BIN_DIR, 8, /^[0-9a-f]{20}$/);
