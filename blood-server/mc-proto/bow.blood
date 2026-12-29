@@ -472,8 +472,24 @@ priv fn aim_shot(mut a: ArrowEntity) {
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.addAdditionalSaveData
 priv fn arrow_tags(a: ArrowEntity, books: BookStore) -> anvil.NbtCompound {
     let out = anvil.NbtCompound.with_capacity(8u64)
-    out.push("Fire", anvil.NbtTag.Short { v: a.burning.to_i16() })
+    out.push("Fire", anvil.NbtTag.Short { v: if a.burning > 0 { a.burning.to_i16() } else { -1i16 } })
+    out.push("HasBeenShot", anvil.NbtTag.Byte { v: if a.age_ticks > 0u16 { 1i8 } else { 0i8 } })
     out.push("FallDistance", anvil.NbtTag.Float { v: a.fallen })
+    if is_thrown(a) {
+        if shown_projectile(a) is .Some(item) { out.push(if a.fuse > 0 { "FireworksItem" } else { "Item" }, stack_tag(item, books)) }
+        if a.fuse > 0 {
+            out.push("Life", anvil.NbtTag.Int { v: a.age_ticks.to_i32() })
+            out.push("LifeTime", anvil.NbtTag.Int { v: a.fuse })
+            out.push("ShotAtAngle", anvil.NbtTag.Byte { v: 1i8 })
+        }
+        let name = shot_name(a)
+        if name == "wind_charge" || name == "small_fireball" {
+            out.push("acceleration_power", anvil.NbtTag.Double { v: if name == "wind_charge" { 0.0 } else { 0.1 } })
+        }
+        return out
+    }
+    if a.glow_ticks > 0 { out.push("Duration", anvil.NbtTag.Int { v: a.glow_ticks }) }
+    out.push("SoundEvent", anvil.NbtTag.String { v: if a.trident { "minecraft:item.trident.hit_ground" } else if a.crossbow { "minecraft:item.crossbow.hit" } else { "minecraft:entity.arrow.hit" } })
     out.push("life", anvil.NbtTag.Short { v: if a.stuck { a.age_ticks.to_i16() } else { 0i16 } })
     out.push("shake", anvil.NbtTag.Byte { v: 0i8 })
     out.push("inGround", anvil.NbtTag.Byte { v: if a.stuck { 1i8 } else { 0i8 } })
@@ -481,19 +497,9 @@ priv fn arrow_tags(a: ArrowEntity, books: BookStore) -> anvil.NbtCompound {
     out.push("damage", anvil.NbtTag.Double { v: a.base })
     out.push("crit", anvil.NbtTag.Byte { v: if a.crit { 1i8 } else { 0i8 } })
     out.push("PierceLevel", anvil.NbtTag.Byte { v: a.pierces.to_i8() })
-    if a.fired_from != 0 { out.push("weapon", stack_tag(shot_weapon(a), books)) }
-    let item = anvil.NbtCompound.with_capacity(2u64)
-    item.push("id", anvil.NbtTag.String { v: if a.trident { "minecraft:trident" } else { "minecraft:arrow" } })
-    item.push("count", anvil.NbtTag.Int { v: 1 })
-    if a.trident {
-        out.push("DealtDamage", anvil.NbtTag.Byte { v: if a.dealt { 1i8 } else { 0i8 } })
-        if a.held != (ItemData {}) {
-            let comps = anvil.NbtCompound.with_capacity(2u64)
-            push_item_data(mut comps, ItemStack { item_id: a.item_id, count: 1, data: a.held }, books)
-            item.push("components", anvil.NbtTag.Compound { compound: move comps })
-        }
-    }
-    out.push("item", anvil.NbtTag.Compound { compound: move item })
+    if a.trident || a.fired_from != 0 { out.push("weapon", stack_tag(shot_weapon(a), books)) }
+    if a.trident { out.push("DealtDamage", anvil.NbtTag.Byte { v: if a.dealt { 1i8 } else { 0i8 } }) }
+    out.push("item", stack_tag(pickup_stack(a), books))
     out
 }
 
@@ -504,11 +510,16 @@ priv fn arrow_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32
     let yaw: f64 = e.yaw.to_f64() * DEG
     let pitch: f64 = e.pitch.to_f64() * DEG
     let trident: bool = e.entity_id_str == "minecraft:trident"
-    let held = ItemData {}
-    if trident && tags.find_index("item") is .Some(ii) && tags.entries[ii].tag is .Compound { compound: item }
-        && item.find_index("components") is .Some(ci) && item.entries[ci].tag is .Compound { compound: comps } {
-        held = read_item_data(comps, mut books)
+    let name = e.entity_id_str.replace("minecraft:", "")
+    let thrown = !trident && name != "arrow" && name != "spectral_arrow"
+    let key = if !thrown { "item" } else if name == "firework_rocket" { "FireworksItem" } else { "Item" }
+    let ammo = ItemStack.empty()
+    if tags.find_index(key) is .Some(ii) && tags.entries[ii].tag is .Compound { compound: item } { ammo = read_slot(item, mut books) }
+    if ammo.is_empty() {
+        let fallback = match name { "small_fireball" => "fire_charge", "potion" => "splash_potion", _ => name }
+        ammo = ItemStack { item_id: parse_item_name_1211(fallback) ?? 0, count: 1 }
     }
+    let held = if thrown || trident { ammo.data } else { ItemData {} }
     let fired_from: i32 = 0
     if !trident && tags.find_index("weapon") is .Some(wi) && tags.entries[wi].tag is .Compound { compound: saved } {
         let weapon: ItemStack = read_slot(saved, mut books)
@@ -524,7 +535,7 @@ priv fn arrow_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32
         vy: e.vy,
         vz: e.vz,
         fallen: (pd_float(tags, "FallDistance") ?? 0.0).to_f32(),
-        age_ticks: (pd_int(tags, "life") ?? 0i64).to_u32().to_u16(),
+        age_ticks: (pd_int(tags, if thrown { "Life" } else { "life" }) ?? 0i64).to_u32().to_u16(),
         active: true,
         dim,
         base: pd_float(tags, "damage") ?? 2.0,
@@ -532,7 +543,12 @@ priv fn arrow_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32
         pickup: (pd_int(tags, "pickup") ?? 0i64).to_u32().to_u8(),
         stuck: (pd_int(tags, "inGround") ?? 0i64) != 0i64,
         trident,
-        item_id: if trident { parse_item_name_1211("trident") ?? 0 } else { 0 },
+        item_id: ammo.item_id,
+        ammo: if !trident && !thrown { ammo } else { ItemStack.empty() },
+        thrown: if thrown { mc_world.entity_number(name) ?? -1 } else { -1 },
+        potion: if thrown { ammo.data.potion } else { 0 },
+        glow_ticks: if name == "spectral_arrow" { (pd_int(tags, "Duration") ?? 200i64).to_i32() } else { 0 },
+        fuse: (pd_int(tags, "LifeTime") ?? 0i64).to_i32(),
         held,
         fired_from,
         pierces: (pd_int(tags, "PierceLevel") ?? 0i64).to_i32(),
@@ -609,6 +625,7 @@ priv fn shot_points(slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity
 ///
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.doKnockback
 priv fn shot_follows(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, b: Landed) {
+    arrow_effects(mut slots, mut host, a, b.victim)
     let weapon: ItemStack = shot_weapon(a)
     if weapon.data.enchants[0u64] == 0u32 { return }
     let hard: f64 = hit_with(slots, mut host, weapon, b, "knockback", 0.0f32).to_f64() * 0.6
@@ -776,7 +793,7 @@ priv fn take_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
         // A trident is its thrower's while they are here.
         if a.trident && slots[si].conn.entity_id != a.owner && slot_of(slots, a.owner) is .Some(_) { continue }
         if slots[si].conn.game_mode != 1 {
-            let back: ItemStack = if a.trident { ItemStack { item_id: a.item_id, count: 1, data: a.held } } else { ItemStack { item_id: ITEM_ARROW, count: 1 } }
+            let back = pickup_stack(a)
             let (added, _) = hotbar_add_stack(mut slots[si].conn.hotbar, back)
             if added == 0 { continue }
             sync_inventory(mut slots[si].conn, host)
@@ -864,6 +881,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
             return return_trident(mut slots, mut host, mut a, si)
         }
     }
+    if a.fuse > 0 && a.age_ticks.to_i32() > a.fuse { star_burst(mut slots, mut host, a); return true }
     if a.stuck {
         // It falls again when what held it is gone.
         if !open_air(host, a.in_x.to_f64() + 0.5, a.in_y.to_f64() + 0.5, a.in_z.to_f64() + 0.5) {
@@ -912,6 +930,17 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
                 }
             }
             if is_thrown(a) {
+                if a.fuse > 0 {
+                    if rocket_stars(a.held) == 0u64 { return false }
+                    star_burst(mut slots, mut host, short)
+                    return true
+                }
+                // @derived net/minecraft/world/entity/projectile/SmallFireball.onHitBlock
+                if shot_name(a) == "small_fireball" {
+                    let at = mc_world.BlockPos { x: floor_f64_i32(short.x), y: floor_f64_i32(short.y), z: floor_f64_i32(short.z) }
+                    if empty_at(host, at) { let _ = put_state(mut host, at, fire_for(host, at, 0u32), SET_NOW) }
+                    return true
+                }
                 // It breaks before it moves, so its burst is measured from where the tick found it.
                 thrown_impact(mut slots, mut host, from, 0)
                 return true
@@ -977,6 +1006,13 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     // Water holds back an arrow and a bottle; a trident flies through it.
     let wet: bool = !a.trident && (facts_at(host, a.dim, from.x, from.y, from.z) & FACT_WATER) != 0u16
     let kind = if is_thrown(a) { shot_name(a) } else { "" }
+    // @derived net/minecraft/world/entity/projectile/AbstractHurtingProjectile.tick
+    if kind == "small_fireball" {
+        fireball_speed(mut a, (speed + 0.1) * (if wet { 0.8f32 } else { 0.95f32 }).to_f64())
+        aim_shot(mut a)
+        return false
+    }
+    if a.fuse > 0 { return false }
     let drag: f64 = if kind == "wind_charge" { 1.0 } else if !wet { 0.99 } else if is_thrown(a) { 0.8 } else { 0.6 }
     let gravity: f64 = match kind {
         "experience_bottle" => 0.07,

@@ -5,26 +5,38 @@ fn is_thrown(a: ArrowEntity) -> bool { a.thrown >= 0 || a.potion > 0 }
 
 fn shot_name(a: ArrowEntity) -> str {
     if a.trident { return "trident" }
-    if !is_thrown(a) { return "arrow" }
+    if !is_thrown(a) { return if a.glow_ticks > 0 { "spectral_arrow" } else { "arrow" } }
+    if item_name_1211(a.item_id) == "fire_charge" { return "small_fireball" }
     if a.thrown == ENTITY_TYPE_THROWN_POTION || a.thrown < 0 && a.potion > 0 { return "potion" }
     item_name_1211(a.item_id)
 }
 
 fn shot_type(a: ArrowEntity) -> i32 {
     if a.thrown >= 0 { return a.thrown }
+    if a.glow_ticks > 0 { return mc_world.entity_number("spectral_arrow") ?? ENTITY_TYPE_ARROW }
     if a.trident { ENTITY_TYPE_TRIDENT } else if a.potion > 0 { ENTITY_TYPE_THROWN_POTION } else { ENTITY_TYPE_ARROW }
+}
+
+fn shown_projectile(a: ArrowEntity) -> Option<ItemStack> {
+    if !is_thrown(a) || shot_name(a) == "wind_charge" { return .None }
+    let data = a.held
+    data.potion = a.potion
+    .Some(ItemStack { item_id: a.item_id, count: 1, data })
 }
 
 /// @derived net/minecraft/world/entity/projectile/ThrowableItemProjectile.defineSynchedData
 priv fn thrown_data(a: ArrowEntity, books: BookStore) -> Option<Vec<u8>> {
-    if !is_thrown(a) || shot_name(a) == "wind_charge" { return .None }
+    let .Some(stack) = shown_projectile(a) else { return .None }
     let out = std.bytes.Bytes.with_capacity(32u64)
     write_varint(mut out, a.entity_id)
     out.push_byte(8u8)
     write_varint(mut out, 7)
-    let data = a.held
-    data.potion = a.potion
-    write_wire_slot(mut out, ItemStack { item_id: a.item_id, count: 1, data }, books)
+    write_wire_slot(mut out, stack, books)
+    if a.fuse > 0 {
+        out.push_byte(10u8)
+        write_varint(mut out, 8)
+        out.push_byte(1u8)
+    }
     out.push_byte(0xffu8)
     .Some(std.bytes.Bytes.into_vec(move out))
 }
@@ -114,6 +126,8 @@ priv fn pearl_landing(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: Arrow
 /// @derived net/minecraft/world/entity/projectile/windcharge/WindCharge.explode
 fn thrown_impact(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, target: i32) {
     let kind = shot_name(a)
+    if kind == "small_fireball" { fireball_hit(mut slots, mut host, a, target); return }
+    if kind == "firework_rocket" { star_burst(mut slots, mut host, a); return }
     if kind == "potion" { burst_potion(mut slots, mut host, a, target); return }
     if kind == "experience_bottle" {
         let pos = mc_world.BlockPos { x: floor_f64_i32(a.x), y: floor_f64_i32(a.y), z: floor_f64_i32(a.z) }
