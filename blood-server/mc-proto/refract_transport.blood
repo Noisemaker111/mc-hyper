@@ -64,7 +64,11 @@ pub fn drive_connection(lib: refract.Library, mut slots: Vec<SessionSlot>, idx: 
     slots[idx].conn.lives_by_moves = host.begun_in < TIPPED_SINCE && slots[idx].relay.proto == 47
     let worked = false
     try {
-        if received && slots[idx].relay.mode != refract.M_PASSTHROUGH {
+        // Replies may already be queued when a server tick flushes its output.
+        // Until feed_client runs, rx still uses the client's packet numbers.
+        // For example, 0x10 acknowledges a keepalive in 1.16.5 but asks to
+        // toggle a crafter slot in 1.21.1.
+        if slots[idx].relay.mode != refract.M_PASSTHROUGH && (received || slots[idx].conn.rx.len() > 0u64) {
             let input = std.mem.take(mut slots[idx].conn.rx)
             slots[idx].relay.online = online
             refract.feed_client(lib, mut slots[idx].relay, input.view_of())?

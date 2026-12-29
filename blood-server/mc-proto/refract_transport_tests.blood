@@ -1,0 +1,36 @@
+namespace mc_proto
+
+test "a server flush translates pending foreign replies before dispatch, including split frames" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let lib = load_refract("", "")?
+        let cfg = ServerConfig.default()
+        let shared = build_shared_payloads()
+        let host = WorldHost.generate(0, 1u64)
+        let actions: Vec<ClientAction> = []
+        // These versions use numbers that mean other actions in protocol 767.
+        for proto in [340i32, 754, 758, 763] {
+            let slots: Vec<SessionSlot> = [empty_session_slot()]
+            slots[0].active = true
+            slots[0].conn.phase = .Play
+            slots[0].relay.proto = proto
+            slots[0].relay.mode = refract.M_PLAY
+            slots[0].relay.up = refract.M_PLAY
+            let table = lib.client(proto)
+            let .Some(index) = table.client.packet_by_name("play", "s", "keep_alive") else { assert false; continue }
+            let id = table.client.packets[index].id
+            let nonce = 0x1211_CAFE_0001i64
+            challenge_player(mut slots[0].conn, nonce)
+            let frame = std.bytes.Bytes.new()
+            encode_frame(mut frame, id, time_payload(nonce).view_of(), -1)
+            slots[0].conn.rx.push_bytes(frame.view_of()[0u64..3u64])
+            let _ = drive_connection(lib, mut slots, 0u64, cfg, shared, mut host, false, mut actions)
+            assert !slots[0].conn.should_close && slots[0].conn.common.challenge.is_some()
+            assert slots[0].conn.rx.len() == 0u64 && slots[0].relay.client_rx.len() == 3u64
+            slots[0].conn.rx.push_bytes(frame.view_of()[3u64..frame.len()])
+            let _ = drive_connection(lib, mut slots, 0u64, cfg, shared, mut host, false, mut actions)
+            assert !slots[0].conn.should_close && slots[0].conn.common.challenge.is_none()
+            assert slots[0].conn.keep_alives_acked == 1u64 && actions.is_empty()
+        }
+        host.release()
+    }
+}
