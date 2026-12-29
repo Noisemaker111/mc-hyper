@@ -1,0 +1,172 @@
+/// Riding a saddled pig or strider. The controlling client sends the vehicle position.
+/// Its boost starts on the server and is timed by the mount, even if the rider changes.
+namespace mc_proto
+
+priv const S2C_SET_PASSENGERS: i32 = 95
+priv const S2C_MOVE_VEHICLE: i32 = 49
+
+priv fn steering_item(kind: str) -> str {
+    match kind { "pig" => "carrot_on_a_stick", "strider" => "warped_fungus_on_a_stick", _ => "" }
+}
+
+priv fn pilots(c: ConnState, kind: str) -> bool {
+    let wanted = steering_item(kind)
+    !wanted.is_empty() && (item_name_1211(held_stack(c).item_id) == wanted || item_name_1211(c.offhand.item_id) == wanted)
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundSetPassengersPacket.write
+priv fn seat_changed(mut slots: Vec<SessionSlot>, eid: i32, rider: Option<i32>) {
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, eid)
+    write_varint(mut out, if rider.is_some() { 1 } else { 0 })
+    if rider is .Some(player) { write_varint(mut out, player) }
+    send_in_dim(mut slots, DIM_OVERWORLD, S2C_SET_PASSENGERS, out.view_of())
+}
+
+/// @derived net/minecraft/world/entity/animal/Pig.mobInteract
+/// @derived net/minecraft/world/entity/monster/Strider.mobInteract
+fn take_saddle(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, mi: u64) -> bool {
+    if slots[si].conn.sneaking || slots[si].conn.rides || slots[si].conn.seated_on != 0 { return false }
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[mi] != mc_tick.MOB_LIVING || mv.saddled[mi] == 0u8 || steering_item(mc_tick.mob_kind_name(mv.kind[mi])).is_empty() { return false }
+    let id = mv.id[mi]
+    for other in slots.view_of() { if other.active && other.conn.seated_on == id { return false } }
+    slots[si].conn.seated_on = id
+    seat_changed(mut slots, id, .Some(slots[si].conn.entity_id))
+    did(mut slots[si].conn, Feat { trigger: "started_riding" })
+    true
+}
+
+priv fn leave_seat(mut slots: Vec<SessionSlot>, si: u64) {
+    let id = slots[si].conn.seated_on
+    if id == 0 { return }
+    slots[si].conn.seated_on = 0
+    seat_changed(mut slots, id, .None)
+}
+
+priv fn write_boost(mut out: std.bytes.Bytes, kind: str, length: i32) {
+    out.push_byte(if kind == "pig" { 18u8 } else { 17u8 })
+    write_varint(mut out, 1)
+    write_varint(mut out, length)
+}
+
+/// @derived net/minecraft/world/item/FoodOnAStickItem.use
+/// @derived net/minecraft/world/entity/ItemBasedSteering.boost
+priv fn urge_mount(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, held: ItemStack) -> str {
+    let id = slots[si].conn.seated_on
+    if id != 0 && mob_with_id(host, id) is .Some(mi) {
+        let mv = host.mobs.mobs.view_of()
+        let kind = mc_tick.mob_kind_name(mv.kind[mi])
+        if mv.alive[mi] == mc_tick.MOB_LIVING && mv.saddled[mi] != 0u8 && steering_item(kind) == item_name_1211(held.item_id) && mv.boost_left[mi] == 0 {
+            let random = mob_dice(host, mi)
+            let length = 140 + java_next_int(mut random, 841)
+            keep_dice(mut host, mi, random)
+            let live = host.mobs.mobs.view_of_mut()
+            live.boost_left[mi] = length + 2
+            live.boost_length[mi] = length
+            let out = std.bytes.Bytes.new()
+            write_varint(mut out, id)
+            write_boost(mut out, kind, length)
+            out.push_byte(0xffu8)
+            send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+            wear_held(mut slots[si].conn, if kind == "pig" { 7 } else { 1 }, id, host.books)
+            if held_stack(slots[si].conn).is_empty() {
+                let rod = stack_named("fishing_rod", 1)
+                rod.data = held.data
+                rod.data.damage = 0
+                let at = slots[si].conn.held_slot.to_u64()
+                slots[si].conn.hotbar[at] = rod
+                sync_hotbar_slot(mut slots[si].conn, at, host.books)
+            }
+            return "SUCCESS"
+        }
+    }
+    used(mut slots[si].conn, held)
+    "PASS"
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMoveVehicle
+priv fn ride_move(mut c: ConnState, mut host: WorldHost, payload: [u8]) fails { WireError } {
+    let .Some(mi) = mob_with_id(host, c.seated_on) else { return }
+    let mv = host.mobs.mobs.view_of()
+    let kind = mv.kind[mi]
+    if c.dimension != DIM_OVERWORLD || c.is_dead || mv.saddled[mi] == 0u8 || !pilots(c, mc_tick.mob_kind_name(kind)) { return }
+    let (x, p1) = read_f64_be(payload, 0u64)?
+    let (y, p2) = read_f64_be(payload, p1)?
+    let (z, p3) = read_f64_be(payload, p2)?
+    let (yaw, p4) = read_f32_be(payload, p3)?
+    let (pitch, _) = read_f32_be(payload, p4)?
+    if !(std.f64.abs(x) <= 3.0e7 && std.f64.abs(y) <= 2.0e7 && std.f64.abs(z) <= 3.0e7 && std.f64.abs(yaw.to_f64()) <= 3.402824e38 && std.f64.abs(pitch.to_f64()) <= 3.402824e38) { fail WireError.InvalidData }
+    let dx = x - mv.x[mi]
+    let dy = y - mv.y[mi]
+    let dz = z - mv.z[mi]
+    let r = mob_width(kind) / 2.0
+    let body = Box { lo: [mv.x[mi] - r, mv.y[mi], mv.z[mi] - r], hi: [mv.x[mi] + r, mv.y[mi] + mob_height(kind), mv.z[mi] + r] }
+    let too_fast = dx * dx + dy * dy + dz * dz - mv.vx[mi] * mv.vx[mi] - mv.vy[mi] * mv.vy[mi] - mv.vz[mi] * mv.vz[mi] > 100.0
+    let by = if too_fast { [0.0, 0.0, 0.0] } else { moved_among(host, c.dimension, body, [dx, dy, dz], false) }
+    let missed_y = if std.f64.abs(by[1] - dy) < 0.5 { 0.0 } else { by[1] - dy }
+    if too_fast || (by[0] - dx) * (by[0] - dx) + missed_y * missed_y + (by[2] - dz) * (by[2] - dz) > 0.0625 {
+        let out = std.bytes.Bytes.new()
+        write_f64_be(mut out, mv.x[mi])
+        write_f64_be(mut out, mv.y[mi])
+        write_f64_be(mut out, mv.z[mi])
+        write_f32_be(mut out, mv.yaw[mi])
+        write_f32_be(mut out, mv.pitch[mi])
+        send_packet(mut c, S2C_MOVE_VEHICLE, out.view_of())
+        return
+    }
+    let v = host.mobs.mobs.view_of_mut()
+    v.x[mi] = x
+    v.y[mi] = y
+    v.z[mi] = z
+    v.yaw[mi] = yaw
+    v.pitch[mi] = pitch
+    c.x = x
+    c.y = y + mob_height(kind)
+    c.z = z
+    host.entities_dirty = true
+}
+
+/// @derived net/minecraft/world/entity/Entity.rideTick
+priv fn follow_mount(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
+    let .Some(mi) = mob_with_id(host, slots[si].conn.seated_on) else { leave_seat(mut slots, si); return }
+    let mv = host.mobs.mobs.view_of()
+    if slots[si].conn.sneaking || slots[si].conn.is_dead || slots[si].conn.dimension != DIM_OVERWORLD || mv.alive[mi] != mc_tick.MOB_LIVING || mv.saddled[mi] == 0u8 {
+        leave_seat(mut slots, si)
+        return
+    }
+    slots[si].conn.x = mv.x[mi]
+    slots[si].conn.y = mv.y[mi] + mob_height(mv.kind[mi])
+    slots[si].conn.z = mv.z[mi]
+    slots[si].conn.speed = [0.0; 3]
+}
+
+test "only a matching stick boosts a saddled mount and a worn one becomes a rod" {
+    let host = WorldHost.generate(0, 1u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.entity_id = 101
+    slots[0].conn.game_mode = 0
+    for kind in ["pig", "strider"] {
+        let id = host.mobs.spawn(mc_tick.parse_mob_kind(kind) ?? 0u8, 0.5, 112.0, 0.5)
+        let mi = mob_with_id(host, id) ?? 0u64
+        assert !take_saddle(mut slots, 0u64, host, mi)
+        let v = host.mobs.mobs.view_of_mut()
+        v.saddled[mi] = 1u8
+        assert take_saddle(mut slots, 0u64, host, mi)
+        slots[0].conn.hotbar[0] = stack_named(steering_item(if kind == "pig" { "strider" } else { "pig" }), 1)
+        assert use_in_hand(mut slots, 0u64, mut host) == .Some("PASS")
+        slots[0].conn.hotbar[0] = stack_named(steering_item(kind), 1)
+        assert use_in_hand(mut slots, 0u64, mut host) == .Some("SUCCESS")
+        assert slots[0].conn.hotbar[0].data.damage == (if kind == "pig" { 7 } else { 1 })
+        assert use_in_hand(mut slots, 0u64, mut host) == .Some("PASS")
+        let live = host.mobs.mobs.view_of_mut()
+        live.boost_left[mi] = 0
+        slots[0].conn.hotbar[0].data.damage = stack_max_damage(slots[0].conn.hotbar[0]) - 1
+        assert use_in_hand(mut slots, 0u64, mut host) == .Some("SUCCESS")
+        assert item_name_1211(slots[0].conn.hotbar[0].item_id) == "fishing_rod"
+        leave_seat(mut slots, 0u64)
+    }
+    host.release()
+}

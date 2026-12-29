@@ -658,10 +658,8 @@ priv fn shot_follows(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowE
     blow_follows(mut slots, mut host, b, weapon)
 }
 
-/// The arrow's hit on the first mob or player it goes into on its way from `last`; `from` is the
-/// arrow as the tick began, where a bottle bursts.
-///
-/// @derived net/minecraft/world/entity/projectile/AbstractArrow.onHitEntity
+/// The nearest player or mob intersected along this segment, shared by projectiles and brushes.
+/// @derived net/minecraft/world/entity/projectile/ProjectileUtil.getEntityHitResult
 priv fn first_body(slots: Vec<SessionSlot>, host: WorldHost, last: ArrowEntity, at: ArrowEntity) -> (f64, Option<u64>, Option<u64>) {
     let a = last
     // Whichever body it reaches first, mob or player.
@@ -693,6 +691,10 @@ priv fn first_body(slots: Vec<SessionSlot>, host: WorldHost, last: ArrowEntity, 
     (nearest, struck_player, found)
 }
 
+/// The arrow's hit on the first mob or player it goes into on its way from `last`; `from` is the
+/// arrow as the tick began, where a bottle bursts.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.onHitEntity
 priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity, at: ArrowEntity, last: ArrowEntity, from: ArrowEntity) -> Met {
     let flat: f64 = std.f64.sqrt(a.vx * a.vx + a.vz * a.vz)
     let push: f64 = if flat > 0.0001 { 0.4 / flat } else { 0.0 }
@@ -1079,9 +1081,19 @@ priv fn remove_shot(mut slots: Vec<SessionSlot>, mut host: WorldHost, ai: u64) {
 /// @derived net/minecraft/server/level/ServerLevel.tickNonPassenger
 pub fn step_arrows(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for i in 0u64..slots.len() {
-        if !slots[i].active || slots[i].conn.draw_ticks < 0 { continue }
-        slots[i].conn.draw_ticks += 1
-        winding_sound(mut slots, i, mut host)
+        if !slots[i].active { continue }
+        if slots[i].conn.draw_ticks >= 0 {
+            let held = if slots[i].conn.using_offhand { slots[i].conn.offhand } else { held_stack(slots[i].conn) }
+            if held.item_id == ITEM_BRUSH {
+                brush_tick(mut slots, i, mut host, use_ticks(held.item_id) - slots[i].conn.draw_ticks)
+            }
+            if slots[i].conn.draw_ticks >= 0 {
+                slots[i].conn.draw_ticks += 1
+                winding_sound(mut slots, i, mut host)
+            }
+        }
+        slots[i].conn.previous_yaw = slots[i].conn.yaw
+        slots[i].conn.previous_pitch = slots[i].conn.pitch
     }
     let ai: u64 = host.mech.arrows.len()
     while ai > 0u64 {

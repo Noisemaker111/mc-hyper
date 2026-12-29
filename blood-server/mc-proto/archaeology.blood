@@ -1,0 +1,153 @@
+/// Brushing keeps the direction of the first stroke, even when another player takes over.
+namespace mc_proto
+
+/// @derived net/minecraft/world/item/Items.BRUSH
+priv const ITEM_BRUSH: i32 = 1268
+
+/// At partial tick zero the view vector uses the previous rotation. The eye position is current.
+/// @derived net/minecraft/world/entity/projectile/ProjectileUtil.getHitResultOnViewVector
+priv fn brush_hit(slots: Vec<SessionSlot>, si: u64, host: WorldHost) -> Option<RayHit> {
+    let dim = slots[si].conn.dimension
+    let yaw = slots[si].conn.previous_yaw.to_f64() * DEG
+    let pitch = slots[si].conn.previous_pitch.to_f64() * DEG
+    let reach = if slots[si].conn.game_mode == 1 { 5.0 } else { 4.5 }
+    let eye = match slots[si].conn.shown_pose { 1 | 3 | 4 => 0.4, 5 => 1.27, _ => 1.62 }
+    let from = [slots[si].conn.x, slots[si].conn.y + eye, slots[si].conn.z]
+    let flat = std.f64.cos(pitch) * reach
+    let way = [-std.f64.sin(yaw) * flat, -std.f64.sin(pitch) * reach, std.f64.cos(yaw) * flat]
+    let .Some(hit) = first_block_met(host, dim, from, way, false) else { return .None }
+    let start = ArrowEntity {
+        entity_id: 0, active: true, age_ticks: 0u16, owner: slots[si].conn.entity_id, dim,
+        x: from[0], y: from[1], z: from[2], vx: way[0], vy: way[1], vz: way[2],
+    }
+    let end = start
+    end.x = hit.at[0]
+    end.y = hit.at[1]
+    end.z = hit.at[2]
+    let (_, player, mob) = first_body(slots, host, start, end)
+    if player.is_some() || mob.is_some() { .None } else { .Some(hit) }
+}
+
+/// @derived net/minecraft/world/item/BrushItem.onUseTick
+fn brush_tick(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, left: i32) {
+    let .Some(hit) = brush_hit(slots, si, host) else { stop_using(mut slots[si].conn); return }
+    if (200 - left + 1) % 10 != 5 { return }
+    let dim = slots[si].conn.dimension
+    let state = block_at(host, dim, hit.pos)
+    let brushable = update_kind(state) == ACTS_BRUSHABLE
+    let sound = if brushable { short_name(state).replace("suspicious_", "") } else { "generic" }
+    play_named(mut slots, dim, "item.brush.brushing.$sound", SOURCE_BLOCKS, hit.pos.x.to_f64() + 0.5, hit.pos.y.to_f64() + 0.5, hit.pos.z.to_f64() + 0.5, 1.0f32, 1.0f32, 0)
+    if !brushable { return }
+    host.swap_dim(dim)
+    let done = brush_stroke(mut slots[si].conn, mut host, hit.pos, state, hit.side)
+    host.swap_dim(dim)
+    if done {
+        let other = slots[si].conn.using_offhand
+        if other { cross_hands(mut slots[si].conn) }
+        wear_click(mut slots[si].conn, host)
+        if other { settle_hands(mut slots[si].conn, host.books) }
+    }
+}
+
+/// @derived net/minecraft/world/level/block/entity/BrushableBlockEntity.unpackLootTable
+priv fn uncover_find(mut conn: ConnState, mut host: WorldHost, i: u64) {
+    let name = pd_str(host.block_entities.entries[i].named, "LootTable")
+    let seed = pd_int(host.block_entities.entries[i].named, "LootTableSeed") ?? 0i64
+    if name.is_empty() {
+        name = host.block_entities.entries[i].loot_table.clone()
+        seed = host.block_entities.entries[i].loot_table_seed
+    }
+    if name.is_empty() { return }
+    let ctx = LootContext { rng: host.dice, by_player: true }
+    let items = host.loot.roll_with(mut host.books.extras, name, seed, mut ctx)
+    did(mut conn, Feat { trigger: "player_generates_container_loot", about: name.clone() })
+    host.block_entities.entries[i].named = anvil.NbtCompound.new()
+    host.block_entities.entries[i].loot_table = ""
+    host.block_entities.entries[i].loot_table_seed = 0i64
+    if !items.is_empty() { host.block_entities.entries[i].named.set("item", stack_tag(items[0], host.books)) }
+    host.block_entities.entries[i].dirty_save = true
+}
+
+/// @derived net/minecraft/world/level/block/entity/BrushableBlockEntity.getCompletionState
+priv fn dust_level(count: i32) -> str {
+    if count == 0 { "0" } else if count < 3 { "1" } else if count < 6 { "2" } else { "3" }
+}
+
+/// @derived net/minecraft/world/level/block/entity/BrushableBlockEntity.brush
+priv fn brush_stroke(mut conn: ConnState, mut host: WorldHost, pos: mc_world.BlockPos, state: u32, side: u64) -> bool {
+    let i = host.block_entities.ensure_at(pos, .Brushable)
+    let busy = host.block_entities.entries[i].busy
+    if busy.brushed_from < 0 { busy.brushed_from = side.to_i64().to_i32() }
+    busy.reset_dust = host.world_age + 40i64
+    if host.world_age < busy.next_stroke {
+        host.block_entities.entries[i].busy = busy
+        return false
+    }
+    busy.next_stroke = host.world_age + 10i64
+    busy.strokes += 1
+    host.block_entities.entries[i].busy = busy
+    uncover_find(mut conn, mut host, i)
+    if busy.strokes < 10 {
+        tick_later(mut host, pos, state, 2i64, 0i8)
+        let _ = put_state(mut host, pos, shape_with(state, "dusted", dust_level(busy.strokes)), SET_NOW)
+        return false
+    }
+    // @derived net/minecraft/world/level/block/entity/BrushableBlockEntity.dropContent
+    if host.block_entities.entries[i].named.get_view("item") is .Some(.Compound { compound }) {
+        let stack = read_slot(compound, mut host.books)
+        if !stack.is_empty() {
+            stack.count = std.num.min(stack.count, java_next_int(mut host.dice, 21) + 10)
+            let p = step(pos, busy.brushed_from.to_i64().to_u64())
+            note_drop(mut host, stack, p.x.to_f64() + 0.5, p.y.to_f64() + 0.625, p.z.to_f64() + 0.5)
+            let last = host.drops.items.len() - 1u64
+            host.drops.items[last].vx = 0.0
+            host.drops.items[last].vy = 0.0
+            host.drops.items[last].vz = 0.0
+        }
+    }
+    note_level_event(mut host, 3008, pos, state.to_i32())
+    let _ = put_state(mut host, pos, block_named(short_name(state).replace("suspicious_", "")), SET_NOW)
+    true
+}
+
+/// @derived net/minecraft/world/level/block/entity/BrushableBlockEntity.checkReset
+priv fn settle_dust(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let .Some(i) = host.block_entities.get_index(pos) else { return }
+    let busy = host.block_entities.entries[i].busy
+    if busy.strokes <= 0 { return }
+    if host.world_age >= busy.reset_dust {
+        busy.strokes = std.num.max(0, busy.strokes - 2)
+        busy.reset_dust = host.world_age + 4i64
+        if busy.strokes == 0 { busy.brushed_from = -1; busy.next_stroke = 0i64; busy.reset_dust = 0i64 }
+        host.block_entities.entries[i].busy = busy
+        let _ = put_state(mut host, pos, shape_with(state, "dusted", dust_level(busy.strokes)), SET_NOW)
+    }
+    if busy.strokes > 0 { tick_later(mut host, pos, state, 2i64, 0i8) }
+}
+
+test "dust fades between attempts and ten strokes free the find on the first side" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let conn = empty_session_slot().conn
+        let p = mc_world.BlockPos { x: 5, y: 116, z: 6 }
+        let _ = try host.set_block(step(p, DOWN), block_named("stone"))
+        let _ = try host.set_block(p, block_named("suspicious_gravel"))
+        let at = host.block_entities.ensure_at(p, .Brushable)
+        host.block_entities.entries[at].named.set("item", stack_tag(stack_named("emerald", 1), host.books))
+        assert !brush_stroke(mut conn, mut host, p, get_block_or_air(host, p), UP)
+        assert !brush_stroke(mut conn, mut host, p, get_block_or_air(host, p), WEST)
+        assert host.block_entities.entries[at].busy.strokes == 1
+        host.world_age += 40i64
+        block_tick(mut host, p, get_block_or_air(host, p))
+        assert shape_prop(get_block_or_air(host, p), "dusted") == "0"
+        for n in 0i32..10i32 {
+            host.world_age += 10i64
+            let done = brush_stroke(mut conn, mut host, p, get_block_or_air(host, p), if n == 0 { EAST } else { UP })
+            assert done == (n == 9)
+        }
+        assert get_block_or_air(host, p) == block_named("gravel")
+        assert host.drops.items.len() == 1u64 && host.drops.items[0].x == 6.5
+        assert dropped_stack(host.drops.items[0]) == stack_named("emerald", 1)
+        host.release()
+    }
+}
