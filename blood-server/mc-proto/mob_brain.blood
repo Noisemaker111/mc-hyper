@@ -130,7 +130,7 @@ priv fn remember_number(mut host: WorldHost, mi: u64, mut b: MobBrain, key: str,
     if !saved_memory(key) { return }
     let tag: anvil.NbtTag = match key {
         "last_woken" | "last_slept" | "last_worked_at_poi" => .Long { v: value },
-        "is_pregnant" | "is_emerging" | "is_in_water" | "is_sniffing" | "dig_cooldown" | "touch_cooldown" | "breeze_shoot" | "breeze_leaving_water" | "recent_projectile" => .Compound { compound: anvil.NbtCompound.new() },
+        "is_pregnant" | "is_emerging" | "is_in_water" | "is_sniffing" | "dig_cooldown" | "touch_cooldown" | "roar_sound_cooldown" | "sonic_boom_sound_cooldown" | "breeze_shoot" | "breeze_leaving_water" | "recent_projectile" => .Compound { compound: anvil.NbtCompound.new() },
         _ => if key.ends_with("_ticks") || key == "long_jump_cooling_down" { anvil.NbtTag.Int { v: value.to_i32() } } else { anvil.NbtTag.Byte { v: value.to_i8() } },
     }
     brain_remember(mut host, mi, "minecraft:${key}", move tag, ttl)
@@ -624,6 +624,9 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
                 let .Some(t) = sighted_again(slots, host, who.entity) else { return false }
                 if far_apart(from, [t.x, t.y, t.z]) >= 25.0 { return false }
                 m.brain.known.insert("look_target", who)
+                let spd: f32 = std.f64.sqrt(0.1875 * walking_speed(mut host, mi) * m.walk.speed_factor).to_f32()
+                m.walk.forward = 0.0f32 - spd
+                m.walk.op = MOVE_STRAFE
                 return true
             }
             if kind == "piglin" && n.activity == "idle" {
@@ -963,9 +966,14 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         },
         "Roar" => {
             if !m.brain.known.contains("roar_target") { return false }
+            n.delay = 25
+            m.brain.pose_change = "roar_start"
         },
         "SonicBoom" => {
             if !m.brain.known.contains("attack_target") || m.brain.known.contains("sonic_boom_cooldown") { return false }
+            remember_number(mut host, mi, mut m.brain, "sonic_boom_sound_cooldown", 1i64, 61i64)
+            n.delay = 34
+            m.brain.pose_change = "sonic_charge"
         },
         "Emerging" => {
             if !m.brain.known.contains("is_emerging") { return false }
@@ -1152,6 +1160,27 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             if m.brain.known.contains("ram_cooldown_ticks") { return false }
             n.delay -= 1
             return n.delay > 0
+        },
+        "Roar" => {
+            if !m.brain.known.contains("roar_target") { return false }
+            if n.delay > 0 {
+                n.delay -= 1
+                if n.delay == 0 {
+                    remember_number(mut host, mi, mut m.brain, "roar_sound_cooldown", 1i64, 61i64)
+                    m.brain.pose_change = "roar"
+                }
+            }
+        },
+        "SonicBoom" => {
+            let target = recall(m.brain, "attack_target")
+            if target.entity == 0 { return false }
+            if sighted_again(slots, host, target.entity) is .Some(at) {
+                look_at(mut m, at.x, at.y, at.z, 10.0f32, 40.0f32)
+            }
+            if n.delay > 0 {
+                n.delay -= 1
+                if n.delay == 0 { m.brain.pose_change = "sonic_boom" }
+            }
         },
         "DoNothing" => {},
         _ => return false,
@@ -1371,6 +1400,11 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             let wsnd: str = if m.brain.pose_change == "digging" { "entity.warden.dig" } else if m.brain.pose_change == "emerging" { "entity.warden.emerge" } else { "entity.warden.sniff" }
             play_named(mut slots, DIM_OVERWORLD, wsnd, SOURCE_HOSTILE, mv_w.x[mi], mv_w.y[mi], mv_w.z[mi], 5.0f32, 1.0f32, 0)
         }
+    }
+    if kind == "warden" && (m.brain.pose_change == "sonic_charge" || m.brain.pose_change == "sonic_boom" || m.brain.pose_change == "roar" || m.brain.pose_change == "roar_start") {
+        let act: str = m.brain.pose_change.clone()
+        m.brain.pose_change = ""
+        nz_warden_action(mut slots, mut host, mi, mut m, act)
     }
     if kind == "goat" && m.brain.pose_change == "prepare_ram" {
         m.brain.pose_change = ""

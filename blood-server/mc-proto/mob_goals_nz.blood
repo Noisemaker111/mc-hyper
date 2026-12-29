@@ -237,6 +237,16 @@ pub fn nz_write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) 
         write_varint(mut out, 0)
         out.push_byte(32u8 | (if burning { 1u8 } else { 0u8 }))
     }
+    if kname == "polar_bear" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
+        for g in host.mech.minds[mi].goals.view_of() {
+            if g.sort == MELEE && g.running && g.chance > 0.5f32 {
+                out.push_byte(17u8)
+                write_varint(mut out, 8)
+                out.push_byte(1u8)
+                break
+            }
+        }
+    }
     if kname == "panda" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
         for g in host.mech.minds[mi].goals.view_of() {
             if g.sort == PANDA_SIT && g.running && g.level {
@@ -581,6 +591,32 @@ pub fn nz_wolf_avoid_llama(host: WorldHost, mi: u64, mut dice: JavaRandom, other
     strength >= java_next_int(mut dice, 5)
 }
 
+/// @derived net/minecraft/world/entity/ai/behavior/warden/Roar
+/// @derived net/minecraft/world/entity/ai/behavior/warden/SonicBoom
+pub fn nz_warden_action(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, act: str) {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, wx, wy, wz): (i32, f64, f64, f64) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    let quiet: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
+    if act == "sonic_charge" {
+        if !quiet { play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.warden.sonic_charge", SOURCE_HOSTILE, wx, wy, wz, 3.0f32, 1.0f32, 0) }
+    } else if act == "sonic_boom" {
+        if !quiet { play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.warden.sonic_boom", SOURCE_HOSTILE, wx, wy, wz, 3.0f32, 1.0f32, 0) }
+    } else if act == "roar" {
+        if !quiet { play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.warden.roar", SOURCE_HOSTILE, wx, wy, wz, 3.0f32, 1.0f32, 0) }
+    } else if act == "roar_start" {
+        let target = recall(m.brain, "roar_target")
+        if target.entity != 0 {
+            let words: Vec<i32> = []
+            if slot_of(slots, target.entity) is .Some(si) {
+                words = uuid_ints(slots[si].conn.uuid.view_of())
+            } else if host.mobs.find_index_by_id(target.entity) is .Some(ti) {
+                words = mob_uuid_words(host, target.entity)
+            }
+            if !words.is_empty() { warden_add_anger(mut host, mi, words, 20) }
+        }
+    }
+}
+
 /// @derived net/minecraft/world/entity/ai/goal/RangedBowAttackGoal.tick
 pub fn nz_bow_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
     let .Some(at) = sighted_again(slots, host, m.target) else { return }
@@ -599,5 +635,121 @@ pub fn nz_bow_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         g.age = 0
         m.fire_at = at.id
         m.fire_power = 1.0f32
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/PolarBear$PolarBearMeleeAttackGoal.checkAndPerformAttack
+pub fn nz_polar_bear_melee(host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, at: Sighted, sees: bool) -> bool {
+    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) != "polar_bear" { return false }
+    if g.cooldown == 0 && sees && reaches_body(host, mi, at) {
+        m.strike = at.id
+        g.cooldown = 20
+        g.chance = 0.0f32
+        return true
+    }
+    let tw: f64 = if host.mobs.find_index_by_id(at.id) is .Some(ti) {
+        mob_width(host.mobs.mobs.view_of().kind[ti]) * age_scale(host, ti)
+    } else { 0.6 }
+    let d2: f64 = far_apart(brain_feet(host, mi), [at.x, at.y, at.z])
+    let lim: f64 = (tw + 3.0) * (tw + 3.0)
+    if d2 < lim {
+        if g.cooldown <= 0 {
+            g.chance = 0.0f32
+            g.cooldown = 20
+        }
+        if g.cooldown <= 10 {
+            g.chance = 1.0f32
+            if g.interval_min <= 0 {
+                g.interval_min = 40
+                m.spell_cast = 18u8
+            }
+        }
+    } else {
+        g.cooldown = 20
+        g.chance = 0.0f32
+    }
+    true
+}
+
+/// @derived net/minecraft/world/entity/animal/Rabbit.customServerAiStep
+/// @derived net/minecraft/world/entity/animal/Rabbit$RabbitMoveControl.tick
+pub fn nz_rabbit_hop(mut host: WorldHost, mi: u64, mut m: Mind) {
+    let (x, y, z, grounded): (f64, f64, f64, bool) = {
+        let mv = host.mobs.mobs.view_of()
+        (mv.x[mi], mv.y[mi], mv.z[mi], mv.on_ground[mi] != 0u8)
+    }
+    if m.jump_wait > 0 { m.jump_wait -= 1 }
+    if grounded {
+        if m.walk.op == MOVE_JUMPS {
+            m.walk.op = MOVE_WAITS
+            m.walk.forward = 0.0f32
+            m.jump_wait = if m.walk.pace < 2.2 { 10 } else { 1 }
+        }
+        if m.jump_wait == 0 && (!walk_done(m.walk) || m.walk.op == MOVE_TO) {
+            let (wx, wy, wz): (f64, f64, f64) = (m.walk.wanted[0u64], m.walk.wanted[1u64], m.walk.wanted[2u64])
+            let (dx, dz): (f64, f64) = (wx - x, wz - z)
+            if dx * dx + dz * dz > 1.0e-5 {
+                let wanted: f32 = (game_atan2(dz, dx) * 57.2957763671875).to_f32() - 90.0f32
+                let turn = host.mobs.mobs.view_of_mut()
+                turn.yaw[mi] = wanted
+            }
+            let power: f64 = if wy > y + 0.5 { 0.5 } else if m.walk.pace <= 0.6 { 0.2 } else { 0.3 }
+            let speed: f32 = (m.walk.pace * walking_speed(mut host, mi) * m.walk.speed_factor).to_f32()
+            let mv = host.mobs.mobs.view_of_mut()
+            mv.vy[mi] = power
+            m.walk.op = MOVE_JUMPS
+            m.walk.forward = speed
+            m.spell_cast = 19u8
+        } else {
+            m.walk.forward = 0.0f32
+        }
+    } else if m.walk.op == MOVE_JUMPS {
+        m.walk.forward = (m.walk.pace * walking_speed(mut host, mi) * m.walk.speed_factor).to_f32()
+    } else {
+        m.walk.forward = 0.0f32
+    }
+    if m.swim_jump { jump(mut host, mut m, mi) }
+}
+
+/// Per-tick N-Z mob state maintenance (e.g. GlowSquid DarkTicksRemaining decay).
+///
+/// @derived net/minecraft/world/entity/GlowSquid.aiStep
+pub fn nz_tick_extras(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, kind: u8, eid: i32) {
+    let kname = mc_tick.mob_kind_name(kind)
+    if kname == "glow_squid" {
+        let dark: i32 = (pd_int(mob_tags(host, mi), "DarkTicksRemaining") ?? 0i64).to_i32()
+        if dark > 0 {
+            set_mob_tag(mut host, mi, "DarkTicksRemaining", anvil.NbtTag.Int { v: dark - 1 })
+            host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
+        }
+    }
+    if kname == "rabbit" && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid && host.mech.minds[mi].spell_cast == 19u8 {
+        host.mech.minds[mi].spell_cast = 0u8
+        let (silent, rx, ry, rz): (bool, f64, f64, f64) = {
+            let mv = host.mobs.mobs.view_of()
+            (mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8, mv.x[mi], mv.y[mi], mv.z[mi])
+        }
+        if !silent {
+            let (vol, pitch) = mob_pitch(mut host, mi)
+            play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.rabbit.jump", mob_sound_source(kind), rx, ry, rz, vol, pitch * 0.8f32, 0)
+        }
+    }
+    if kname == "polar_bear" && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid {
+        for gi in 0u64..host.mech.minds[mi].goals.len() {
+            if host.mech.minds[mi].goals[gi].sort == MELEE && host.mech.minds[mi].goals[gi].interval_min > 0 {
+                host.mech.minds[mi].goals[gi].interval_min -= 1
+            }
+        }
+        if host.mech.minds[mi].spell_cast == 18u8 {
+            host.mech.minds[mi].spell_cast = 0u8
+            let (silent, px, py, pz): (bool, f64, f64, f64) = {
+                let mv = host.mobs.mobs.view_of()
+                (mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8, mv.x[mi], mv.y[mi], mv.z[mi])
+            }
+            if !silent {
+                let (vol, pitch) = mob_pitch(mut host, mi)
+                play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.polar_bear.warning", mob_sound_source(kind), px, py, pz, vol, pitch, 0)
+            }
+        }
     }
 }

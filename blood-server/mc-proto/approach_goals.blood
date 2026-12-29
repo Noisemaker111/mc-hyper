@@ -710,6 +710,10 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     }
     if g.sort == TURTLE_WATER {
         if host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || has_tag(host, mi, "HasEgg") { return false }
+        if !g.running {
+            if g.cooldown > 0 { g.cooldown -= 1; return false }
+            g.cooldown = (200 + java_next_int(mut dice, 200) + 1) / 2
+        }
         return water_near(host, mi, 5).is_some()
     }
     if g.sort == TURTLE_HOME || g.sort == TURTLE_TRAVEL {
@@ -903,6 +907,13 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         return
     }
     if g.sort == SWELL {
+        m.swell += m.swell_dir
+        if m.swell < 0 { m.swell = 0 }
+        if m.swell >= 30 {
+            m.swell = 30
+            m.swell_boom = true
+            return
+        }
         let dir: i32 = -1
         if m.target != 0 {
             if sighted_again(slots, host, m.target) is .Some(at) {
@@ -915,12 +926,6 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
             m.swell_dir = dir
             m.swell_dir_changed = true
             if dir > 0 && m.swell == 0 { m.swell_primed = true }
-        }
-        m.swell += m.swell_dir
-        if m.swell < 0 { m.swell = 0 }
-        if m.swell >= 30 {
-            m.swell = 30
-            m.swell_boom = true
         }
         return
     }
@@ -1160,9 +1165,11 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         keep_dice(mut host, mi, dice)
     }
     g.cooldown = std.num.max(0, g.cooldown - 1)
-    if g.cooldown == 0 && sees && reaches_body(host, mi, at) {
-        m.strike = at.id
-        g.cooldown = 20
+    if !nz_polar_bear_melee(host, mi, mut m, mut g, at, sees) {
+        if g.cooldown == 0 && sees && reaches_body(host, mi, at) {
+            m.strike = at.id
+            g.cooldown = 20
+        }
     }
     g.age += 1
     show_attack(mut host, mi, mut m, g.whom != 1u8 || g.age >= 5 && g.cooldown < 10)

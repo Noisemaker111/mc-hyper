@@ -5,6 +5,7 @@ namespace mc_proto
 priv const MOVE_WAITS: u8 = 0u8
 priv const MOVE_TO: u8 = 1u8
 priv const MOVE_JUMPS: u8 = 2u8
+priv const MOVE_STRAFE: u8 = 3u8
 
 /// What one mob's navigation and move control hold.
 ///
@@ -355,7 +356,7 @@ pub fn walk_tick(host: WorldHost, mut w: Walk, mi: u64) {
     w.ticks += 1
     if walk_done(w) { return }
     let mv = host.mobs.mobs.view_of()
-    let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+    let (x, y, z, kind, eid_m): (f64, f64, f64, u8, i32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi], mv.id[mi])
     let grounded: bool = mv.on_ground[mi] != 0u8
     let feet: [f64; 3] = [x, std.f64.floor(y + 0.5), z]
     let wide: f32 = (mob_width(kind) * age_scale(host, mi)).to_f32()
@@ -415,7 +416,7 @@ pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
     if waiting { w.op = MOVE_TO }
     let speed: f32 = if waiting { 0.0f32 } else { (w.pace * walking_speed(mut host, mi) * w.speed_factor).to_f32() }
     let mv = host.mobs.mobs.view_of()
-    let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+    let (x, y, z, kind, eid_m): (f64, f64, f64, u8, i32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi], mv.id[mi])
     let yaw: f32 = mv.yaw[mi]
     let grounded: bool = mv.on_ground[mi] != 0u8
     let wet_now: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
@@ -554,7 +555,6 @@ pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
             w.forward = std.f32.max(w.forward / 2.0f32, 0.06f32)
         }
         if w.op == MOVE_TO && !walk_done(w) {
-            w.op = MOVE_WAITS
             let (dx, dy, dz): (f64, f64, f64) = (w.wanted[0u64] - x, w.wanted[1u64] - y, w.wanted[2u64] - z)
             let dist: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
             if dist < 1.0e-5 {
@@ -567,18 +567,47 @@ pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
             let turn = host.mobs.mobs.view_of_mut()
             turn.yaw[mi] = turned
             w.forward = w.forward + (speed - w.forward) * 0.125f32
-            if wet_now {
-                turn.vy[mi] += w.forward.to_f64() * (dy / dist) * 0.1
-            }
+            turn.vy[mi] += w.forward.to_f64() * (dy / dist) * 0.1
             return false
         }
         w.forward = 0.0f32
         return false
     }
     w.up = 0.0f32
-    if is_fish(mob_name) && mob_name != "tadpole" && mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].eyes_wet {
-        let up = host.mobs.mobs.view_of_mut()
-        up.vy[mi] += 0.005
+    // @derived net/minecraft/world/entity/monster/Drowned$DrownedMoveControl.tick
+    if mob_name == "drowned" && !grounded {
+        let sink = host.mobs.mobs.view_of_mut()
+        sink.vy[mi] -= 0.008
+    }
+    // @derived net/minecraft/world/entity/animal/AbstractFish$FishMoveControl.tick
+    if is_fish(mob_name) && mob_name != "tadpole" {
+        if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid_m && host.mech.mob_exposure[mi].eyes_wet {
+            let up = host.mobs.mobs.view_of_mut()
+            up.vy[mi] += 0.005
+        }
+        if w.op == MOVE_TO && !walk_done(w) {
+            w.forward += (speed - w.forward) * 0.125f32
+            let (dx, dy, dz): (f64, f64, f64) = (w.wanted[0u64] - x, w.wanted[1u64] - y, w.wanted[2u64] - z)
+            if dy != 0.0 {
+                let distance = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                let turn = host.mobs.mobs.view_of_mut()
+                turn.vy[mi] += w.forward.to_f64() * (dy / distance) * 0.1
+            }
+            if dx != 0.0 || dz != 0.0 {
+                let wanted: f32 = (game_atan2(dz, dx) * 57.2957763671875).to_f32() - 90.0f32
+                let turned: f32 = turned_towards(yaw, wanted, 90.0f32)
+                if turned < 0.0f32 { turned += 360.0f32 } else if turned > 360.0f32 { turned -= 360.0f32 }
+                let turn = host.mobs.mobs.view_of_mut()
+                turn.yaw[mi] = turned
+            }
+        } else {
+            w.forward = 0.0f32
+        }
+        return false
+    }
+    if w.op == MOVE_STRAFE {
+        w.op = MOVE_WAITS
+        return false
     }
     if w.op == MOVE_JUMPS {
         w.forward = speed
@@ -631,5 +660,5 @@ pub fn walk_push(host: WorldHost, mi: u64) -> Option<([f64; 3], f32)> {
     if forward == 0.0f32 && up == 0.0f32 { return .None }
     let turn: f32 = host.mobs.mobs.view_of().yaw[mi] * (std.f64.PI.to_f32() / 180.0f32)
     let ahead: f64 = (forward * 0.98f32).to_f64()
-    .Some(([0.0 - ahead * std.f32.to_f64(game_sin(turn)), (up * 0.98f32).to_f64(), ahead * std.f32.to_f64(game_cos(turn))], forward))
+    .Some(([0.0 - ahead * std.f32.to_f64(game_sin(turn)), (up * 0.98f32).to_f64(), ahead * std.f32.to_f64(game_cos(turn))], std.f32.abs(forward)))
 }
