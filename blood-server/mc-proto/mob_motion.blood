@@ -68,7 +68,17 @@ priv fn move_mob_range(mut host: WorldHost, riders: [SessionSlot], first: u64, s
     let went: u64 = 0u64
     for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] == mc_tick.MOB_GONE || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 && mv.alive[mi] != mc_tick.MOB_DYING { continue }
+        if mv.alive[mi] == mc_tick.MOB_GONE { continue }
+        if mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 && mv.alive[mi] != mc_tick.MOB_DYING {
+            let name = mc_tick.mob_kind_name(mv.kind[mi])
+            if (name == "squid" || name == "glow_squid") && mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER == 0u8 {
+                let sink = host.mobs.mobs.view_of_mut()
+                sink.vx[mi] = 0.0
+                sink.vz[mi] = 0.0
+                sink.vy[mi] = (sink.vy[mi] - 0.08) * 0.9800000190734863
+            }
+            continue
+        }
         if host.chunk_index.lookup(falling_place(mv.x[mi], mv.y[mi], mv.z[mi]).chunk_pos()).is_none() { continue }
         if !host.mech.riders.is_empty() && mob_vehicle(host, mv.id[mi]) != 0 { continue }
         if mv.kind[mi] == mc_tick.MOB_KIND_VILLAGER && mob_tags(host, mi).contains("SleepingX") { continue }

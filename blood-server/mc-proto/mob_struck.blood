@@ -39,6 +39,20 @@ pub fn own_way(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: 
     let shot: bool = hit.direct_eid != 0 && (hit.source == DAMAGE_TYPE_ARROW || hit.source == DAMAGE_TYPE_TRIDENT)
     match name {
         "armadillo" if curled(host, mi) => return .Goes { damage: std.num.max(0.0f32, (hit.dmg - 1.0f32) / 2.0f32) },
+        "axolotl" => {
+            let mv = host.mobs.mobs.view_of()
+            if mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) == 0u8 && java_next_int(mut host.dice, 3) == 0 {
+                let prev: f32 = mv.health[mi]
+                let most: f32 = mob_attribute(mut host, mi, ATTR_MAX_HEALTH).to_f32()
+                let play_dead: bool = (java_next_int(mut host.dice, 3).to_f32() < hit.dmg || prev / most < 0.5f32)
+                    && hit.dmg < prev
+                    && (mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || mob_in_water(host, mi))
+                    && (hit.cause_eid != 0 || hit.direct_eid != 0)
+                if play_dead && !memories(host, mi).contains("minecraft:play_dead_ticks") {
+                    brain_remember(mut host, mi, "minecraft:play_dead_ticks", anvil.NbtTag.Int { v: 200 }, 0i64)
+                }
+            }
+        },
         "armor_stand" => return .Over { struck: strike_stand(mut slots, mut host, mi, hit, killer) },
         "ender_dragon" => {
             // Whatever hits the body: only its head takes the whole of it.

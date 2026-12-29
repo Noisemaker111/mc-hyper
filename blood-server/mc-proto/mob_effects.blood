@@ -228,10 +228,13 @@ priv fn effects_for_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, only:
         if only is .Some(id) && id != eid { host.mech.health_due.push((eid, most, wait)); continue }
         if wait > 0 {
             host.mech.health_due.push((eid, most, wait - 1))
-        } else if host.mobs.find_index_by_id(eid) is .Some(mi) && host.mobs.mobs.view_of().health[mi] >= most {
-            let mv = host.mobs.mobs.view_of_mut()
-            mv.health[mi] = most
-            send_mob_data(mut slots, host, mi)
+        } else if host.mobs.find_index_by_id(eid) is .Some(mi) {
+            let actual_most: f32 = mob_attribute(mut host, mi, ATTR_MAX_HEALTH).to_f32()
+            if host.mobs.mobs.view_of().health[mi] > actual_most && actual_most == most {
+                let mv = host.mobs.mobs.view_of_mut()
+                mv.health[mi] = actual_most
+                send_mob_data(mut slots, host, mi)
+            }
         }
     }
     // Oldest first: a bite and a heal of the same tick leave a mob at its last point healed.
