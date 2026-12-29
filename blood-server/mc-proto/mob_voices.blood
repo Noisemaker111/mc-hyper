@@ -13,6 +13,15 @@ pub fn mob_dice(host: WorldHost, mi: u64) -> JavaRandom { JavaRandom { seed: hos
 pub fn keep_dice(mut host: WorldHost, mi: u64, dice: JavaRandom) {
     let mv = host.mobs.mobs.view_of_mut()
     mv.dice[mi] = dice.seed
+    let eid = mv.id[mi]
+    let kname = mc_tick.mob_kind_name(mv.kind[mi])
+    if (kname == "slime" || kname == "magma_cube") && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid && host.mech.minds[mi].slime.yaw == 0.0f32 {
+        let r = dice
+        let _ = next_double(mut r)
+        let _ = next_double(mut r)
+        let rad: f32 = (next_double(mut r) * 6.2831854820251465).to_f32()
+        host.mech.minds[mi].slime.yaw = 180.0f32 * rad / std.f64.PI.to_f32()
+    }
 }
 
 /// The tags the mob came with or was given, those this server keeps no other way.
@@ -65,7 +74,7 @@ pub fn mob_idle_voice(mut host: WorldHost, mi: u64) -> str {
     match mc_tick.mob_kind_name(mv.kind[mi]) {
         "drowned" | "dolphin" => if mob_in_water(host, mi) { "${plain}_water" } else { plain },
         "guardian" | "elder_guardian" => if mob_in_water(host, mi) { plain.replace("_land", "") } else { plain },
-        "axolotl" => if mob_in_water(host, mi) { "entity.axolotl.idle_water" } else { plain },
+        "axolotl" => if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.known.contains("play_dead_ticks") { "" } else if mob_in_water(host, mi) { "entity.axolotl.idle_water" } else { plain },
         "skeleton_horse" => if mob_in_water(host, mi) { "entity.skeleton_horse.ambient_water" } else { plain },
         "turtle" => if grounded && !young && !mob_in_water(host, mi) { plain } else { "" },
         "breeze" => if grounded { plain } else { "entity.breeze.idle_air" },
@@ -100,7 +109,8 @@ pub fn mob_idle_voice(mut host: WorldHost, mi: u64) -> str {
             if purrs { "entity.cat.purreow" } else { "entity.cat.ambient" }
         },
         "piglin" => if mob_target(host, mi) != 0 { "" } else if (mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED)) == 0u8 && !tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") { "entity.piglin.retreat" } else { plain },
-        "zoglin" | "piglin_brute" => if mob_target(host, mi) != 0 { "entity.${mc_tick.mob_kind_name(mv.kind[mi])}.angry" } else { plain },
+        "piglin_brute" => if mob_target(host, mi) != 0 { "" } else { plain },
+        "zoglin" => if mob_target(host, mi) != 0 { "entity.zoglin.angry" } else { plain },
         "zombified_piglin" => if mob_target(host, mi) != 0 || (pd_int(mob_tags(host, mi), "AngerTime") ?? 0i64) > 0i64 { "entity.zombified_piglin.angry" } else { plain },
         "hoglin" => if (mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED)) != 0u8 || tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") { "entity.hoglin.ambient" } else { "entity.hoglin.retreat" },
         "villager" => if mob_tags(host, mi).contains("SleepingX") { "" } else { plain },

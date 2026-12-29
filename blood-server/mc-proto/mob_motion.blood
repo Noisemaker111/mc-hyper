@@ -123,10 +123,11 @@ priv fn move_mob_range(mut host: WorldHost, riders: [SessionSlot], first: u64, s
         let after = host.mobs.mobs.view_of()
         let name = mc_tick.mob_kind_name(after.kind[mi])
         if (name == "squid" || name == "glow_squid") && after.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER == 0u8 {
+            let vy_base: f64 = if after.on_ground[mi] != 0u8 && after.vy[mi] < 0.0 { 0.0 } else { after.vy[mi] }
             let sink = host.mobs.mobs.view_of_mut()
             sink.vx[mi] = 0.0
             sink.vz[mi] = 0.0
-            sink.vy[mi] = (sink.vy[mi] - 0.08) * 0.9800000190734863
+            sink.vy[mi] = (vy_base - 0.08) * 0.9800000190734863
         }
         if thinking {
             let mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
@@ -214,10 +215,11 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     // Frog.travel and Axolotl.travel use the mob's own speed and damp all three axes equally.
     let amphibian: bool = wet && (name == "frog" || name == "axolotl")
     let fins = wet && is_fish(name)
+    let drowned_swim = false
     let guardian = wet && (name == "guardian" || name == "elder_guardian" || name == "turtle")
     let dolphin = wet && name == "dolphin"
-    let swimming = amphibian || fins || guardian || dolphin
-    let grip: f32 = if fins { 0.01f32 } else if guardian { 0.1f32 } else if goes == HOVERS || amphibian || dolphin {
+    let swimming = amphibian || fins || guardian || dolphin || drowned_swim
+    let grip: f32 = if fins || drowned_swim { 0.01f32 } else if guardian { 0.1f32 } else if goes == HOVERS || amphibian || dolphin {
         speed
     } else if wet || lava {
         0.02f32
@@ -266,7 +268,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
         v[0u64] *= keep
         v[2u64] *= keep
         v[1u64] = if swimming {
-            let sinks = !amphibian && mob_target(host, mi) == 0 && (name == "turtle" || !guardian || speed == 0.0f32)
+            let sinks = !amphibian && !drowned_swim && mob_target(host, mi) == 0 && (name == "turtle" || !guardian || speed == 0.0f32)
             v[1u64] * keep - (if sinks { 0.005 } else { 0.0 })
         } else if wet {
             fluid_fall(v[1u64] * 0.800000011920929, falling, if goes == WALKS { 0.08 } else { 0.0 })
@@ -285,7 +287,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
             (v[1u64] - 0.08) * 0.9800000190734863
         }
         // Wings slow a hen's or a parrot's fall.
-        if !lands && v[1u64] < 0.0 && !wet && (kind == mc_tick.MOB_KIND_CHICKEN || kind == mc_tick.MOB_KIND_PARROT) { v[1u64] *= 0.6 }
+        if !lands && v[1u64] < 0.0 && (kind == mc_tick.MOB_KIND_CHICKEN || kind == mc_tick.MOB_KIND_PARROT) { v[1u64] *= 0.6 }
     }
     if steers && bumped && (lands || wet) {
         // One block up is a jump; a wall ends the walk.
@@ -326,7 +328,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
         if enters || wet {
             let e = host.mech.mob_exposure[mi]
             e.doused = false
-            e.fallen = if got[1u64] < 0.0 { (0.0 - got[1u64]).to_f32() } else { 0.0f32 }
+            e.fallen = if got[1u64] < 0.0 && counts_fall(name) { (0.0 - got[1u64]).to_f32() } else { 0.0f32 }
             if enters && e.sampled {
                 e.splash_pitch = splash_pitch(mut host, mi)
             }

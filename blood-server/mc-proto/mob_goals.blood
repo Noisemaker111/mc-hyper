@@ -102,6 +102,7 @@ pub struct Mind {
     pub mouth_open: i32 = 0
     pub standing: i32 = 0
     pub stand_sound: bool = false
+    pub puff_sound: bool = false
     pub eat_start: bool = false
     pub bite: bool = false
     pub height_wait: i32 = 0
@@ -224,6 +225,13 @@ priv fn goals_of(kind: u8) -> Vec<Goal> {
         let spring = slime_goal(words[3])
         if spring != 0u8 { goals.push(Goal { sort: spring, priority }); continue }
         if words[3] == "EatBlockGoal" { goals.push(Goal { sort: EAT_GRASS, priority }); continue }
+        if words[3] == "Silverfish$$SilverfishMergeWithStoneGoal" { goals.push(Goal { sort: SILVERFISH_MERGE, priority }); continue }
+        if words[3] == "UseItemGoal" {
+            let second = false
+            for prev in goals.view_of() { if prev.sort == USE_ITEM { second = true } }
+            goals.push(Goal { sort: USE_ITEM, priority, level: second })
+            continue
+        }
         let extra = approach_goal(words[3])
         if extra != 0u8 {
             let args = words[4].split(",")
@@ -233,7 +241,7 @@ priv fn goals_of(kind: u8) -> Vec<Goal> {
                 goals.push(Goal { sort: extra, priority, reach: speed, way, interval_min: aim_number(args[2]), interval_max: aim_number(args[3]) })
                 continue
             }
-            let arm = if words[3] == "ZombieAttackGoal" || words[3].ends_with("DrownedAttackGoal") { 1u8 } else { 0u8 }
+            let arm = if words[3] == "ZombieAttackGoal" || words[3].ends_with("DrownedAttackGoal") { 1u8 } else if words[3] == "Spider$$SpiderAttackGoal" { 2u8 } else { 0u8 }
             let stop = if extra == FOLLOW_OWNER { row_number(args[2]) } else { way }
             goals.push(Goal { sort: extra, priority, reach: speed, way: stop, level: extra == MELEE && way == 1.0, chance: way.to_f32(), whom: arm })
             continue
@@ -408,6 +416,8 @@ pub fn keep_one_goal(mut host: WorldHost, mi: u64, priority: i32, class: str) ->
     let sort: u8 = match class {
         _ if slime_goal(class) != 0u8 => slime_goal(class),
         "EatBlockGoal" => EAT_GRASS,
+        "Silverfish$$SilverfishMergeWithStoneGoal" => SILVERFISH_MERGE,
+        "UseItemGoal" => USE_ITEM,
         "LookAtPlayerGoal" | "InteractGoal" | "Fox$$FoxLookAtPlayerGoal" | "Panda$$PandaLookAtPlayerGoal" => LOOK_AT,
         "RandomLookAroundGoal" => LOOK_AROUND,
         "FloatGoal" | "Fox$$FoxFloatGoal" => FLOAT,
@@ -615,7 +625,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             let goal: Goal = m.goals[at]
             if !goal.running { continue }
             let gives_way: bool = goal.sort != FLOAT && goal.sort != PANIC && goal.sort != AVOID && (hunts || goal.sort == LOOK_AROUND && walks)
-            let continues = if goal.sort >= SLIME_FLOAT && goal.sort <= SLIME_JUMP { slime_ready(slots, host, mi, m, mut goal) } else if goal.sort == EAT_GRASS { goal.left > 0 } else if goal.sort >= MELEE {
+            let continues = if goal.sort >= SLIME_FLOAT && goal.sort <= SLIME_JUMP { slime_ready(slots, host, mi, m, mut goal) } else if goal.sort == EAT_GRASS { goal.left > 0 } else if goal.sort == SILVERFISH_MERGE { !goal.level && !walk_done(m.walk) } else if goal.sort == USE_ITEM { true } else if goal.sort >= MELEE {
                 approaches(slots, mut host, mi, mut m, mut goal, mut dice)
             } else if goal.sort >= PATROL && goal.sort <= HOLD_GROUND {
                 can_raid(slots, mut host, mi, mut m, mut goal, mut dice)
@@ -636,6 +646,8 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
                 PATROL | TAKE_BANNER | RAID_MARCH | RAID_HOMES | CELEBRATE | HOLD_GROUND => can_raid(slots, mut host, mi, mut m, mut goal, mut dice),
                 SLIME_FLOAT | SLIME_TURN | SLIME_ATTACK | SLIME_JUMP => slime_ready(slots, host, mi, m, mut goal),
                 EAT_GRASS => wants_grass(host, mi, mut dice),
+                SILVERFISH_MERGE => nz_silverfish_merge_can_use(mut host, mut m, mut goal, mut dice, mi),
+                USE_ITEM => nz_use_item_can_use(host, m, goal, mi),
                 LEAP => can_leap(slots, host, m, mut goal, mut dice, mi),
                 STAND => can_stand(mut goal, mut dice, m),
                 RESTRICT_SUN => avoids_sun(host, mi),
@@ -664,6 +676,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
                 goal.left = 20
                 m.eat_start = true
             }
+            if goal.sort == USE_ITEM { nz_use_item_start(mut host, mut goal, mi) }
             m.goals[at] = goal
             if goal.sort == MELEE { m.walk = std.mem.replace(mut m.pending_walk, Walk {}) }
             if goal.sort == SIT_DOWN { walk_stop(mut m.walk); m.sitting = true; m.relook = true }
@@ -680,6 +693,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             if goal.sort == LEAP { mob_leap_at(slots, mut host, goal, mi) }
             if goal.sort == STAND { m.standing = 20; m.stand_sound = true }
             if goal.sort == RESTRICT_SUN { m.walk.avoid_sun = true }
+            if goal.sort == SILVERFISH_MERGE { nz_silverfish_merge_start(mut host, mut m, goal, mi) }
             if goal.sort == BUCK || goal.sort == STROLL || goal.sort == PANIC || goal.sort == RETURN_HOME || goal.sort == FLEE_SUN {
                 let to: [f64; 3] = m.stroll_to
                 let _ = walk_to(mut host, mut m.walk, mi, to, goal.reach)
@@ -706,9 +720,17 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             }
             continue
         }
+        if m.goals[at].sort == USE_ITEM {
+            let g = m.goals[at]
+            let dice = mob_dice(host, mi)
+            nz_use_item_tick(mut host, mi, mut m, mut g, mut dice)
+            keep_dice(mut host, mi, dice)
+            m.goals[at] = g
+            continue
+        }
         if m.goals[at].sort >= MELEE {
             let g = m.goals[at]
-            if full || g.sort == MELEE || g.sort == RANGED || g.sort == CLIMB_SNOW || g.sort == STALK || g.sort == SWELL || g.sort == SQUID_SWIM || g.sort == SQUID_FLEE || g.sort == GHAST_LOOK || g.sort == PHANTOM_CIRCLE || g.sort == ILLUSIONER_MIRROR || g.sort == EVOKER_SUMMON { approach_tick(slots, mut host, mi, mut m, mut g) }
+            if full || g.sort == MELEE || g.sort == RANGED || g.sort == CLIMB_SNOW || g.sort == STALK || g.sort == SWELL || g.sort == GHAST_LOOK || g.sort == PHANTOM_CIRCLE || g.sort == ILLUSIONER_MIRROR || g.sort == EVOKER_SUMMON || g.sort == SHULKER_ATTACK || g.sort == CROSSBOW_ATTACK || g.sort == BOW_ATTACK { approach_tick(slots, mut host, mi, mut m, mut g) }
             m.goals[at] = g
             continue
         }
@@ -736,7 +758,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
 /// These goals do their work on start and leave movement to navigation.
 priv fn goal_has_no_tick(sort: u8) -> bool {
     match sort {
-        STROLL | PANIC | LEAP | STAND | RESTRICT_SUN | RETURN_HOME | FLEE_SUN => true,
+        STROLL | PANIC | LEAP | STAND | RESTRICT_SUN | RETURN_HOME | FLEE_SUN | SILVERFISH_MERGE => true,
         _ => false,
     }
 }
@@ -776,10 +798,12 @@ priv fn ends(mut host: WorldHost, mi: u64, mut m: Mind, mut goal: Goal) {
     if goal.sort == MELEE || goal.sort == FOLLOW_OWNER || goal.sort == STALK || goal.sort == SWELL { walk_stop(mut m.walk) }
     if goal.sort == STALK && m.crouching { m.crouching = false; m.changed_crouch = true }
     if goal.sort == SIT_DOWN { m.sitting = false; m.relook = true }
+    if goal.sort == SHULKER_PEEK { nz_shulker_peek_stop(mut host, mi, m) }
+    if goal.sort == SHULKER_ATTACK { nz_shulker_attack_stop(mut host, mi) }
     goal.running = false
     if goal.sort == CELEBRATE { m.celebrating = false; m.changed_pose = true }
     if goal.sort == RESTRICT_SUN { m.walk.avoid_sun = false }
-    if goal.sort == STROLL || goal.sort == TEMPT { walk_stop(mut m.walk) }
+    if goal.sort == STROLL || goal.sort == TEMPT || goal.sort == SILVERFISH_MERGE { walk_stop(mut m.walk) }
     // Half of a hundred ticks, as one asked only every other tick counts.
     if goal.sort == TEMPT { goal.left = 50 }
 }
@@ -879,6 +903,7 @@ priv fn shies(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut goal: 
     let from: (f64, f64) = (feet[0u64] - s.x, feet[2u64] - s.z)
     let .Some(to) = place_towards(mut host, mut dice, mi, who, 16, 7, false, .Some(from)) else { return false }
     if far_apart([s.x, s.y, s.z], to) < least || !who.on_ground && !who.in_water { return false }
+    if mc_tick.mob_kind_name(mv.kind[mi]) == "wolf" && !nz_wolf_avoid_llama(host, mi, mut dice, s.id) { return false }
     goal.seen = s.id
     m.stroll_to = to
     true
@@ -1106,7 +1131,13 @@ priv fn turn_mobs(mut host: WorldHost, first: u64, stop: u64) {
         let goes: bool = (x - m.from_x) * (x - m.from_x) + (z - m.from_z) * (z - m.from_z) > 2.5e-7
         m.from_x = x
         m.from_z = z
-        turn_body(mut m, yaw, goes)
+        let mkind: str = mc_tick.mob_kind_name(mv.kind[mi])
+        if mkind == "endermite" {
+            m.body = yaw
+            if goes { m.head = kept_within(m.head, m.body, m.max_yaw) }
+        } else if mkind != "shulker" {
+            turn_body(mut m, yaw, goes)
+        }
         host.mech.minds[mi] = m
     }
 }

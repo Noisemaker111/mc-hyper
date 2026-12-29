@@ -130,7 +130,7 @@ priv fn remember_number(mut host: WorldHost, mi: u64, mut b: MobBrain, key: str,
     if !saved_memory(key) { return }
     let tag: anvil.NbtTag = match key {
         "last_woken" | "last_slept" | "last_worked_at_poi" => .Long { v: value },
-        "is_pregnant" | "is_emerging" | "is_in_water" | "is_sniffing" | "dig_cooldown" | "breeze_shoot" | "breeze_leaving_water" | "recent_projectile" => .Compound { compound: anvil.NbtCompound.new() },
+        "is_pregnant" | "is_emerging" | "is_in_water" | "is_sniffing" | "dig_cooldown" | "touch_cooldown" | "roar_sound_cooldown" | "sonic_boom_sound_cooldown" | "breeze_shoot" | "breeze_leaving_water" | "recent_projectile" => .Compound { compound: anvil.NbtCompound.new() },
         _ => if key.ends_with("_ticks") || key == "long_jump_cooling_down" { anvil.NbtTag.Int { v: value.to_i32() } } else { anvil.NbtTag.Byte { v: value.to_i8() } },
     }
     brain_remember(mut host, mi, "minecraft:${key}", move tag, ttl)
@@ -443,6 +443,12 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             remember_walk(mut m.brain, to, behavior_arg(n, 1u64), behavior_arg(n, 2u64).to_i32())
         },
         "StartAdmiringItemIfSeen" => {
+            let item = recall(m.brain, "nearest_visible_wanted_item")
+            let loved: bool = false
+            for d in host.drops.items.view_of() {
+                if d.entity_id == item.entity && item_name_1211(d.item_id) == PIGLIN_LOVED { loved = true; break }
+            }
+            if !loved { return false }
             remember_number(mut host, mi, mut m.brain, "admiring_item", 1i64, behavior_arg(n, 0u64).to_i64())
         },
         "StopAdmiringIfItemTooFarAway" | "StopAdmiringIfTiredOfTryingToReachItem" => {
@@ -628,6 +634,9 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
                 let .Some(t) = sighted_again(slots, host, who.entity) else { return false }
                 if far_apart(from, [t.x, t.y, t.z]) >= 25.0 { return false }
                 m.brain.known.insert("look_target", who)
+                let spd: f32 = std.f64.sqrt(0.1875 * walking_speed(mut host, mi) * m.walk.speed_factor).to_f32()
+                m.walk.forward = 0.0f32 - spd
+                m.walk.op = MOVE_STRAFE
                 return true
             }
             if kind == "piglin" && n.activity == "idle" {
@@ -637,8 +646,26 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
                 let id = mob_uuid_words(host, hog)
                 m.brain.known.insert("angry_at", Recollection { entity: hog, until: m.brain.now + 600i64 })
                 brain_remember(mut host, mi, "minecraft:angry_at", anvil.NbtTag.IntArray { items: move id }, 600i64)
+                // StartHuntingHoglin calls setAngerTarget (which calls dontKillAnyMoreHoglinsForAWhile
+                // for Hoglin targets) and then calls dontKillAnyMoreHoglinsForAWhile a second time.
+                let _ = java_next_int(mut host.dice, 1801)
                 let hunt_ttl: i64 = (600 + java_next_int(mut host.dice, 1801)).to_i64()
                 remember_number(mut host, mi, mut m.brain, "hunted_recently", 1i64, hunt_ttl)
+                return true
+            }
+            if kind == "camel" && n.activity == "idle" && a0 == "2.0" {
+                if camel_refuses(host, mi) || m.brain.known.contains("walk_target") { return false }
+                if n.args.len() == 2u64 {
+                    if !m.brain.known.contains("look_target") { return false }
+                    let to = recall(m.brain, "look_target")
+                    remember_walk(mut m.brain, to, behavior_arg(n, 0u64), behavior_arg(n, 1u64).to_i64().to_i32())
+                    return true
+                }
+                let .Some(who) = walker_of(mut host, mi) else { return false }
+                let dice = mob_dice(host, mi)
+                let found = random_place(mut host, mut dice, mi, who, 10, 7, true)
+                keep_dice(mut host, mi, dice)
+                if found is .Some(to) { remember_walk(mut m.brain, Recollection { at: to }, behavior_arg(n, 0u64), 0) }
                 return true
             }
             if kind == "frog" && (n.activity == "idle" || n.activity == "lay_spawn") {
@@ -675,8 +702,9 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             return true
         },
         "WardenAi" => {
-            if !m.brain.known.contains("dig_cooldown") { return false }
-            remember_number(mut host, mi, mut m.brain, "dig_cooldown", 1i64, 1200i64)
+            if m.brain.known.contains("dig_cooldown") {
+                remember_number(mut host, mi, mut m.brain, "dig_cooldown", 1i64, 1200i64)
+            }
             return true
         },
         "TryToSniff" => {
@@ -883,12 +911,14 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         "PlayDead" => {
             if mob_fluid_height(host, mi, FLUID_WATER_KIND) <= 0.0 { return false }
             if !m.brain.known.contains("play_dead_ticks") { return false }
+            host.mech.mob_effects.push(MobEffect { mob_id: m.id, e: ActiveEffect { id: 9, amplifier: 0, ticks: 200 } })
         },
         "LongJumpMidJump" => {
             if !m.brain.known.contains("long_jump_mid_jump") { return false }
         },
         "CrossbowAttack" => {
             if !m.brain.known.contains("attack_target") || !is_crossbow(read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books)) { return false }
+            n.delay = 0
         },
         "Shoot" | "Slide" | "LongJump" | "ShootWhenStuck" => {
             if !m.brain.known.contains("attack_target") { return false }
@@ -929,8 +959,18 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         },
         "PrepareRamNearestTarget" => {
             if m.brain.known.contains("ram_cooldown_ticks") { return false }
-            if !m.brain.known.contains("visible_mobs") {
+            let has_prey = false
+            for s in slots {
+                if s.active && s.conn.phase == ConnPhase.Play && s.conn.game_mode != 3 && s.conn.game_mode != 1 && !s.conn.is_dead {
+                    let d2 = far_apart(brain_feet(host, mi), [s.conn.x, s.conn.y, s.conn.z])
+                    if d2 >= 16.0 && d2 <= 49.0 { has_prey = true; break }
+                }
+            }
+            if !has_prey {
                 remember_number(mut host, mi, mut m.brain, "ram_cooldown_ticks", 600i64, 0i64)
+            } else {
+                n.delay = 22
+                m.brain.pose_change = "prepare_ram"
             }
         },
         "CelebrateVillagersSurvivedRaid" => {
@@ -968,9 +1008,14 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         },
         "Roar" => {
             if !m.brain.known.contains("roar_target") { return false }
+            n.delay = 25
+            m.brain.pose_change = "roar_start"
         },
         "SonicBoom" => {
             if !m.brain.known.contains("attack_target") || m.brain.known.contains("sonic_boom_cooldown") { return false }
+            remember_number(mut host, mi, mut m.brain, "sonic_boom_sound_cooldown", 1i64, 61i64)
+            n.delay = 34
+            m.brain.pose_change = "sonic_charge"
         },
         "Emerging" => {
             if !m.brain.known.contains("is_emerging") { return false }
@@ -1153,7 +1198,37 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             n.delay -= 1
             if n.delay == 11 { m.brain.pose_change = "breeze_shoot" }
         },
-        "PrepareRamNearestTarget" => return m.brain.known.contains("visible_mobs"),
+        "PlayDead" => return mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 && m.brain.known.contains("play_dead_ticks"),
+        "PrepareRamNearestTarget" => {
+            if m.brain.known.contains("ram_cooldown_ticks") { return false }
+            n.delay -= 1
+            return n.delay > 0
+        },
+        "Roar" => {
+            if !m.brain.known.contains("roar_target") { return false }
+            if n.delay > 0 {
+                n.delay -= 1
+                if n.delay == 0 {
+                    remember_number(mut host, mi, mut m.brain, "roar_sound_cooldown", 1i64, 61i64)
+                    m.brain.pose_change = "roar"
+                }
+            }
+        },
+        "SonicBoom" => {
+            let target = recall(m.brain, "attack_target")
+            if target.entity == 0 { return false }
+            if sighted_again(slots, host, target.entity) is .Some(at) {
+                look_at(mut m, at.x, at.y, at.z, 10.0f32, 40.0f32)
+            }
+            if n.delay > 0 {
+                n.delay -= 1
+                if n.delay == 0 { m.brain.pose_change = "sonic_boom" }
+            }
+        },
+        "CrossbowAttack" => {
+            if !m.brain.known.contains("attack_target") || !is_crossbow(read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books)) { return false }
+            nz_brain_crossbow_tick(mut host, mi, mut m, mut n)
+        },
         "DoNothing" => {},
         _ => return false,
     }
@@ -1392,6 +1467,16 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             play_named(mut slots, DIM_OVERWORLD, wsnd, SOURCE_HOSTILE, mv_w.x[mi], mv_w.y[mi], mv_w.z[mi], 5.0f32, 1.0f32, 0)
         }
     }
+    if kind == "warden" && (m.brain.pose_change == "sonic_charge" || m.brain.pose_change == "sonic_boom" || m.brain.pose_change == "roar" || m.brain.pose_change == "roar_start") {
+        let act: str = m.brain.pose_change.clone()
+        m.brain.pose_change = ""
+        nz_warden_action(mut slots, mut host, mi, mut m, act)
+    }
+    if kind == "goat" && m.brain.pose_change == "prepare_ram" {
+        m.brain.pose_change = ""
+        let gsnd: str = if tag_is_on(mob_tags(host, mi), "IsScreamingGoat") { "entity.goat.screaming.prepare_ram" } else { "entity.goat.prepare_ram" }
+        mob_says(mut slots, mut host, mi, gsnd)
+    }
     if kind == "warden" && m.brain.now > 0i64 && m.brain.now % 20i64 == 0i64 {
         warden_decay_anger(mut host, mi)
     }
@@ -1417,6 +1502,9 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
         m.fight_voice = true
     }
     expire_memories(mut host, mi, mut m.brain)
+    if (kind == "hoglin" || kind == "zoglin" || kind == "warden") && m.strike != 0 {
+        nz_brain_strike(mut slots, mut host, mi, mut m)
+    }
     host.mech.minds[mi] = m
     if kind == "piglin" || kind == "villager" || kind == "allay" { gather_items(mut slots, mut host, mi, kind) }
 }
