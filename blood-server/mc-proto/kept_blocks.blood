@@ -131,6 +131,10 @@ fn loaded_tags(kind: BlockEntityKind, saved: [anvil.NbtEntry], books: BookStore)
                 out.set("item", anvil.NbtTag.Compound { compound: compound.clone() })
             }
         },
+        .TrialSpawner => return trial_tags(given),
+        .SculkCatalyst => if given.get_view("cursors") is .Some(.List { list }) {
+            out.set("cursors", .List { list: list.clone() })
+        },
         .Structure => return structure_tags(given),
         .Vault => return vault_tags(given),
         .Beehive => {
@@ -189,6 +193,8 @@ fn step_kept_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64) nee
         .SculkSensor | .CalibratedSensor => tick_sensor(mut host, i, pos, state),
         .Conduit => conduit_ticks(mut slots, mut host, i, pos),
         .Spawner => spawner_ticks(mut slots, mut host, i, pos),
+        .TrialSpawner => trial_tick(slots, mut host, i, pos, state),
+        .SculkCatalyst => catalyst_tick(mut host, i, pos),
         .Bell => { tick_bell(mut slots, mut host, i, pos); false },
         .EndGateway => gateway_tick(mut host, i, pos, state),
         .Vault => vault_tick(mut slots, mut host, i, pos, state),
@@ -589,8 +595,8 @@ priv fn spawner_rests(mut host: WorldHost, i: u64, pos: mc_world.BlockPos) {
 /// One of the mobs a spawner may call up next, by their weights.
 ///
 /// @derived net/minecraft/util/random/SimpleWeightedRandomList.getRandomValue
-priv fn potential_drawn(mut host: WorldHost, tags: anvil.NbtCompound) -> Option<anvil.NbtCompound> {
-    let .Some(.List { list }) = tags.get_view("SpawnPotentials") else { return .None }
+priv fn potential_drawn(mut host: WorldHost, tags: anvil.NbtCompound, key: str = "SpawnPotentials") -> Option<anvil.NbtCompound> {
+    let .Some(.List { list }) = tags.get_view(key) else { return .None }
     let total: i32 = 0
     for t in list.items.view_of() { if t is .Compound { compound: c } { total += (pd_int(c, "weight") ?? 1i64).to_i32() } }
     if total <= 0 { return .None }

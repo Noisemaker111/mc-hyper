@@ -181,7 +181,8 @@ fn plugin_block_drops(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) need
         if !vanilla_digs(state, std.num.max(tool.item_id, 0)).1 { return }
     }
     let around = over_and_under(host, dim, pos)
-    let loot = block_loot(mut host, state, around, tool, 0.0f32, false)
+    let kept = harvest_at(mut host, dim, pos, state)
+    let loot = block_loot(mut host, state, around, tool, 0.0f32, false, kept)
     let out = std.bytes.Bytes.new()
     for st in loot.view_of() {
         if st.is_empty() { continue }
@@ -199,11 +200,12 @@ fn plugin_break_naturally(mut host: WorldHost, mut slots: Vec<SessionSlot>, dim:
     let .Ok(old_state) = read else { return 0i64 }
     if old_state == mc_world.AIR_STATE { return 0i64 }
     let around = over_and_under(host, dim, pos)
-    drop_block_contents(mut slots, mut host, dim, pos)
+    let kept = harvest_at(mut host, dim, pos, old_state)
+    drop_block_contents(mut slots, mut host, dim, pos, old_state)
     let _set = plugin_set_block(mut host, mut slots, dim, pos, mc_world.AIR_STATE)
     if tool >= 0 && !vanilla_digs(old_state, tool).1 { return 1i64 }
     let with = ItemStack { item_id: std.num.max(tool, 0), count: 1 }
-    let loot = block_loot(mut host, old_state, around, with, 0.0f32, false)
+    let loot = block_loot(mut host, old_state, around, with, 0.0f32, false, kept)
     for st in loot.view_of() {
         if st.is_empty() { continue }
         host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)

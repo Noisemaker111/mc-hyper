@@ -1,0 +1,241 @@
+namespace mc_proto
+
+/// Trial spawners save overrides, the chosen mob, and progress through the current encounter.
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawner.codec
+priv fn trial_tags(given: anvil.NbtCompound) -> anvil.NbtCompound {
+    let tag = anvil.NbtCompound.new()
+    for key in ["normal_config", "ominous_config", "spawn_data", "registered_players", "current_mobs", "ejecting_loot_table", "components"] {
+        if given.get_view(key) is .Some(v) { tag.push(key.clone(), v.to_owned()) }
+    }
+    for key in ["required_player_range", "target_cooldown_length", "total_mobs_spawned", "next_mob_spawns_at", "cooldown_ends_at"] {
+        let usual = if key == "required_player_range" { 14i64 } else if key == "target_cooldown_length" { 36000i64 } else { 0i64 }
+        if given.get_view(key) is .Some(v) && (pd_int(given, key) ?? usual) != usual { tag.push(key.clone(), v.to_owned()) }
+    }
+    tag
+}
+
+priv fn trial_forget(mut tag: anvil.NbtCompound, key: str) {
+    if tag.find_index(key) is .Some(at) { let _ = try tag.entries.remove(at) }
+}
+
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawnerData.reset
+priv fn reset_trial(mut tag: anvil.NbtCompound) {
+    for key in ["registered_players", "current_mobs", "total_mobs_spawned", "next_mob_spawns_at", "cooldown_ends_at", "spawn_data"] {
+        trial_forget(mut tag, key)
+    }
+}
+
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawnerData.getOrCreateNextSpawnData
+priv fn choose_trial_mob(mut host: WorldHost, mut tag: anvil.NbtCompound, config: anvil.NbtCompound) -> bool {
+    if tag.contains("spawn_data") { return false }
+    let data = potential_drawn(mut host, config, "spawn_potentials") ?? anvil.NbtCompound.new()
+    if !data.contains("entity") { data.push("entity", .Compound { compound: anvil.NbtCompound.new() }) }
+    tag.set("spawn_data", .Compound { compound: move data })
+    true
+}
+
+priv fn trial_ids(mut tags: anvil.NbtCompound, key: str, move ids: Vec<anvil.NbtTag>) {
+    if ids.is_empty() { trial_forget(mut tags, key) }
+    else { tags.set(key.clone(), .List { list: anvil.NbtList.new(anvil.TAG_INT_ARRAY, move ids) }) }
+}
+
+/// The spawner itself may be the final obstruction.
+/// @derived net/minecraft/world/level/block/entity/trialspawner/PlayerDetector.inLineOfSight
+priv fn trial_visible(host: WorldHost, pos: mc_world.BlockPos, from: [f64; 3]) -> bool {
+    let way = [pos.x.to_f64() + 0.5 - from[0], pos.y.to_f64() + 0.5 - from[1], pos.z.to_f64() + 0.5 - from[2]]
+    let steps = (std.num.max(std.f64.abs(way[0]), std.num.max(std.f64.abs(way[1]), std.f64.abs(way[2]))) * 4.0).to_i32() + 1
+    for n in 0i32..steps {
+        let t = n.to_f64() / steps.to_f64()
+        let at = mc_world.BlockPos { x: floor_f64_i32(from[0] + way[0] * t), y: floor_f64_i32(from[1] + way[1] * t), z: floor_f64_i32(from[2] + way[2] * t) }
+        if at == pos { return true }
+        if !mc_world.is_passable_state(get_block_or_air(host, at)) { return false }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawnerData.tryDetectPlayers
+priv fn trial_players(slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world.BlockPos, mut tags: anvil.NbtCompound, ominous: bool) {
+    if (pack_block_pos_1211(pos.x, pos.y, pos.z).to_i64() + host.world_age) % 20i64 != 0i64 { return }
+    let players = mc_world.list_in(tags, "registered_players")
+    let old = players.len()
+    let reach = (pd_int(tags, "required_player_range") ?? 14i64).to_f64()
+    let center = [pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5]
+    for s in slots.view_of() {
+        if !s.active || s.conn.phase != ConnPhase.Play || s.conn.dimension != host.tick_sched.dim || s.conn.is_dead || s.conn.game_mode == 1 || s.conn.game_mode == 3 { continue }
+        if far_apart(center, [s.conn.x, s.conn.y, s.conn.z]) > reach * reach { continue }
+        if !trial_visible(host, pos, [s.conn.x, s.conn.y + 1.62, s.conn.z]) { continue }
+        let who = anvil.NbtTag.IntArray { items: uuid_ints(s.conn.uuid.view_of()) }
+        if !players.contains(who) { players.push(move who) }
+    }
+    if old == players.len() { return }
+    note_level_event(mut host, if ominous { 3019 } else { 3013 }, pos, players.len().to_i32())
+    trial_ids(mut tags, "registered_players", move players)
+    let next = std.num.max(pd_int(tags, "next_mob_spawns_at") ?? 0i64, host.world_age + 40i64)
+    tags.set("next_mob_spawns_at", .Long { v: next })
+}
+
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawner.spawnMob
+priv fn trial_mob(mut host: WorldHost, pos: mc_world.BlockPos, config: anvil.NbtCompound, data: anvil.NbtCompound, ominous: bool) -> Option<i32> needs { std.sys.Fs } {
+    if host.tick_sched.dim != DIM_OVERWORLD { return .None }
+    let mob = tag_compound(data, "entity")
+    let name = plain_name(pd_str(mob, "id"))
+    let .Some(kind) = mc_tick.parse_mob_kind(name) else { return .None }
+    let reach = (pd_int(config, "spawn_range") ?? 4i64).to_f64()
+    let set: Vec<f64> = []
+    for v in mc_world.list_in(mob, "Pos").view_of() { if v is .Double { v: value } { set.push(value) } }
+    let x = if set.len() >= 1u64 { set[0] } else { let a = next_double(mut host.dice); pos.x.to_f64() + (a - next_double(mut host.dice)) * reach + 0.5 }
+    let y = if set.len() >= 2u64 { set[1] } else { (pos.y + java_next_int(mut host.dice, 3) - 1).to_f64() }
+    let z = if set.len() >= 3u64 { set[2] } else { let a = next_double(mut host.dice); pos.z.to_f64() + (a - next_double(mut host.dice)) * reach + 0.5 }
+    let body = box_at(x, y, z, mob_width(kind) / 2.0, mob_height(kind))
+    if !solids_in(host, DIM_OVERWORLD, shrunk(body)).is_empty() || !trial_visible(host, pos, [x,y,z]) { return .None }
+    let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
+    let rules = tag_compound(data, "custom_spawn_rules")
+    if !rules.is_empty() {
+        let (block, sky) = lit_at(mut host, at)
+        if !light_within(rules, "block_light_limit", block) || !light_within(rules, "sky_light_limit", sky) { return .None }
+    }
+    let yaw = next_float(mut host.dice) * 360.0f32
+    let group: Option<Litter> = .None
+    let id = if mob.len() == 1u64 { visitor(mut host, name, x, y, z, .Trial, mut group) } else {
+        let eid = host.put_mob(kind, x, y, z, 0)
+        dress_summoned(mut host, eid, name, tag_words(.Compound { compound: mob.clone() }))
+        eid
+    }
+    let .Some(mi) = host.mobs.find_index_by_id(id) else { return .None }
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.yaw[mi] = yaw
+    let tags = mob_tags(host, mi)
+    tags.set("PersistenceRequired", nbt_flag(true))
+    be_as_tagged(mut host, mi, move tags)
+    let effect = if ominous { 1 } else { 0 }
+    note_level_event(mut host, 3011, pos, effect)
+    note_level_event(mut host, 3012, at, effect)
+    .Some(id)
+}
+
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawnerConfig.calculateTargetTotalMobs
+priv fn trial_limit(config: anvil.NbtCompound, key: str, base: f64, more: f64, extra: i32) -> i32 {
+    let per = pd_float(config, "${key}_added_per_player") ?? more
+    floor_f64_i32((pd_float(config, key) ?? base) + per * extra.to_f64())
+}
+
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawnerState.tickAndGetNext
+priv fn trial_fight(mut host: WorldHost, pos: mc_world.BlockPos, mut tags: anvil.NbtCompound, config: anvil.NbtCompound, ominous: bool, cooldown: i64) -> str needs { std.sys.Fs } {
+    let extra = std.num.max(0, list_of(tags, "registered_players").len().to_i32() - 1)
+    let active: Vec<anvil.NbtTag> = []
+    for held in list_of(tags, "current_mobs").view_of() {
+        let .IntArray { items } = held else { continue }
+        if items.len() != 4u64 { continue }
+        let id = mob_by_uuid(host, items.view_of())
+        let .Some(mi) = host.mobs.find_index_by_id(id) else { continue }
+        let mv = host.mobs.mobs.view_of()
+        let ds = far_apart([mv.x[mi], mv.y[mi], mv.z[mi]], [pos.x.to_f64()+0.5, pos.y.to_f64()+0.5, pos.z.to_f64()+0.5])
+        if ds <= 2209.0 { active.push(held.clone()) }
+    }
+    let made = spawner_number(tags, "total_mobs_spawned")
+    if made >= trial_limit(config, "total_mobs", 6.0, 2.0, extra) {
+        if active.is_empty() {
+            tags.set("cooldown_ends_at", .Long { v: host.world_age + cooldown })
+            trial_forget(mut tags, "total_mobs_spawned")
+            trial_forget(mut tags, "next_mob_spawns_at")
+            trial_forget(mut tags, "current_mobs")
+            return "waiting_for_reward_ejection"
+        }
+    } else if host.world_age >= (pd_int(tags, "next_mob_spawns_at") ?? 0i64) && active.len().to_i32() < trial_limit(config, "simultaneous_mobs", 2.0, 1.0, extra) {
+        let data = tag_compound(tags, "spawn_data")
+        if trial_mob(mut host, pos, config, data, ominous) is .Some(id) {
+            active.push(.IntArray { items: mob_uuid_words(host, id) })
+            tags.set("total_mobs_spawned", .Int { v: made + 1 })
+            tags.set("next_mob_spawns_at", .Long { v: host.world_age + (pd_int(config, "ticks_between_spawn") ?? 40i64) })
+            if potential_drawn(mut host, config, "spawn_potentials") is .Some(next) { tags.set("spawn_data", .Compound { compound: move next }) }
+            host.updates.changed.push((host.tick_sched.dim, pos))
+        }
+    }
+    trial_ids(mut tags, "current_mobs", move active)
+    "active"
+}
+
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawner.ejectReward
+priv fn trial_loot(mut host: WorldHost, pos: mc_world.BlockPos, mut tags: anvil.NbtCompound, config: anvil.NbtCompound) {
+    let table = pd_str(tags, "ejecting_loot_table")
+    if table.is_empty() {
+        if config.contains("loot_tables_to_eject") {
+            let choices = list_of(config, "loot_tables_to_eject")
+            let weight: i64 = 0i64
+            for t in choices.view_of() { if t is .Compound { compound: c } { weight += pd_int(c, "weight") ?? 1i64 } }
+            if weight <= 0i64 || weight > 2147483647i64 { return }
+            let draw = java_next_int(mut host.dice, weight.to_i32()).to_i64()
+            for t in choices.view_of() {
+                let .Compound { compound: c } = t else { continue }
+                draw -= pd_int(c, "weight") ?? 1i64
+                if draw < 0i64 { table = pd_str(c, "data"); break }
+            }
+            if table.is_empty() { return }
+        } else {
+            table = if java_next_int(mut host.dice, 2) == 0 { "minecraft:spawners/trial_chamber/consumables" } else { "minecraft:spawners/trial_chamber/key" }
+        }
+        tags.set("ejecting_loot_table", nbt_word(table))
+    }
+    let ctx = LootContext { rng: host.dice }
+    let items = host.loot.roll_with(mut host.books.extras, full_id(table), 0i64, mut ctx)
+    if ctx.rng.named is .None { host.dice = ctx.rng }
+    for st in items.view_of() { pop_out(mut host, step(pos, UP), st) }
+    if !items.is_empty() { note_level_event(mut host, 3014, pos, 0) }
+}
+
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawner.tickServer
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawnerState.tickAndGetNext
+fn trial_tick(slots: Vec<SessionSlot>, mut host: WorldHost, i: u64, pos: mc_world.BlockPos, state: u32) -> bool needs { std.sys.Fs } {
+    let phase = shape_prop(state, "trial_spawner_state")
+    let ominous = is_on(state, "ominous")
+    let allowed = host.rules.difficulty != DIFFICULTY_PEACEFUL && host.rules.is_on("doMobSpawning")
+    let tags = host.block_entities.entries[i].named.clone()
+    let config = tag_compound(tags, if ominous { "ominous_config" } else { "normal_config" })
+    let cooldown = pd_int(tags, "target_cooldown_length") ?? 36000i64
+    let ends = pd_int(tags, "cooldown_ends_at") ?? 0i64
+    let elapsed = host.world_age - ends + cooldown
+    let next = phase.clone()
+    let block = state
+    if phase == "waiting_for_reward_ejection" {
+        if elapsed < 40i64 { return false }
+        block_sound(mut host, pos, sound_id("block.trial_spawner.open_shutter"), 1.0f32, 1.0f32, 0)
+        next = "ejecting_reward"
+    } else if phase == "ejecting_reward" {
+        if elapsed % 30i64 != 0i64 { return false }
+        let players = list_of(tags, "registered_players")
+        if players.is_empty() {
+            block_sound(mut host, pos, sound_id("block.trial_spawner.close_shutter"), 1.0f32, 1.0f32, 0)
+            trial_forget(mut tags, "ejecting_loot_table")
+            next = "cooldown"
+        } else {
+            trial_loot(mut host, pos, mut tags, config)
+            let _ = try players.remove(0u64)
+            trial_ids(mut tags, "registered_players", move players)
+        }
+    } else if phase == "cooldown" {
+        if host.world_age < ends { return false }
+        reset_trial(mut tags)
+        block = with_flag(state, "ominous", false)
+        next = "waiting_for_players"
+    } else if phase != "inactive" && !allowed {
+        reset_trial(mut tags)
+        next = "waiting_for_players"
+    } else {
+        if choose_trial_mob(mut host, mut tags, config) { host.updates.changed.push((host.tick_sched.dim, pos)) }
+        let entity = tag_compound(tag_compound(tags, "spawn_data"), "entity")
+        let name = plain_name(pd_str(entity, "id"))
+        if name.is_empty() || mc_tick.parse_mob_kind(name).is_none() { next = "inactive" }
+        else if phase == "inactive" { next = "waiting_for_players" }
+        else {
+            trial_players(slots, mut host, pos, mut tags, ominous)
+            if phase == "active" { next = trial_fight(mut host, pos, mut tags, config, ominous, cooldown) }
+            else if !list_of(tags, "registered_players").is_empty() { next = "active" }
+        }
+    }
+    let changed = tags != host.block_entities.entries[i].named
+    if changed { host.block_entities.entries[i].named = move tags }
+    if next != phase {
+        let _ = put_state(mut host, pos, shape_with(block, "trial_spawner_state", next), SET_CLIENTS)
+    }
+    changed || next != phase
+}

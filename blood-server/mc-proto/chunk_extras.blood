@@ -9,8 +9,8 @@ namespace mc_proto
 priv const SIGN_KEYS: str = "front_text back_text is_waxed"
 priv const BANNER_KEYS: str = "patterns CustomName"
 priv const SKULL_KEYS: str = "profile note_block_sound custom_name"
-/// spawner, beacon, structure block, end gateway, conduit, jigsaw, campfire, brushable block, pot, trial spawner
-priv const WHOLE: str = "9 14 20 21 25 31 32 39 40 42"
+/// spawner, beacon, structure block, end gateway, conduit, jigsaw, campfire, brushable block, pot
+priv const WHOLE: str = "9 14 20 21 25 31 32 39 40"
 
 /// @derived net/minecraft/world/level/block/entity/BlockEntity.getUpdateTag
 priv fn client_sees(type_id: u8, key: str) -> bool {
@@ -18,6 +18,7 @@ priv fn client_sees(type_id: u8, key: str) -> bool {
     if type_id == 19u8 { return BANNER_KEYS.split(" ").contains(key) }
     if type_id == 15u8 { return SKULL_KEYS.split(" ").contains(key) }
     if type_id == 39u8 { return key == "item" }
+    if type_id == 42u8 { return key == "spawn_data" }
     if type_id == 43u8 { return key == "shared_data" }
     // A campfire shows what lies on it, not how done it is.
     if type_id == 32u8 { return key == "Items" }
@@ -66,6 +67,9 @@ fn told_of_block(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> Option
     let .Some(type_id) = host.books.pack.blocks.block_entity_type(peek(host, dim, pos)) else { return .None }
     let .Some(tag) = untouched_tag(type_id, host.books.pack.blocks.release) else { return .None }
     if tile_data(dim, pos, mut host) is .Some(kept) {
+        if type_id == 42u8 && shape_prop(peek(host, dim, pos), "trial_spawner_state") == "active" {
+            tag.set("next_mob_spawns_at", .Long { v: pd_int(kept, "next_mob_spawns_at") ?? 0i64 })
+        }
         for e in kept.entries.view_of() { if client_sees(type_id, e.name) { tag.set(e.name.clone(), e.tag.clone()) } }
     }
     if type_id == 39u8 {
@@ -92,24 +96,7 @@ fn told_of_block(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> Option
 /// @derived net/minecraft/server/level/ChunkHolder.broadcastBlockEntityIfNeeded
 pub fn tell_block_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) {
     let .Some((type_id, tag)) = told_of_block(mut host, dim, pos) else { return }
-    // A trial spawner nobody set up makes up its mind on its first tick and says so.
-    if type_id == 42u8 && tag.is_empty() { host.updates.spawners.push((dim, pos)) }
     send_block_entity(mut slots, dim, pos, type_id, move tag)
-}
-
-/// What the spawners put down last tick would call up: nothing in particular.
-///
-/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawnerData.getOrCreateNextSpawnData
-pub fn tell_new_spawners(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
-    for (dim, pos) in std.mem.replace(mut host.updates.spawners, []).view_of() {
-        if mc_world.block_entity_type_1211(peek(host, dim, pos)) is .Some(42u8) {
-            let spawn = anvil.NbtCompound.with_capacity(1u64)
-            spawn.push("entity", anvil.NbtTag.Compound { compound: anvil.NbtCompound.with_capacity(0u64) })
-            let tag = anvil.NbtCompound.with_capacity(1u64)
-            tag.push("spawn_data", anvil.NbtTag.Compound { compound: move spawn })
-            send_block_entity(mut slots, dim, pos, 42u8, move tag)
-        }
-    }
 }
 
 /// @derived net/minecraft/network/protocol/game/ClientboundBlockEntityDataPacket.write

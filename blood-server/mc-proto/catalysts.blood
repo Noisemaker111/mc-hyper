@@ -1,0 +1,155 @@
+namespace mc_proto
+
+/// A catalyst owns up to 32 moving charges of at most 1,000 experience each.
+/// @derived net/minecraft/world/level/block/entity/SculkCatalystBlockEntity$CatalystListener.handleGameEvent
+/// @derived net/minecraft/world/level/block/SculkSpreader.addCursors
+fn catalyst_death(mut host: WorldHost, x: f64, y: f64, z: f64, xp: i32) -> bool {
+    let best: Option<u64> = .None
+    let closest = 64.0
+    for i in 0u64..host.block_entities.entries.len() {
+        let be = host.block_entities.entries[i]
+        if be.removed || be.kind != .SculkCatalyst { continue }
+        let d = far_apart([x,y,z], [be.pos.x.to_f64() + 0.5, be.pos.y.to_f64() + 0.5, be.pos.z.to_f64() + 0.5])
+        if d > closest { continue }
+        best = .Some(i)
+        closest = d
+    }
+    let .Some(i) = best else { return false }
+    let pos = host.block_entities.entries[i].pos
+    let state = get_block_or_air(host, pos)
+    if !is_block(state, "sculk_catalyst") { return false }
+    let cursors = list_of(host.block_entities.entries[i].named, "cursors")
+    let left = xp
+    while left > 0 && cursors.len() < 32u64 {
+        let c = anvil.NbtCompound.new()
+        c.push("pos", .IntArray { items: [floor_f64_i32(x), floor_f64_i32(y + 0.5), floor_f64_i32(z)] })
+        c.push("charge", .Int { v: std.num.min(1000, left) })
+        c.push("decay_delay", .Int { v: 1 })
+        c.push("update_delay", .Int { v: 0 })
+        cursors.push(.Compound { compound: move c })
+        left -= 1000
+    }
+    host.block_entities.entries[i].named.set("cursors", .List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move cursors) })
+    host.block_entities.entries[i].dirty_save = true
+    let bloom = with_flag(state, "bloom", true)
+    let _ = put_state(mut host, pos, bloom, 3u32)
+    tick_later(mut host, pos, bloom, 8i64, 0i8)
+    block_sound(mut host, pos, sound_id("block.sculk_catalyst.bloom"), 2.0f32, 0.6f32 + next_float(mut host.dice) * 0.4f32, 0)
+    true
+}
+
+/// @derived net/minecraft/world/level/block/SculkVeinBlock.attemptPlaceSculk
+priv fn take_soil(mut host: WorldHost, at: mc_world.BlockPos, vein: u32) -> bool {
+    let ground: Vec<str> = []
+    let _ = try tag_names(host.loot, "block", "sculk_replaceable", mut ground)
+    let ways = shuffled_ways(mut host)
+    for side in ways {
+        if !is_on(vein, way_name(side)) { continue }
+        let next = step(at, side)
+        let state = get_block_or_air(host, next)
+        if !ground.contains(mc_world.state_name(state)) { continue }
+        let _ = put_state(mut host, next, block_named("sculk"), 3u32)
+        block_sound(mut host, next, sound_id("block.sculk.spread"), 1.0f32, 1.0f32, 0)
+        let rest = with_flag(vein, way_name(side), false)
+        let any = for face in DOWN..=EAST { if is_on(rest, way_name(face)) { break true } } else { false }
+        let empty = if mc_world.stands_in_water(vein) { mc_world.WATER_STATE } else { mc_world.AIR_STATE }
+        let _ = put_state(mut host, at, if any { rest } else { empty }, 3u32)
+        return true
+    }
+    false
+}
+
+/// @derived net/minecraft/world/level/block/SculkBlock.attemptUseCharge
+priv fn use_sculk_charge(mut host: WorldHost, center: mc_world.BlockPos, at: mc_world.BlockPos, charge: i32) -> i32 {
+    if java_next_int(mut host.dice, 10) != 0 { return charge }
+    let top = step(at, UP)
+    let over = get_block_or_air(host, top)
+    let d = far_apart([center.x.to_f64(),center.y.to_f64(),center.z.to_f64()], [at.x.to_f64(),at.y.to_f64(),at.z.to_f64()])
+    let crowd: i32 = 0
+    if d >= 16.0 && (mc_world.is_air_state(over) || over == mc_world.WATER_STATE) {
+        for x in -4i32..=4i32 { for z in -4i32..=4i32 { for y in 0i32..=2i32 {
+            let near = get_block_or_air(host, off(at, x, y, z))
+            if is_block(near, "sculk_sensor") || is_block(near, "sculk_shrieker") { crowd += 1 }
+        } } }
+        if crowd <= 2 {
+            if java_next_int(mut host.dice, 10) < charge {
+                let name = if java_next_int(mut host.dice, 11) == 0 { "sculk_shrieker" } else { "sculk_sensor" }
+                let _ = put_state(mut host, top, with_flag(block_named(name), "waterlogged", over == mc_world.WATER_STATE), 3u32)
+                block_sound(mut host, top, sound_id("block.${name}.place"), 1.0f32, 1.0f32, 0)
+            }
+            return std.num.max(0, charge - 10)
+        }
+    }
+    if java_next_int(mut host.dice, 5) != 0 { return charge }
+    if d < 16.0 { return charge - 1 }
+    let far = std.f64.sqrt(d) - 4.0
+    charge - std.num.max(1, floor_f64_i32(charge.to_f64() * far * far / 400.0 * 0.5))
+}
+
+/// @derived net/minecraft/world/level/block/SculkSpreader$ChargeCursor.getValidMovementPos
+priv fn sculk_move(mut host: WorldHost, at: mc_world.BlockPos) -> mc_world.BlockPos {
+    let near: Vec<mc_world.BlockPos> = []
+    for x in -1i32..=1i32 { for y in -1i32..=1i32 { for z in -1i32..=1i32 {
+        let d = x*x + y*y + z*z
+        if d == 1 || d == 2 { near.push(off(at, x, y, z)) }
+    } } }
+    let next = at
+    for i in shuffled(near.len(), mut host.dice).view_of() {
+        let state = get_block_or_air(host, near[i])
+        if is_block(state, "sculk_vein") { return near[i] }
+        if is_block(state, "sculk") { next = near[i] }
+    }
+    next
+}
+
+/// @derived net/minecraft/world/level/block/SculkSpreader$ChargeCursor.update
+/// @derived net/minecraft/world/level/block/SculkSpreader.updateCursors
+fn catalyst_tick(mut host: WorldHost, i: u64, center: mc_world.BlockPos) -> bool {
+    let cursors = list_of(host.block_entities.entries[i].named, "cursors")
+    if cursors.is_empty() { return false }
+    let keep: Vec<anvil.NbtTag> = []
+    for row in cursors.view_of() {
+        let .Compound { compound: c } = row else { continue }
+        let .Some(.IntArray { items }) = c.get_view("pos") else { continue }
+        if items.len() != 3u64 || keep.len() >= 32u64 { continue }
+        let at = mc_world.BlockPos { x: items[0], y: items[1], z: items[2] }
+        let charge = spawner_number(c, "charge")
+        if charge <= 0 { continue }
+        let wait = spawner_number(c, "update_delay")
+        let out = c.clone()
+        if wait > 0 {
+            out.set("update_delay", .Int { v: wait - 1 })
+        } else {
+            let state = get_block_or_air(host, at)
+            let decay = (pd_int(c, "decay_delay") ?? 1i64).to_i32()
+            if mc_world.is_air_state(state) || state == mc_world.WATER_STATE {
+                let vein = with_flag(block_named("sculk_vein"), "waterlogged", state == mc_world.WATER_STATE)
+                let found = false
+                for side in DOWN..=EAST {
+                    let soil = get_block_or_air(host, step(at, side))
+                    if is_block(soil, "sculk") || is_block(soil, "sculk_catalyst") || !sturdy(host, soil, opposite(side)) { continue }
+                    vein = with_flag(vein, way_name(side), true)
+                    found = true
+                }
+                if found && put_state(mut host, at, vein, 3u32) { state = vein }
+            }
+            if is_block(state, "sculk_vein") {
+                if take_soil(mut host, at, state) { charge -= 1 }
+                else if java_next_int(mut host.dice, 10) == 0 { charge /= 2 }
+                decay = 1
+            } else if is_block(state, "sculk") {
+                charge = use_sculk_charge(mut host, center, at, charge)
+                decay = 1
+            } else if decay <= 0 { charge = 0 } else { decay -= 1 }
+            if charge <= 0 { note_level_event(mut host, 3006, at, 0); continue }
+            let next = sculk_move(mut host, at)
+            out.set("pos", .IntArray { items: [next.x, next.y, next.z] })
+            out.set("charge", .Int { v: charge })
+            out.set("update_delay", .Int { v: 1 })
+            out.set("decay_delay", .Int { v: decay })
+        }
+        keep.push(.Compound { compound: move out })
+    }
+    host.block_entities.entries[i].named.set("cursors", .List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move keep) })
+    true
+}
