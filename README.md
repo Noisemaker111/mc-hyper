@@ -14,4 +14,4 @@ Written by the merge queue from the locked scorer's own output at [`807c10913`](
 Trunk is missing, and still expected to have:
 
 - version-1-8-9.mobs-3-appear#entities, version-1-8-9.mobs-3-appear#player, truth-pack/server-numbers/score.ts: statistic/sleep_in_bed, since a merge that is being looked for
-- truth-pack/server-numbers/score.ts: block-neighborChanged/command_block, truth-pack/server-numbers/score.ts: block-neighborChanged/repeating_command_block, since a merge that is being looked for
+- truth-pack/server-numbers/score.ts: block-neighborChanged/command_block, truth-pack/server-numbers/score.ts: block-neighborChanged/repeating_command_block, since #564
