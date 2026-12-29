@@ -110,18 +110,24 @@ priv fn love_particles(mut host: WorldHost, mut m: Mind, mi: u64) {
 
 /// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.hurt
 fn horse_startles(mut host: WorldHost, mi: u64) {
-    let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
-    if !is_grazer(name) && name != "llama" && name != "trader_llama" { return }
-    if mob_roll(mut host, mi, 3) != 0 || !is_grazer(name) || name == "camel" || mi >= host.mech.minds.len() { return }
-    let m = std.mem.replace(mut host.mech.minds[mi], Mind {})
-    if m.id == host.mobs.mobs.view_of().id[mi] {
-        if m.grazing > 0 { head_down(mut host, mut m, mi, false) }
-        m.standing = 20
-        m.relook = true
-        let pose = 32u8 | (if m.mouth_open > 0 { 64u8 } else { 0u8 })
-        let kind: u8 = host.mobs.mobs.view_of().kind[mi]
-        host.mech.looks.insert(m.id, look_from_tags(kind, mob_tags(host, mi), mut host.books, pose))
+    let (kind, id, no_ai, yaw, x, z): (u8, i32, u8, f32, f64, f64) = {
+        let mv = host.mobs.mobs.view_of()
+        (mv.kind[mi], mv.id[mi], mv.no_ai[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
     }
+    let name: str = mc_tick.mob_kind_name(kind)
+    if !is_grazer(name) && name != "llama" && name != "trader_llama" { return }
+    if mob_roll(mut host, mi, 3) != 0 || !is_grazer(name) || name == "camel" { return }
+    if no_ai & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
+    while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+    if host.mech.minds[mi].id != id {
+        host.mech.minds[mi] = new_mind(id, kind, yaw, x, z)
+    }
+    let m = std.mem.replace(mut host.mech.minds[mi], Mind {})
+    if m.grazing > 0 { head_down(mut host, mut m, mi, false) }
+    m.standing = 20
+    m.relook = true
+    let pose = 32u8 | (if m.mouth_open > 0 { 64u8 } else { 0u8 })
+    host.mech.looks.insert(id, look_from_tags(kind, mob_tags(host, mi), mut host.books, pose))
     host.mech.minds[mi] = m
 }
 
