@@ -1,0 +1,57 @@
+/// Preserve the actual stacks inside a crossbow across loading, saving, sharing and firing.
+/// Equal volleys share one value. Plain arrows only need their count.
+///
+/// @derived net/minecraft/world/item/component/ChargedProjectiles
+namespace mc_proto
+
+fn BookStore.load_shots(mut books: BookStore, mut data: ItemData, move shots: Vec<ItemStack>) {
+    data.loaded = shots.len().to_i64().to_i32()
+    data.volley = 0
+    let plain = ItemStack { item_id: ITEM_ARROW, count: 1 }
+    if !(for st in shots.view_of() { if st != plain { break true } } else { false }) { return }
+    let key: Vec<str> = []
+    for st in shots.view_of() { key.push(slot_print(st)) }
+    let name = std.text.join(key, "\n")
+    if books.volley_ids.lookup(name) is .Some(id) { data.volley = id; return }
+    books.volleys.push(move shots)
+    data.volley = books.volleys.len().to_i64().to_i32()
+    books.volley_ids.insert(move name, data.volley)
+}
+
+fn BookStore.bolt(books: BookStore, data: ItemData, n: i32) -> ItemStack {
+    if data.volley == 0 { return ItemStack { item_id: ITEM_ARROW, count: 1 } }
+    books.volleys[(data.volley - 1).to_i64().to_u64()][n.to_i64().to_u64()]
+}
+
+/// @derived net/minecraft/world/item/CrossbowItem.getSupportedHeldProjectiles
+/// @derived net/minecraft/world/item/BowItem.getAllSupportedProjectiles
+priv fn arrow_ammo(st: ItemStack) -> bool {
+    if st.is_empty() { return false }
+    let name = item_name_1211(st.item_id)
+    name == "arrow" || name == "spectral_arrow" || name == "tipped_arrow"
+}
+
+priv fn nocked(conn: ConnState, ammo: Option<u64>) -> ItemStack {
+    let .Some(i) = ammo else { return ItemStack { item_id: ITEM_ARROW, count: 1 } }
+    let shot = if i == OFFHAND_ARROWS { conn.offhand } else { conn.hotbar[i] }
+    shot.count = 1
+    shot
+}
+
+/// @derived net/minecraft/world/item/ProjectileWeaponItem.createProjectile
+/// @derived net/minecraft/world/item/CrossbowItem.createProjectile
+priv fn send_bolt(mut slots: Vec<SessionSlot>, mut host: WorldHost, stack: ItemStack, shot: ArrowEntity) {
+    let arrow = shot
+    arrow.item_id = stack.item_id
+    if item_name_1211(stack.item_id) == "firework_rocket" {
+        let .Some(rocket) = as_projectile(stack, shot.dim, [shot.x, shot.y, shot.z], [0, 0, 0], mut host.dice) else { return }
+        arrow.thrown = rocket.thrown
+        arrow.held = stack.data
+        arrow.fuse = rocket.fuse
+        arrow.pickup = ARROW_PICKUP_NONE
+    } else {
+        arrow.ammo = stack
+        if item_name_1211(stack.item_id) == "spectral_arrow" { arrow.glow_ticks = 200 }
+    }
+    shoot_arrow(mut slots, mut host, arrow)
+}
