@@ -16,6 +16,9 @@ pub struct Busy {
     frame: i32 = 0
     hums_after: i64 = 0i64
     prey: i32 = 0
+    bell_ticks: i32 = 0
+    resonating: i32 = 0
+    gateway_cooldown: i32 = 0
     vault_rejected: i64 = 0i64
     brushed_from: i32 = -1
     strokes: i32 = 0
@@ -44,6 +47,7 @@ fn untouched_tags(kind: BlockEntityKind) -> anvil.NbtCompound {
             out.push("triggered", anvil.NbtTag.Int { v: 0 })
         },
         .SculkSensor | .CalibratedSensor | .Shrieker => read_listener(mut out, kind, anvil.NbtCompound.new()),
+        .EndGateway => out.push("Age", .Long { v: 0i64 }),
         .Bookshelf => out.push("last_interacted_slot", anvil.NbtTag.Int { v: -1 }),
         .Beacon => out.push("Levels", anvil.NbtTag.Int { v: 0 }),
         .Spawner => {
@@ -99,6 +103,11 @@ fn loaded_tags(kind: BlockEntityKind, saved: [anvil.NbtEntry], books: BookStore)
             for key in ["CustomName", "Lock"] { if !pd_str(given, key).is_empty() { out.set(key.clone(), anvil.NbtTag.String { v: pd_str(given, key) }) } }
         },
         .SculkSensor | .CalibratedSensor | .Shrieker => read_listener(mut out, kind, given),
+        .EndGateway => {
+            out.set("Age", .Long { v: pd_int(given, "Age") ?? 0i64 })
+            if gateway_link(given) is .Some(exit) { link_gateway(mut out, exit) }
+            if tag_is_on(given, "ExactTeleport") { out.set("ExactTeleport", nbt_flag(true)) }
+        },
         .Conduit => if given.get_view("Target") is .Some(tag) { out.set("Target", tag.to_owned()) },
         .Spawner => {
             out.set("Delay", anvil.NbtTag.Short { v: (pd_int(given, "Delay") ?? 0i64).to_i16() })
@@ -180,6 +189,8 @@ fn step_kept_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64) nee
         .SculkSensor | .CalibratedSensor => tick_sensor(mut host, i, pos, state),
         .Conduit => conduit_ticks(mut slots, mut host, i, pos),
         .Spawner => spawner_ticks(mut slots, mut host, i, pos),
+        .Bell => { tick_bell(mut slots, mut host, i, pos); false },
+        .EndGateway => gateway_tick(mut host, i, pos, state),
         .Vault => vault_tick(mut slots, mut host, i, pos, state),
         .Beehive => beehive_ticks(mut host, i, pos, state),
         _ => false,
@@ -406,7 +417,9 @@ priv fn conduit_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64, 
             for si in players_over(slots, host, pos, reach).view_of() {
                 let (dx, dy, dz): (f64, f64, f64) = ((floor_f64_i32(slots[si].conn.x) - pos.x).to_f64(), (floor_f64_i32(slots[si].conn.y) - pos.y).to_f64(), (floor_f64_i32(slots[si].conn.z) - pos.z).to_f64())
                 if dx * dx + dy * dy + dz * dz >= reach * reach { continue }
-                let (_, water, _) = touching(host, slots[si].conn)
+                // isInWater uses the water contact recorded on the player's
+                // last entity tick, even when only the conduit has ticked.
+                let water = slots[si].conn.was_in_water
                 let head = mc_world.BlockPos { x: floor_f64_i32(slots[si].conn.x), y: floor_f64_i32(slots[si].conn.y + 1.8), z: floor_f64_i32(slots[si].conn.z) }
                 if water || rained_on(host, mc_world.BlockPos { x: head.x, y: floor_f64_i32(slots[si].conn.y), z: head.z }) || rained_on(host, head) {
                     apply_effect(mut slots, si, ActiveEffect { id: EFFECT_CONDUIT_POWER, amplifier: 0, ticks: 260, ambient: true })

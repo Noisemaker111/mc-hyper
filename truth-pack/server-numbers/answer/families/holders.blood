@@ -13,14 +13,14 @@ fn Asking.route_holders(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     let at: mc_world.BlockPos = middle
     for up in 0i32..3i32 { if peek(host, DIM_OVERWORLD, off(middle, 0, up, 0)) == state { at = off(middle, 0, up, 0); break } }
     let kind: Option<BlockEntityKind> = block_entity_kind_for_state(state)
-    if ticks > 0i64 && !(kind is .Some(k) && (k == .Sign || k == .Crafter || k == .ShulkerBox || k == .Furnace || k == .Smoker || k == .BlastFurnace || k == .Hopper || k == .BrewingStand || mc_world.kept_as_tags(block_entity_kind_id_str(k)))) { out.push_byte(63u8); return true }
+    if ticks > 0i64 && !(kind is .Some(k) && (k == .Sign || k == .Crafter || k == .ShulkerBox || k == .Furnace || k == .Smoker || k == .BlastFurnace || k == .Hopper || k == .BrewingStand || k == .SculkSensor || k == .CalibratedSensor || k == .DaylightDetector || k == .Bell || k == .EndGateway || k == .Spawner || k == .Conduit || mc_world.kept_as_tags(block_entity_kind_id_str(k)))) { out.push_byte(63u8); return true }
     host.block_entities = BlockEntityStore.new()
     if holds.starts_with("{") && (holds != "{}" || kind.is_some()) {
         let .Some(tags) = read_snbt(holds) else { out.push_byte(63u8); return true }
         if !install_block_data(tags, state, DIM_OVERWORLD, at, mut host) { out.push_byte(63u8); return true }
     }
     if ticks > 0i64 && kind is .Some(k) {
-        a.answer_holder_ticks(mut host, mut slots, mut out, at, k, ticks, level_whole(asked_word(words, "seed")), level_whole(asked_word(words, "near")).to_f64())
+        a.answer_holder_ticks(mut host, mut slots, mut out, at, k, ticks, level_whole(asked_word(words, "seed")), level_whole(asked_word(words, "near")).to_f64(), holds)
         host.block_entities = BlockEntityStore.new()
         return true
     }
@@ -43,13 +43,15 @@ fn Asking.route_holders(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
 }
 
 /// What so many ticks of the block at `at` do to it, to whoever stands `near` blocks off and to the world.
-fn Asking.answer_holder_ticks(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, at: mc_world.BlockPos, kind: BlockEntityKind, ticks: i64, seed: i64, near: f64) needs { std.sys.Fs } {
+fn Asking.answer_holder_ticks(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, at: mc_world.BlockPos, kind: BlockEntityKind, ticks: i64, seed: i64, near: f64, holds: str) needs { std.sys.Fs } {
     asked_scene(mut host, mut slots, seed)
     asked_block_player(mut slots, seed)
     slots[1].conn.x = ASKED_X.to_f64() + 0.5 + near
     slots[1].conn.z = ASKED_Z.to_f64() + 0.5
-    host.set_day_time(6000i64)
+    host.set_day_time(if holds == "night" { 18000i64 } else { 6000i64 })
     host.rain_level = 0.0f32
+    host.rules = GameRules.new()
+    for ri in 0u64..host.rules.names.len() { if host.rules.names[ri] == "doMobSpawning" { host.rules.values[ri] = "false" } }
     host.dice = JavaRandom.from_long(seed)
     host.chance = JavaRandom.from_long(seed)
     for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
@@ -57,14 +59,20 @@ fn Asking.answer_holder_ticks(mut a: Asking, mut host: WorldHost, mut slots: Vec
         if block_entity_kind_for_state(get_block_or_air(host, pos)) is .Some(pk) { let _ = host.block_entities.ensure_at(pos, pk) }
     }
     let i: u64 = host.block_entities.ensure_at(at, kind)
+    if holds == "ring" { bell_hit(mut host, at) }
     let held: Map<str, str> = command_holders(mut host)
     let before = asked_wearing(slots[1].conn, mut host.books)
+    if holds == "hears" && (kind == .SculkSensor || kind == .CalibratedSensor) {
+        host.world_age = 1000i64
+        sense_step(mut host, at, get_block_or_air(host, at), [at.x.to_f64() + 2.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5], uuid_ints(slots[1].conn.uuid.view_of()).view_of(), false)
+    }
     let known: Set<i32> = Set.new()
     for m in 0u64..host.mobs.len() { let _ = known.insert(host.mobs.mobs.view_of().id[m]) }
     for n in 0i64..ticks {
         host.world_age = 1001i64 + n
         if kind == .Hopper { let _ = step_hopper_ticks(mut slots, mut host) }
         else if kind == .Furnace || kind == .Smoker || kind == .BlastFurnace || kind == .BrewingStand { let _ = step_furnace_ticks(mut slots, mut host) }
+        else if kind == .DaylightDetector { tick_daylight(mut host) }
         else { step_kept_block(mut slots, mut host, i) }
     }
     let seen: Map<str, str> = Map.new()
@@ -75,6 +83,8 @@ fn Asking.answer_holder_ticks(mut a: Asking, mut host: WorldHost, mut slots: Vec
     send_world_notes(mut slots, mut host)
     let heard = heard_at_block(slots[0].conn.tx.view_of())
     if !heard.is_empty() { seen.insert("heard", heard.clone()) }
+    let waits = asked_waits(host)
+    if !waits.is_empty() { seen.insert("waits", waits.replace(" ", "+")) }
     asked_difference(before, asked_wearing(slots[1].conn, mut host.books), mut seen)
     let diff = std.bytes.Bytes.new()
     a.changes(mut host, mut diff, false)

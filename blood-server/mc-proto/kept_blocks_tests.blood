@@ -99,3 +99,25 @@ test "a spawner calls up its mob beside a player and rests, and a hive lets its 
         host.release()
     }
 }
+
+test "a bell resonates for nearby raiders and reveals the ones in range" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let pos = mc_world.BlockPos { x: 4, y: 200, z: 4 }
+        let state = block_named("bell")
+        let _ = put_state(mut host, pos, state, SET_NOW)
+        let first = host.spawn_mob(mc_tick.parse_mob_kind("pillager") ?? 0u8, 9.5, 200.5, 4.5, 0)
+        let other = host.spawn_mob(mc_tick.parse_mob_kind("witch") ?? 0u8, 50.5, 200.5, 4.5, 0)
+        let zombie = host.spawn_mob(mc_tick.parse_mob_kind("zombie") ?? 0u8, 10.5, 200.5, 4.5, 0)
+        ring_bell(mut host, pos, state, NORTH)
+        let i = host.block_entities.get_index(pos) ?? host.block_entities.entries.len()
+        for _ in 0i32..44 { step_kept_block(mut slots, mut host, i) }
+        assert mob_effect_level(host.mech.mob_effects.view_of(), first, EFFECT_GLOWING) == 0
+        step_kept_block(mut slots, mut host, i)
+        assert mob_effect_level(host.mech.mob_effects.view_of(), first, EFFECT_GLOWING) == 1
+        assert mob_effect_level(host.mech.mob_effects.view_of(), other, EFFECT_GLOWING) == 1
+        assert mob_effect_level(host.mech.mob_effects.view_of(), zombie, EFFECT_GLOWING) == 0
+        host.release()
+    }
+}

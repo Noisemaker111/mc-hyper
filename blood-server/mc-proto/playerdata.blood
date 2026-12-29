@@ -363,8 +363,7 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
     let pos = pd_numbers(data, "Pos")
     if pos.len() == 3u64 && saved is .Some(d) {
         conn.dimension = d
-        // Logging out in a portal does not send the player through it on the way back in.
-        conn.portal_cooldown_ticks = PORTAL_COOLDOWN_AFTER_SWITCH
+        conn.portal_cooldown_ticks = std.num.clamp(pd_int(data, "PortalCooldown") ?? 0i64, 0i64, 65535i64).to_u64().to_u16()
         conn.x = pos[0]
         conn.y = pos[1]
         conn.z = pos[2]
@@ -681,7 +680,7 @@ priv fn stamp_stock_tags(mut data: anvil.NbtCompound, conn: ConnState) {
     keep_or(mut data, "HurtTime", anvil.NbtTag.Short { v: 0i16 })
     keep_or(mut data, "HurtByTimestamp", anvil.NbtTag.Int { v: 0 })
     keep_or(mut data, "Invulnerable", anvil.NbtTag.Byte { v: 0i8 })
-    keep_or(mut data, "PortalCooldown", anvil.NbtTag.Int { v: 0 })
+    data.set("PortalCooldown", anvil.NbtTag.Int { v: conn.portal_cooldown_ticks.to_i32() })
     keep_or(mut data, "SleepTimer", anvil.NbtTag.Short { v: 0i16 })
     data.set("current_impulse_context_reset_grace_time", anvil.NbtTag.Int { v: conn.softens_for })
     data.set("ignore_fall_damage_from_current_explosion", anvil.NbtTag.Byte { v: if conn.softens { 1i8 } else { 0i8 } })

@@ -91,6 +91,7 @@ priv fn is_candle(state: u32) -> bool {
 /// @derived net/minecraft/world/level/block/BellBlock.attemptToRing
 pub fn ring_bell(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, face: u64) {
     let dim: u8 = host.tick_sched.dim
+    bell_hit(mut host, pos)
     note_block_event(mut host, dim, pos, 1, face.to_i64().to_i32(), state)
     block_sound(mut host, pos, sound_id("block.bell.use"), 2.0f32, 1.0f32, 0)
 }
@@ -200,4 +201,49 @@ pub fn hand_strikes(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
         "redstone_ore" | "deepslate_redstone_ore" => ore_glows(mut host, pos, state),
         _ => {},
     }
+}
+
+/// @derived net/minecraft/world/level/block/entity/BellBlockEntity.onHit
+fn bell_hit(mut host: WorldHost, pos: mc_world.BlockPos) {
+    let i = host.block_entities.ensure_at(pos, .Bell)
+    host.block_entities.entries[i].busy.bell_ticks = 50
+    host.block_entities.entries[i].busy.resonating = 0
+}
+
+/// @derived net/minecraft/world/level/block/entity/BellBlockEntity.areRaidersNearby
+/// @derived net/minecraft/world/level/block/entity/BellBlockEntity.isRaiderWithinRange
+priv fn raiders_near_bell(host: WorldHost, pos: mc_world.BlockPos, reach: f64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if host.tick_sched.dim != DIM_OVERWORLD { return found }
+    let mv = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() {
+        if mv.alive[i] != mc_tick.MOB_LIVING || !mc_world.entity_is(mc_tick.mob_kind_entity_type(mv.kind[i]), "r") { continue }
+        let dx = mv.x[i] - pos.x.to_f64() - 0.5
+        let dy = mv.y[i] - pos.y.to_f64() - 0.5
+        let dz = mv.z[i] - pos.z.to_f64() - 0.5
+        if dx * dx + dy * dy + dz * dz < reach * reach { found.push(i) }
+    }
+    found
+}
+
+/// @derived net/minecraft/world/level/block/entity/BellBlockEntity.tick
+/// @derived net/minecraft/world/level/block/entity/BellBlockEntity.glow
+fn tick_bell(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64, pos: mc_world.BlockPos) {
+    let timer = host.block_entities.entries[i].busy.bell_ticks
+    if timer == 0 { return }
+    timer -= 1
+    host.block_entities.entries[i].busy.bell_ticks = timer
+    let resonance = host.block_entities.entries[i].busy.resonating
+    if timer <= 45 && timer > 0 && resonance == 0 && !raiders_near_bell(host, pos, 32.0).is_empty() {
+        block_sound(mut host, pos, sound_id("block.bell.resonate"), 1.0f32, 1.0f32, 0)
+        resonance = 1
+    } else if resonance > 0 && resonance <= 40 {
+        if resonance == 40 {
+            for mi in raiders_near_bell(host, pos, 48.0) {
+                add_mob_effect(mut slots, mut host, mi, ActiveEffect { id: EFFECT_GLOWING, amplifier: 0, ticks: 60 })
+            }
+        }
+        resonance += 1
+    }
+    host.block_entities.entries[i].busy.resonating = resonance
 }
