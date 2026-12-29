@@ -50,26 +50,28 @@ public final class CollidePatch extends FamilyPatch {
         }
         if (name.equals(BLOCKS) || name.equals("net/minecraft/class_5329") || name.startsWith("mchyper/test/fixture/CollideBlocks")) {
             MethodNode compute = Hooks.method(c, "computeNext", "()Ljava/lang/Object;");
-            if (compute == null) {
-                for (MethodNode m : c.methods) if ("()Ljava/lang/Object;".equals(m.desc) && (m.access & Opcodes.ACC_PROTECTED) != 0) { compute = m; break; }
-            }
             if (compute == null || !Structural.hasNoMixin(c, compute)) return stock(simple + ": computeNext missing or mixin-modified");
-            for (String f : new String[] { "mchyper$state I", "mchyper$m0 J", "mchyper$m1 J" })
-                c.fields.add(new FieldNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_SYNTHETIC, f.split(" ")[0], f.split(" ")[1], null, null));
+            // Collide.Ops binds Mojang Cursor3D/BlockCollisions members; skip SRG/Intermediary until member adapter is wired
             int calls = 0;
             for (AbstractInsnNode i : compute.instructions.toArray()) {
                 if (!(i instanceof MethodInsnNode)) continue;
                 MethodInsnNode call = (MethodInsnNode) i;
-                if (!"()Z".equals(call.desc)) continue;
-                if (!call.name.equals("advance") && !call.owner.equals("net/minecraft/core/Cursor3D") && !call.owner.equals("net/minecraft/class_3980")) continue;
+                if (!"()Z".equals(call.desc) || !call.name.equals("advance")) continue;
                 AbstractInsnNode prev = i.getPrevious();
                 if (prev == null || prev.getPrevious() == null) continue;
-                AbstractInsnNode self = prev.getPrevious();
-                compute.instructions.insert(self, new VarInsnNode(Opcodes.ALOAD, 0));
-                compute.instructions.set(i, new MethodInsnNode(Opcodes.INVOKESTATIC, BRIDGE, "advance", "(Ljava/lang/Object;Ljava/lang/Object;)Z", false));
                 calls++;
             }
-            if (calls != 1) return stock(simple + ".computeNext advances its cursor " + calls + " times");
+            if (calls != 1) return stock(simple + ".computeNext does not call Mojang Cursor3D.advance() once (found " + calls + ")");
+            for (String f : new String[] { "mchyper$state I", "mchyper$m0 J", "mchyper$m1 J" })
+                c.fields.add(new FieldNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_SYNTHETIC, f.split(" ")[0], f.split(" ")[1], null, null));
+            for (AbstractInsnNode i : compute.instructions.toArray()) {
+                if (!(i instanceof MethodInsnNode)) continue;
+                MethodInsnNode call = (MethodInsnNode) i;
+                if (!"()Z".equals(call.desc) || !call.name.equals("advance")) continue;
+                AbstractInsnNode self = i.getPrevious().getPrevious();
+                compute.instructions.insert(self, new VarInsnNode(Opcodes.ALOAD, 0));
+                compute.instructions.set(i, new MethodInsnNode(Opcodes.INVOKESTATIC, BRIDGE, "advance", "(Ljava/lang/Object;Ljava/lang/Object;)Z", false));
+            }
             Collide.proved("BlockCollisions");
             ClassWriter w = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             c.accept(w);

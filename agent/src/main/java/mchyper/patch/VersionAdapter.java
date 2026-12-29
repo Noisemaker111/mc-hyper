@@ -41,6 +41,24 @@ public final class VersionAdapter {
         }
     }
 
+    /** True when the given ClassNode uses SRG obfuscated member names (Forge 1.20.1 `m_12345_` / `f_12345_`). */
+    public static boolean isSrgClass(org.objectweb.asm.tree.ClassNode c) {
+        if (c == null) return false;
+        for (org.objectweb.asm.tree.MethodNode m : c.methods) {
+            if (m.name.startsWith("m_") && m.name.endsWith("_") && m.name.length() > 4) {
+                mapping = Mapping.LEGACY_MCP_SRG;
+                return true;
+            }
+        }
+        for (org.objectweb.asm.tree.FieldNode f : c.fields) {
+            if (f.name.startsWith("f_") && f.name.endsWith("_") && f.name.length() > 4) {
+                mapping = Mapping.LEGACY_MCP_SRG;
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** True when the class name is a candidate for Minecraft game classes (any era/mapping, plus test fixtures). */
     public static boolean isGameClass(String internalName) {
         return internalName.startsWith("net/minecraft/") || internalName.startsWith("mchyper/test/fixture/");

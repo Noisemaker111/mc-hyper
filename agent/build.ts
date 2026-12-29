@@ -124,7 +124,7 @@ async function dropin(engineJar: string): Promise<string> {
   const mf = join(out, "mc-hyper.mf");
   writeFileSync(mf, [
     "Premain-Class: mchyper.launch.Boot", "Agent-Class: mchyper.launch.Boot", "Can-Retransform-Classes: true",
-    "FMLCorePlugin: mchyper.launch.ForgeLegacyStart", "FMLCorePluginContainsFMLMod: true",
+    "FMLCorePlugin: mchyper.launch.ForgeLegacyStart",
     "Automatic-Module-Name: mchyper.launch", "Implementation-Title: mc-hyper", "",
   ].join("\n"));
   const jar = join(out, "mc-hyper.jar");
