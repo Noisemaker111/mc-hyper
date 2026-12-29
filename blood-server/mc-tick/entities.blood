@@ -67,7 +67,7 @@ pub fn Rng.unit_f64(mut r: Rng) -> f64 {
 }
 
 pub fn bitset_words(ne: u64) -> u64 {
-    (ne + 63u64) / 64u64
+    mc_engine.bitset_words(ne)
 }
 
 /// Clean query interface for `mc-proto` to test whether `entity_idx` is visible to `player_idx`.
@@ -120,11 +120,7 @@ pub fn make_entity_scene(seed: u64, np: u64, ne: u64) -> (Player.SoA, Entity.SoA
 
 @inline
 pub fn pair_circle(px: f64, pz: f64, pr: i32, ex: f64, ez: f64, er: i32) -> bool {
-    let dx: f64 = px - ex
-    let dz: f64 = pz - ez
-    let ri: i32 = if er < pr { er } else { pr }
-    let r: f64 = ri.to_f64()
-    dx * dx + dz * dz <= r * r
+    mc_engine.pair_circle(px, pz, pr, ex, ez, er)
 }
 
 /// Scalar parity reference for CIRCLE `trackXZ`.
@@ -156,26 +152,7 @@ pub fn sweep_track_xz_scalar(players: Player.SoA, entities: Entity.SoA, mut out:
     total
 }
 
-@inline(always)
-priv fn lanes4_circle_precomp(
-    pxv: simd<f64, 4>,
-    pzv: simd<f64, 4>,
-    pr2v: simd<f64, 4>,
-    ex: [f64],
-    ez: [f64],
-    er2: [f64],
-    idx: u64,
-) -> u64 {
-    let dx = pxv - std.simd.f64x4.load_slice(ex, idx)
-    let dz = pzv - std.simd.f64x4.load_slice(ez, idx)
-    let rr = std.simd.f64x4.min(std.simd.f64x4.load_slice(er2, idx), pr2v)
-    let d1 = dx * dx + dz * dz
-    std.simd.boolx4.bitmask(d1 <= rr).to_u64()
-}
-
-/// Checked-slice 64-entity unrolled `std.simd.f64x4` tile sweep.
-/// Intentionally omits `@overflow(wrap)` so LLVM preserves `nuw` and hoists all 48 SIMD
-/// bounds checks outside the 64-element window slice.
+/// Checked-slice 64-entity unrolled `std.simd.f64x4` tile sweep, delegated to shared `mc_engine`.
 priv fn sweep_tile_precomp(
     px: f64,
     pz: f64,
@@ -189,49 +166,24 @@ priv fn sweep_tile_precomp(
     mut out: [u64],
     row_base: u64,
 ) requires te <= ex.len() && te <= ez.len() && te <= er.len() && te <= er2.len() {
-    let pxv = std.simd.f64x4.splat(px)
-    let pzv = std.simd.f64x4.splat(pz)
-    let prf: f64 = pr.to_f64()
-    let pr2v = std.simd.f64x4.splat(prf * prf)
-    let i: u64 = t
-    while i + 64u64 <= te {
-        let ex64: [f64] = ex[i..i + 64u64]
-        let ez64: [f64] = ez[i..i + 64u64]
-        let er64: [f64] = er2[i..i + 64u64]
-        let word: u64 = 0u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 0u64)
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 4u64) << 4u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 8u64) << 8u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 12u64) << 12u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 16u64) << 16u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 20u64) << 20u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 24u64) << 24u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 28u64) << 28u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 32u64) << 32u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 36u64) << 36u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 40u64) << 40u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 44u64) << 44u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 48u64) << 48u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 52u64) << 52u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 56u64) << 56u64
-        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 60u64) << 60u64
-        out[row_base + (i >> 6u64)] = word
-        i += 64u64
-    }
-    if i < te {
-        let word: u64 = 0u64
-        while i + 4u64 <= te {
-            word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex, ez, er2, i) << (i & 63u64)
-            i += 4u64
-        }
-        while i < te {
-            if pair_circle(px, pz, pr, ex[i], ez[i], er[i]) {
-                word |= 1u64 << (i & 63u64)
-            }
-            i += 1u64
-        }
-        out[row_base + (te >> 6u64)] = word
-    }
+    mc_engine.sweep_tile_circle_precomp(px, pz, pr, ex, ez, er, er2, t, te, mut out, row_base)
+}
+
+/// Entity AABB spatial query, delegated to shared `mc_engine.near_boxes`.
+pub fn query_near_boxes(
+    keys: [i64],
+    firsts: [i32],
+    heads: [i32],
+    boxes: [f64],
+    kinds: [i32],
+    want: [u64],
+    ax: f64, ay: f64, az: f64,
+    bx: f64, by: f64, bz: f64,
+    x0: i32, y0: i32, z0: i32,
+    x1: i32, y1: i32, z1: i32,
+    mut out: [i32],
+) -> i64 {
+    mc_engine.near_boxes(keys, firsts, heads, boxes, kinds, want, ax, ay, az, bx, by, bz, x0, y0, z0, x1, y1, z1, mut out)
 }
 
 /// Checked-slice `f64x4` SIMD `trackXZ` sweep with L1 tiling and zero heap allocations

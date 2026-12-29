@@ -52,6 +52,11 @@ public final class Agent {
 
     private Agent() {}
 
+    /** Starts the agent in direct-transformer mode (Forge 1.12.2 LaunchWrapper IClassTransformer, no Instrumentation / -javaagent). */
+    public static void startDirect(String a, File jar) throws Exception {
+        start(a, null, jar);
+    }
+
     public static void start(String a, Instrumentation instrumentation, File jar) throws Exception {
         args = a == null ? "" : a;
         inst = instrumentation;
@@ -86,7 +91,7 @@ public final class Agent {
         Compiler.start();
         discovery = new Discovery(rulesFile != null ? read(new File(rulesFile)) : Discovery.builtinRules(), mode.equals("patch"));
         if (mode.equals("patch")) {
-            if (backend.equals("native") && modular()) {
+            if (backend.equals("native") && modular() && inst != null) {
                 Log.info("native access: " + Class.forName("mchyper.agent.NativeAccess", true, null)
                     .getMethod("enable", Instrumentation.class).invoke(null, inst));
             }
@@ -128,9 +133,11 @@ public final class Agent {
                 Log.info("server map: " + serverMapStatus);
             }
         }
-        ClassFileTransformer t = modular() ? (ClassFileTransformer) Class.forName("mchyper.agent.ModuleTransformer", true, null)
-            .getConstructor().newInstance() : new Transformer();
-        inst.addTransformer(t, false);
+        if (inst != null) {
+            ClassFileTransformer t = modular() ? (ClassFileTransformer) Class.forName("mchyper.agent.ModuleTransformer", true, null)
+                .getConstructor().newInstance() : new Transformer();
+            inst.addTransformer(t, false);
+        }
         Thread writer = new Thread(new Runnable() {
             @Override public void run() {
                 while (true) {
@@ -183,7 +190,7 @@ public final class Agent {
     /** Hook for the Java 9+ transformer: make a named module able to see mchyper.bridge before code in it is patched to use it. */
     public interface Reads { boolean ensure(); }
 
-    static final Reads ALWAYS = new Reads() { @Override public boolean ensure() { return true; } };
+    public static final Reads ALWAYS = new Reads() { @Override public boolean ensure() { return true; } };
 
     static final class Transformer implements ClassFileTransformer {
         @Override public byte[] transform(ClassLoader loader, String name, Class<?> redefined, ProtectionDomain pd, byte[] bytes) {
@@ -206,6 +213,7 @@ public final class Agent {
             || name.startsWith("org/slf4j/") || name.startsWith("com/google/gson/")
             || name.startsWith("com/electronwill/nightconfig/")) return null;
         try {
+            mchyper.patch.VersionAdapter.observe(name);
             if (!dump.isEmpty() && (dump.contains(name) || dump.contains("all") || dump.contains("wanted") && wanted(name, bytes))) dumpClass(loader, name, bytes);
             boolean patching = mode.equals("patch");
             byte[] result = null;

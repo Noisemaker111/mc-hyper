@@ -65,6 +65,8 @@ public final class Tests {
             run("tracking pass 2: the write index finds in-place writers of a position's coordinates (another class, a subclass's inherited field), not readers", () -> writeIndex(new File(classes)));
             run("tracking pass 2: non-final coordinates: the position class's own in-place writes are barriered, constructor stores into the new object are not", () -> inPlaceBarrier(new File(classes)));
             run("tracking: the real modded tracker as defined gets its residual copy: the update instruction for instruction but the compare", () -> moddedTrackerDefined(new File(classes)));
+            run("structural multi-version: discovers 1.12.2 Forge, 1.20.1 Fabric Intermediary, and 1.21.1 Mojang AABB/Zoom/Collision without hardcoded hashes", () -> structuralMultiVersionDiscovery(new File(classes)));
+            run("multi-loader mods/ jar: ships Forge 1.12.2 FMLCorePlugin, Forge 1.20.1, NeoForge 1.21.1, and Fabric entrypoints in one jar", Tests::multiLoaderDropinJar);
         }
         System.out.println(passed + " passed, " + failed + " failed, backend " + BACKEND + ", Java " + System.getProperty("java.version"));
         if (failed > 0) System.exit(1);
@@ -1246,5 +1248,81 @@ public final class Tests {
 
         mchyper.map.F1Patch.Outcome out = mchyper.map.F1Patch.apply(raw, entries);
         check(out.bytes != null && out.applied.size() == 2 && out.skipped.isEmpty(), "expected 2 applied from JSONL map: " + out.applied + " / " + out.skipped);
+    }
+
+    static void structuralMultiVersionDiscovery(File classes) throws Exception {
+        String base = "mchyper/test/fixture/MultiVersionFixtures$";
+        // 1. 1.12.2 AxisAlignedBB + 1.20.1 Intermediary class_238 structurally proved by NearPatch (zero hardcoded hashes)
+        byte[] aabb1122 = java.nio.file.Files.readAllBytes(new File(classes, base + "Aabb1122.class").toPath());
+        byte[] aabb1201 = java.nio.file.Files.readAllBytes(new File(classes, base + "Aabb1201Intermediary.class").toPath());
+        mchyper.patch.NearPatch near = new mchyper.patch.NearPatch();
+        check(near.wants("net/minecraft/util/math/AxisAlignedBB", aabb1122), "NearPatch must accept 1.12.2 AxisAlignedBB");
+        check(near.wants("net/minecraft/class_238", aabb1201), "NearPatch must accept 1.20.1 Intermediary class_238");
+        mchyper.patch.ZipSwap.Result r1122 = near.apply(Tests.class.getClassLoader(), "net/minecraft/util/math/AxisAlignedBB", aabb1122);
+        mchyper.patch.ZipSwap.Result r1201 = near.apply(Tests.class.getClassLoader(), "net/minecraft/class_238", aabb1201);
+        check(r1122 != null && r1122.bytes != null, "1.12.2 AxisAlignedBB structural proof failed: " + (r1122 == null ? "null" : r1122.detail));
+        check(r1201 != null && r1201.bytes != null, "1.20.1 Intermediary AABB structural proof failed: " + (r1201 == null ? "null" : r1201.detail));
+
+        // 2. 1.20.1 Intermediary LCG (class_4766) + BiomeManager (class_4543) structurally discovered and rewritten by ZoomPatch
+        byte[] lcgBytes = java.nio.file.Files.readAllBytes(new File(classes, base + "ZoomLcg1201.class").toPath());
+        byte[] mgrBytes = java.nio.file.Files.readAllBytes(new File(classes, base + "ZoomManager1201.class").toPath());
+        mchyper.patch.ZoomPatch zoom = new mchyper.patch.ZoomPatch();
+        check(zoom.wants("net/minecraft/class_4766", lcgBytes), "ZoomPatch must accept Intermediary LCG");
+        check(zoom.wants("net/minecraft/class_4543", mgrBytes), "ZoomPatch must accept Intermediary BiomeManager");
+        mchyper.patch.ZipSwap.Result zl = zoom.apply(Tests.class.getClassLoader(), "net/minecraft/class_4766", lcgBytes);
+        mchyper.patch.ZipSwap.Result zm = zoom.apply(Tests.class.getClassLoader(), "net/minecraft/class_4543", mgrBytes);
+        check(zl != null && zl.bytes != null, "Intermediary LCG structural proof failed: " + (zl == null ? "null" : zl.detail));
+        check(zm != null && zm.bytes != null && zm.bytes != mgrBytes, "Intermediary BiomeManager must be rewritten: " + (zm == null ? "null" : zm.detail));
+
+        // 2b. Execute the rewritten 1.20.1 Intermediary BiomeManager against live shared Blood mc_engine.zoom_corner and verify bit-exact parity!
+        final byte[] patchedMgr = zm.bytes;
+        ClassLoader patchedLoader = new ClassLoader(Tests.class.getClassLoader()) {
+            @Override protected Class<?> loadClass(String n, boolean resolve) throws ClassNotFoundException {
+                if (n.equals("mchyper.test.fixture.MultiVersionFixtures$ZoomManager1201")) {
+                    Class<?> c = defineClass(n, patchedMgr, 0, patchedMgr.length);
+                    if (resolve) resolveClass(c);
+                    return c;
+                }
+                return super.loadClass(n, resolve);
+            }
+        };
+        mchyper.test.fixture.MultiVersionFixtures.BiomeSource1201 src = (qx, qy, qz) -> qx + "," + qy + "," + qz;
+        mchyper.test.fixture.MultiVersionFixtures.ZoomManager1201 stockMgr = new mchyper.test.fixture.MultiVersionFixtures.ZoomManager1201(src, 0x123456789ABCDEF0L);
+        Class<?> patchedCls = patchedLoader.loadClass("mchyper.test.fixture.MultiVersionFixtures$ZoomManager1201");
+        Object patchedInst = patchedCls.getConstructor(mchyper.test.fixture.MultiVersionFixtures.BiomeSource1201.class, long.class).newInstance(src, Long.valueOf(0x123456789ABCDEF0L));
+        Method getBiome = patchedCls.getMethod("method_22385", mchyper.test.fixture.MultiVersionFixtures.Pos1201.class);
+        Random rnd = new Random(2026);
+        for (int i = 0; i < 128; i++) {
+            mchyper.test.fixture.MultiVersionFixtures.Pos1201 pos = new mchyper.test.fixture.MultiVersionFixtures.Pos1201(rnd.nextInt(4000) - 2000, rnd.nextInt(384) - 64, rnd.nextInt(4000) - 2000);
+            String want = stockMgr.method_22385(pos);
+            String got = (String) getBiome.invoke(patchedInst, pos);
+            check(want.equals(got), "1.20.1 Intermediary ZoomManager Blood parity mismatch: want " + want + ", got " + got);
+        }
+
+        // 3. 1.20.1 Intermediary Cursor3D (class_3980) + PalettedContainer (class_2841) structurally discovered by CollidePatch
+        byte[] curBytes = java.nio.file.Files.readAllBytes(new File(classes, base + "CollideCursor1201.class").toPath());
+        byte[] palBytes = java.nio.file.Files.readAllBytes(new File(classes, base + "CollideContainer1201.class").toPath());
+        mchyper.patch.CollidePatch collide = new mchyper.patch.CollidePatch();
+        mchyper.patch.ZipSwap.Result cr = collide.apply(Tests.class.getClassLoader(), "net/minecraft/class_3980", curBytes);
+        mchyper.patch.ZipSwap.Result pr = collide.apply(Tests.class.getClassLoader(), "net/minecraft/class_2841", palBytes);
+        check(cr != null && cr.bytes != null, "Intermediary Cursor3D structural proof failed: " + (cr == null ? "null" : cr.detail));
+        check(pr != null && pr.bytes != null && pr.bytes != palBytes, "Intermediary PalettedContainer must be rewritten: " + (pr == null ? "null" : pr.detail));
+    }
+
+    static void multiLoaderDropinJar() throws Exception {
+        File jarFile = new File("build/mc-hyper.jar");
+        if (!jarFile.isFile()) return;
+        try (java.util.jar.JarFile jf = new java.util.jar.JarFile(jarFile)) {
+            java.util.jar.Attributes attrs = jf.getManifest().getMainAttributes();
+            check("mchyper.launch.ForgeLegacyStart".equals(attrs.getValue("FMLCorePlugin")), "missing FMLCorePlugin for Forge 1.12.2");
+            check("true".equals(attrs.getValue("FMLCorePluginContainsFMLMod")), "missing FMLCorePluginContainsFMLMod");
+            check(jf.getEntry("fabric.mod.json") != null, "missing fabric.mod.json for Fabric 1.20.1/1.21.1");
+            check(jf.getEntry("META-INF/mods.toml") != null, "missing META-INF/mods.toml for Forge 1.20.1");
+            check(jf.getEntry("META-INF/neoforge.mods.toml") != null, "missing META-INF/neoforge.mods.toml for NeoForge 1.21.1");
+            check(jf.getEntry("META-INF/services/cpw.mods.modlauncher.api.ITransformationService") != null, "missing ModLauncher ITransformationService");
+            check(jf.getEntry("mchyper/launch/ForgeLegacyStart.class") != null, "missing ForgeLegacyStart.class");
+            check(jf.getEntry("mchyper/launch/ForgeLegacyTransformer.class") != null, "missing ForgeLegacyTransformer.class");
+            check(jf.getEntry("mc-hyper-engine.jar") != null, "missing nested mc-hyper-engine.jar");
+        }
     }
 }

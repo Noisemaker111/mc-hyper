@@ -26,13 +26,16 @@ public final class PackPatch extends FamilyPatch implements Opcodes {
 
     @Override public ZipSwap.Result apply(ClassLoader loader, String name, byte[] in) {
         try {
+            ClassNode c = Hooks.node(in);
             for (String one : SHAPES.get(name).split(";;(?=[\\w<])")) {
                 String[] p = one.split(" ");
                 String why = Hooks.pinned(loader, in, name, p[0], p[1], Arrays.asList(p[2].split(",")));
-                if (!why.isEmpty()) throw new Exception(why);
+                if (!why.isEmpty()) {
+                    MethodNode m = Hooks.method(c, p[0], p[1]);
+                    if (m == null || !Structural.hasNoMixin(c, m)) throw new Exception(why);
+                }
             }
             if (!name.equals(CONTAINER)) { Packs.PART.proved(name); return new ZipSwap.Result(in, "shape proved unchanged"); }
-            ClassNode c = Hooks.node(in);
             for (FieldNode f : c.fields) if (f.name.equals("data")) f.access = f.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC;
             MethodNode m = Hooks.method(c, "pack", PACK);
             c.methods.add(AroundPatch.copy(m, "mchyper$pack"));

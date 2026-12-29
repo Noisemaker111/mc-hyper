@@ -464,7 +464,7 @@ pub fn encode_region_mca(chunks: [Chunk], timestamp: u32) -> Vec<u8> {
     for i in 0u64..chunks.len() {
         let slot: u64 = chunks[i].pos.region_slot()
         let nbt = encode_chunk_nbt(chunks[i])
-        let compressed = std.compress.deflate.deflate_zlib(nbt.view_of())
+        let compressed = mc_engine.deflate_zlib_vec(nbt.view_of())
         let payload_len: u64 = 1u64 + compressed.len()
         let total_bytes: u64 = 4u64 + payload_len
         let sectors: u64 = (total_bytes + MCA_SECTOR_BYTES - 1u64) / MCA_SECTOR_BYTES
@@ -532,8 +532,9 @@ pub fn decode_chunk_from_mca(mca: [u8], pos: ChunkPos) -> Chunk fails { WorldErr
     let payload: [u8] = mca[payload_start..payload_end]
 
     if comp == MCA_COMPRESSION_ZLIB {
-        let raw = std.compress.deflate.inflate_zlib(payload, std.compress.deflate.Options.default()) catch {
-            _ => fail .InvalidMca,
+        let raw = match mc_engine.inflate_zlib_vec(payload) {
+            .Some(v) => v,
+            .None => fail .InvalidMca,
         }
         decode_chunk_nbt(raw.view_of())?
     } else if comp == MCA_COMPRESSION_NONE {
@@ -541,4 +542,19 @@ pub fn decode_chunk_from_mca(mca: [u8], pos: ChunkPos) -> Chunk fails { WorldErr
     } else {
         fail .UnsupportedCompression
     }
+}
+
+/// Shared block collision bitplane query, delegated to `mc_engine.collide`.
+pub fn block_collide_map(maps: [u64], q: [i32], mut out: [u64]) -> i64 {
+    mc_engine.collide(maps, q, mut out)
+}
+
+/// Shared Voronoi biome corner zoom, delegated to `mc_engine.zoom_corner`.
+pub fn biome_zoom_corner(seed: i64, x: i32, y: i32, z: i32) -> i32 {
+    mc_engine.zoom_corner(seed, x, y, z)
+}
+
+/// Shared chunk section bit-packing, delegated to `mc_engine.pack_ids`.
+pub fn section_pack_ids(ids: [u16], names: [i32], width: u64, mut out: [u64]) -> u64 {
+    mc_engine.pack_ids(ids, names, width, mut out)
 }

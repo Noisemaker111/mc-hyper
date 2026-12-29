@@ -18,15 +18,20 @@ public final class Boot {
 
     public static void agentmain(String args, Instrumentation inst) { boot(args, inst); }
 
+    static File extractEngine() throws Exception {
+        if (System.getProperty("os.name").startsWith("Windows")) sweep();
+        File jar = File.createTempFile("mc-hyper-engine-", ".jar");
+        jar.deleteOnExit();
+        InputStream in = Boot.class.getResourceAsStream("/mc-hyper-engine.jar");
+        if (in == null) throw new IllegalStateException("the engine is missing from this jar");
+        try { Files.copy(in, jar.toPath(), StandardCopyOption.REPLACE_EXISTING); } finally { in.close(); }
+        return jar;
+    }
+
     private static void boot(String args, Instrumentation inst) {
         if (System.getProperty(RUNNING) != null) return;
         try {
-            if (System.getProperty("os.name").startsWith("Windows")) sweep();
-            File jar = File.createTempFile("mc-hyper-engine-", ".jar");
-            jar.deleteOnExit();
-            InputStream in = Boot.class.getResourceAsStream("/mc-hyper-engine.jar");
-            if (in == null) throw new IllegalStateException("the engine is missing from this jar");
-            try { Files.copy(in, jar.toPath(), StandardCopyOption.REPLACE_EXISTING); } finally { in.close(); }
+            File jar = extractEngine();
             inst.appendToBootstrapClassLoaderSearch(new JarFile(jar));
             Class<?> agent = Class.forName("mchyper.agent.Agent", true, null);
             agent.getMethod("start", String.class, Instrumentation.class, File.class).invoke(null, args, inst, jar);

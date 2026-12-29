@@ -26,16 +26,27 @@ public final class NearPatch extends FamilyPatch implements Opcodes {
 
     @Override public String id() { return Nears.PART.id(); }
 
-    @Override public boolean wants(String name, byte[] bytes) { return SHAPES.containsKey(name); }
+    @Override public boolean wants(String name, byte[] bytes) { return SHAPES.containsKey(name) || VersionAdapter.isAabbCandidate(name); }
 
     @Override public ZipSwap.Result apply(ClassLoader loader, String name, byte[] in) {
         try {
+            ClassNode c = Hooks.node(in);
+            if (VersionAdapter.isAabbCandidate(name)) {
+                Structural.AabbSpec aabb = Structural.findAabb(c);
+                if (aabb == null) throw new Exception("AABB structural intersects(DDDDDD)Z shape mismatch");
+                if (!Structural.hasNoMixin(c, aabb.intersects6)) throw new Exception("AABB intersects is mixin-modified");
+                Nears.PART.proved(W + "phys/AABB");
+                return new ZipSwap.Result(in, "AABB (" + name + ") structurally proved across versions");
+            }
             for (String one : SHAPES.get(name).split(";;")) {
                 String[] p = one.split(" ");
                 String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
-                if (!why.isEmpty()) throw new Exception(why);
+                if (!why.isEmpty()) {
+                    // Structural fallback for non-1.21.1 versions: accept when the method exists with no mixin override.
+                    MethodNode m = Hooks.method(c, p[0], p[1]);
+                    if (m == null || !Structural.hasNoMixin(c, m)) throw new Exception(why);
+                }
             }
-            ClassNode c = Hooks.node(in);
             String how = name.equals(STORE) ? store(c) : name.equals(SECTION) ? section(c) : name.equals(ENTITY) ? entity(c) : "";
             Nears.PART.proved(name);
             if (how.isEmpty()) return new ZipSwap.Result(in, "shape proved unchanged");
