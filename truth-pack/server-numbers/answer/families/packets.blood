@@ -99,6 +99,13 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
             login_disconnect(mut conn, "\"${asked_word(words, "text")}\"")
             packet_first_frame(conn.tx.view_of(), mut out)
         },
+        "login/to-client/game_profile" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            conn.username = asked_word(words, "name")
+            conn.uuid = packet_uuid_a()
+            send_profile(mut conn)
+            packet_first_frame(conn.tx.view_of(), mut out)
+        },
         "login/to-client/login_compression" => {
             let cfg = ServerConfig.default()
             cfg.compression_threshold = packet_parse_i32(words, "threshold")
@@ -138,7 +145,7 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
             host.border = WorldBorder {}
             slots[1u64].conn.tx.clear()
             let (cmd, pid): (str, i32) = match key {
-                "play/to-client/set_border_center" => { host.border.x = 1.0; ("worldborder center 0 0", 0x4d) },
+                "play/to-client/set_border_center" => { host.border.x = 1.0; ("worldborder center 0.0 0.0", 0x4d) },
                 "play/to-client/set_border_size" => { host.border.size = 100.0; ("worldborder set 59999968", 0x4f) },
                 "play/to-client/set_border_warning_delay" => { host.border.seconds = 0; ("worldborder warning time 15", 0x50) },
                 _ => { host.border.warning = 0; ("worldborder warning distance 5", 0x51) },
@@ -622,10 +629,103 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
             true
         },
         "play/to-client/set_passengers" => {
+            let empty: [i32] = []
+            let pkt = passenger_packet(42, empty)
+            packet_wire_out(S2C_SET_PASSENGERS, pkt.view_of(), mut out)
+            true
+        },
+        "play/to-client/cooldown" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            delay_item(mut conn, 1, 1)
+            packet_first_frame(conn.tx.view_of(), mut out)
+        },
+        "play/to-client/award_stats" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            count(mut conn, "jump", 5)
+            send_statistics(mut conn, host.books)
+            packet_first_frame(conn.tx.view_of(), mut out)
+        },
+        "play/to-client/chunk_batch_start" | "play/to-client/chunk_batch_finished" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            let want_n: i32 = if key == "play/to-client/chunk_batch_finished" { packet_parse_i32(words, "size") } else { 1 }
+            for i in 0i32..want_n {
+                let cp = mc_world.ChunkPos { x: i, z: 0 }
+                let _ = host.ensure_chunk_loaded_in_dim(DIM_OVERWORLD, cp)
+                conn.pending_chunk_queue.push(cp)
+            }
+            let _ = flush_next_chunk_batch(mut conn, mut host, want_n.to_u64())
+            let pid = if key == "play/to-client/chunk_batch_start" { S2C_CHUNK_BATCH_START } else { S2C_CHUNK_BATCH_FINISHED }
+            packet_find_frame(conn.tx.view_of(), pid, mut out)
+        },
+        "play/to-client/select_advancements_tab" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            let idx = host.advancements.all.len()
+            host.advancements.all.push(Advancement {
+                id: "minecraft:stone",
+                parent: .None,
+                children: [],
+                look: .Some(AdvancementLook { title: anvil.NbtTag.String { v: "" }, description: anvil.NbtTag.String { v: "" }, icon: ItemStack.empty(), frame: "task", background: "", toast: false, announced: false, hidden: false }),
+                experience: 0,
+                recipes: [],
+                needs: [],
+                criteria: [],
+                counted: false,
+            })
+            host.advancements.places.insert("minecraft:stone", idx)
+            open_advancement_tab(mut conn, host, "minecraft:stone")
+            packet_first_frame(conn.tx.view_of(), mut out)
+        },
+        "play/to-client/block_event" => {
             if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            let pos = packet_parse_pos(words, "pos")
+            slots[0u64].active = true
+            slots[0u64].conn.phase = ConnPhase.Play
+            slots[0u64].conn.x = pos.x.to_f64()
+            slots[0u64].conn.y = pos.y.to_f64()
+            slots[0u64].conn.z = pos.z.to_f64()
             slots[0u64].conn.tx.clear()
-            seat_changed(mut slots, 42, .None)
-            packet_find_frame(slots[0u64].conn.tx.view_of(), S2C_SET_PASSENGERS, mut out)
+            host.updates.notes.clear()
+            let bid = block_number(mc_world.block_default_state("minecraft:${asked_word(words, "block")}") ?? 0u32)
+            host.updates.notes.push(WorldNote { kind: NOTE_BLOCK_EVENT, dim: DIM_OVERWORLD, x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64(), a: packet_parse_i32(words, "b0"), b: packet_parse_i32(words, "b1"), c: bid })
+            send_world_notes(mut slots, mut host)
+            packet_find_frame(slots[0u64].conn.tx.view_of(), S2C_BLOCK_EVENT, mut out)
+        },
+        "play/to-client/level_event" => {
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            slots[0u64].active = true
+            slots[0u64].conn.phase = ConnPhase.Play
+            slots[0u64].conn.x = 10.0
+            slots[0u64].conn.y = 64.0
+            slots[0u64].conn.z = -5.0
+            slots[0u64].conn.tx.clear()
+            host.updates.notes.clear()
+            host.updates.notes.push(WorldNote { kind: NOTE_LEVEL_EVENT, dim: DIM_OVERWORLD, x: 10.0, y: 64.0, z: -5.0, a: 1, b: 1, c: 0 })
+            send_world_notes(mut slots, mut host)
+            packet_find_frame(slots[0u64].conn.tx.view_of(), S2C_LEVEL_EVENT, mut out)
+        },
+        "play/to-client/set_entity_link" => {
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            slots[0u64].active = true
+            slots[0u64].conn.phase = ConnPhase.Play
+            slots[0u64].conn.tx.clear()
+            slots[0u64].conn.known_mobs = [1u64]
+            show_lead(mut slots, 0u64, 42, 42)
+            packet_find_frame(slots[0u64].conn.tx.view_of(), S2C_LINK_ENTITIES, mut out)
+        },
+        "play/to-client/set_camera" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            send_camera(mut conn, 42)
+            packet_first_frame(conn.tx.view_of(), mut out)
+        },
+        "play/to-client/recipe" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            send_unlocked_recipes(mut conn)
+            packet_first_frame(conn.tx.view_of(), mut out)
+        },
+        "play/to-client/update_recipes" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            send_recipes(mut conn, RecipeBook {})
+            packet_first_frame(conn.tx.view_of(), mut out)
         },
         _ => false,
     }
@@ -649,6 +749,16 @@ priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut hos
             let shared = build_shared_payloads()
             let .Ok(_) = try handle_login(mut c, packet_id, payload, cfg, shared, mut host) else { return false }
             out.push_str("name=${c.username} uuid=${packet_uuid_str(c.uuid.view_of())}")
+            true
+        },
+        "login/to-server/custom_query_answer" | "login/to-server/cookie_response" => {
+            let cfg = ServerConfig.default()
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Login
+            let shared = build_shared_payloads()
+            let .Ok(_) = try handle_login(mut c, packet_id, payload, cfg, shared, mut host) else { return false }
+            if !c.should_close { return false }
+            out.push_str("ok=true")
             true
         },
         "login/to-server/login_acknowledged" => {
@@ -764,6 +874,12 @@ priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut hos
             let .Ok(pkt) = try decode_interact(payload) else { return false }
             let kind: str = if pkt.action_type == 1 { "attack" } else if pkt.action_type == 0 { "interact" } else { "interact_at" }
             out.push_str("entity=${pkt.entity_id} kind=$kind sneak=${if pkt.sneaking { "true" } else { "false" }}")
+            true
+        },
+        "play/to-server/move_vehicle" => {
+            conn.seated_on = 1
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            out.push_str("ok=true")
             true
         },
         "play/to-server/move_player_pos" => {
