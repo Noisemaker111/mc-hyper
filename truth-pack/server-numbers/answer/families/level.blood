@@ -52,6 +52,13 @@ priv fn level_body(conn: ConnState, mut out: Map<str, str>) {
     out.insert("z", asked_number(conn.z - ASKED_Z.to_f64() - 0.5))
     out.insert("Rotation.0", asked_number(conn.yaw.to_f64()))
     out.insert("OnGround", if conn.on_ground { "1" } else { "0" })
+    out.insert("Fire", "${conn.fire_ticks}")
+    out.insert("told.9", asked_number(conn.health.to_f64()))
+    out.insert("foodExhaustionLevel", asked_number(conn.exhaustion.to_f64()))
+    for i in 0u64..3u64 { out.insert("Motion.$i", asked_number(conn.speed[i])) }
+    if conn.burst_at is .Some(pos) {
+        for i in 0u64..3u64 { out.insert("current_explosion_impact_pos.$i", asked_number(pos[i])) }
+    }
     if !conn.sleeping { return }
     out.insert("SleepingX", "${conn.sleep_pos.x}")
     out.insert("SleepingY", "${conn.sleep_pos.y}")
@@ -106,6 +113,9 @@ priv fn level_field(mut host: WorldHost) {
 priv fn level_mob(mut host: WorldHost, name: str, x: f64, z: f64) -> u64 {
     let id: i32 = asked_helper(mut host, name, x, z)
     let .Some(mi) = host.mobs.find_index_by_id(id) else { return 0u64 }
+    let tags = mob_tags(host, mi)
+    tags.push("Silent", anvil.NbtTag.Byte { v: 1i8 })
+    be_as_tagged(mut host, mi, move tags)
     mi
 }
 
@@ -474,7 +484,12 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     let before = asked_wearing(slots[1].conn, mut host.books)
     level_body(slots[1].conn, mut before)
     let known: Set<i32> = Set.new()
-    for i in 0u64..host.mobs.len() { let _ = known.insert(host.mobs.mobs.view_of().id[i]) }
+    let before_mobs: Vec<(i32, str)> = []
+    for i in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        let _ = known.insert(mv.id[i])
+        if mv.alive[i] != mc_tick.MOB_GONE { before_mobs.push((mv.id[i], mc_tick.mob_kind_name(mv.kind[i]))) }
+    }
     let answer: Option<str> = if words.contains("asked=what") { level_words(mut host, mut slots, name) } else if ruled { level_ruled(mut host, mut slots, name, what, true) } else { level_act(mut host, mut slots, name, what, true) }
     let .Some(told) = answer else { level_land(mut host, "plains"); a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
     let seen: Map<str, str> = Map.new<str, str>()
@@ -484,6 +499,19 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     if name == "updateSkyBrightness" && told != "0" { seen.insert("world.dim", told.clone()) }
     let born = command_born(host, known)
     if !born.is_empty() { seen.insert("came", born.clone()) }
+    let went: Vec<str> = []
+    let mv_after = host.mobs.mobs.view_of()
+    for (mid_id, mname) in before_mobs.view_of() {
+        let still: bool = false
+        for i in 0u64..host.mobs.len() {
+            if mv_after.id[i] == mid_id && mv_after.alive[i] != mc_tick.MOB_GONE { still = true; break }
+        }
+        if !still { went.push(mname.clone()) }
+    }
+    if !went.is_empty() {
+        went.sort()
+        seen.insert("went", std.text.join(went, "+"))
+    }
     slots[0].active = true
     send_world_notes(mut slots, mut host)
     let sent = std.bytes.Bytes.new()
