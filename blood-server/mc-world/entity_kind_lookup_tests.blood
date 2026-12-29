@@ -1,0 +1,46 @@
+namespace mc_world
+
+test "entity columns retain every protocol row and missing field" {
+    let id = 0i32
+    for source in [ENTITY_KINDS_1211, NEWER_ENTITY_KINDS] {
+        for row in source.split("|") {
+            let fields = row.split(" ")
+            for col in 0u64..fields.len() { assert entity_field(id, col) == fields[col] }
+            assert entity_field(id, fields.len()) == ""
+            id += 1
+        }
+    }
+    assert entity_field(-1, 0u64) == ""
+    assert entity_field(id, 0u64) == ""
+    let saved = KIND_SAVED_1211.split("|")
+    let read = KIND_READ_1211.split("|")
+    let voices = KIND_VOICES_1211.split("|")
+    let groups = KIND_GROUP_NAMES_1211.split(" ")
+    for i in 0u64..saved.len() {
+        let kind = i.to_i32()
+        assert kind_saved(kind) == saved[i]
+        assert kind_read(kind) == read[i]
+        assert kind_group(kind) == groups[KIND_GROUPS_1211[i].to_u64()]
+        let sounds = voices[i].split(" ")
+        for j in 0u64..sounds.len() { assert kind_voice(kind, j) == sounds[j] }
+        assert kind_voice(kind, sounds.len()) == ""
+    }
+}
+
+test "food and biome lookup respect exact keys, words and empty lists" {
+    for row in ANIMAL_FOODS_1211.split("|") {
+        let fields = row.split("=")
+        let id = entity_number(fields[0]) ?? -1
+        assert id >= 0
+        for food in fields[1].split(" ") { assert kind_eats(id, food) }
+        assert !kind_eats(id, "not_a_food")
+    }
+    for row in BIOME_KINDS_1211.split("|") {
+        let fields = row.split("=")
+        assert std.text.join(biome_kinds(fields[0]), " ") == fields[1]
+    }
+    assert kind_values("catfish=a|bobcat=b|cat=c", "cat") == .Some("c")
+    assert kind_values("catfish=a|bobcat=b", "cat").is_none()
+    assert kind_values("catfish=a|bobcat=b", "catfish=a|bobcat").is_none()
+    assert kind_values("catfish=a|cat=", "cat") == .Some("")
+}
