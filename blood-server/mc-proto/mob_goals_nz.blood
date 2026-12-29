@@ -572,6 +572,37 @@ pub fn nz_crossbow_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut 
     }
 }
 
+/// @derived net/minecraft/world/entity/ai/behavior/CrossbowAttack.tick
+pub fn nz_brain_crossbow_tick(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    n.delay += 1
+    if n.delay == 1 {
+        m.spell_cast = 14u8
+    } else if n.delay == 13 {
+        m.spell_cast = 15u8
+    } else if n.delay == 25 {
+        let tags = mob_tags(host, mi)
+        let item = anvil.NbtCompound.new()
+        item.set("id", anvil.NbtTag.String { v: "minecraft:crossbow" })
+        item.set("count", anvil.NbtTag.Int { v: 1 })
+        let arrow = anvil.NbtCompound.new()
+        arrow.set("id", anvil.NbtTag.String { v: "minecraft:arrow" })
+        arrow.set("count", anvil.NbtTag.Int { v: 1 })
+        let comps = anvil.NbtCompound.new()
+        comps.set("minecraft:charged_projectiles", anvil.NbtTag.List { list: anvil.NbtList { element_type: 10u8, items: [anvil.NbtTag.Compound { compound: move arrow }] } })
+        item.set("components", anvil.NbtTag.Compound { compound: move comps })
+        set_gear(mut tags, MAIN_HAND, anvil.NbtTag.Compound { compound: move item })
+        host.preserved_entity_nbt.insert(host.mobs.mobs.view_of().id[mi], anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+        m.spell_cast = 16u8
+    } else if n.delay >= 45 {
+        let target = recall(m.brain, "attack_target")
+        if target.entity != 0 {
+            m.fire_at = target.entity
+            m.fire_power = 1.0f32
+        }
+        n.delay = 0
+    }
+}
+
 /// @derived net/minecraft/world/entity/ai/goal/RangedCrossbowAttackGoal.tick
 pub fn nz_crossbow_sound(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, sc: u8) {
     let mv = host.mobs.mobs.view_of()
