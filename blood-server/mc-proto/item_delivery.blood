@@ -37,7 +37,10 @@ pub fn pick_up_stack(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, 
 priv fn sought_item(host: WorldHost, mi: u64, kind: str, stack: ItemStack, held: ItemStack, inventory: [ItemStack]) -> bool {
     if stack.is_empty() { return false }
     if kind == "piglin" {
-        return item_name_1211(stack.item_id) == PIGLIN_LOVED && held.is_empty() && !memories(host, mi).contains("minecraft:admiring_disabled")
+        let name = item_name_1211(stack.item_id)
+        if name == "soul_fire" || name == "soul_torch" || name == "soul_lantern" || name == "soul_campfire" { return false }
+        if name == PIGLIN_LOVED { return held.is_empty() && !memories(host, mi).contains("minecraft:admiring_disabled") }
+        return inventory.len() < 8u64
     }
     if kind == "villager" {
         let id = host.mobs.mobs.view_of().id[mi]
@@ -66,7 +69,7 @@ priv fn mob_collects(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, 
     let inv = read_stacks(tags, "Inventory", mut host.books)
     if !sought_item(host, mi, kind, stack, held, inv.view_of()) { return }
     let took: i32 = 0
-    if kind == "piglin" {
+    if kind == "piglin" && item_name_1211(stack.item_id) == PIGLIN_LOVED {
         let one = stack
         one.count = 1
         set_gear(mut tags, 1u64, stack_tag(one, host.books))
@@ -80,7 +83,7 @@ priv fn mob_collects(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, 
         retell(mut slots, mut host, mi)
         took = 1
     } else {
-        let size = if kind == "villager" { 8u64 } else { 1u64 }
+        let size = if kind == "villager" || kind == "piglin" { 8u64 } else { 1u64 }
         while inv.len() < size { inv.push(ItemStack.empty()) }
         for i in 0u64..size {
             if !inv[i].is_empty() && (inv[i].item_id != stack.item_id || inv[i].data != stack.data) { continue }

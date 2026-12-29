@@ -45,6 +45,20 @@ pub fn step_entity_ai(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
         finish_minds(mut slots, mut host, mi, stop)
     }
     let _ = move_mob_range(mut host, slots.view_of(), mi, stop)
+    if (kind == "spider" || kind == "cave_spider") && mi < host.mech.mob_exposure.len() {
+        let eid_sp = host.mobs.mobs.view_of().id[mi]
+        if host.mech.mob_exposure[mi].mob_id == eid_sp && host.mech.mob_exposure[mi].spider_climbing != host.mech.mob_exposure[mi].spider_climbing_sent {
+            let cl = host.mech.mob_exposure[mi].spider_climbing
+            host.mech.mob_exposure[mi].spider_climbing_sent = cl
+            let meta = std.bytes.Bytes.with_capacity(12u64)
+            write_varint(mut meta, eid_sp)
+            meta.push_byte(16u8)
+            write_varint(mut meta, 0)
+            meta.push_byte(if cl { 1u8 } else { 0u8 })
+            meta.push_byte(255u8)
+            send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, meta.view_of())
+        }
+    }
     water_hurts(mut slots, mut host, mi)
     if kind == "snow_golem" { snow_trail(mut slots, mut host, mi) }
     if !enabled && (kind == "chicken" || is_grazer(kind) || kind == "llama" || kind == "trader_llama") {

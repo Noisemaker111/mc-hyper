@@ -463,6 +463,10 @@ fn update_anger(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64)
     let left: i32 = original
     let player = false
     let changed = false
+    if zpiglin && original > 0 && m.anger_sound_in > 0 {
+        m.anger_sound_in -= 1
+        if m.anger_sound_in == 0 { m.anger_sound = true }
+    }
     if m.target != 0 && sighted_again(slots, host, m.target).is_some() {
         let words: Vec<i32> = []
         for s in slots {
@@ -473,27 +477,22 @@ fn update_anger(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64)
             }
         }
         if !player { words = mob_uuid_words(host, m.target) }
+        if zpiglin && !m.had_target {
+            m.had_target = true
+            m.anger_sound_in = mob_roll(mut host, mi, 21)
+            let _ = mob_roll(mut host, mi, 41)
+        }
         let same: bool = if tags.get_view("AngryAt") is .Some(.IntArray { items }) { items.view_of() == words.view_of() } else { false }
         if !same {
             changed = true
             tags.set("AngryAt", anvil.NbtTag.IntArray { items: move words })
             left = 400 + mob_roll(mut host, mi, 381)
         }
-        if zpiglin && !m.had_target {
-            m.had_target = true
-            m.anger_sound_in = mob_roll(mut host, mi, 21)
-        }
     } else if tags.get_view("AngryAt") is .Some(.IntArray { items }) {
         if zpiglin { m.had_target = false }
         let mv = host.mobs.mobs.view_of()
         for other in 0u64..host.mobs.len() {
             if mv.alive[other] == mc_tick.MOB_LIVING && mob_uuid_words(host, mv.id[other]).view_of() == items.view_of() { left = 0; break }
-        }
-    }
-    if zpiglin && left > 0 {
-        if m.anger_sound_in > 0 {
-            m.anger_sound_in -= 1
-            if m.anger_sound_in == 0 { m.anger_sound = true }
         }
     }
     if left > 0 && (!player || mc_tick.mob_kind_name(kind) == "bee") { left -= 1 }
