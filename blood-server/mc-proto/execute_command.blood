@@ -483,17 +483,18 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
 /// `/experience add|set <targets> <amount> [levels|points]` and `/experience query <player> levels|points`.
 ///
 /// @derived net/minecraft/server/commands/ExperienceCommand.register
-pub fn experience_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str {
+pub fn experience_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
     let line: str = std.text.join(tokens.to_vec(), " ")
     if tokens.len() < 4u64 || tokens.len() > 5u64 { return unknown_command(line) }
-    let who = match players_picked(slots, tokens[2], asker, host) { .Ok(w) => w, .Err(why) => return why }
     let does: str = tokens[1]
+    let who = match command_players(asker, tokens[2], does == "query", line, slots, mut host) { .Ok(w) => w, .Err(why) => return why }
     let unit: str = if does == "query" { tokens[3] } else if tokens.len() == 5u64 { tokens[4] } else { "points" }
     if unit != "levels" && unit != "points" { return unknown_command(line) }
     if does == "query" {
         if who.len() > 1u64 { return refused("argument.player.toomany", []) }
         let level: i32 = slots[who[0]].conn.xp_level
         let points: i64 = (slots[who[0]].conn.xp_progress * xp_for_level(level).to_f32()).to_f64().floor().to_i64()
+        host.command_value = .Some(if unit == "levels" { level } else { points.to_i32() })
         return worded("commands.experience.query.$unit", [slots[who[0]].conn.username.clone(), if unit == "levels" { "$level" } else { "$points" }])
     }
     let amount: i64 = std.num.parse_i64(tokens[3]) catch { std.Malformed { .. } => return refused("parsing.int.expected", []), std.Overflow { .. } => return refused("parsing.int.invalid", [tokens[3].clone()]) }
@@ -514,10 +515,11 @@ pub fn experience_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlo
         done = true
         // Until 1.9 a client heard of its levels only once its points changed too.
         if unit == "levels" && host.begun_in < TIPPED_SINCE { continue }
-        let told = encode_set_experience(slots[si].conn.xp_progress, slots[si].conn.xp_level, slots[si].conn.xp_total)
-        send_packet(mut slots[si].conn, S2C_SET_EXPERIENCE, told.view_of())
+        // ServerPlayer.doTick sends the final values once even after several changes.
+        slots[si].conn.xp_untold = true
     }
     if !done { return refused("commands.experience.set.points.invalid", []) }
+    host.command_value = .Some(who.len().to_i32())
     told_each(slots, who.view_of(), "commands.experience.$does.$unit.success", ["$amount", "%"])
 }
 
@@ -613,9 +615,14 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
     }
     let written: str = if tokens.len() > 5u64 { std.text.join(tokens[5u64..tokens.len()].to_vec(), " ") } else { "" }
     let tags: anvil.NbtCompound = if written.is_empty() { anvil.NbtCompound.with_capacity(0u64) } else {
-        let .Some(read) = read_snbt(written) else { return refused("argument.nbt.expected.value", []) }
+        let .Some(read) = read_snbt(written) else {
+            let line = joined(tokens, 0u64)
+            if written.starts_with("{") && !written.contains(":") && !written.ends_with("}") { return argument_failure(line, "", "parsing.expected", [":"]) }
+            return argument_failure(joined(tokens[0u64..5u64], 0u64), " $written", "argument.nbt.expected.value", [])
+        }
         read
     }
+    host.command_value = .Some(0)
     let named: str = keyed("entity.minecraft.$kind", if kind == "tnt" { "Primed TNT" } else { title_case(kind) })
     if kind == "minecart" {
         let .Some(id) = spawn_minecart_at(mut slots, mut host, x, y, z, 0.0, 0.0) else { return refused("commands.summon.failed", []) }
@@ -639,23 +646,26 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
         keep_summoned(mut host, id, kind, tags)
     } else if kind == "item" {
         let stack: ItemStack = if tags.find_index("Item") is .Some(at) && tags.entries[at].tag is .Compound { compound: held } { pack_parse_stack(mut host, held) ?? read_slot(held, mut host.books) } else { ItemStack.empty() }
-        if stack.is_empty() { return refused("commands.summon.failed", []) }
-        let _drop = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, stack, x, y, z)
-        let last: u64 = host.drops.items.len() - 1u64
-        host.drops.items[last].dimension = asker.dim
-        // Summoned, it moves only as its tags say: the toss a dropped stack gets is not the command's.
-        let going: [f64; 3] = [0.0, 0.0, 0.0]
-        if tags.find_index("Motion") is .Some(m) && tags.entries[m].tag is .List { list } {
-            for i in 0u64..std.num.min(3u64, list.items.len()) { if list.items.view_of()[i] is .Double { v } { going[i] = v } }
+        // An empty ItemEntity discards itself when loaded. The command still reports its name.
+        if stack.is_empty() { named = keyed("block.minecraft.air", "Air") }
+        else {
+            let _drop = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, stack, x, y, z)
+            let last: u64 = host.drops.items.len() - 1u64
+            host.drops.items[last].dimension = asker.dim
+            // Summoned, it moves only as its tags say: the toss a dropped stack gets is not the command's.
+            let going: [f64; 3] = [0.0, 0.0, 0.0]
+            if tags.find_index("Motion") is .Some(m) && tags.entries[m].tag is .List { list } {
+                for i in 0u64..std.num.min(3u64, list.items.len()) { if list.items.view_of()[i] is .Double { v } { going[i] = v } }
+            }
+            host.drops.items[last].vx = going[0]
+            host.drops.items[last].vy = going[1]
+            host.drops.items[last].vz = going[2]
+            host.drops.items[last].pickup_delay = std.num.max(mc_world.compound_int_or(tags, "PickupDelay", 0), 0).to_i64().to_u64().to_u16()
+            host.drops.items[last].weightless = (pd_int(tags, "NoGravity") ?? 0i64) != 0i64
+            keep_summoned(mut host, host.drops.items[last].entity_id, kind, tags)
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(asker.dim), mut host.mob_pkt_scratch, host.books)
+            named = host.books.item_words(stack)
         }
-        host.drops.items[last].vx = going[0]
-        host.drops.items[last].vy = going[1]
-        host.drops.items[last].vz = going[2]
-        host.drops.items[last].pickup_delay = std.num.max(mc_world.compound_int_or(tags, "PickupDelay", 0), 0).to_i64().to_u64().to_u16()
-        host.drops.items[last].weightless = (pd_int(tags, "NoGravity") ?? 0i64) != 0i64
-        keep_summoned(mut host, host.drops.items[last].entity_id, kind, tags)
-        broadcast_item_drop_spawn(mut slots, host.drops.last_in(asker.dim), mut host.mob_pkt_scratch, host.books)
-        named = host.books.item_words(stack)
     } else if mc_world.entity_known(kind, host.begun_in) && mc_tick.parse_mob_kind(kind) is .Some(mob) {
         if asker.dim != DIM_OVERWORLD { return cannot("This server cannot summon a mob in that dimension yet") }
         let lost: bool = lost_without_direction(kind, tags, host.begun_in)
@@ -669,9 +679,16 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
             named = keyed("entity.minecraft.villager.${if job == "Villager" { "none" } else { ascii_lower(job) }}", job)
         }
     } else {
-        return refused("argument.entity.options.type.invalid", [tokens[1].clone()])
+        if mc_world.entity_number(kind).is_some() { return cannot("Unsupported summon type $kind") }
+        host.command_value = .None
+        return argument_failure(joined(tokens[0u64..2u64], 0u64), if tokens.len() > 2u64 { " ${joined(tokens, 2u64)}" } else { "" }, "argument.resource.not_found", [kind.clone(), "entity_type"])
     }
     host.entities_dirty = true
+    host.command_value = .Some(1)
+    if component_tag(pd_str(tags, "CustomName")) is .Some(custom) {
+        if custom is .String { v } { named = v.clone() }
+        else if custom is .Compound { compound } && !pd_str(compound, "text").is_empty() { named = pd_str(compound, "text") }
+    }
     worded("commands.summon.success", [named.clone()])
 }
 

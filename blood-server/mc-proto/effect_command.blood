@@ -1,0 +1,85 @@
+/// Commands use the same effect lists as potions, milk, and the living tick.
+namespace mc_proto
+
+/// Preserve the argument cursor when an integer fails before execution.
+/// @derived com/mojang/brigadier/arguments/IntegerArgumentType.parse
+fn command_integer(t: [str], at: u64, low: i32, high: i32) -> Result<i32, str> {
+    let before = "${joined(t[0u64..at], 0u64)} "
+    let after = joined(t, at)
+    let n = std.num.parse_i64(t[at]) catch { _ => return .Err(argument_failure(before, after, "parsing.int.expected", [])) }
+    if n < low.to_i64() { return .Err(argument_failure(before, after, "argument.integer.low", ["$low", "$n"])) }
+    if n > high.to_i64() { return .Err(argument_failure(before, after, "argument.integer.big", ["$high", "$n"])) }
+    .Ok(n.to_i32())
+}
+
+/// @derived net/minecraft/server/commands/EffectCommands.clearEffect
+priv fn change_effect(mut slots: Vec<SessionSlot>, mut host: WorldHost, p: Picked, give: bool, effect: ActiveEffect) -> bool {
+    if p.player_slot() is .Some(si) {
+        let before = slots[si].conn.effects.clone()
+        if give { carry_effect(mut slots, si, effect) }
+        else if effect.id < 0 { clear_effects(mut slots[si].conn) }
+        else { remove_effect(mut slots[si].conn, effect.id) }
+        return before != slots[si].conn.effects
+    }
+    if !(p.among is .Mobs) { return false }
+    let .Some(mi) = host.mobs.find_index_by_id(p.id) else { return false }
+    let before = mob_effect_list(host.mech.mob_effects.view_of(), p.id)
+    if give { add_mob_effect(mut slots, mut host, mi, effect) }
+    else {
+        let n = host.mech.mob_effects.len()
+        host.mech.mob_effects.retain({ row => row.mob_id != p.id || effect.id >= 0 && row.e.id != effect.id })
+        if n == host.mech.mob_effects.len() { return false }
+        if effect.id < 0 || effect.id == EFFECT_ABSORPTION {
+            for e in before.view_of() { if e.id == EFFECT_ABSORPTION { mob_absorbs(mut host, mi, 0.0f32) } }
+        }
+        refresh_mob(mut slots, mut host, mi)
+        host.entities_dirty = true
+    }
+    before != mob_effect_list(host.mech.mob_effects.view_of(), p.id)
+}
+
+/// @derived net/minecraft/server/commands/EffectCommands.giveEffect
+/// @derived net/minecraft/server/commands/EffectCommands.clearEffects
+fn effect_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let give = t.len() >= 2u64 && t[1] == "give"
+    if t.len() < 2u64 || (if give { t.len() < 4u64 || t.len() > 7u64 } else { t[1] != "clear" || t.len() > 4u64 }) {
+        return unknown_command(joined(t, 0u64))
+    }
+    let id: i32 = -1
+    let label: str = ""
+    if t.len() >= 4u64 {
+        let key = full_id(t[3])
+        let .Some(number) = any_effect_by_name(key, host.books.pack.effects.view_of()) else {
+            return argument_failure(joined(t[0u64..4u64], 0u64), if t.len() > 4u64 { " ${joined(t, 4u64)}" } else { "" }, "argument.resource.not_found", [plain_name(key), "mob_effect"])
+        }
+        id = number
+        let names = EFFECT_TITLES.split("|")
+        label = keyed("effect.${key.replace(":", ".")}", if id.to_u64() < names.len() { names[id.to_u64()].clone() } else { key.clone() })
+    }
+    let ticks: i32 = if effect_at_once(id) { 1 } else { 600 }
+    if t.len() > 4u64 {
+        if t[4] == "infinite" { ticks = -1 }
+        else {
+            let span = match command_integer(t, 4u64, 1, 1000000) { .Ok(n) => n, .Err(why) => return why }
+            ticks = if effect_at_once(id) { span } else { span * 20 }
+        }
+    }
+    let amp: i32 = if t.len() > 5u64 { match command_integer(t, 5u64, 0, 255) { .Ok(n) => n, .Err(why) => return why } } else { 0 }
+    if t.len() > 6u64 && t[6] != "true" && t[6] != "false" { return argument_failure("${joined(t[0u64..6u64], 0u64)} ", t[6], "parsing.bool.invalid", [t[6].clone()]) }
+    let show = t.len() < 7u64 || t[6] == "false"
+    host.command_value = .Some(0)
+    let targets = match entities_named(slots, if t.len() > 2u64 { t[2] } else { "@s" }, asker, host) { .Ok(all) => all, .Err(why) => return why }
+    let changed: i32 = 0
+    let effect = ActiveEffect { id, ticks, amplifier: amp, visible: show, icon: show }
+    for p in targets.view_of() { if change_effect(mut slots, mut host, p, give, effect) { changed += 1 } }
+    let what = if give { "give" } else if id < 0 { "clear.everything" } else { "clear.specific" }
+    if changed == 0 { return refused("commands.effect.$what.failed", []) }
+    host.command_value = .Some(changed)
+    let which = if targets.len() == 1u64 { "single" } else { "multiple" }
+    let name = if targets.len() == 1u64 { targets[0].name.clone() } else { "${targets.len()}" }
+    let args: Vec<str> = []
+    if id >= 0 { args.push(label.clone()) }
+    args.push(name.clone())
+    if give { args.push("${ticks / 20}") }
+    worded("commands.effect.$what.success.$which", args.view_of())
+}

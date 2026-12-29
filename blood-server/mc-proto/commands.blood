@@ -130,18 +130,21 @@ priv fn floor_f64_i32_cmd(v: f64) -> i32 {
 /// `/gamemode <mode> [player]`, which plugins hear and may refuse.
 ///
 /// @derived net/minecraft/server/commands/GameModeCommand.setMode
-priv fn gamemode_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, tokens: [str], actor_idx_opt: Option<u64>) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+priv fn gamemode_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, tokens: [str], asker: Asker) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     if tokens.len() < 2u64 { return "Usage: /gamemode <survival|creative|adventure|spectator> [player]" }
     let .Some(gm) = parse_game_mode(tokens[1u64]) else {
-        return "Unknown game mode '${tokens[1u64]}'. Use survival, creative, adventure, or spectator."
+        return argument_failure(joined(tokens[0u64..2u64], 0u64), if tokens.len() > 2u64 { " ${joined(tokens, 2u64)}" } else { "" }, "argument.gamemode.invalid", [tokens[1].clone()])
     }
-    let targets = match players_named(slots, if tokens.len() >= 3u64 { tokens[2u64] } else { "@s" }, actor_idx_opt, host) { .Ok(w) => w, .Err(why) => return why }
+    let actor_idx_opt = asker.who
+    let changed: i32 = 0
+    let targets = match command_players(asker, if tokens.len() >= 3u64 { tokens[2u64] } else { "@s" }, false, joined(tokens, 0u64), slots, mut host) { .Ok(w) => w, .Err(why) => return why }
     let mode: str = keyed("gameMode.${game_mode_name(gm)}", "${title_case(game_mode_name(gm))} Mode")
     let reply: str = ""
     for who in targets.view_of() {
         // Stock says nothing about a mode the player is already in.
         if slots[who].conn.game_mode == gm { continue }
         if plugins_hear(host, PLUGIN_EVENT_GAMEMODE) && plugin_refuses_game_mode(mut host, mut slots, who, gm) { continue }
+        changed += 1
         set_game_mode(mut slots, who, gm)
         if actor_idx_opt is .Some(actor) && actor == who {
             reply = also(reply, worded("commands.gamemode.success.self", [mode.clone()]))
@@ -151,6 +154,7 @@ priv fn gamemode_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, token
         if host.begun_in >= NAMED_SINCE { send_packet(mut slots[who].conn, S2C_SYSTEM_CHAT, encode_game_mode_changed(gm).view_of()) }
         reply = also(reply, worded("commands.gamemode.success.other", [slots[who].conn.username.clone(), mode.clone()]))
     }
+    host.command_value = .Some(changed)
     reply
 }
 
@@ -294,7 +298,7 @@ priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [Sessio
     reply
 }
 
-/// `/setblock <x y z> <block>` and `/fill <x y z> <x y z> <block>`, absolute coordinates.
+/// `/setblock` and `/fill` resolve coordinates from the command source before editing the volume.
 ///
 /// @derived net/minecraft/server/commands/FillCommand.fillBlocks
 priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
@@ -304,8 +308,13 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
     let spec_at: u64 = 1u64 + corners * 3u64
     if tokens.len() <= spec_at { return unknown_command(line) }
     let how: str = if tokens.len() > spec_at + 1u64 { tokens[spec_at + 1u64] } else { "replace" }
-    if tokens.len() > spec_at + 2u64 || how == "hollow" || how == "outline" { return cannot("This server cannot fill that way yet") }
-    if how != "replace" && how != "keep" && how != "destroy" { return unknown_command(line) }
+    let boundary = fill && (how == "outline" || how == "hollow")
+    let filtered = fill && how == "replace" && tokens.len() == spec_at + 3u64
+    if !filtered && tokens.len() > spec_at + 2u64 || !boundary && how != "replace" && how != "keep" && how != "destroy" { return unknown_command(line) }
+    let filter = BlockFilter {}
+    if filtered {
+        filter = match block_filter(host, tokens[spec_at + 2u64]) { .Ok(f) => f, .Err(why) => return why }
+    }
     let .Some(first) = block_argument(tokens[1u64..4u64], asker) else { return refused("argument.pos.missing.int", []) }
     let last = first
     if fill {
@@ -318,7 +327,16 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
     let block: str = spec[0u64..data_at].clone()
     // `#n` is a state by number, as a command of a release that numbered its blocks names it.
     let numbered: Option<u32> = if block.starts_with("#") { parse_state_number(block[1u64..block.len()].clone()) } else { host.books.pack.blocks.state_written(block) }
-    let .Some(state) = numbered else { return refused("argument.block.id.invalid", [block.clone()]) }
+    let before = "${joined(tokens[0u64..spec_at], 0u64)} "
+    let .Some(state) = numbered else { return argument_failure(before, joined(tokens, spec_at), "argument.block.id.invalid", [plain_name(block)]) }
+    if block.contains("[") && !block.starts_with("#") {
+        if invalid_state(host.books.pack.blocks, state, block, before, line) is .Some(why) { return why }
+    }
+    host.command_value = .Some(0)
+    for corner in [first, last] {
+        if outside_world(corner) { return refused("argument.pos.outofworld", []) }
+        if (try host.get_block_in_dim(dim, corner)) is .Err(_) { return refused("argument.pos.unloaded", []) }
+    }
     let lo_x: i32 = if at[0u64] < at[3u64] { at[0u64] } else { at[3u64] }
     let lo_y: i32 = if at[1u64] < at[4u64] { at[1u64] } else { at[4u64] }
     let lo_z: i32 = if at[2u64] < at[5u64] { at[2u64] } else { at[5u64] }
@@ -330,13 +348,17 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
     if volume > most.to_i64() { return refused("commands.fill.toobig", ["$most", "$volume"]) }
     let changed: i64 = 0i64
     let origins: Vec<mc_world.BlockPos> = []
-    for x in lo_x..(hi_x + 1) {
+    // BlockPos.betweenClosed visits x first, then y, then z.
+    for z in lo_z..(hi_z + 1) {
         for y in lo_y..(hi_y + 1) {
-            for z in lo_z..(hi_z + 1) {
+            for x in lo_x..(hi_x + 1) {
                 let pos = mc_world.BlockPos { x, y, z }
-                if (try host.get_block_in_dim(dim, pos)) is .Err(_) { return refused("argument.pos.unloaded", []) }
+                let inside = boundary && x != lo_x && x != hi_x && y != lo_y && y != hi_y && z != lo_z && z != hi_z
+                if inside && how == "outline" { continue }
+                let .Ok(old_state) = try host.get_block_in_dim(dim, pos) else { return refused("argument.pos.unloaded", []) }
+                if filtered && !selected_block(filter, dim, pos, old_state, mut host) { continue }
                 host.swap_dim(dim)
-                let old: u32 = get_block_or_air(host, pos)
+                let old: u32 = old_state
                 if how == "keep" && !mc_world.is_air_state(old) {
                     host.swap_dim(dim)
                     continue
@@ -347,17 +369,17 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
                     host.swap_dim(dim)
                     // A mod's block is broken by the mod's code, contents and all.
                     let by_mod: bool = pack_shatter(mut slots, dim, pos, mut host)
-                    if !by_mod { drop_block_contents(mut slots, mut host, dim, pos) }
+                    // break_block rolls the block first. put_state then spills its contents exactly once.
                     host.swap_dim(dim)
                     if !by_mod { break_block(mut host, pos, old, true) }
                     old = get_block_or_air(host, pos)
                 }
-                let shaped: u32 = shaped_by_neighbors(mut host, pos, state)
+                let shaped: u32 = if inside { mc_world.AIR_STATE } else { shaped_by_neighbors(mut host, pos, state) }
                 // What has nothing to hold it is put there all the same.
-                if mc_world.is_air_state(shaped) || mc_world.is_fluid_state(shaped) { shaped = state }
+                if !inside && (mc_world.is_air_state(shaped) || mc_world.is_fluid_state(shaped)) { shaped = state }
                 // What the command writes out stays as written, whatever its neighbours would make of it.
                 // Before 1.13 nothing wrote them: they were put there in its place.
-                if host.begun_in >= NAMED_SINCE { shaped = as_written(host.books.pack.blocks, shaped, block) }
+                if !inside && host.begun_in >= NAMED_SINCE { shaped = as_written(host.books.pack.blocks, shaped, block) }
                 // Before 1.13 two chests side by side were one, however they were put there.
                 if host.begun_in < NAMED_SINCE && is_pairing_chest(shaped) {
                     shaped = mc_rules.chest_placement(host, dim, rule_pos(pos), shaped)
@@ -374,8 +396,8 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
                 // The mods' own code tells the neighbours of what it puts.
                 let left: bool = host.pack.side.sets.len() != mods_own
                 host.swap_dim(dim)
-                let filled: bool = put_block_data(spec, shaped, dim, pos, mut host)
-                if set || filled || broke {
+                let filled: bool = !inside && put_block_data(spec, shaped, dim, pos, mut host)
+                if set || filled || !fill && how == "destroy" && (broke || mc_world.is_air_state(state)) {
                     changed += 1i64
                     if !left { origins.push(pos) }
                 }
@@ -392,6 +414,7 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
         update_neighbors_at(mut host, pos, get_block_or_air(host, pos), NO_SIDE)
     }
     host.swap_dim(dim)
+    host.command_value = .Some(changed.to_i32())
     if changed == 0i64 { return if fill { refused("commands.fill.failed", []) } else { refused("commands.setblock.failed", []) } }
     if fill { worded("commands.fill.success", ["$changed"]) } else { worded("commands.setblock.success", ["${first.x}", "${first.y}", "${first.z}"]) }
 }
@@ -592,7 +615,12 @@ pub fn run_command(
         }
     } else if (head == "plugins" || head == "pl") && !host.plugins.plugins.is_empty() {
         reply = host.plugins.format_list()
+    } else if head == "attribute" {
+        reply = attribute_command(asker, tokens.view_of(), mut slots, mut host)
+    } else if head == "random" {
+        reply = random_command(asker, tokens.view_of(), mut slots, mut host)
     } else if head == "seed" {
+        host.command_value = .Some(host.seed.to_i32())
         reply = worded("commands.seed.success", [worded("chat.square_brackets", ["${host.seed.to_i64()}"])])
     } else if head == "list" {
         let names: Vec<str> = []
@@ -649,7 +677,7 @@ pub fn run_command(
     } else if head == "op" || head == "deop" {
         reply = op_command(mut host, mut slots, tokens.view_of(), actor_idx_opt)
     } else if head == "gamemode" {
-        reply = gamemode_command(mut host, mut slots, tokens.view_of(), actor_idx_opt)
+        reply = gamemode_command(mut host, mut slots, tokens.view_of(), asker)
     } else if head == "time" {
         reply = time_command(tokens.view_of(), mut slots, mut host)
     } else if head == "tick" {
@@ -657,8 +685,10 @@ pub fn run_command(
     } else if head == "weather" {
         reply = weather_command(tokens.view_of(), mut slots, mut host)
     } else if head == "xp" || head == "experience" {
-        reply = experience_command(asker, tokens.view_of(), mut slots, host)
-    } else if head == "gamerule" || head == "difficulty" || head == "effect" {
+        reply = experience_command(asker, tokens.view_of(), mut slots, mut host)
+    } else if head == "effect" {
+        reply = effect_command(asker, tokens.view_of(), mut slots, mut host)
+    } else if head == "gamerule" || head == "difficulty" {
         reply = rule_command(actor_idx_opt, tokens.view_of(), mut slots, mut host)
     } else if head == "tag" {
         reply = tag_command(asker, tokens.view_of(), mut slots, mut host)

@@ -38,7 +38,7 @@ pub struct Blow {
 ///
 /// @derived net/minecraft/world/entity/player/Player.getAttackStrengthScale
 pub fn attack_strength(conn: ConnState) -> f32 {
-    let speed: f64 = attribute_value(player_changes(conn), ATTR_ATTACK_SPEED, 4.0)
+    let speed: f64 = player_value(conn, ATTR_ATTACK_SPEED, 4.0)
     if speed <= 0.0 { return 0.0f32 }
     let back: f64 = (conn.attack_ticks.to_f64() + 0.5) * speed / 20.0
     if back > 1.0 { 1.0f32 } else { back.to_f32() }
@@ -66,13 +66,13 @@ priv fn smashes(conn: ConnState) -> bool {
 pub fn next_blow(conn: ConnState, mut host: WorldHost, victim: Vec<Seen>) -> Blow {
     let back: f32 = attack_strength(conn)
     let held: ItemStack = striking_stack(conn)
-    let base: f32 = if conn.spin_ticks > 0 { SPIN_DAMAGE } else { std.num.max(0.0f32, attribute_value(player_changes(conn), ATTR_ATTACK_DAMAGE, 1.0).to_f32()) }
+    let base: f32 = if conn.spin_ticks > 0 { SPIN_DAMAGE } else { std.num.max(0.0f32, player_value(conn, ATTR_ATTACK_DAMAGE, 1.0).to_f32()) }
     let own: Vec<Seen> = if held.is_empty() || held.data.enchants[0u64] == 0u32 { [] } else { [see_player(conn, mut host)] }
     let ctx = (BlowScene { victim: victim.clone(), by: own.clone(), direct: move own, source: DAMAGE_TYPE_PLAYER_ATTACK }).context(host.dice)
     let bonus: f32 = (enchanted(host.loot, held, "damage", base, mut ctx) - base) * back
     let damage: f32 = base * (0.2f32 + back * back * 0.8f32)
     if smashes(conn) { damage += fall_bonus(held, conn.fall_distance, host.loot, mut ctx) }
-    let shove: f32 = enchanted(host.loot, held, "knockback", attribute_value(player_changes(conn), ATTR_ATTACK_KNOCKBACK, 0.0).to_f32(), mut ctx)
+    let shove: f32 = enchanted(host.loot, held, "knockback", player_value(conn, ATTR_ATTACK_KNOCKBACK, 0.0).to_f32(), mut ctx)
     host.dice = ctx.rng
     let strong: bool = back > 0.9f32
     let runs: bool = conn.sprinting && strong
@@ -85,7 +85,7 @@ pub fn next_blow(conn: ConnState, mut host: WorldHost, victim: Vec<Seen>) -> Blo
     // Standing still or walking, not running.
     let dx: f64 = conn.x - conn.step_x
     let dz: f64 = conn.z - conn.step_z
-    let steady: bool = std.f64.sqrt(dx * dx + dz * dz) * 0.6 < attribute_value(player_changes(conn), ATTR_MOVEMENT_SPEED, 0.1)
+    let steady: bool = std.f64.sqrt(dx * dx + dz * dz) * 0.6 < player_value(conn, ATTR_MOVEMENT_SPEED, 0.1)
     Blow {
         damage: damage + bonus,
         plain: damage,
