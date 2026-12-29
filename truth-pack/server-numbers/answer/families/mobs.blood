@@ -1207,10 +1207,28 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
             _ => false,
         }
         let discards: bool = match name {
-            "shulker_bullet" | "item" | "experience_orb" | "falling_block" | "evoker_fangs" | "tnt" | "area_effect_cloud" => true,
+            "shulker_bullet" | "item" | "experience_orb" | "falling_block" | "evoker_fangs" | "tnt" | "area_effect_cloud" | "lightning_bolt" => true,
             _ => false,
         }
-        if (is_proj || name == "falling_block") && keep_proj_gone {
+        let is_lifeless_gone: bool = name == "lightning_bolt" || name == "ominous_item_spawner" || name == "falling_block" || name == "shulker_bullet"
+        if is_lifeless_gone && keep_proj_gone {
+            out.insert("removed", if discards { "discarded" } else { "killed" })
+            if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
+                if host.mech.mob_exposure[mi].fire_ticks != 0 { out.insert("Fire", "${host.mech.mob_exposure[mi].fire_ticks}") }
+                if host.mech.mob_exposure[mi].flames { out.insert("told.0", "1") }
+            }
+            out.insert("Motion.0", asked_number(mv.vx[mi]))
+            out.insert("Motion.1", asked_number(mv.vy[mi]))
+            out.insert("Motion.2", asked_number(mv.vz[mi]))
+            out.insert("Rotation.0", asked_number(mv.yaw[mi].to_f64()))
+            out.insert("Rotation.1", asked_number(mv.pitch[mi].to_f64()))
+            out.insert("y", asked_number(mv.y[mi] - ASKED_Y.to_f64()))
+            let tags = mob_tags(host, mi)
+            for k in ["Time", "HasBeenShot", "LeftOwner"] {
+                if pd_int(tags, k) is .Some(v) { out.insert(k.clone(), "$v") }
+            }
+            return out
+        } else if is_proj && keep_proj_gone {
             out.insert("removed", "discarded")
         } else if is_vehicle && keep_proj_gone {
             out.insert("removed", "killed")
