@@ -110,7 +110,14 @@ priv fn brain_hurt(slots: [SessionSlot], mut host: WorldHost, mi: u64, by: i32) 
     let other = brain_species(host, by)
     if kind == "hoglin" && other == "hoglin" || kind == "piglin" && other == "piglin" { return }
     if kind == "hoglin" || kind == "zoglin" {
-        if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
+        while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+        if host.mech.minds[mi].id != mv.id[mi] {
+            let m = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
+            m.brain = brain_of(kind)
+            install_behaviors(mut m.brain, "")
+            host.mech.minds[mi] = m
+        }
+        {
             host.mech.minds[mi].target = by
             let expires = host.mech.minds[mi].brain.now + 200i64
             host.mech.minds[mi].brain.known.insert("attack_target", Recollection { entity: by, until: expires })
@@ -128,6 +135,41 @@ priv fn brain_hurt(slots: [SessionSlot], mut host: WorldHost, mi: u64, by: i32) 
         host.mech.minds[mi].brain.known.insert("angry_at", Recollection { entity: by, until: tick + 601i64 })
         if other == "player" && kind == "piglin" {
             host.mech.minds[mi].brain.known.insert("admiring_disabled", Recollection { value: 1i64, until: tick + 401i64 })
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/armadillo/Armadillo.canStayRolledUp
+priv fn can_curl(slots: [SessionSlot], host: WorldHost, mi: u64, m: Mind) -> bool {
+    !m.brain.known.contains("is_panicking") && !mob_is_wet(host, mi) && !mob_tags(host, mi).contains("leash")
+        && mob_vehicle(host, m.id) == 0 && rider_id(slots, host, m.id) == 0
+}
+
+/// @derived net/minecraft/world/entity/animal/armadillo/Armadillo.isScaredBy
+/// @derived net/minecraft/world/entity/ai/sensing/MobSensor.doTick
+priv fn armadillo_danger(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    let key = "danger_detected_recently"
+    if !can_curl(slots, host, mi, m) {
+        if m.brain.known.contains(key) { forget(mut host, mi, mut m.brain, key) }
+        return
+    }
+    let mv = host.mobs.mobs.view_of()
+    let from = brain_feet(host, mi)
+    for i in 0u64..slots.len() + host.mobs.len() {
+        let other = if i < slots.len() { sighted_player(slots, i) } else { sighted_mob(host, i - slots.len()) }
+        let .Some(s) = other else { continue }
+        if s.id == m.id { continue }
+        let player = i < slots.len()
+        let width = if player { 0.6 } else { mob_width(mv.kind[i - slots.len()]) }
+        let height = if player { 1.8 } else { mob_height(mv.kind[i - slots.len()]) }
+        let reach = 7.0 + (width + mob_width(mv.kind[mi])) / 2.0
+        if abs_f64(from[0] - s.x) >= reach || abs_f64(from[2] - s.z) >= reach || s.y + height <= from[1] - 2.0 || s.y >= from[1] + mob_height(mv.kind[mi]) + 2.0 { continue }
+        if (mv.hurt_by[mi] == s.id && mv.lived[mi] - mv.hurt_at[mi] <= 100u32)
+            || (if player { slots[i].conn.sprinting || slots[i].conn.seated_on != 0 } else { mob_is_undead(mv.kind[i - slots.len()]) }) {
+            let end = m.brain.now + 81i64
+            m.brain.known.insert(key, Recollection { value: 1i64, until: end })
+            brain_remember(mut host, mi, "minecraft:danger_detected_recently", anvil.NbtTag.Byte { v: 1i8 }, 80i64)
+            return
         }
     }
 }

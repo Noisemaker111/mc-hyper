@@ -56,6 +56,8 @@ pub struct Walker {
     pub max_fall: i32 = 3
     pub on_ground: bool = true
     pub in_water: bool = false
+    pub swims: bool = false
+    pub breaches: bool = false
     pub floats: bool = false
     pub opens_doors: bool = false
     pub passes_doors: bool = true
@@ -359,11 +361,59 @@ priv fn open_to(s: Search, n: i32, from: PathNode) -> bool {
     !to.closed && (to.cost >= 0.0f32 || from.cost < 0.0f32)
 }
 
+/// Water nodes fit the entire body. Only dolphins can use a breach.
+///
+/// @derived net/minecraft/world/level/pathfinder/SwimNodeEvaluator.getPathType
+priv fn swim_node<W: ?Discard + BlockAccess>(world: W, mut s: Search, x: i32, y: i32, z: i32) -> i32 {
+    let width = floor_to_i32((s.who.width + 1.0f32).to_f64())
+    let height = floor_to_i32((s.who.height + 1.0f32).to_f64())
+    let state = AIR_STATE
+    for a in x..x + width {
+        for b in y..y + height {
+            for c in z..z + width {
+                state = path_cell(world, s.dim, a, b, c)
+                if state == AIR_STATE && s.who.breaches && path_modes(vanilla_state(state)) & 2u8 != 0u8 {
+                    let cost = cost_of(s, PATH_BREACH)
+                    if cost < 0.0f32 { return -1 }
+                    return node_costing(mut s, x, y, z, PATH_BREACH, cost + 8.0f32)
+                }
+                if !walk_water(state, state_name(state).replace("minecraft:", "")) { return -1 }
+            }
+        }
+    }
+    let cost = cost_of(s, PATH_WATER)
+    if cost < 0.0f32 || path_modes(vanilla_state(state)) & 2u8 == 0u8 { return -1 }
+    node_costing(mut s, x, y, z, PATH_WATER, cost)
+}
+
+/// @derived net/minecraft/world/level/pathfinder/SwimNodeEvaluator.getNeighbors
+priv fn swim_neighbors<W: ?Discard + BlockAccess>(world: W, mut s: Search, at: PathNode, mut out: Vec<i32>) {
+    // Direction.values() first, then each horizontal direction and its clockwise neighbor.
+    let dx: [i32; 6] = [0, 0, 0, 0, -1, 1]
+    let dy: [i32; 6] = [-1, 1, 0, 0, 0, 0]
+    let dz: [i32; 6] = [0, 0, -1, 1, 0, 0]
+    let beside: [i32; 6] = [-1; 6]
+    for d in 0u64..6u64 {
+        let i = swim_node(world, mut s, at.x + dx[d], at.y + dy[d], at.z + dz[d])
+        beside[d] = i
+        if i >= 0 && !node(s, i).closed { out.push(i) }
+    }
+    let ring: [u64; 5] = [2u64, 5u64, 3u64, 4u64, 2u64]
+    for d in 0u64..4u64 {
+        let a = ring[d]
+        let b = ring[d + 1u64]
+        if beside[a] < 0 || beside[b] < 0 { continue }
+        let i = swim_node(world, mut s, at.x + dx[a] + dx[b], at.y, at.z + dz[a] + dz[b])
+        if i >= 0 && !node(s, i).closed { out.push(i) }
+    }
+}
+
 /// The places a walker may go on to from a node: the four beside it, and between two of those where neither is in the way.
 ///
 /// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getNeighbors
 priv fn neighbors<W: ?Discard + BlockAccess>(world: W, mut s: Search, i: i32, mut out: Vec<i32>) {
     let at: PathNode = node(s, i)
+    if s.who.swims { swim_neighbors(world, mut s, at, mut out); return }
     let over: u8 = kind_for(world, mut s, at.x, at.y + 1, at.z)
     let here: u8 = kind_for(world, mut s, at.x, at.y, at.z)
     let steps: i32 = if cost_of(s, over) >= 0.0f32 && here != PATH_STICKY_HONEY { floor_to_i32(std.f64.max(1.0, s.who.step_up.to_f64())) } else { 0 }
@@ -466,6 +516,10 @@ pub struct Path {
 /// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getStart
 priv fn start_of<W: ?Discard + BlockAccess>(world: W, mut s: Search) -> i32 {
     let who: Walker = s.who
+    if who.swims {
+        let radius = who.width.to_f64() * 0.5
+        return node_at(mut s, floor_to_i32(who.x - radius), floor_to_i32(who.y + 0.5), floor_to_i32(who.z - radius))
+    }
     let bx: i32 = floor_to_i32(who.x)
     let bz: i32 = floor_to_i32(who.z)
     let y: i32 = floor_to_i32(who.y)

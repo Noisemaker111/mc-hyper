@@ -415,6 +415,7 @@ pub fn mob_custom_server_ai_step(mut slots: Vec<SessionSlot>, mut host: WorldHos
     let (kind, x, y, z): (u8, f64, f64, f64) = (mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
     let name: str = mc_tick.mob_kind_name(kind)
     match name {
+        "armadillo" | "camel" => step_brain(mut slots, mut host, mi),
         "hoglin" | "piglin" | "piglin_brute" => {
             let tags = mob_tags(host, mi)
             if !tag_is_on(tags, "IsImmuneToZombification") {
@@ -431,7 +432,8 @@ pub fn mob_custom_server_ai_step(mut slots: Vec<SessionSlot>, mut host: WorldHos
             if bat_hangs(host, mi) {
                 let above = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y) + 1, z: floor_f64_i32(z) }
                 if !fact(host, get_block_or_air(host, above), FACT_CONDUCTOR) {
-                    set_mob_tag(mut host, mi, "BatFlags", anvil.NbtTag.Byte { v: 0i8 })
+                    bat_lets_go(mut slots, mut host, mi)
+                    if has_tag(host, mi, "Silent") { return }
                     let ev = std.bytes.Bytes.with_capacity(17u64)
                     write_i32_be(mut ev, 1025)
                     ev.push_u64_be(pack_block_pos_1211(floor_f64_i32(x), floor_f64_i32(y), floor_f64_i32(z)))
@@ -455,17 +457,28 @@ pub fn mob_ride_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, 
     let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
     {
         let mv = host.mobs.mobs.view_of_mut()
-        mv.on_ground[mi] = 0u8
         mv.vx[mi] = 0.0
         mv.vy[mi] = 0.0
         mv.vz[mi] = 0.0
     }
+    let start = brain_feet(host, mi)
+    let bounces = name == "slime" || name == "magma_cube"
+    if bounces {
+        while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+        let mv = host.mobs.mobs.view_of()
+        if host.mech.minds[mi].id != mv.id[mi] { host.mech.minds[mi] = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], start[0], start[2]) }
+        host.mech.minds[mi].slime.riding = true
+    }
     // The passenger ticks at its old position. Moving it to the seat is a teleport and
     // cannot add the difference between the two attachment points to its fall.
     step_entity_tick(mut slots, mut host, mi)
+    if bounces { host.mech.minds[mi].slime.riding = false }
     let seat = vehicle_y + 0.1875 - vehicle_attachment_y(name)
+    set_rider_at(mut host, mi, (start[0], seat, start[2]), true)
     let mv = host.mobs.mobs.view_of_mut()
-    mv.y[mi] = seat
+    // @derived net/minecraft/world/entity/vehicle/Boat.clampRotation
+    let relative = wrap_degrees(mv.yaw[mi])
+    mv.yaw[mi] += std.num.clamp(relative, -105.0f32, 105.0f32) - relative
     mv.on_ground[mi] = 0u8
     if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].last_y = seat }
 }

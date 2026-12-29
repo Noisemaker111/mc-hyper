@@ -98,7 +98,7 @@ public class Spawns {
         String[] biomeTags = {
             "allows_surface_slime_spawns", "allows_tropical_fish_spawns_at_any_height",
             "more_frequent_drowned_spawns", "polar_bears_spawn_on_alternate_blocks",
-            "is_ocean", "is_river", "is_deep_ocean", "reduced_water_ambient_spawns"
+            "is_ocean", "is_river", "is_deep_ocean", "reduced_water_ambient_spawns", "snow_golem_melts"
         };
         var wTagRows = new ArrayList<String>();
         for (String tag : biomeTags) {

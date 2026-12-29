@@ -360,3 +360,35 @@ pub fn animal_tags(mut extra: anvil.NbtCompound, host: WorldHost, mi: u64) {
 
 /// @derived net/minecraft/util/RandomSource.nextInt
 pub fn world_roll(mut host: WorldHost, sides: u64) -> i32 { (mech_next_u64(mut host.mech) % sides).to_i64().to_i32() }
+
+priv const EAT_GRASS: u8 = 27u8
+
+/// @derived net/minecraft/world/entity/ai/goal/EatBlockGoal.canUse
+priv fn wants_grass(host: WorldHost, mi: u64, mut dice: JavaRandom) -> bool {
+    if java_next_int(mut dice, if host.mobs.mobs.view_of().age[mi] < 0 { 50 } else { 1000 }) != 0 { return false }
+    let feet = feet_of(host, mi)
+    is_block(get_block_or_air(host, feet), "short_grass") || is_block(get_block_or_air(host, step(feet, DOWN)), "grass_block")
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/EatBlockGoal.tick
+/// @derived net/minecraft/world/entity/animal/Sheep.ate
+pub fn eat_grass(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let feet = feet_of(host, mi)
+    let blades = is_block(get_block_or_air(host, feet), "short_grass")
+    let at = if blades { feet } else { step(feet, DOWN) }
+    if !blades && !is_block(get_block_or_air(host, at), "grass_block") { return }
+    if host.rules.is_on("mobGriefing") {
+        note_level_event(mut host, 2001, at, block_named(if blades { "short_grass" } else { "grass_block" }).to_i32())
+        let _ = put_state(mut host, at, if blades { mc_world.AIR_STATE } else { block_named("dirt") }, if blades { 3u32 } else { 2u32 })
+    }
+    let mv = host.mobs.mobs.view_of_mut()
+    if mv.kind[mi] != mc_tick.MOB_KIND_SHEEP { return }
+    let shorn = mv.coat[mi] & COAT_SHORN != 0u8
+    mv.coat[mi] &= ~COAT_SHORN
+    let coat = mv.coat[mi]
+    let young = mv.age[mi] < 0
+    if young { mv.age[mi] = std.num.min(0, mv.age[mi] + 1200) }
+    let grown = young && mv.age[mi] == 0
+    if shorn { show_animal(mut slots, host, mi, 17u8, 0, coat) }
+    if grown { show_animal(mut slots, host, mi, 16u8, 8, 0u8) }
+}

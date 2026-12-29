@@ -1,0 +1,79 @@
+/// Motion shared by water animals and guardians.
+namespace mc_proto
+
+priv fn is_fish(name: str) -> bool {
+    match name {
+        "cod" | "salmon" | "pufferfish" | "tropical_fish" | "tadpole" => true,
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/AbstractFish.aiStep
+/// @derived net/minecraft/world/entity/monster/Guardian.aiStep
+/// @derived net/minecraft/world/entity/animal/Dolphin.tick
+priv fn flop(mut host: WorldHost, mi: u64, spread: f32, lift: f64, turns: bool) {
+    let dice = mob_dice(host, mi)
+    let go = host.mobs.mobs.view_of_mut()
+    go.vx[mi] += ((next_float(mut dice) * 2.0f32 - 1.0f32) * spread).to_f64()
+    go.vy[mi] += lift
+    go.vz[mi] += ((next_float(mut dice) * 2.0f32 - 1.0f32) * spread).to_f64()
+    if turns { go.yaw[mi] = next_float(mut dice) * 360.0f32 }
+    go.on_ground[mi] = 0u8
+    keep_dice(mut host, mi, dice)
+}
+
+/// @derived net/minecraft/world/entity/animal/Dolphin.tick
+priv fn dolphin_after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.no_ai[mi] & mc_tick.STILL_TOLD != 0u8 {
+        if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].air = most_air(mv.kind[mi]) }
+        return
+    }
+    let id = mv.id[mi]
+    let kind = mv.kind[mi]
+    let wet = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || rained_on(host, feet_of(host, mi))
+    let tags = mob_tags(host, mi)
+    let previous = (pd_int(tags, "Moistness") ?? 2400i64).to_i32()
+    let moist = if wet { 2400 } else { previous - 1 }
+    if moist != previous {
+        tags.set("Moistness", anvil.NbtTag.Int { v: moist })
+        host.mech.looks.insert(id, look_from_tags(kind, tags, mut host.books))
+        host.preserved_entity_nbt.insert(id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+        let out = std.bytes.Bytes.new()
+        write_varint(mut out, id)
+        say_int(mut out, 18u8, moist, 2401)
+        out.push_byte(0xffu8)
+        send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+    }
+    if moist <= 0 { scorch(mut slots, mut host, mi, id, 1.0f32, DAMAGE_TYPE_DRY_OUT) }
+    if !wet && host.mobs.mobs.view_of().on_ground[mi] != 0u8 { flop(mut host, mi, 0.2f32, 0.5, true) }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/BehaviorUtils.getRandomSwimmablePos
+priv fn swimmable_place(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker, reach: i32, climb: i32) -> Option<[f64; 3]> {
+    let dest = random_place(mut host, mut dice, mi, who, reach, climb, false)
+    for _ in 0..10 {
+        let .Some(p) = dest else { break }
+        let state = mob_block(host, p[0], p[1], p[2])
+        if mc_rules.path_modes(mc_rules.vanilla_state(state)) & 2u8 != 0u8 { break }
+        dest = random_place(mut host, mut dice, mi, who, reach, climb, false)
+    }
+    dest
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/RandomStroll.getTargetSwimPos
+priv fn swim_destination(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker) -> Option<[f64; 3]> {
+    let .Some(p) = swimmable_place(mut host, mut dice, mi, who, 1, 1) else { return .None }
+    if !mc_world.is_fluid_state(mob_block(host, p[0], p[1], p[2])) { return .None }
+    let from: [f64; 3] = [who.x, who.y, who.z]
+    for (reach, climb) in [(3.0f64, 3.0f64), (5.0, 5.0), (6.0, 5.0), (7.0, 7.0), (10.0, 7.0)] {
+        let length = std.f64.sqrt(far_apart(from, p))
+        if length < 1.0e-4 { break }
+        let x = who.x + (p[0] - who.x) / length * reach
+        let y = who.y + (p[1] - who.y) / length * climb
+        let z = who.z + (p[2] - who.z) / length * reach
+        if !mc_world.is_fluid_state(mob_block(host, x, y, z)) { break }
+        p = [x, y, z]
+    }
+    .Some(p)
+}

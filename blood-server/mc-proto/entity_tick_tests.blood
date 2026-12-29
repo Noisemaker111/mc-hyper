@@ -73,3 +73,69 @@ test "single entity tick samples lava before travel and separates ignition from 
         host.release()
     }
 }
+
+test "single entity tick counts health protection separately from the injury and retires a dying body" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let id = host.put_mob(mc_tick.MOB_KIND_PIG, 4.5, 180.0, 4.5, 0)
+        let i = host.mobs.find_index_by_id(id) ?? 999u64
+        assert host.mobs.damage_mob(i, 1.0f32, 1.0f32, 0.0, 0.0, 0.0) == .Some(false)
+        for _ in 0..9 { step_entity_base_tick(mut slots, mut host, i) }
+        assert host.mobs.mobs.view_of().invulnerable_time[i] == 11u8
+        assert host.mobs.damage_mob(i, 1.0f32, 1.0f32, 0.0, 0.0, 0.0).is_none()
+        step_mob_base_ticks(mut slots, mut host)
+        assert host.mobs.mobs.view_of().hurt_cooldown[i] == 0u8
+        assert host.mobs.mobs.view_of().invulnerable_time[i] == 10u8
+        assert host.mobs.damage_mob(i, 50.0f32, 50.0f32, 0.0, 0.0, 0.0) == .Some(true)
+        for _ in 0..19 { step_entity_base_tick(mut slots, mut host, i) }
+        assert host.mobs.mobs.view_of().alive[i] == mc_tick.MOB_DYING
+        step_entity_base_tick(mut slots, mut host, i)
+        assert host.mobs.mobs.view_of().alive[i] == mc_tick.MOB_GONE
+        host.release()
+    }
+}
+
+test "registered fish swim vertically within connected water and cannot cross a stone dam" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let id = host.put_mob(mc_tick.parse_mob_kind("cod") ?? 0u8, 4.5, 180.0, 4.5, 0)
+        let mi = host.mobs.find_index_by_id(id) ?? 999u64
+        for y in 180i32..184i32 { let _ = try host.set_block(mc_world.BlockPos { x: 4, y, z: 4 }, block_named("water")) }
+        let .Some(fish) = walker_of(mut host, mi) else { assert false; return }
+        assert fish.swims && fish.in_water && !fish.breaches
+        let to = mc_rules.BlockPos { x: 4, y: 183, z: 4 }
+        let across = mc_rules.find_path(host, DIM_OVERWORLD, fish, to, 0, 16.0f32)
+        assert across.reached && across.nodes.len() == 4u64
+        let _ = try host.set_block(mc_world.BlockPos { x: 4, y: 181, z: 4 }, block_named("stone"))
+        let blocked = mc_rules.find_path(host, DIM_OVERWORLD, fish, to, 0, 16.0f32)
+        assert !blocked.reached && blocked.nodes.len() == 1u64
+        host.release()
+    }
+}
+
+test "registered sheep graze and grow wool even when mob griefing protects the ground" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let id = host.put_mob(mc_tick.MOB_KIND_SHEEP, 4.5, 180.0, 4.5, 0)
+        let mi = host.mobs.find_index_by_id(id) ?? 999u64
+        let below = mc_world.BlockPos { x: 4, y: 179, z: 4 }
+        let _ = try host.set_block(below, block_named("grass_block"))
+        let sheep = host.mobs.mobs.view_of_mut()
+        sheep.coat[mi] = COAT_SHORN | 3u8
+        sheep.age[mi] = -2400
+        let rule: u64 = 999u64
+        for i in 0u64..host.rules.names.len() { if host.rules.names[i] == "mobGriefing" { rule = i; break } }
+        host.rules.values[rule] = "false"
+        eat_grass(mut slots, mut host, mi)
+        assert host.mobs.mobs.view_of().age[mi] == -1200
+        assert host.mobs.mobs.view_of().coat[mi] == 3u8
+        assert get_block_or_air(host, below) == block_named("grass_block")
+        host.rules.values[rule] = "true"
+        eat_grass(mut slots, mut host, mi)
+        assert host.mobs.mobs.view_of().age[mi] == 0
+        assert get_block_or_air(host, below) == block_named("dirt")
+        host.release()
+    }
+}

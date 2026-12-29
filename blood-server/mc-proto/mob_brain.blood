@@ -46,6 +46,8 @@ pub struct MobBrain {
     bed_change: i32 = 0
     gift: Option<[f64; 3]> = .None
     profession_changed: bool = false
+    pose_change: str = ""
+    pose_ticks: i32 = 0
 }
 
 priv fn brain_of(kind: str) -> MobBrain {
@@ -193,7 +195,7 @@ priv fn recall(b: MobBrain, key: str) -> Recollection {
 
 priv fn behavior_built(action: str) -> bool {
     match action {
-        "AcquirePoi" | "YieldJobSite" | "PoiCompetitorScan" | "GiveGiftToHero" | "SleepInBed" | "LocateHidingPlace" | "VillagerPanicTrigger" | "WakeUp" | "ReactToBell" | "SetRaidStatus" | "ResetRaidStatus" | "RingBell" | "SetHiddenState" | "VillagerCalmDown" |
+        "ArmadilloAi" | "ArmadilloPanic" | "ArmadilloBallUp" | "RandomLookAround" | "AcquirePoi" | "YieldJobSite" | "PoiCompetitorScan" | "GiveGiftToHero" | "SleepInBed" | "LocateHidingPlace" | "VillagerPanicTrigger" | "WakeUp" | "ReactToBell" | "SetRaidStatus" | "ResetRaidStatus" | "RingBell" | "SetHiddenState" | "VillagerCalmDown" |
         "GoToPotentialJobSite" | "ResetProfession" | "AssignProfessionFromJobSite" | "LookAndFollowTradingPlayerSink" | "ShowTradesToPlayer" |
         "CopyMemoryWithExpiry" | "MeleeAttack" | "StopBeingAngryIfTargetDead" | "StartCelebratingIfTargetDead" |
         "GoToWantedItem" | "StayCloseToTarget" | "GoAndGiveItemsToTarget" | "StartAdmiringItemIfSeen" | "StopAdmiringIfItemTooFarAway" | "StopAdmiringIfTiredOfTryingToReachItem" |
@@ -338,6 +340,10 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
     let kind = m.brain.kind.clone()
     match n.action {
         "SetEntityLookTarget" | "SetEntityLookTargetSometimes" | "SetLookAndInteract" | "InteractWith" => return watch_nearby(slots, mut host, mi, mut m.brain, mut n),
+        "ArmadilloAi" => {
+            if !curled(host, mi) { return false }
+            m.brain.pose_change = "idle"
+        },
         "AcquirePoi" => return acquire_site(mut host, mi, mut m.brain, mut n),
         "YieldJobSite" | "PoiCompetitorScan" => return share_work(mut host, mi, mut m.brain, n),
         "LocateHidingPlace" => locate_shelter(mut host, mi, mut m.brain, behavior_arg(n,0u64).to_i32(), behavior_arg(n,1u64).to_i32(), behavior_arg(n,2u64)),
@@ -533,6 +539,9 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
                     found = place_towards(mut host, mut dice, mi, who, 16, 7, false, .Some((from[0] - to[0], from[2] - to[2])))
                     if found.is_some() { break }
                 }
+            } else if who.swims {
+                if !who.in_water { return false }
+                found = swim_destination(mut host, mut dice, mi, who)
             } else {
                 let reach = if n.args.len() == 3u64 { behavior_arg(n, 0u64).to_i64().to_i32() } else { 10 }
                 let climb = if n.args.len() == 3u64 { behavior_arg(n, 1u64).to_i64().to_i32() } else { 7 }
@@ -585,6 +594,21 @@ priv fn brain_swims(host: WorldHost, mi: u64) -> bool {
 
 priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) -> bool {
     match n.action {
+        // @derived net/minecraft/world/entity/ai/behavior/RandomLookAround.start
+        "RandomLookAround" => {
+            let dice = mob_dice(host, mi)
+            let pitch = std.num.clamp(next_float(mut dice) * behavior_arg(n, 4u64).to_f32() + behavior_arg(n, 3u64).to_f32(), -90.0f32, 90.0f32)
+            let angle = behavior_arg(n, 2u64).to_f32()
+            let yaw = host.mobs.mobs.view_of().yaw[mi] + 2.0f32 * next_float(mut dice) * angle - angle
+            let flat = -game_cos(-pitch * 0.017453292f32)
+            let turn = -wrap_degrees(yaw) * 0.017453292f32 - 3.1415927f32
+            let from = brain_feet(host, mi)
+            let at = [from[0] + (game_sin(turn) * flat).to_f64(), from[1] + m.eyes + game_sin(-pitch * 0.017453292f32).to_f64(), from[2] + (game_cos(turn) * flat).to_f64()]
+            m.brain.known.insert("look_target", Recollection { at })
+            let time = roll_within(mut dice, behavior_arg(n, 0u64).to_i32(), behavior_arg(n, 1u64).to_i32())
+            keep_dice(mut host, mi, dice)
+            remember_number(mut host, mi, mut m.brain, "gaze_cooldown_ticks", time.to_i64(), 0i64)
+        },
         "VillagerMakeLove" => {
             let .Some(pi) = village_partner(mut host, mi, m) else { return false }
             court_villager(mut host, mi, pi, mut m.brain)
@@ -627,7 +651,15 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
             n.delay = 60 + java_next_int(mut dice, 50)
             keep_dice(mut host, mi, dice)
         },
-        "AnimalPanic" => {
+        "ArmadilloBallUp" => {
+            if host.mobs.mobs.view_of().on_ground[mi] == 0u8 { return false }
+            if !curled(host, mi) { m.brain.pose_change = "rolling" }
+        },
+        "ArmadilloPanic" | "AnimalPanic" => {
+            if n.action == "ArmadilloPanic" {
+                if !scares(host.mobs.mobs.view_of().harm[mi]) { return false }
+                if curled(host, mi) { m.brain.pose_change = "idle" }
+            }
             if !frightened(host, Goal {}, mi) { return false }
             remember_number(mut host, mi, mut m.brain, "is_panicking", 1i64, 0i64)
             let _ = m.brain.known.remove("walk_target")
@@ -761,7 +793,15 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             if next_float(mut dice) < behavior_arg(n, 0u64).to_f32() { m.swim_jump = true }
             keep_dice(mut host, mi, dice)
         },
-        "AnimalPanic" => {
+        "ArmadilloBallUp" => {
+            let state = pd_str(mob_tags(host, mi), "state")
+            if m.brain.pose_change.is_empty() && !curled(host, mi) { return false }
+            let left = recall(m.brain, "danger_detected_recently").until - m.brain.now
+            if state == "rolling" && m.brain.pose_ticks > 10 { m.brain.pose_change = "scared" }
+            else if state == "scared" && left < 30i64 { m.brain.pose_change = "unrolling" }
+            else if state == "unrolling" && left > 30i64 { m.brain.pose_change = "scared" }
+        },
+        "ArmadilloPanic" | "AnimalPanic" => {
             if walk_done(m.walk) {
                 let dice = mob_dice(host, mi)
                 if takes_fright(mut host, mut m, Goal {}, mut dice, mi) {
@@ -814,7 +854,7 @@ priv fn end_behavior(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior)
             let _ = m.brain.known.remove("walk_target")
             let _ = m.brain.known.remove("path")
         },
-        "AnimalPanic" => forget(mut host, mi, mut m.brain, "is_panicking"),
+        "ArmadilloPanic" | "AnimalPanic" => forget(mut host, mi, mut m.brain, "is_panicking"),
         "FollowTemptation" | "AnimalMakeLove" => {
             if n.action == "FollowTemptation" {
                 remember_number(mut host, mi, mut m.brain, "temptation_cooldown_ticks", 100i64, 0i64)
@@ -888,6 +928,10 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let kind = m.brain.kind.clone()
     m.brain.ran = false
     m.brain.now += 1i64
+    if kind == "armadillo" {
+        m.brain.pose_ticks += 1
+        if m.brain.now % 5i64 == 0i64 { armadillo_danger(slots.view_of(), mut host, mi, mut m) }
+    }
     for i in 0u64..m.brain.roots.len() {
         let at = m.brain.roots[i]
         if !m.alone && !m.brain.active.contains(m.brain.nodes[at].activity) { continue }
@@ -918,6 +962,14 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
         }
         m.brain.pair_event = 0u8
         m.due = 0
+    }
+    if kind == "armadillo" {
+        if !m.brain.pose_change.is_empty() {
+            armadillo_state(mut slots, mut host, mi, m.brain.pose_change)
+            m.brain.pose_change = ""
+            m.brain.pose_ticks = 0
+        }
+        shed_scute(mut slots, mut host, mi)
     }
     if m.brain.bed_change != 0 { village_sleep(mut slots, mut host, mi, mut m.brain) }
     if m.brain.gift is .Some(to) {

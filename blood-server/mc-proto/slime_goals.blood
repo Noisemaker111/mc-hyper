@@ -1,0 +1,156 @@
+/// The slime selector supplies direction and speed independently. The move
+/// control keeps its direction between jumps, including when no goal moves.
+namespace mc_proto
+
+priv const SLIME_FLOAT: u8 = 28u8
+priv const SLIME_ATTACK: u8 = 29u8
+priv const SLIME_TURN: u8 = 30u8
+priv const SLIME_JUMP: u8 = 31u8
+
+struct SlimeControl {
+    yaw: f32 = 0.0f32
+    speed: f64 = 0.0
+    aggressive: bool = false
+    delay: i32 = 0
+    sound: f32 = 0.0f32
+    riding: bool = false
+}
+
+priv fn slime_goal(class: str) -> u8 {
+    match class {
+        "Slime$$SlimeFloatGoal" => SLIME_FLOAT,
+        "Slime$$SlimeAttackGoal" => SLIME_ATTACK,
+        "Slime$$SlimeRandomDirectionGoal" => SLIME_TURN,
+        "Slime$$SlimeKeepOnJumpingGoal" => SLIME_JUMP,
+        _ => 0u8,
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/Slime$SlimeAttackGoal.canContinueToUse
+/// @derived net/minecraft/world/entity/monster/Slime$SlimeRandomDirectionGoal.canUse
+priv fn slime_ready(slots: [SessionSlot], host: WorldHost, mi: u64, m: Mind, mut g: Goal) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let liquid = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].lava_depth > 0.0
+    match g.sort {
+        SLIME_FLOAT => liquid,
+        SLIME_ATTACK => {
+            if m.target == 0 || !may_attack(slots, host, m.target) { return false }
+            if !g.running { g.left = 150 } else { g.left -= 1 }
+            g.left > 0
+        },
+        SLIME_TURN => m.target == 0 && (liquid || mv.on_ground[mi] != 0u8 || mob_effect_level(host.mech.mob_effects.view_of(), m.id, 24) > 0),
+        SLIME_JUMP => !m.slime.riding && mob_vehicle(host, m.id) == 0,
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/Slime$SlimeFloatGoal.tick
+/// @derived net/minecraft/world/entity/monster/Slime$SlimeAttackGoal.tick
+/// @derived net/minecraft/world/entity/monster/Slime$SlimeRandomDirectionGoal.tick
+/// @derived net/minecraft/world/entity/monster/Slime$SlimeKeepOnJumpingGoal.tick
+priv fn slime_intent(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, full: bool) {
+    match g.sort {
+        SLIME_FLOAT => {
+            let dice = mob_dice(host, mi)
+            m.swim_jump = next_float(mut dice) < 0.8f32
+            keep_dice(mut host, mi, dice)
+            m.slime.speed = 1.2
+        },
+        SLIME_JUMP => if full { m.slime.speed = 1.0 },
+        SLIME_TURN => if full {
+            g.left -= 1
+            if g.left <= 0 {
+                let dice = mob_dice(host, mi)
+                g.left = (41 + java_next_int(mut dice, 60)) / 2
+                g.chance = java_next_int(mut dice, 360).to_f32()
+                keep_dice(mut host, mi, dice)
+            }
+            m.slime.yaw = g.chance
+            m.slime.aggressive = false
+        },
+        SLIME_ATTACK => {
+            let .Some(t) = sighted_again(slots, host, m.target) else { return }
+            let mv = host.mobs.mobs.view_of()
+            let goal = (game_atan2(t.z - mv.z[mi], t.x - mv.x[mi]) * 57.2957763671875).to_f32() - 90.0f32
+            let direction = turned_towards(mv.yaw[mi], goal, 10.0f32)
+            m.slime.aggressive = mc_tick.mob_kind_name(mv.kind[mi]) == "magma_cube" || cube_size(host, m.id) > 1
+            m.slime.yaw = direction
+            let at = host.mobs.mobs.view_of_mut()
+            at.yaw[mi] = direction
+        },
+        _ => {},
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/Slime$SlimeMoveControl.tick
+/// @derived net/minecraft/world/entity/monster/MagmaCube.getJumpDelay
+priv fn slime_control(mut host: WorldHost, mi: u64, mut m: Mind, magma: bool) {
+    let mv = host.mobs.mobs.view_of_mut()
+    let direction = turned_towards(mv.yaw[mi], m.slime.yaw, 90.0f32)
+    if direction < 0.0f32 { direction += 360.0f32 } else if direction > 360.0f32 { direction -= 360.0f32 }
+    mv.yaw[mi] = direction
+    m.head = direction
+    m.body = direction
+    let grounded = mv.on_ground[mi] != 0u8
+    let speed = m.slime.speed
+    m.slime.speed = 0.0
+    m.walk.forward = 0.0f32
+    let size = cube_size(host, m.id)
+    if speed > 0.0 {
+        if grounded {
+            let due = m.slime.delay <= 0
+            m.slime.delay -= 1
+            if due {
+                let dice = mob_dice(host, mi)
+                m.slime.delay = (java_next_int(mut dice, 20) + 10) * (if magma { 4 } else { 1 })
+                if m.slime.aggressive { m.slime.delay /= 3 }
+                m.swim_jump = true
+                m.slime.sound = ((next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32) * (if size == 1 { 1.4f32 } else { 0.8f32 })
+                keep_dice(mut host, mi, dice)
+            } else { speed = 0.0 }
+        }
+        m.walk.forward = (speed * walking_speed(mut host, mi)).to_f32()
+    }
+    if !m.swim_jump { m.jump_wait = 0; return }
+    if magma && mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].lava_depth > 0.0 {
+        let b = host.mobs.mobs.view_of_mut()
+        b.vy[mi] = (0.22f32 + 0.05f32 * size.to_f32()).to_f64()
+    } else {
+        jump(mut host, mut m, mi)
+        if magma && grounded && m.jump_wait == 10 {
+            let b = host.mobs.mobs.view_of_mut()
+            b.vy[mi] = (MOB_LEAP.to_f32() + 0.1f32 * size.to_f32()).to_f64()
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/Slime.tick
+priv fn slime_landing(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let grounded = mv.on_ground[mi] != 0u8
+    if grounded == has_tag(host, mi, "wasOnGround") { return }
+    let size = cube_size(host, mv.id[mi])
+    let width = mob_width(mv.kind[mi]).to_f32() * size.to_f32()
+    set_mob_tag(mut host, mi, "wasOnGround", anvil.NbtTag.Byte { v: if grounded { 1i8 } else { 0i8 } })
+    if !grounded { return }
+    let dice = mob_dice(host, mi)
+    // Local squish particles consume an angle and a radius apiece.
+    let i = 0i32
+    while i.to_f32() < width * 32.0f32 {
+        let _ = next_float(mut dice)
+        let _ = next_float(mut dice)
+        i += 1
+    }
+    let pitch = ((next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32) / 0.8f32
+    keep_dice(mut host, mi, dice)
+    slime_voice(mut slots, host, mi, "squish", pitch)
+}
+
+priv fn slime_voice(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, action: str, pitch: f32) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    let size = cube_size(host, mv.id[mi])
+    let kind = mc_tick.mob_kind_name(mv.kind[mi])
+    let small = if size == 1 && (kind == "slime" || action == "squish") { "_small" } else { "" }
+    play_named(mut slots, DIM_OVERWORLD, "entity.${kind}.${action}${small}", mob_sound_source(mv.kind[mi]), mv.x[mi], mv.y[mi], mv.z[mi], size.to_f32() * 0.4f32, pitch, 0)
+}
