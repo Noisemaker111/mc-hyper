@@ -20,6 +20,14 @@ test "command functions expand before executing and only explicit returns reach 
         assert host.functions.define("demo:failed", ["return fail", "return 5"])
         let _ = execute_admin_command(.Some(0u64), "execute unless function demo:failed run return 17", cfg, mut slots, mut host)
         assert host.command_value == .Some(17)
+        assert host.functions.define("demo:first", ["return 3"])
+        assert host.functions.define("demo:last", ["return 4"])
+        assert host.functions.define("#demo:numbers", ["demo:first", "demo:last"])
+        let _ = execute_admin_command(.Some(0u64), "function #demo:numbers", cfg, mut slots, mut host)
+        assert host.command_value == .Some(7)
+        assert host.functions.define("demo:redirect", ["return run function #demo:numbers", "return 11"])
+        let _ = execute_admin_command(.Some(0u64), "function demo:redirect", cfg, mut slots, mut host)
+        assert host.command_value == .Some(3)
         assert host.functions.define("demo:loop", ["function demo:loop"])
         let _ = execute_admin_command(.Some(0u64), "function demo:loop", cfg, mut slots, mut host)
         assert host.functions.depth == 0u64
@@ -61,7 +69,7 @@ test "an enabled pack loads nested functions and ordered tags before the first t
             std.sys.Fs.make_dir_all("w/datapacks/demo/data/tasks/function/deep")?
             std.sys.Fs.make_dir_all("w/datapacks/demo/data/minecraft/tags/function")?
             std.sys.write_text("w/datapacks/demo/data/tasks/function/deep/open.mcfunction", "data merge storage tasks:seen {opened:1}\n")?
-            std.sys.write_text("w/datapacks/demo/data/minecraft/tags/function/load.json", "{\"values\":[\"tasks:deep/open\"]}")?
+            std.sys.write_text("w/datapacks/demo/data/minecraft/tags/function/load.json", "{\"values\":[{\"id\":\"tasks:absent\",\"required\":false},\"tasks:deep/open\"]}")?
             let host = WorldHost.generate(0, 1u64)
             host.world_dir = "w"
             let slots: Vec<SessionSlot> = []

@@ -56,7 +56,16 @@ priv fn gather_functions(mut out: Vec<str>, f: Functions, id: str, mut path: Vec
     let .Some(group) = f.tags.get_view(id) else { return false }
     path.push(id.clone())
     for entry in group.view_of() {
-        if !gather_functions(mut out, f, entry, mut path) { return false }
+        // Optional tag entries may refer to another pack that is absent.
+        if entry.starts_with("?") {
+            let size = out.len()
+            if !gather_functions(mut out, f, entry[1u64..entry.len()].clone(), mut path) {
+                while out.len() > size { let _ = try out.pop() }
+            }
+        } else if !gather_functions(mut out, f, entry, mut path) {
+            let _ = try path.pop()
+            return false
+        }
     }
     let _ = try path.pop()
     true
@@ -181,7 +190,7 @@ priv fn call_function(asker: Asker, id: str, args: Option<anvil.NbtCompound>, cf
 }
 
 /// @derived net/minecraft/server/commands/FunctionCommand.runFunction
-priv fn function_command(asker: Asker, words: [str], cfg: ServerConfig, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+priv fn function_command(asker: Asker, words: [str], returning: bool, cfg: ServerConfig, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     host.command_value = .Some(0)
     if words.len() < 2u64 { return (unfinished_command("function"), false) }
     let ids = match host.functions.resolve(words[1]) { .Err(why) => return (why, false), .Ok(names) => names }
@@ -195,18 +204,28 @@ priv fn function_command(asker: Asker, words: [str], cfg: ServerConfig, mut slot
     }
     let visible = false
     host.command_value = .None
+    let total: i32 = 0
+    let failed = false
+    let explicit = false
     for id in ids.view_of() {
         let done = call_function(asker, id, args, cfg, mut slots, mut host)
         visible = visible || done.visible
         if !done.error.is_empty() { host.command_value = .Some(0); return ("$REFUSED_MARK${done.error}", visible) }
         if done.value is .Some((ok, number)) {
-            host.command_value = .Some(number)
+            explicit = true
+            total = total.wrapping_add(number)
+            failed = !ok && (returning || ids.len() == 1u64)
             if announce {
                 let answer = worded("commands.function.result", [id.clone(), "$number"])
                 reply = also(reply, if ok { answer } else { "$REFUSED_MARK$answer" })
             }
+            host.command_value = .Some(total)
+            // A return redirect exits at the first explicit result of the tag.
+            if returning { break }
         }
     }
+    if explicit { host.command_value = .Some(total) }
+    if !announce && (failed || returning && host.command_value.is_none()) { reply = FAILED_RETURN }
     (move reply, visible)
 }
 
@@ -219,7 +238,11 @@ priv fn return_command(asker: Asker, words: [str], cfg: ServerConfig, mut slots:
     let visible = false
     if words[1] == "run" {
         if words.len() < 3u64 { return (unfinished_command("return run"), false) }
-        let (said, vis) = run_command(asker, std.text.join(words[2u64..words.len()].to_vec(), " "), cfg, mut slots, mut host)
+        let (said, vis) = if words[2] == "function" {
+            function_command(asker, words[2u64..words.len()], true, cfg, mut slots, mut host)
+        } else {
+            run_command(asker, std.text.join(words[2u64..words.len()].to_vec(), " "), cfg, mut slots, mut host)
+        }
         ok = !is_refused(said)
         value = host.command_value ?? 0
         reply = said
