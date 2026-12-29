@@ -851,7 +851,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     came.sort()
     if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
     send_world_notes(mut slots, mut host)
-    let heard: str = if ticking || asks == "performRangedAttack" { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
+    let heard: str = if ticking || asks == "performRangedAttack" || asks == "customServerAiStep" { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
     if !heard.is_empty() { seen.insert("heard", heard) }
     if (asks == "interact" || asks == "mobInteract") && seen.contains("removed") { seen.insert("removed", "discarded") }
     if (asks == "interact" || asks == "mobInteract") && slots[1].conn.seated_on == eid { seen.insert("carries", "player") }
@@ -894,6 +894,10 @@ fn asked_scene(mut host: WorldHost, mut slots: Vec<SessionSlot>, seed: i64) {
         slots[i].conn.y = ASKED_Y.to_f64() + (if i == 0u64 { 5.0 } else { 0.0 })
         slots[i].conn.z = ASKED_Z.to_f64() + 0.5
     }
+    let helper_u = std.bytes.Bytes.with_capacity(16u64)
+    write_i64_be(mut helper_u, 7i64)
+    write_i64_be(mut helper_u, 5i64 ^ -913320236i64)
+    slots[1].conn.uuid = std.bytes.Bytes.into_vec(move helper_u)
     host.dice = JavaRandom.from_long(seed)
     host.chance = JavaRandom.from_long(seed)
     host.loot.sequences = Map.new()
@@ -1135,10 +1139,23 @@ fn asked_heard(sent: [u8]) -> str {
 }
 
 /// The ground these questions are asked on, laid once: a floor of stone eleven wide.
-fn Asking.asked_ground(mut a: Asking, mut host: WorldHost, place: str) {
+fn Asking.asked_ground(mut a: Asking, mut host: WorldHost, place: str) needs { std.sys.Fs } {
     let at: str = if place.is_empty() { "ground" } else { place }
     if at == a.place { return }
+    let first_flat: bool = a.place.is_empty()
     a.place = at.clone()
+    if first_flat {
+        let layers: [u32; 4] = [block_named("bedrock"), block_named("dirt"), block_named("dirt"), block_named("grass_block")]
+        for cx in -5i32..=7i32 { for cz in -5i32..=7i32 {
+            let cp = mc_world.ChunkPos { x: cx, z: cz }
+            let _ = host.ensure_chunk_loaded_in_dim(DIM_OVERWORLD, cp)
+            let chunk = mc_world.Chunk.new_empty(cp)
+            for x in 0u8..16u8 { for z in 0u8..16u8 { for y in 0u64..4u64 { let _ = try chunk.set_block(x, y.to_i64().to_i32() - 64, z, layers[y]) } } }
+            let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else { continue }
+            Shared.with_mutex(bucket.handle) { mut r => let _ = r.insert_chunk(move chunk) }
+            bucket.release()
+        } }
+    }
     for p in a.laid.keys_view() { let _ = try host.set_block(p, mc_world.AIR_STATE) }
     a.laid = Map.new<mc_world.BlockPos, u32>()
     let stone: u32 = block_named("stone")
