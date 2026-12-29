@@ -51,8 +51,128 @@ priv fn packet_parse_pos(words: Vec<str>, key: str) -> mc_world.BlockPos {
     }
 }
 
-priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, mut out: std.bytes.Bytes) -> bool {
+priv fn packet_first_frame(tx: [u8], mut out: std.bytes.Bytes) -> bool {
+    let .Ok((len, start)) = try read_varint(tx, 0u64) else { return false }
+    if len <= 0 || start + len.to_u64() > tx.len() { return false }
+    out.push_str("wire=")
+    replay_push_hex(mut out, tx[start..start + len.to_u64()])
+    true
+}
+
+priv fn packet_uuid_str(u: [u8]) -> str {
+    if u.len() != 16u64 { return "" }
+    let hex = std.bytes.Bytes.with_capacity(32u64)
+    replay_push_hex(mut hex, u)
+    let s: str = hex.to_str() catch { _ => "" }
+    "${s[0u64..8u64]}-${s[8u64..12u64]}-${s[12u64..16u64]}-${s[16u64..20u64]}-${s[20u64..32u64]}"
+}
+
+priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     match key {
+        "status/to-client/pong_response" => {
+            let cfg = ServerConfig.default()
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            let req = std.bytes.Bytes.with_capacity(8u64)
+            write_i64_be(mut req, packet_parse_i64(words, "time"))
+            let .Ok(_) = try handle_status(mut conn, 1, req.view_of(), cfg, 0) else { return false }
+            packet_first_frame(conn.tx.view_of(), mut out)
+        },
+        "login/to-client/login_disconnect" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            login_disconnect(mut conn, "\"${asked_word(words, "text")}\"")
+            packet_first_frame(conn.tx.view_of(), mut out)
+        },
+        "login/to-client/login_compression" => {
+            let cfg = ServerConfig.default()
+            cfg.compression_threshold = packet_parse_i32(words, "threshold")
+            cfg.offline_uuids = false
+            let s = SessionSlot { active: true, raw_fd: -1, want_write: false, conn: new_conn_state(1u64, 1, 0.0, 0.0, 0.0) }
+            s.conn.phase = ConnPhase.Login
+            s.conn.login.step = LoginStep.Verifying
+            s.conn.username = "hero"
+            s.conn.uuid = packet_uuid_a()
+            let tmp: Vec<SessionSlot> = [move s]
+            let _ = login_turn(mut tmp, cfg, mut host)
+            packet_first_frame(tmp[0u64].conn.tx.view_of(), mut out)
+        },
+        "configuration/to-client/select_known_packs" => {
+            let shared = build_shared_payloads()
+            packet_wire_out(0x0e, shared.select_known_packs.view_of(), mut out)
+            true
+        },
+        "play/to-client/change_difficulty" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            send_difficulty(mut conn, packet_parse_i32(words, "difficulty").to_u8())
+            packet_first_frame(conn.tx.view_of(), mut out)
+        },
+        "play/to-client/clear_titles" | "play/to-client/set_title_text" | "play/to-client/set_subtitle_text" | "play/to-client/set_action_bar_text" | "play/to-client/set_titles_animation" => {
+            let cfg = ServerConfig.default()
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            slots[1u64].conn.tx.clear()
+            let cmd: str = match key {
+                "play/to-client/clear_titles" => if asked_word(words, "reset") == "true" { "title @s reset" } else { "title @s clear" },
+                "play/to-client/set_title_text" => "title @s title \"${asked_word(words, "text")}\"",
+                "play/to-client/set_subtitle_text" => "title @s subtitle \"${asked_word(words, "text")}\"",
+                "play/to-client/set_action_bar_text" => "title @s actionbar \"${asked_word(words, "text")}\"",
+                _ => "title @s times ${asked_word(words, "in")} ${asked_word(words, "stay")} ${asked_word(words, "out")}",
+            }
+            let _ = execute_admin_command(.Some(1u64), cmd, cfg, mut slots, mut host)
+            packet_first_frame(slots[1u64].conn.tx.view_of(), mut out)
+        },
+        "play/to-client/open_book" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            conn.held_slot = 0
+            conn.using_offhand = packet_parse_i32(words, "hand") == 1
+            conn.hotbar[0u64] = asked_item("written_book")
+            let _ = open_held_book(mut conn)
+            packet_first_frame(conn.tx.view_of(), mut out)
+        },
+        "play/to-client/block_entity_data" => {
+            let tag = anvil.NbtCompound.with_capacity(1u64)
+            tag.push("OutputSignal", anvil.NbtTag.Int { v: packet_parse_i32(words, "signal") })
+            let raw = anvil.encode_nbt(anvil.NbtRoot { name: "", value: move tag })
+            // Network NBT omits the 2-byte empty root name length after tag type 0x0a.
+            let anon: Vec<u8> = [10u8]
+            for b in raw.view_of()[3u64..raw.len()] { anon.push(b) }
+            let payload = encode_block_entity_data(packet_parse_pos(words, "pos"), 18, anon.view_of())
+            packet_wire_out(S2C_BLOCK_ENTITY_DATA, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/update_mob_effect" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            conn.entity_id = packet_parse_i32(words, "id")
+            conn.effects.push(ActiveEffect {
+                id: packet_parse_i32(words, "effect"),
+                amplifier: packet_parse_i32(words, "amp"),
+                ticks: packet_parse_i32(words, "dur"),
+                ambient: false,
+                visible: true,
+                icon: true,
+            })
+            send_effects(mut conn)
+            packet_first_frame(conn.tx.view_of(), mut out)
+        },
+        "play/to-client/remove_mob_effect" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            conn.entity_id = packet_parse_i32(words, "id")
+            let eff: i32 = packet_parse_i32(words, "effect")
+            conn.effects.push(ActiveEffect { id: eff, amplifier: 0, ticks: 20, ambient: false, visible: true, icon: true })
+            remove_effect(mut conn, eff)
+            packet_first_frame(conn.tx.view_of(), mut out)
+        },
+        "play/to-client/player_info_update" => {
+            let u_hex: str = asked_word(words, "uuid").replace("-", "")
+            let u_bytes: Vec<u8> = packet_unhex(u_hex)
+            let payload = encode_player_info_add(
+                u_bytes.view_of(),
+                asked_word(words, "name"),
+                [],
+                packet_parse_i32(words, "mode"),
+                packet_parse_i32(words, "ping"),
+            )
+            packet_wire_out(S2C_PLAYER_INFO_UPDATE, payload.view_of(), mut out)
+            true
+        },
         "play/to-client/add_entity" => {
             let b = std.bytes.Bytes.with_capacity(64u64)
             encode_add_entity_into(
@@ -291,7 +411,7 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
     }
 }
 
-priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut host: WorldHost, mut conn: ConnState, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut host: WorldHost, mut conn: ConnState, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     conn.tx.clear()
     conn.phase = ConnPhase.Play
     conn.game_mode = 1
@@ -300,6 +420,28 @@ priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut hos
     conn.z = -5.25
     let actions: Vec<ClientAction> = []
     match key {
+        "login/to-server/hello" => {
+            let cfg = ServerConfig.default()
+            cfg.offline_uuids = false
+            cfg.compression_threshold = -1
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Login
+            let shared = build_shared_payloads()
+            let .Ok(_) = try handle_login(mut c, packet_id, payload, cfg, shared, mut host) else { return false }
+            out.push_str("name=${c.username} uuid=${packet_uuid_str(c.uuid.view_of())}")
+            true
+        },
+        "login/to-server/login_acknowledged" => {
+            let cfg = ServerConfig.default()
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Login
+            c.login.step = LoginStep.Switching
+            let shared = build_shared_payloads()
+            let .Ok(_) = try handle_login(mut c, packet_id, payload, cfg, shared, mut host) else { return false }
+            if c.phase != ConnPhase.ConfigWaitKnownPacks { return false }
+            out.push_str("ok=true")
+            true
+        },
         "status/to-server/status_request" => {
             let cfg = ServerConfig.default()
             let .Ok(_) = try handle_status(mut conn, packet_id, payload, cfg, 0) else { return false }
@@ -457,6 +599,44 @@ priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut hos
             out.push_str("pos=${pkt.pos.x},${pkt.pos.y},${pkt.pos.z} front=${if pkt.is_front { "true" } else { "false" }} lines=${std.text.join(pkt.lines, "|")}")
             true
         },
+        "play/to-server/chunk_batch_received" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            out.push_str("chunks=${asked_number(conn.desired_chunks_per_tick.to_f64())}")
+            true
+        },
+        "play/to-server/recipe_book_change_settings" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            out.push_str("type=0 open=${if conn.unlocked.pages[0u64] { "true" } else { "false" }} filter=${if conn.unlocked.pages[1u64] { "true" } else { "false" }}")
+            true
+        },
+        "play/to-server/recipe_book_seen_recipe" => {
+            let _ = conn.unlocked.fresh.insert("minecraft:stone")
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if conn.unlocked.fresh.contains("minecraft:stone") { return false }
+            out.push_str("ok=true")
+            true
+        },
+        "play/to-server/seen_advancements" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            out.push_str("ok=true")
+            true
+        },
+        "play/to-server/swing" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.SwingArm { offhand } {
+                out.push_str("hand=${if offhand { 1i32 } else { 0i32 }}")
+                return true
+            }
+            false
+        },
+        "play/to-server/use_item_on" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.PlaceBlock { clicked, face, sequence, offhand, .. } {
+                out.push_str("hand=${if offhand { 1i32 } else { 0i32 }} pos=${clicked.x},${clicked.y},${clicked.z} face=$face seq=$sequence")
+                return true
+            }
+            false
+        },
         "play/to-server/use_item" => {
             let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
             if actions.len() == 1u64 && actions[0u64] is ClientAction.UseHeldItem { offhand } {
@@ -478,7 +658,7 @@ fn Asking.route_packets(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     while a.more() { words.push(a.word()) }
     let key: str = thing[7u64..thing.len()].clone().split("~")[0u64].clone()
     if key.contains("/to-client/") {
-        if !answer_to_client_packet(key, words, mut host, mut out) { out.push_byte(63u8) }
+        if !answer_to_client_packet(key, words, mut host, mut slots, mut out) { out.push_byte(63u8) }
         return true
     }
     let hex = asked_word(words, "wire")
