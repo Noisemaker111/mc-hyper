@@ -217,6 +217,38 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             let species = mc_tick.mob_kind_name(kind)
             mob_says(mut slots, mut host, mi, if species == "hoglin" { "entity.hoglin.retreat" } else { "entity.${species}.angry" })
         }
+        let sc: u8 = host.mech.minds[mi].spell_cast
+        if sc != 0u8 {
+            host.mech.minds[mi].spell_cast = 0u8
+            let mv_sc = host.mobs.mobs.view_of()
+            let (sx, sy, sz): (f64, f64, f64) = (mv_sc.x[mi], mv_sc.y[mi], mv_sc.z[mi])
+            let quiet: bool = mv_sc.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
+            if sc == 1u8 {
+                if !quiet { play_named(mut slots, DIM_OVERWORLD, "entity.illusioner.prepare_mirror", SOURCE_HOSTILE, sx, sy, sz, 1.0f32, 1.0f32, 0) }
+            } else if sc == 2u8 {
+                if !quiet { play_named(mut slots, DIM_OVERWORLD, "entity.illusioner.cast_spell", SOURCE_HOSTILE, sx, sy, sz, 1.0f32, 1.0f32, 0) }
+                host.mech.mob_effects.push(MobEffect { mob_id: eid, e: ActiveEffect { id: EFFECT_INVISIBILITY, amplifier: 0, ticks: 1199 } })
+            } else if sc == 3u8 {
+                if !quiet { play_named(mut slots, DIM_OVERWORLD, "entity.evoker.prepare_summon", SOURCE_HOSTILE, sx, sy, sz, 1.0f32, 1.0f32, 0) }
+                show_animal(mut slots, host, mi, 17u8, 0, 1u8)
+            } else if sc == 4u8 {
+                if !quiet { play_named(mut slots, DIM_OVERWORLD, "entity.evoker.cast_spell", SOURCE_HOSTILE, sx, sy, sz, 1.0f32, 1.0f32, 0) }
+                let base = feet_of(host, mi)
+                let dice = mob_dice(host, mi)
+                let vx_kind = mc_tick.parse_mob_kind("vex") ?? 0u8
+                for _ in 0i32..3i32 {
+                    let ox: i32 = -2 + java_next_int(mut dice, 5)
+                    let oz: i32 = -2 + java_next_int(mut dice, 5)
+                    let nid = host.mobs.spawn(vx_kind, (base.x + ox).to_f64() + 0.5, (base.y + 1).to_f64(), (base.z + oz).to_f64() + 0.5)
+                    if host.mobs.find_index_by_id(nid) is .Some(nmi) { make_new(mut host, nmi) }
+                }
+                keep_dice(mut host, mi, dice)
+            }
+        }
+        let st_ticks: i64 = pd_int(mob_tags(host, mi), "SpellTicks") ?? 0i64
+        if st_ticks > 0i64 {
+            set_mob_tag(mut host, mi, "SpellTicks", anvil.NbtTag.Int { v: (st_ticks - 1i64).to_i32() })
+        }
         if host.mech.minds[mi].bucking != 0 {
             let rider = host.mech.minds[mi].bucking
             host.mech.minds[mi].bucking = 0

@@ -366,10 +366,10 @@ priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
         return
     }
     if kind == "experience_orb" {
+        let prev_age: i32 = (pd_int(mob_tags(host, mi), "Age") ?? 0i64).to_i32()
         let (wet, _, _) = lifeless_base_tick(mut slots, mut host, mi, kind)
-        let age: i32 = (pd_int(mob_tags(host, mi), "Age") ?? 0i64).to_i32() + 1
-        set_mob_tag(mut host, mi, "Age", anvil.NbtTag.Short { v: age.to_i16() })
-        if host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_GONE { return }
+        let died_lava: bool = host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_GONE
+        let dead_hp: Option<i64> = if died_lava { pd_int(mob_tags(host, mi), "Health") } else { .None }
         let in_lava: bool = host.mech.mob_exposure[mi].lava_depth > 0.0
         if wet {
             let mv2 = host.mobs.mobs.view_of_mut()
@@ -418,6 +418,9 @@ priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
                 host.mech.mob_exposure[mi].fallen -= got[1u64].to_f32()
             }
         }
+        let age: i32 = prev_age + 1
+        set_mob_tag(mut host, mi, "Age", anvil.NbtTag.Short { v: age.to_i16() })
+        if dead_hp is .Some(hp) { set_mob_tag(mut host, mi, "Health", anvil.NbtTag.Short { v: hp.to_i16() }) }
         return
     }
     if kind == "ominous_item_spawner" {
@@ -577,8 +580,12 @@ priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
             let mv_fuse = host.mobs.mobs.view_of_mut()
             mv_fuse.fuse_ticks[mi] = f - 1u16
         } else if f == 1u16 {
-            let mv_f = host.mobs.mobs.view_of()
-            let speed: f64 = std.f64.sqrt(mv_f.vx[mi] * mv_f.vx[mi] + mv_f.vz[mi] * mv_f.vz[mi])
+            let speed: f64 = {
+                let mv_f = host.mobs.mobs.view_of()
+                std.f64.sqrt(mv_f.vx[mi] * mv_f.vx[mi] + mv_f.vz[mi] * mv_f.vz[mi])
+            }
+            let mv_z = host.mobs.mobs.view_of_mut()
+            mv_z.fuse_ticks[mi] = 0u16
             cart_goes_off(mut slots, mut host, mi, speed)
             step_explosions(mut slots, mut host)
         }

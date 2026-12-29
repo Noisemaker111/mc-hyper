@@ -82,6 +82,26 @@ priv fn slime_intent(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: 
     }
 }
 
+/// Seeds a slime or magma cube's `SlimeMoveControl` initial yaw from `LivingEntity.<init>`'s
+/// `Math.random()` draw, captured by `new SlimeMoveControl(this)` before `moveTo` resets `yRot`.
+///
+/// @derived net/minecraft/world/entity/monster/Slime$SlimeMoveControl
+pub fn init_slime_yaw(mut host: WorldHost, mi: u64, seed: i64) {
+    let mv = host.mobs.mobs.view_of()
+    if mi >= host.mobs.len() { return }
+    let kind: str = mc_tick.mob_kind_name(mv.kind[mi])
+    if kind != "slime" && kind != "magma_cube" { return }
+    while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+    if host.mech.minds[mi].id != mv.id[mi] {
+        host.mech.minds[mi] = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
+    }
+    let r = JavaRandom.from_long(seed)
+    let _ = next_double(mut r)
+    let _ = next_double(mut r)
+    let rad: f32 = (next_double(mut r) * 6.2831854820251465).to_f32()
+    host.mech.minds[mi].slime.yaw = 180.0f32 * rad / std.f64.PI.to_f32()
+}
+
 /// @derived net/minecraft/world/entity/monster/Slime$SlimeMoveControl.tick
 /// @derived net/minecraft/world/entity/monster/MagmaCube.getJumpDelay
 priv fn slime_control(mut host: WorldHost, mi: u64, mut m: Mind, magma: bool) {

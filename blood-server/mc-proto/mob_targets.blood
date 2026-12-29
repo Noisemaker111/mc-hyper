@@ -280,20 +280,20 @@ priv fn held_against(slots: [SessionSlot], host: WorldHost, mi: u64) -> Option<(
 /// @derived net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.canUse
 /// @derived net/minecraft/world/entity/ai/goal/target/HurtByTargetGoal.canUse
 priv fn aim_begins(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut dice: JavaRandom, mi: u64, eyes: f64) -> bool {
-    if aim.sort == AIM_OWNER_HURT_BY {
+    if aim.sort == AIM_OWNER_HURT_BY || aim.sort == AIM_OWNER_HURT {
         let tags = mob_tags(host, mi)
         if !tags.contains("Owner") || tag_is_on(tags, "Sitting") { return false }
         for si in 0u64..slots.len() {
-            if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
-            let hurter: i32 = slots[si].conn.hurt_by
-            if hurter != 0 && hurter != host.mobs.mobs.view_of().id[mi] && sighted_again(slots, host, hurter).is_some() && may_attack(slots, host, hurter) {
-                aim.found = hurter
+            if !owns(host, mi, slots[si].conn.uuid.view_of()) { continue }
+            let target_eid: i32 = if aim.sort == AIM_OWNER_HURT_BY { slots[si].conn.hurt_by } else { slots[si].conn.hurt_mob }
+            if target_eid != 0 && target_eid != host.mobs.mobs.view_of().id[mi] && sighted_again(slots, host, target_eid).is_some() && may_attack(slots, host, target_eid) {
+                aim.found = target_eid
                 return true
             }
         }
         return false
     }
-    if aim.sort == AIM_DEFEND_VILLAGE || aim.sort == AIM_OWNER_HURT || aim.sort == AIM_COPY_OWNER {
+    if aim.sort == AIM_DEFEND_VILLAGE || aim.sort == AIM_COPY_OWNER {
         return false
     }
     if aim.sort == AIM_FOX_TRUSTED {
@@ -306,7 +306,21 @@ priv fn aim_begins(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut 
         if aim_is(aim, "Bee$$BeeBecomeAngryTargetGoal") && (tag_said(host, mi, "AngerTime") <= 0i64 || has_tag(host, mi, "HasStung")) { return false }
         if aim_is(aim, "Shulker$$ShulkerNearestAttackGoal") && host.rules.difficulty == DIFFICULTY_PEACEFUL { return false }
         if aim_is(aim, "Shulker$$ShulkerDefenseAttackGoal") && host.scores.team_of(mob_uuid(host, mv.id[mi])).is_none() { return false }
-        if aim_is(aim, "Spider$$SpiderTargetGoal") && overworld_sky_light_for_time(host.day_time) >= 12u8 && floor_f64_i32(mv.y[mi]) >= host.surface_y_at(floor_f64_i32(mv.x[mi]), floor_f64_i32(mv.z[mi])) { return false }
+        if aim_is(aim, "Spider$$SpiderTargetGoal") && overworld_sky_light_for_time(host.day_time) >= 12u8 {
+            let bx: i32 = floor_f64_i32(mv.x[mi])
+            let bz: i32 = floor_f64_i32(mv.z[mi])
+            let eye_y: i32 = floor_f64_i32(mv.y[mi] + eyes)
+            let top_y: i32 = std.num.max(host.surface_y_at(bx, bz), eye_y + 16)
+            let sky: i32 = overworld_sky_light_for_time(host.day_time).to_i32()
+            let cur_y: i32 = eye_y
+            while cur_y < top_y && sky >= 12 {
+                let st: u32 = get_block_or_air(host, mc_world.BlockPos { x: bx, y: cur_y, z: bz })
+                if mc_world.is_water_state(st) { sky -= 1 }
+                else if !mc_world.is_air_state(st) && !mc_world.is_fluid_state(st) { sky = 0 }
+                cur_y += 1
+            }
+            if sky >= 12 { return false }
+        }
         if aim_is(aim, "PolarBear$$PolarBearAttackPlayersGoal") && mv.age[mi] < 0 { return false }
         if aim_is(aim, "Vindicator$$VindicatorJohnnyAttackGoal") && !has_tag(host, mi, "Johnny") { return false }
         if aim_is(aim, "NearestHealableRaiderTargetGoal") && raid_of(host, mi).is_none() { return false }
@@ -415,7 +429,7 @@ pub fn run_aims(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut dice
             aim.stamp = when
             aim.unseen_memory = 300
             if aim.alerts { alert_others(mut host, mi, by.id) }
-        } else if aim.sort == AIM_NEAREST {
+        } else if aim.sort == AIM_NEAREST || aim.sort == AIM_OWNER_HURT_BY || aim.sort == AIM_OWNER_HURT {
             m.target = aim.found
         }
         aim.unseen = 0

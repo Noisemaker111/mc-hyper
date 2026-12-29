@@ -648,6 +648,7 @@ priv fn after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         "bat" => bat_after_travel(mut host, mi),
         "dolphin" => dolphin_after_travel(mut slots, mut host, mi),
         "vex" => vex_after_travel(mut host, mi),
+        "strider" => strider_float(mut host, mi),
         _ => {},
     }
 }
@@ -659,6 +660,23 @@ priv fn vex_after_travel(mut host: WorldHost, mi: u64) {
     let (eid, kind): (i32, u8) = (mv.id[mi], mv.kind[mi])
     set_mob_tag(mut host, mi, "NoGravity", nbt_flag(true))
     host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
+}
+
+/// @derived net/minecraft/world/entity/monster/Strider.floatStrider
+priv fn strider_float(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let contact: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi]
+    if !contact || host.mech.mob_exposure[mi].lava_depth <= 0.0 { return }
+    let feet = feet_of(host, mi)
+    let above_lava: bool = mc_world.is_lava_state(get_block_or_air(host, step(feet, UP)))
+    let mv_s = host.mobs.mobs.view_of_mut()
+    if !above_lava && mv_s.y[mi] >= feet.y.to_f64() + 0.5 {
+        mv_s.on_ground[mi] = 1u8
+    } else {
+        mv_s.vx[mi] *= 0.5
+        mv_s.vy[mi] = mv_s.vy[mi] * 0.5 + 0.05
+        mv_s.vz[mi] *= 0.5
+    }
 }
 
 /// @derived net/minecraft/world/entity/monster/Strider.tick

@@ -52,6 +52,8 @@ priv const BREAK_DOOR: u8 = 71u8
 priv const OPEN_DOOR: u8 = 72u8
 priv const MOVE_TARGET: u8 = 73u8
 priv const EVOKER_SPELL: u8 = 74u8
+priv const ILLUSIONER_MIRROR: u8 = 108u8
+priv const EVOKER_SUMMON: u8 = 109u8
 priv const GUARDIAN_BEAM: u8 = 75u8
 priv const BLAZE_ATTACK: u8 = 76u8
 priv const GHAST_FIREBALL: u8 = 77u8
@@ -138,7 +140,9 @@ priv fn approach_goal(class: str) -> u8 {
         "Vindicator$$VindicatorBreakDoorGoal" => BREAK_DOOR,
         "AbstractIllager$$RaiderOpenDoorGoal" => OPEN_DOOR,
         "MoveTowardsTargetGoal" => MOVE_TARGET,
-        "Evoker$$EvokerSummonSpellGoal" | "Evoker$$EvokerAttackSpellGoal" | "Illusioner$$IllusionerMirrorSpellGoal" => EVOKER_SPELL,
+        "Evoker$$EvokerAttackSpellGoal" => EVOKER_SPELL,
+        "Illusioner$$IllusionerMirrorSpellGoal" => ILLUSIONER_MIRROR,
+        "Evoker$$EvokerSummonSpellGoal" => EVOKER_SUMMON,
         "Guardian$$GuardianAttackGoal" => GUARDIAN_BEAM,
         "Blaze$$BlazeAttackGoal" => BLAZE_ATTACK,
         "Ghast$$GhastShootFireballGoal" => GHAST_FIREBALL,
@@ -580,6 +584,23 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         if far > 32.0 * 32.0 { return false }
         return walk_to(mut host, mut m.walk, mi, [at.x, at.y, at.z], 0.9)
     }
+    if g.sort == ILLUSIONER_MIRROR {
+        if g.running { return g.left > 0 }
+        if m.target == 0 || sighted_again(slots, host, m.target).is_none() { return false }
+        if mob_effect_level(host.mech.mob_effects.view_of(), m.id, EFFECT_INVISIBILITY) > 0 { return false }
+        g.left = 20
+        m.spell_cast = 1u8
+        return true
+    }
+    if g.sort == EVOKER_SUMMON {
+        if g.running { return g.left > 0 }
+        if m.target == 0 || sighted_again(slots, host, m.target).is_none() { return false }
+        if (pd_int(mob_tags(host, mi), "SpellTicks") ?? 0i64) > 0i64 { return false }
+        g.left = 20
+        m.spell_cast = 3u8
+        set_mob_tag(mut host, mi, "SpellTicks", anvil.NbtTag.Int { v: 100 })
+        return true
+    }
     if g.sort == EVOKER_SPELL || g.sort == GUARDIAN_BEAM || g.sort == BLAZE_ATTACK || g.sort == GHAST_FIREBALL {
         return m.target != 0 && sighted_again(slots, host, m.target).is_some()
     }
@@ -999,6 +1020,16 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         return
     }
     if g.sort == VEX_RANDOM {
+        return
+    }
+    if g.sort == ILLUSIONER_MIRROR {
+        g.left -= 1
+        if g.left == 0 { m.spell_cast = 2u8 }
+        return
+    }
+    if g.sort == EVOKER_SUMMON {
+        g.left -= 1
+        if g.left == 0 { m.spell_cast = 4u8 }
         return
     }
     if g.sort == ENDERMAN_FREEZE {
