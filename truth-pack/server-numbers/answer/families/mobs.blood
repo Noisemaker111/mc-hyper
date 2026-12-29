@@ -644,6 +644,8 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             done
         },
         "tick" | "baseTick" | "aiStep" => {
+            let had_tick: Set<i32> = Set.new()
+            for i in 0u64..host.mobs.len() { if host.mobs.mobs.view_of().alive[i] != mc_tick.MOB_GONE { had_tick.insert(host.mobs.mobs.view_of().id[i]) } }
             let times: i64 = std.num.parse_i64(asked_word(words, "ticks")) catch { _ => 1i64 }
             for _ in 0i64..times {
                 if times > 1i64 {
@@ -655,6 +657,12 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
                     "baseTick" => step_entity_base_tick(mut slots, mut host, mi),
                     _ => step_entity_ai(mut slots, mut host, mi),
                 }
+            }
+            let mv_born = host.mobs.mobs.view_of()
+            for ni in 0u64..host.mobs.len() {
+                if mv_born.alive[ni] == mc_tick.MOB_GONE || had_tick.contains(mv_born.id[ni]) { continue }
+                let where = "${asked_number(mv_born.x[ni] - ASKED_X.to_f64() - 0.5)},${asked_number(mv_born.y[ni] - ASKED_Y.to_f64())},${asked_number(mv_born.z[ni] - ASKED_Z.to_f64() - 0.5)}"
+                born.push("${mc_tick.mob_kind_name(mv_born.kind[ni])}@$where~${asked_number(mv_born.vx[ni])},${asked_number(mv_born.vy[ni])},${asked_number(mv_born.vz[ni])}")
             }
             ""
         },
@@ -791,7 +799,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     if !answer.is_empty() { seen.insert("answer", answer) }
     let came_apart: bool = host.drops.items.len() > drops
     if asks == "remove" { seen.insert("removed", asked_word(words, "why")) } else {
-        let now = asked_state(host, mi)
+        let now = asked_state_of(host, mi, ticking)
         // Only a tick sets the flames clients see.
         if !ticking { let _ = now.remove("told.0") }
         for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
@@ -887,6 +895,10 @@ fn asked_clear(mut host: WorldHost, mut slots: Vec<SessionSlot>) {
 
 /// As `Watch.state` tells it, what this server keeps of a mob.
 fn asked_state(host: WorldHost, mi: u64) -> Map<str, str> {
+    asked_state_of(host, mi, false)
+}
+
+priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<str, str> {
     let out: Map<str, str> = Map.new<str, str>()
     let mv = host.mobs.mobs.view_of()
     let lives: bool = mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8
@@ -901,10 +913,10 @@ fn asked_state(host: WorldHost, mi: u64) -> Map<str, str> {
             "arrow" | "spectral_arrow" | "trident" | "egg" | "snowball" | "ender_pearl" | "experience_bottle" | "potion" | "small_fireball" | "fireball" | "dragon_fireball" | "wither_skull" | "wind_charge" | "breeze_wind_charge" | "firework_rocket" | "llama_spit" | "shulker_bullet" => true,
             _ => false,
         }
-        if is_proj {
+        if is_proj && keep_proj_gone {
             out.insert("removed", "discarded")
         } else {
-            out.insert("removed", "killed")
+            out.insert("removed", if name == "shulker_bullet" { "discarded" } else { "killed" })
             return out
         }
     }
