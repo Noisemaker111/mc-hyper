@@ -97,7 +97,7 @@ fn send_own_abilities(mut conn: ConnState) {
 priv fn send_spawn_point(mut conn: ConnState, host: WorldHost) {
     let spawn = std.bytes.Bytes.with_capacity(12u64)
     spawn.push_u64_be(pack_block_pos_1211(floor_f64_i32(host.spawn_x), host.spawn_y.to_i32(), floor_f64_i32(host.spawn_z)))
-    write_f32_be(mut spawn, 0.0f32)
+    write_f32_be(mut spawn, host.spawn_angle)
     send_packet(mut conn, S2C_SET_DEFAULT_SPAWN, spawn.view_of())
 }
 
@@ -106,14 +106,14 @@ priv fn send_spawn_point(mut conn: ConnState, host: WorldHost) {
 /// @derived net/minecraft/server/players/PlayerList.sendLevelInfo
 fn send_level_info(mut conn: ConnState, host: WorldHost) {
     let border = std.bytes.Bytes.with_capacity(40u64)
-    write_f64_be(mut border, 0.0)
-    write_f64_be(mut border, 0.0)
-    write_f64_be(mut border, 59_999_968.0)
-    write_f64_be(mut border, 59_999_968.0)
-    write_varint(mut border, 0)
+    write_f64_be(mut border, host.border.x)
+    write_f64_be(mut border, host.border.z)
+    write_f64_be(mut border, host.border.size)
+    write_f64_be(mut border, host.border.target)
+    write_varlong(mut border, host.border.remaining)
     write_varint(mut border, 29_999_984)
-    write_varint(mut border, 5)
-    write_varint(mut border, 15)
+    write_varint(mut border, host.border.warning)
+    write_varint(mut border, host.border.seconds)
     send_packet(mut conn, S2C_INITIALIZE_BORDER, border.view_of())
     send_packet(mut conn, S2C_SET_TIME, host.time_packet().view_of())
     send_spawn_point(mut conn, host)
@@ -295,7 +295,7 @@ pub fn handle_player_perform_respawn(mut slots: Vec<SessionSlot>, si: u64, mut h
     }
     let (x, y, z, yaw): (f64, f64, f64, f32) = if chosen is .Some(place) { place } else {
         let (sx, sy, sz) = host.spawn_place(slots[si].conn.entity_id)
-        (sx, sy, sz, 0.0f32)
+        (sx, sy, sz, host.spawn_angle)
     }
     slots[si].conn.yaw = yaw
     if slots[si].conn.dimension != dim {
