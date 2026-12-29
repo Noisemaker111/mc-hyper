@@ -550,7 +550,7 @@ pub fn send_window(mut conn: ConnState, host: WorldHost) {
         send_packet(mut conn, S2C_CONTAINER_SET_DATA, data.view_of())
     }
     if block == BLOCK_MENU_ENCHANTING_TABLE { send_offers(mut conn, host, cells[0]) }
-    if !is_cooker(block) && block != BLOCK_MENU_BREWING_STAND { return }
+    if !is_cooker(block) && block != BLOCK_MENU_BREWING_STAND && block != BLOCK_MENU_CRAFTER && block != BLOCK_MENU_BEACON { return }
     let pos = conn.open_container_pos
     if conn.dimension == DIM_NETHER {
         send_progress(mut conn, host.nether.block_entities, pos)
@@ -630,7 +630,9 @@ pub fn menu_rename(mut conn: ConnState, name: str, mut host: WorldHost) {
 priv fn send_progress(mut conn: ConnState, store: BlockEntityStore, pos: mc_world.BlockPos) {
     let .Some(be) = store.get_index(pos) else { return }
     let wid: u8 = conn.open_window_id
-    if conn.menu.block == BLOCK_MENU_BREWING_STAND {
+    if conn.menu.block == BLOCK_MENU_CRAFTER || conn.menu.block == BLOCK_MENU_BEACON {
+        send_choice_data(mut conn, store.entries[be])
+    } else if conn.menu.block == BLOCK_MENU_BREWING_STAND {
         sync_brewing_data(mut conn, wid, store.entries[be])
     } else {
         sync_furnace_data(mut conn, wid, store.entries[be])
@@ -810,10 +812,22 @@ pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContain
         let creative = slots[actor_idx].conn.game_mode == 1
         let kind = window_of(block, parts.len() == 2u64).0
         let n = cells.len()
+        let disabled = 0u64
+        if block == BLOCK_MENU_CRAFTER {
+            let dim = slots[actor_idx].conn.dimension
+            let pos = slots[actor_idx].conn.open_container_pos
+            host.swap_dim(dim)
+            if host.block_entities.get_index(pos) is .Some(i) {
+                for slot in 0u64..9u64 {
+                    if crafter_disabled(host.block_entities.entries[i], slot) { disabled |= 1u64 << slot }
+                }
+            }
+            host.swap_dim(dim)
+        }
         thrown = if bundle_override(mut slots[actor_idx].conn, mut host, kind, size, mut cells, mut cursor, pkt) {
             ItemStack.empty()
         } else {
-            menu_transaction(kind, size, n, mut cells, mut cursor, mut slots[actor_idx].conn.menu.drag, pkt, creative, host.books.recipes)
+            menu_transaction(kind, size, n, mut cells, mut cursor, mut slots[actor_idx].conn.menu.drag, pkt, creative, host.books.recipes, disabled)
         }
     }
     note_taken(mut slots[actor_idx].conn, mut host, size, had.view_of(), held, cells.view_of(), cursor)

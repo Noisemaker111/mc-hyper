@@ -276,6 +276,8 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     let windowed: bool = packet_id == C2S_CONTAINER_BUTTON_CLICK || packet_id == C2S_CONTAINER_CLICK || packet_id == C2S_CONTAINER_CLOSE
     if host.pack.runs() && (packet_id == C2S_CUSTOM_PAYLOAD || windowed && conn.open_container_kind == CONTAINER_PACK) {
         actions.push(ClientAction.PackPacket { packet_id, payload: payload.to_vec() })
+    } else if menu_packet(packet_id) {
+        actions.push(ClientAction.MenuAction { action: decode_menu_packet(packet_id, payload)? })
     } else if operator_packet(packet_id) {
         actions.push(ClientAction.OperatorAction { action: decode_operator_packet(packet_id, payload)? })
     } else if packet_id == C2S_CONFIRM_TELEPORT {
@@ -901,6 +903,7 @@ pub fn dispatch_client_actions(
                 stop_sleeping_early(mut slots, actor_idx, mut host)
             },
             ClientAction.OperatorAction { action } => operator_action(mut slots, actor_idx, action, mut host),
+            ClientAction.MenuAction { action } => menu_action(mut slots, actor_idx, action, mut host),
             ClientAction.UpdateSign { pkt } => finish_sign_edit(mut host, mut slots, actor_idx, pkt),
         }
     }
