@@ -1,0 +1,121 @@
+/// The command and world events send the same level particle packet.
+namespace mc_proto
+
+priv fn particle_float(tags: anvil.NbtCompound, name: str) -> Option<f64> {
+    let .Some(i) = tags.find_index(name) else { return .None }
+    tag_number(tags.entries[i].tag)
+}
+
+priv fn particle_color(mut out: std.bytes.Bytes, tags: anvil.NbtCompound, name: str) -> bool {
+    let rgb = list_of(tags, name)
+    if rgb.len() != 3u64 { return false }
+    for part in rgb.view_of() {
+        let .Some(n) = tag_number(part) else { return false }
+        write_f32_be(mut out, n.to_f32())
+    }
+    true
+}
+
+/// @derived net/minecraft/core/particles/ParticleTypes
+/// @derived net/minecraft/core/particles/BlockParticleOption
+/// @derived net/minecraft/core/particles/DustColorTransitionOptions
+priv fn particle_payload(mut out: std.bytes.Bytes, kind: str, tags: anvil.NbtCompound, mut books: BookStore) -> bool {
+    if kind == "block" || kind == "block_marker" || kind == "falling_dust" || kind == "dust_pillar" {
+        let raw = pd_str(tags, "block_state")
+        let block = compound_at(tags, "block_state")
+        let name = if raw.is_empty() { pd_str(block, "Name") } else { raw.clone() }
+        let props = compound_at(block, "Properties")
+        let values: Vec<worldgen.BlockPropKV> = []
+        for e in props.entries.view_of() {
+            let .String { v } = e.tag else { return false }
+            values.push(worldgen.BlockPropKV { key: e.name.clone(), value: v.clone() })
+        }
+        let .Some(state) = books.pack.blocks.state_named(full_id(name), values.view_of()) else { return false }
+        write_varint(mut out, books.pack.blocks.number_sent(state).to_i32())
+    } else if kind == "dust" || kind == "dust_color_transition" {
+        let .Some(scale) = particle_float(tags, "scale") else { return false }
+        if scale < 0.01 || scale > 4.0 { return false }
+        if !particle_color(mut out, tags, if kind == "dust" { "color" } else { "from_color" }) { return false }
+        if kind != "dust" && !particle_color(mut out, tags, "to_color") { return false }
+        write_f32_be(mut out, scale.to_f32())
+    } else if kind == "item" {
+        let id = pd_str(tags, "item")
+        let st = if id.is_empty() { read_slot(compound_at(tags, "item"), mut books) } else {
+            let .Some(n) = books.pack.item_named(full_id(id)) else { return false }
+            books.pack.stack(n, 1, ItemData {})
+        }
+        if st.is_empty() { return false }
+        write_wire_slot(mut out, st, books)
+    } else if kind == "sculk_charge" {
+        let .Some(roll) = particle_float(tags, "roll") else { return false }
+        write_f32_be(mut out, roll.to_f32())
+    } else if kind == "shriek" {
+        let .Some(delay) = pd_int(tags, "delay") else { return false }
+        write_varint(mut out, delay.to_i32())
+    } else if kind == "entity_effect" {
+        let .Some(color) = pd_int(tags, "color") else { return false }
+        write_i32_be(mut out, color.to_i32())
+    } else if kind == "vibration" {
+        let destination = compound_at(tags, "destination")
+        if full_id(pd_str(destination, "type")) != "minecraft:block" { return false }
+        let .Some(i) = destination.find_index("pos") else { return false }
+        let pos = items_of(destination.entries[i].tag)
+        if pos.len() != 3u64 { return false }
+        let xyz: [i32; 3] = [0; 3]
+        for axis in 0u64..3u64 {
+            let .Int { v } = pos[axis] else { return false }
+            xyz[axis] = v
+        }
+        let .Some(ticks) = pd_int(tags, "arrival_in_ticks") else { return false }
+        write_varint(mut out, 0)
+        write_i64_be(mut out, pack_block_pos_1211(xyz[0], xyz[1], xyz[2]).to_i64())
+        write_varint(mut out, ticks.to_i32())
+    }
+    true
+}
+
+/// @derived net/minecraft/server/commands/ParticleCommand.sendParticles
+fn particle_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let n = t.len()
+    if n != 2u64 && n != 5u64 && (n < 10u64 || n > 12u64) { return unknown_command(joined(t, 0u64)) }
+    let cut = t[1].find("{") catch { NotFound => t[1].len() }
+    let name = full_id(t[1][0u64..cut].clone())
+    let id = place_of(PARTICLES_1211, name)
+    if full_id(registry_word(PARTICLES_1211, id)) != name {
+        let before = "particle ${t[1][0u64..cut]}"
+        let line = joined(t, 0u64)
+        return argument_failure(before, line[before.len()..line.len()].clone(), "particle.notFound", [name])
+    }
+    let tags = if cut == t[1].len() { anvil.NbtCompound.new() } else {
+        let .Some(c) = read_snbt(t[1][cut..t[1].len()].clone()) else { return refused("argument.nbt.expected.value", []) }
+        c
+    }
+    let data = std.bytes.Bytes.new()
+    write_varint(mut data, id)
+    if !particle_payload(mut data, name.replace("minecraft:", ""), tags, mut host.books) { return refused("particle.invalidOptions", [name]) }
+    let pos = (asker.x, asker.y, asker.z)
+    let delta = (0.0f32, 0.0f32, 0.0f32)
+    let speed = 0.0f32
+    let count: i64 = 0i64
+    if n >= 5u64 {
+        let .Some(p) = place_argument(t[2u64..5u64], asker) else { return refused("argument.pos.missing.double", []) }
+        pos = p
+    }
+    if n >= 10u64 {
+        let .Some(d) = place_argument(t[5u64..8u64], asker, false) else { return refused("argument.pos.missing.double", []) }
+        delta = (d.0.to_f32(), d.1.to_f32(), d.2.to_f32())
+        speed = (std.num.parse_f64(t[8]) catch { _ => return refused("parsing.float.invalid", [t[8].clone()]) }).to_f32()
+        count = std.num.parse_i64(t[9]) catch { _ => return refused("parsing.int.invalid", [t[9].clone()]) }
+        if speed < 0.0f32 || count < 0i64 || count > 2147483647i64 { return unknown_command(joined(t, 0u64)) }
+    }
+    let force = n >= 11u64 && t[10] == "force"
+    if n >= 11u64 && !force && t[10] != "normal" { return unknown_command(joined(t, 0u64)) }
+    host.command_value = .Some(0)
+    let viewers = if n == 12u64 {
+        match players_picked(slots, t[11], asker, host) { .Ok(found) => found.clone(), .Err(why) => return why.clone() }
+    } else { players_in_play(slots) }
+    let shown = show_particles(mut slots, viewers.view_of(), asker.dim, force, pos, delta, speed, count.to_i32(), data.view_of())
+    if shown == 0 { return refused("commands.particle.failed", []) }
+    host.command_value = .Some(shown)
+    worded("commands.particle.success", [name])
+}
