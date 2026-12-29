@@ -219,7 +219,12 @@ pub fn health_changed(mut mech: MechanicalState, eid: i32) {
 ///
 /// @derived net/minecraft/world/effect/MobEffect.applyEffectTick
 pub fn step_mob_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    effects_for_mobs(mut slots, mut host, .None)
+}
+
+priv fn effects_for_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, only: Option<i32>) {
     for (eid, most, wait) in std.mem.replace(mut host.mech.health_due, []) {
+        if only is .Some(id) && id != eid { host.mech.health_due.push((eid, most, wait)); continue }
         if wait > 0 {
             host.mech.health_due.push((eid, most, wait - 1))
         } else if host.mobs.find_index_by_id(eid) is .Some(mi) && host.mobs.mobs.view_of().health[mi] >= most {
@@ -232,6 +237,7 @@ pub fn step_mob_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let i: u64 = 0
     while i < host.mech.mob_effects.len() {
         let row: MobEffect = host.mech.mob_effects[i]
+        if only is .Some(id) && id != row.mob_id { i += 1u64; continue }
         let e: ActiveEffect = row.e
         // Spent, absorption ends on its next beat.
         let spent: bool = e.id == EFFECT_ABSORPTION && host.mobs.find_index_by_id(row.mob_id) is .Some(mi) && (pd_float(mob_tags(host, mi), "AbsorptionAmount") ?? 0.0) <= 0.0

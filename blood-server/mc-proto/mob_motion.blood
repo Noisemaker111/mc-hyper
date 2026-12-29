@@ -54,8 +54,16 @@ priv fn clamp_mob_velocity(mut host: WorldHost, mi: u64) {
 }
 
 priv fn move_with_riders(mut host: WorldHost, riders: [SessionSlot]) -> u64 {
+    let stop = host.mobs.len()
+    let moved = move_mob_range(mut host, riders, 0u64, stop)
+    move_passengers(mut host)
+    turn_bodies(mut host)
+    moved
+}
+
+priv fn move_mob_range(mut host: WorldHost, riders: [SessionSlot], first: u64, stop: u64) -> u64 {
     let went: u64 = 0u64
-    for mi in 0u64..host.mobs.len() {
+    for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] == mc_tick.MOB_GONE || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 && mv.alive[mi] != mc_tick.MOB_DYING { continue }
         if host.chunk_index.lookup(falling_place(mv.x[mi], mv.y[mi], mv.z[mi]).chunk_pos()).is_none() { continue }
@@ -85,14 +93,21 @@ priv fn move_with_riders(mut host: WorldHost, riders: [SessionSlot]) -> u64 {
             pace = speed
         }
         if mob_travel(mut host, mi, push, pace) { went += 1u64 }
+        // Squid.aiStep applies gravity to its own motion after travelling on land.
+        let after = host.mobs.mobs.view_of()
+        let name = mc_tick.mob_kind_name(after.kind[mi])
+        if (name == "squid" || name == "glow_squid") && after.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER == 0u8 {
+            let sink = host.mobs.mobs.view_of_mut()
+            sink.vx[mi] = 0.0
+            sink.vz[mi] = 0.0
+            sink.vy[mi] = (sink.vy[mi] - 0.08) * 0.9800000190734863
+        }
         if thinking {
             let mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
             habits(mut host, mut mind, mi)
             host.mech.minds[mi] = mind
         }
     }
-    move_passengers(mut host)
-    turn_bodies(mut host)
     went
 }
 
@@ -133,18 +148,18 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     let name: str = mc_tick.mob_kind_name(kind)
     // It holds where it is, and is never said to stand.
     if name == "shulker" {
+        if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].doused = false }
         let still = host.mobs.mobs.view_of_mut()
         still.on_ground[mi] = 0u8
         return false
     }
     let goes: u8 = way_of_going(name)
-    let feet: mc_world.BlockPos = falling_place(x, y, z)
     let steers: bool = mv.way_x[mi] != 0.0 || mv.way_z[mi] != 0.0
     let grounded: bool = mv.on_ground[mi] != 0u8
     // Only the environment pass samples contact. A travel or aiStep call on its own uses the last sample.
     let wet: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
-    let inside: u32 = peek(host, DIM_OVERWORLD, feet)
-    let lava: bool = !wet && mv.lived[mi] > 0u32 && mc_world.is_lava_state(inside)
+    let contact = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi]
+    let lava: bool = !wet && contact && host.mech.mob_exposure[mi].lava_depth > 0.0
     let under: u32 = peek(host, DIM_OVERWORLD, falling_place(x, y - 0.500001, z))
     let v: [f64; 3] = [mv.vx[mi], mv.vy[mi], mv.vz[mi]]
     let want: [f64; 3] = push
@@ -178,6 +193,9 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     let ghost: bool = name == "ender_dragon"
     let body: Box = box_at(x, y, z, mob_width(kind) / 2.0, mob_height(kind))
     let got: [f64; 3] = if ghost { way } else { moved_among(host, DIM_OVERWORLD, body, way, grounded) }
+    // Entity.move resets an extinguished counter to the negative fire immunity interval
+    // once the entity is outside fire and lava, including a zero-length move.
+    if contact && !lava && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = false }
     // At rest nothing about it changes but the water it may come to stand in.
     if grounded && !steers && way[0u64] == 0.0 && way[2u64] == 0.0 && way[1u64] < 0.0 && got[1u64] == 0.0 && way[1u64] == RESTING_FALL {
         let about: u8 = water_about(host, x, y, z)

@@ -299,10 +299,14 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             continue
         }
         if lifeless {
+            if tick_slot_projectile(mut slots, mut host, mi) {
+                if host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_GONE { remove_mob_at(mut slots, mut host, mi) }
+                continue
+            }
+            let mv = host.mobs.mobs.view_of()
             if mv.lived[mi] == FIRST_TICK_TOLD_AT && lifeless_event(mc_tick.mob_kind_name(kind)) is .Some(event) && (event != EVENT_SPAWNER_WAITS || host.begun_in >= EMPTY_SPAWNER_SINCE && host.begun_in < OWN_STARTS_SINCE && spawner_wakes(slots, mv.x[mi], mv.y[mi], mv.z[mi])) { send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(eid, event).view_of()) }
-            // A summoned rocket has no flight in it; before 1.13 a summoned falling block, not standing in its own
-            // block, was gone on its first tick.
-            if (mc_tick.mob_kind_name(kind) == "firework_rocket" || host.begun_in < NAMED_SINCE && mc_tick.mob_kind_name(kind) == "falling_block") && mv.lived[mi] > FIRST_TICK_TOLD_AT {
+            // Before 1.13 a falling block outside its own block disappears on its first tick.
+            if host.begun_in < NAMED_SINCE && mc_tick.mob_kind_name(kind) == "falling_block" && mv.lived[mi] > FIRST_TICK_TOLD_AT {
                 remove_mob_at(mut slots, mut host, mi)
                 continue
             }
