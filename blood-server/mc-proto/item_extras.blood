@@ -14,6 +14,8 @@ pub struct ItemExtra {
     /// Each component's number and value as sent, one after another, and how many.
     pub wire: Vec<u8>
     pub count: i32
+    /// Component numbers explicitly removed in this patch (`!minecraft:...` / `!mod:...`).
+    pub removed: Vec<i32> = []
     /// For an item that holds others: the id of all it has beside those.
     pub beside: i32 = 0
 }
@@ -51,16 +53,29 @@ priv fn ItemExtras.keep(mut extras: ItemExtras, key: str, move extra: ItemExtra)
 ///
 /// @derived net/minecraft/core/component/DataComponentPatch.STREAM_CODEC
 pub fn ItemExtras.sent(mut extras: ItemExtras, mut parts: Vec<(i32, Vec<u8>)>) -> i32 {
-    if parts.is_empty() { return 0 }
+    let none: Vec<i32> = []
+    extras.sent_with_removed(mut parts, mut none)
+}
+
+/// The id of added and removed components as they were sent; 0 for none.
+///
+/// @derived net/minecraft/core/component/DataComponentPatch.STREAM_CODEC
+pub fn ItemExtras.sent_with_removed(mut extras: ItemExtras, mut parts: Vec<(i32, Vec<u8>)>, mut removed: Vec<i32>) -> i32 {
+    if parts.is_empty() && removed.is_empty() { return 0 }
     parts.sort_by { a, b => if a.0 < b.0 { .Less } else { .Greater } }
+    removed.sort()
     let wire: Vec<u8> = []
     for i in 0u64..parts.len() {
         for b in parts[i].1.view_of() { wire.push(b) }
         if !extras.parts.contains(parts[i].1) { extras.parts.push(parts[i].1.clone()) }
     }
     let key: str = "sent ${hex_of_bytes(wire.view_of())}"
+    if !removed.is_empty() {
+        key.push(" rem")
+        for r in removed.view_of() { key.push(" $r") }
+    }
     let saved = text_saved(parts.view_of())
-    extras.keep(key, ItemExtra { saved: move saved, wire: move wire, count: parts.len().to_i64().to_i32() })
+    extras.keep(key, ItemExtra { saved: move saved, wire: move wire, count: parts.len().to_i64().to_i32(), removed: removed.clone() })
 }
 
 /// The id of what a saved stack holds beside what `ItemData` does; 0 for nothing.
@@ -90,15 +105,17 @@ pub fn ItemExtras.filled(mut extras: ItemExtras, id: i32, move held: anvil.NbtTa
     if extras.at(id) is .Some(at) && extras.all[at].saved.find_index("minecraft:container").is_some() { bare = extras.all[at].beside }
     let saved = anvil.NbtCompound.new()
     let wire: Vec<u8> = []
+    let removed: Vec<i32> = []
     let count: i32 = 1
     if extras.at(bare) is .Some(at) {
         saved = extras.all[at].saved.clone()
         wire = extras.all[at].wire.clone()
+        removed = extras.all[at].removed.clone()
         count += extras.all[at].count
     }
     saved.push("minecraft:container", move held)
     for b in sent { wire.push(b) }
-    extras.keep("filled $bare ${hex_of_bytes(sent)}", ItemExtra { saved: move saved, wire: move wire, count, beside: bare })
+    extras.keep("filled $bare ${hex_of_bytes(sent)}", ItemExtra { saved: move saved, wire: move wire, count, removed: move removed, beside: bare })
 }
 
 /// `id` is sent as `other` is: they are one content, `id` from now on.
@@ -109,8 +126,14 @@ pub fn ItemExtras.join(mut extras: ItemExtras, id: i32, other: i32) {
     if a == b { return }
     extras.all[a].wire = extras.all[b].wire.clone()
     extras.all[a].count = extras.all[b].count
+    extras.all[a].removed = extras.all[b].removed.clone()
     extras.all[b].saved = extras.all[a].saved.clone()
-    extras.ids.insert("sent ${hex_of_bytes(extras.all[a].wire.view_of())}", id)
+    let key: str = "sent ${hex_of_bytes(extras.all[a].wire.view_of())}"
+    if !extras.all[a].removed.is_empty() {
+        key.push(" rem")
+        for r in extras.all[a].removed.view_of() { key.push(" $r") }
+    }
+    extras.ids.insert(key, id)
 }
 
 /// Where the unknown component `id` whose number starts at `from` and value at `at` ends: one seen before, or as the

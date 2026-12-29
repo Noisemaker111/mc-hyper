@@ -295,11 +295,15 @@ pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack, books: BookStore
     added += decor_count(st.data)
     if has_book(st.data) { added += 1 }
     let extra: Option<u64> = books.extras.at(st.data.extra)
-    if extra is .Some(at) { added += books.extras.all[at].count }
+    let removed_count: i32 = 0
+    if extra is .Some(at) {
+        added += books.extras.all[at].count
+        removed_count = books.extras.all[at].removed.len().to_i64().to_i32()
+    }
     write_varint(mut out, st.count)
     write_varint(mut out, st.item_id)
     write_varint(mut out, added)
-    write_varint(mut out, 0) // removed components
+    write_varint(mut out, removed_count) // removed components
     if custom_name != "" {
         write_varint(mut out, DATA_COMPONENT_CUSTOM_NAME)
         // A plain name is a bare string tag, as stock's text components encode it.
@@ -344,7 +348,10 @@ pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack, books: BookStore
         }
         write_bool(mut out, !st.data.quiet) // show_in_tooltip
     }
-    if extra is .Some(at) { out.push_bytes(books.extras.all[at].wire.view_of()) }
+    if extra is .Some(at) {
+        out.push_bytes(books.extras.all[at].wire.view_of())
+        for rid in books.extras.all[at].removed.view_of() { write_varint(mut out, rid) }
+    }
 }
 
 /// Reads one of this file's components at `pos` into `data` and says where it ends; `.None` for any
