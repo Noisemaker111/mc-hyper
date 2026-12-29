@@ -239,12 +239,30 @@ ${calls.join("\n")}
 type Wrong = { scene: string; asked: string; vanilla: string; ours: string };
 type Result = { right: number; wrong: number; first: Wrong[]; stirred?: boolean };
 
+/** Vanilla's `AdvancementNode.children` is a `ReferenceOpenHashSet` keyed by identity hash, so sibling announcement order varies per JVM run. */
+function normalizeAdvancementOrder(line: string): string {
+  if (!line.includes("says:chat.type.advancement.")) return line;
+  return line.replace(/(^| )heard=([^ ]+)/g, (_m, lead: string, body: string) => {
+    const parts = body.split("+"), out: string[] = [];
+    for (let i = 0; i < parts.length; ) {
+      if (!parts[i]!.startsWith("says:chat.type.advancement.")) { out.push(parts[i++]!); continue; }
+      const run: string[] = [];
+      while (i < parts.length && parts[i]!.startsWith("says:chat.type.advancement.")) run.push(parts[i++]!);
+      run.sort();
+      out.push(...run);
+    }
+    return `${lead}heard=${out.join("+")}`;
+  });
+}
+
 /** Whether ours is vanilla's answer. What vanilla itself said otherwise each time it was asked is written `name=?`, and is not compared. */
 function same(ours: string | undefined, vanilla: string): boolean {
   if (ours === vanilla) return true;
+  if (ours === undefined || ours === "?") return false;
+  if (normalizeAdvancementOrder(ours) === normalizeAdvancementOrder(vanilla)) return true;
   const loose = [...vanilla.matchAll(/(?:^| )([^ =]+)=\?(?= |$)/g)].map((m) => m[1]!);
-  if (!loose.length || ours === undefined || ours === "?") return false;
-  const rest = (line: string) => line.split(" ").filter((w) => !loose.some((k) => w.startsWith(`${k}=`))).join(" ").replace(/^nothing$/, "");
+  if (!loose.length) return false;
+  const rest = (line: string) => normalizeAdvancementOrder(line.split(" ").filter((w) => !loose.some((k) => w.startsWith(`${k}=`))).join(" ").replace(/^nothing$/, ""));
   return rest(ours) === rest(vanilla);
 }
 
