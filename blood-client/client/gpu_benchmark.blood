@@ -134,9 +134,19 @@ pub fn build_benchmark_world(seed: i64, radius: i32) -> VoxelWorld {
     world
 }
 
-/// Runs the reproducible headless/offscreen RTX 3070 GPU benchmark and prints FPS / p50 / p95 / p99.
+priv fn append_chunk_mesh(mut dst: ChunkMesh, src: ChunkMesh) {
+    if src.indices.is_empty() { return }
+    let base = dst.vertices.len().to_u32()
+    for i in 0u64..src.vertices.len() { dst.vertices.push(src.vertices[i]) }
+    for i in 0u64..src.indices.len() { dst.indices.push(base + src.indices[i]) }
+    dst.raw_exposed_faces += src.raw_exposed_faces
+    dst.greedy_quads += src.greedy_quads
+}
+
+/// Runs the reproducible headless/offscreen RTX 3070 GPU benchmark at render distance `radius`
+/// (`(2*radius+1)^2` chunks, e.g. `radius=3` -> 49 chunks, `radius=12` -> 625 chunks) and prints FPS / p50 / p95 / p99.
 pub fn run_headless_gpu_benchmark(
-    assets_path: str, width: u32, height: u32, warmup_frames: u64, measured_frames: u64,
+    assets_path: str, width: u32, height: u32, warmup_frames: u64, measured_frames: u64, radius: i32 = BENCH_FIXED_RADIUS,
 ) -> u8 needs { std.sys.Host, std.tasks.Tasks, WgpuHost } {
     let .Some(jar_path) = discover_mc_1211_jar(assets_path) else {
         write_line("error: no local Mojang 1.21.1 client.jar found for --gpu-bench")
@@ -149,7 +159,7 @@ pub fn run_headless_gpu_benchmark(
     }
     let t_a1 = std.sys.Clock.now()
 
-    let world = build_benchmark_world(BENCH_FIXED_SEED, BENCH_FIXED_RADIUS)
+    let world = build_benchmark_world(BENCH_FIXED_SEED, radius)
     let rc_init = init_wgpu_renderer(width, height)
     if rc_init != 0 {
         write_line("error: init_wgpu_renderer failed with code $rc_init")
@@ -163,31 +173,53 @@ pub fn run_headless_gpu_benchmark(
         return 14u8
     }
 
+    // Fixed camera overlooking the Overworld scene at noon.
+    let cam = Camera.from_angles(math.Vec3.new(-14.0f32, 86.0f32, -14.0f32), 0.785398f32, 0.35f32, width, height)
+    cam.z_far = if radius > 6i32 { (radius.to_f32() + 4.0f32) * 32.0f32 } else { 256.0f32 }
+    let frustum = Frustum.from_view_proj(cam.view_proj_matrix())
+
     let t_m0 = std.sys.Clock.now()
     let op_slots: Vec<u32> = []
     let cut_slots: Vec<u32> = []
     let tr_slots: Vec<u32> = []
     let op_tris = 0u64; let cut_tris = 0u64; let tr_tris = 0u64
+    let vis_chunks = 0u64
     let next_slot: u32 = 1u32
-    let skeys = world.sections.keys_view().clone()
-    for si in 0u64..skeys.len() {
-        let sk = skeys[si]
-        if build_section_mesh_job(world.sections, sk, false) is .Some(job) {
-            let sm = mesh_section_job(job, assets.registry)
-            if !sm.opaque.indices.is_empty() && next_slot < 4_070u32 {
-                op_tris += sm.opaque.indices.len() / 3u64
-                upload_or_clear_slot(next_slot, sm.opaque)
-                op_slots.push(next_slot); next_slot += 1u32
+    // Merge sections per chunk column `(cx, cz)` so even RD=12 (625 chunks = 1,875 sections) fits well inside 4,070 GPU slots.
+    for cz in -radius..=radius {
+        for cx in -radius..=radius {
+            let x0 = (cx * 16i32).to_f32(); let z0 = (cz * 16i32).to_f32()
+            let visible = frustum.intersects_aabb(x0, 48.0f32, z0, x0 + 16.0f32, 96.0f32, z0 + 16.0f32)
+            let col_op = ChunkMesh.empty()
+            let col_cut = ChunkMesh.empty()
+            let col_tr = ChunkMesh.empty()
+            for sy in 3i32..6i32 {
+                let sk = SectionKey { cx, sy, cz }
+                if build_section_mesh_job(world.sections, sk, false) is .Some(job) {
+                    let sm = mesh_section_job(job, assets.registry)
+                    append_chunk_mesh(mut col_op, sm.opaque)
+                    append_chunk_mesh(mut col_cut, sm.cutout)
+                    append_chunk_mesh(mut col_tr, sm.translucent)
+                }
             }
-            if !sm.cutout.indices.is_empty() && next_slot < 4_070u32 {
-                cut_tris += sm.cutout.indices.len() / 3u64
-                upload_or_clear_slot(next_slot, sm.cutout)
-                cut_slots.push(next_slot); next_slot += 1u32
+            if visible { vis_chunks += 1u64 }
+            if !col_op.indices.is_empty() && next_slot < 4_070u32 {
+                op_tris += col_op.indices.len() / 3u64
+                upload_or_clear_slot(next_slot, col_op)
+                if visible { op_slots.push(next_slot) }
+                next_slot += 1u32
             }
-            if !sm.translucent.indices.is_empty() && next_slot < 4_070u32 {
-                tr_tris += sm.translucent.indices.len() / 3u64
-                upload_or_clear_slot(next_slot, sm.translucent)
-                tr_slots.push(next_slot); next_slot += 1u32
+            if !col_cut.indices.is_empty() && next_slot < 4_070u32 {
+                cut_tris += col_cut.indices.len() / 3u64
+                upload_or_clear_slot(next_slot, col_cut)
+                if visible { cut_slots.push(next_slot) }
+                next_slot += 1u32
+            }
+            if !col_tr.indices.is_empty() && next_slot < 4_070u32 {
+                tr_tris += col_tr.indices.len() / 3u64
+                upload_or_clear_slot(next_slot, col_tr)
+                if visible { tr_slots.push(next_slot) }
+                next_slot += 1u32
             }
         }
     }
@@ -216,10 +248,8 @@ pub fn run_headless_gpu_benchmark(
     let _ = WgpuHost.flush_uploads()
     let t_m1 = std.sys.Clock.now()
 
-    // Fixed camera overlooking the 7x7 Overworld scene at noon.
-    let cam = Camera.from_angles(math.Vec3.new(-14.0f32, 86.0f32, -14.0f32), 0.785398f32, 0.35f32, width, height)
     let moment = SkyMoment.clear_noon()
-    moment.chunks = 7u32
+    moment.chunks = (radius * 2i32 + 1i32).to_u32()
     let sky = frame_sky(cam, moment)
     let uni = frame_uniforms(cam, moment, sky, 0.0f32)
     let bpr = ((width * 4u32 + 255u32) / 256u32) * 256u32
@@ -231,10 +261,9 @@ pub fn run_headless_gpu_benchmark(
         let rc = WgpuHost.render_only(uni.view_of(), 0u32)
         if rc != 0 { write_line("error: warmup render_only failed ($rc)"); return 15u8 }
     }
-    // Synchronize after warmup via one readback.
     let _ = WgpuHost.render_frame(uni.view_of(), 0u32, mut bgra.items.slice_mut(0u64, readback_bytes), bpr)
 
-    // Measured frames (each frame timed with synchronous GPU completion via readback for honest p50/p99).
+    // Measured frames (synchronous GPU completion per frame for honest p50/p95/p99).
     let samples: Vec<f64> = Vec.with_capacity(measured_frames)
     let t_all0 = std.sys.Clock.now()
     for _ in 0u64..measured_frames {
@@ -247,9 +276,10 @@ pub fn run_headless_gpu_benchmark(
     let t_all1 = std.sys.Clock.now()
     let (mean_ms, fps, min_ms, p50_ms, p95_ms, p99_ms) = compute_frame_percentiles(mut samples)
     let total_tris = op_tris + cut_tris + tr_tris
-    write_line("MC Hyper Pure-Blood 1.21.1 Reproducible Headless GPU Benchmark")
+    let side = radius * 2i32 + 1i32
+    write_line("MC Hyper Pure-Blood 1.21.1 Reproducible Headless GPU Benchmark (RD=${radius})")
     write_line("  adapter:   ${adapter} (${width}x${height})")
-    write_line("  scene:     seed=${BENCH_FIXED_SEED} chunks=${world.loaded_chunks.len()} (7x7) tris=${total_tris} (opaque=${op_tris} cutout=${cut_tris} translucent=${tr_tris})")
+    write_line("  scene:     seed=${BENCH_FIXED_SEED} rd=${radius} chunks=${world.loaded_chunks.len()} (${side}x${side}, frustum_vis=${vis_chunks}) tris=${total_tris} (opaque=${op_tris} cutout=${cut_tris} translucent=${tr_tris})")
     write_line("  setup_ms:  assets=${(t_a1 - t_a0).to_f64() / 1_000_000.0} mesh_upload=${(t_m1 - t_m0).to_f64() / 1_000_000.0}")
     write_line("  frames:    warmup=${warmup_frames} measured=${measured_frames} wall_ms=${(t_all1 - t_all0).to_f64() / 1_000_000.0}")
     write_line("  results:   fps=${fps} mean_ms=${mean_ms} min_ms=${min_ms} p50_ms=${p50_ms} p95_ms=${p95_ms} p99_ms=${p99_ms}")
