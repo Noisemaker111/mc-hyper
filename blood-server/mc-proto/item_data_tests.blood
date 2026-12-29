@@ -338,6 +338,32 @@ test "wire slots keep removed components, pack enchantments, and empty potion_co
     let out2 = std.bytes.Bytes.new()
     write_wire_slot(mut out2, st2, books)
     assert out2.view_of() == raw2.view_of()
+
+    // Pack mode fallback: a vanilla component with richer/modded fields rejected by read_data_component
+    // (e.g. dyed_color with show_in_tooltip=false) asks the pack codec via extras.unknown and round-trips verbatim.
+    let raw3 = std.bytes.Bytes.new()
+    write_varint(mut raw3, 1) // count
+    write_varint(mut raw3, ITEM_STONE) // item
+    write_varint(mut raw3, 1) // 1 added component
+    write_varint(mut raw3, 0) // 0 removed
+    write_varint(mut raw3, COMPONENT_DYED_COLOR)
+    let dye_start = raw3.len()
+    write_i32_be(mut raw3, 0x123456)
+    write_bool(mut raw3, false) // show_in_tooltip=false rejected by read_decor
+    let dye_end = raw3.len()
+    books.extras.measuring = true
+    books.extras.unknown = .None
+    let first = try read_wire_slot_full(raw3.view_of(), 0u64, mut books)
+    assert first.is_err() && books.extras.unknown == .Some((dye_start, COMPONENT_DYED_COLOR))
+    books.extras.ends.insert(dye_start, dye_end)
+    books.extras.unknown = .None
+    let (st3, end3) = read_wire_slot_full(raw3.view_of(), 0u64, mut books) catch { _ => (ItemStack.empty(), 0u64) }
+    books.extras.ends.clear()
+    books.extras.measuring = false
+    assert end3 == raw3.len() && st3.data.dye == 0 && st3.data.extra != 0
+    let out3 = std.bytes.Bytes.new()
+    write_wire_slot(mut out3, st3, books)
+    assert out3.view_of() == raw3.view_of()
 }
 
 test "summoned items with NoGravity stay weightless" {

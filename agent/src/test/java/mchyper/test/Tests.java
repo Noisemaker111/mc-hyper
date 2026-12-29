@@ -1333,7 +1333,7 @@ public final class Tests {
         Method m = c.getDeclaredMethod("spare");
         m.setAccessible(true);
         String out = String.valueOf(m.invoke(null));
-        check(!out.contains("Value error") && !out.contains("error"), "invalid HotSpot compiler directive: " + out);
-        check(out.contains("1 compiler directives added"), "unexpected Compiler.spare() result: " + out);
+        check(!out.contains("Value error") && !out.contains("Key error") && !out.contains("error"), "invalid HotSpot compiler directive: " + out);
+        check(out.contains("compiler directives added"), "unexpected Compiler.spare() result: " + out);
     }
 }

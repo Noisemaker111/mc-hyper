@@ -657,6 +657,9 @@ priv fn pack_take_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs 
     for p in changed.view_of() { host.pack.side.stale.push(p) }
     for p in shown.view_of() { host.pack.side.stale.push(p) }
     for p in touched.view_of() { host.pack.side.stale.push(p) }
+    if host.pack.side.stale.len() > 4096u64 {
+        host.pack.side.stale = once(std.mem.replace(mut host.pack.side.stale, []).view_of())
+    }
     pack_note_entities(mut host)?
     for (dim, entity) in spawned.view_of() {
         let taken = try pack_take_entity(dim.to_i64().to_u64().to_u8(), entity, mut host)
@@ -1509,6 +1512,7 @@ pub fn pack_command(mut slots: Vec<SessionSlot>, idx: u64, line: str, mut host: 
 /// @derived net/minecraft/server/players/PlayerList.placeNewPlayer
 pub fn pack_join(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if !host.pack.runs() { return }
+    pack_ready_tiles(mut host)
     pack_settle_items(mut host)
     let entered = try pack_enter(mut slots[idx].conn, mut host)
     host.pack.let_go()

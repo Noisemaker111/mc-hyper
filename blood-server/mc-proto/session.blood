@@ -86,6 +86,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     conn.x = host.spawn_x
     conn.y = host.spawn_y
     conn.z = host.spawn_z
+    conn.yaw = host.spawn_angle
     conn.game_mode = cfg.game_mode
     conn.entity_id = host.mobs.next_entity_id
     host.mobs.next_entity_id += 1
@@ -1329,7 +1330,9 @@ pub fn step_server_tick(
     let t0: u64 = std.perf.now_ns()
 
     for i in 0u64..slots.len() { slots[i].relay.tick() }
+    host.border.elapse(interval_ns)
     host.load_spawn_chunks()
+    load_kept_chunks(mut host)
     // Counted in the server's own ticks, before the world takes its own.
     if (host.metrics.total_ticks + 1u64) % TIME_SYNC_INTERVAL_TICKS == 0u64 {
         let tpkt = host.time_packet()
@@ -1382,9 +1385,15 @@ pub fn step_server_tick(
 
     let _mod_end_ticks: u64 = host.mods.fire_world_tick_end(host.world_age)
     let work_ns: u64 = std.perf.now_ns() - t0
+    host.tick_rate.work[host.metrics.total_ticks % 100u64] = work_ns
+    host.tick_rate.average = host.tick_rate.average * 0.8 + work_ns.to_f64() * 0.2
+    if host.tick_rate.sprint > 0 {
+        host.tick_rate.sprint -= 1
+        if host.tick_rate.sprint == 0 { finish_sprint(mut host.tick_rate, mut slots) }
+    }
     host.metrics.record(work_ns, interval_ns, visible_pairs)
     // Paper runs its scheduler inside the server's tick, so whatever drives the server ticks the plugins too.
-    plugins_tick(mut host, mut slots, t0 + mc_tick.TICK_BUDGET_NS)
+    plugins_tick(mut host, mut slots, t0 + host.tick_rate.period())
 }
 
 /// The commands the client may complete, as this player may run them. A pack's own list holds what

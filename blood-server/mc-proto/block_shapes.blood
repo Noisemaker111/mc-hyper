@@ -253,7 +253,8 @@ priv fn slide_all(solids: [Box], body: Box, by: [f64; 3]) -> [f64; 3] {
 /// How far a body gets of the move `by`, stepping up as much as 0.6 when it stands on something.
 ///
 /// @derived net/minecraft/world/entity/Entity.collide
-priv fn moved_among(host: WorldHost, dim: u8, body: Box, by: [f64; 3], grounded: bool) -> [f64; 3] {
+priv fn moved_among(host: WorldHost, dim: u8, body: Box, requested: [f64; 3], grounded: bool) -> [f64; 3] {
+    let by = within_border(host.border, body, requested)
     let up: f64 = 0.6
     let path: Box = stretched(body, by)
     // Straight down, only what is underfoot can stop it.
@@ -369,6 +370,8 @@ priv fn may_move_to(conn: ConnState, host: WorldHost, x: f64, y: f64, z: f64) ->
     let old: Box = player_box(conn)
     let by: [f64; 3] = [x - conn.x, y - conn.y, z - conn.z]
     if by[0u64] == 0.0 && by[1u64] == 0.0 && by[2u64] == 0.0 { return true }
+    let inside = within_border(host.border, old, by)
+    if std.f64.abs(inside[0] - by[0]) > 1.0e-5 || std.f64.abs(inside[2] - by[2]) > 1.0e-5 { return false }
     // Far moves are the client's word against a road of blocks nobody wants to look up.
     if std.f64.abs(by[0u64]) + std.f64.abs(by[1u64]) + std.f64.abs(by[2u64]) > 20.0 { return true }
     let gone: [f64; 3] = moved_among(host, conn.dimension, old, by, conn.on_ground)
