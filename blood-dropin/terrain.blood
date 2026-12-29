@@ -19,7 +19,8 @@ priv fn vfloor(x: simd<f64, 4>) -> simd<f64, 4> {
 /// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise.wrap
 @inline(always)
 priv fn vwrap(d: simd<f64, 4>) -> simd<f64, 4> {
-    d - vfloor(d / vs(33554432.0) + vs(0.5)) * vs(33554432.0)
+    if std.simd.boolx4.all(std.simd.f64x4.abs(d) < vs(8388608.0)) { return d }
+    d - vfloor(d * vs(1.0 / 33554432.0) + vs(0.5)) * vs(33554432.0)
 }
 
 /// @derived net/minecraft/util/Mth.smoothstep
@@ -88,13 +89,6 @@ priv fn sides(fx: f64, fz: f64, mut c: [f64; 64]) {
 
 /// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.dot
 @inline(always)
-priv fn dot_same(c: [f64; 64], side: u64, h: u8, y: simd<f64, 4>) -> simd<f64, 4> {
-    let i = (h & 15).to_u64()
-    vs(c[side + i]) + vs(GY[i]) * y
-}
-
-/// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.dot
-@inline(always)
 priv fn dot_lanes(c: [f64; 64], side: u64, h: [u8; 4], y: simd<f64, 4>) -> simd<f64, 4> {
     let a = (h[0] & 15).to_u64()
     let b = (h[1] & 15).to_u64()
@@ -114,7 +108,7 @@ priv fn lattice(p: [u8], ix: i32, iz: i32, c: [f64; 64], sx: f64, sz: f64, fl: s
     let b: i32 = p[((ix + 1) & 255).to_u64()].to_i32()
     let l = std.simd.f64x4.to_array(fl)
     let sxv = vs(sx)
-    let sy = smoothstep(fy)
+    let sy = fy * fy * fy * (fy * (fy * vs(6.0) - vs(15.0)) + vs(10.0))
     let gy = dy - vs(1.0)
     if l[0] == l[1] && l[0] == l[2] && l[0] == l[3] {
         let iy: i32 = l[0].to_i32()
@@ -122,11 +116,29 @@ priv fn lattice(p: [u8], ix: i32, iz: i32, c: [f64; 64], sx: f64, sz: f64, fl: s
         let ab: i32 = p[((a + iy + 1) & 255).to_u64()].to_i32() + iz
         let ba: i32 = p[((b + iy) & 255).to_u64()].to_i32() + iz
         let bb: i32 = p[((b + iy + 1) & 255).to_u64()].to_i32() + iz
-        let lo = lerp(sy, lerp(sxv, dot_same(c, 0, p[(aa & 255).to_u64()], dy), dot_same(c, 16, p[(ba & 255).to_u64()], dy)),
-            lerp(sxv, dot_same(c, 0, p[(ab & 255).to_u64()], gy), dot_same(c, 16, p[(bb & 255).to_u64()], gy)))
-        let hi = lerp(sy, lerp(sxv, dot_same(c, 32, p[((aa + 1) & 255).to_u64()], dy), dot_same(c, 48, p[((ba + 1) & 255).to_u64()], dy)),
-            lerp(sxv, dot_same(c, 32, p[((ab + 1) & 255).to_u64()], gy), dot_same(c, 48, p[((bb + 1) & 255).to_u64()], gy)))
-        return lerp(vs(sz), lo, hi)
+        let i0 = (p[(aa & 255).to_u64()] & 15).to_u64()
+        let i1 = (p[(ba & 255).to_u64()] & 15).to_u64()
+        let i2 = (p[(ab & 255).to_u64()] & 15).to_u64()
+        let i3 = (p[(bb & 255).to_u64()] & 15).to_u64()
+        let d0 = vs(c[i0]) + vs(GY[i0]) * dy
+        let d1 = vs(c[16 + i1]) + vs(GY[i1]) * dy
+        let d2 = vs(c[i2]) + vs(GY[i2]) * gy
+        let d3 = vs(c[16 + i3]) + vs(GY[i3]) * gy
+        let l0 = d0 + sxv * (d1 - d0)
+        let l1 = d2 + sxv * (d3 - d2)
+        let lo = l0 + sy * (l1 - l0)
+        let i4 = (p[((aa + 1) & 255).to_u64()] & 15).to_u64()
+        let i5 = (p[((ba + 1) & 255).to_u64()] & 15).to_u64()
+        let i6 = (p[((ab + 1) & 255).to_u64()] & 15).to_u64()
+        let i7 = (p[((bb + 1) & 255).to_u64()] & 15).to_u64()
+        let d4 = vs(c[32 + i4]) + vs(GY[i4]) * dy
+        let d5 = vs(c[48 + i5]) + vs(GY[i5]) * dy
+        let d6 = vs(c[32 + i6]) + vs(GY[i6]) * gy
+        let d7 = vs(c[48 + i7]) + vs(GY[i7]) * gy
+        let h0 = d4 + sxv * (d5 - d4)
+        let h1 = d6 + sxv * (d7 - d6)
+        let hi = h0 + sy * (h1 - h0)
+        return lo + vs(sz) * (hi - lo)
     }
     let h: [[u8; 4]; 8] = [[0; 4]; 8]
     for i in 0u64..4u64 {
@@ -144,9 +156,21 @@ priv fn lattice(p: [u8], ix: i32, iz: i32, c: [f64; 64], sx: f64, sz: f64, fl: s
         h[6][i] = p[((ab + 1) & 255).to_u64()]
         h[7][i] = p[((bb + 1) & 255).to_u64()]
     }
-    let lo = lerp(sy, lerp(sxv, dot_lanes(c, 0, h[0], dy), dot_lanes(c, 16, h[1], dy)), lerp(sxv, dot_lanes(c, 0, h[2], gy), dot_lanes(c, 16, h[3], gy)))
-    let hi = lerp(sy, lerp(sxv, dot_lanes(c, 32, h[4], dy), dot_lanes(c, 48, h[5], dy)), lerp(sxv, dot_lanes(c, 32, h[6], gy), dot_lanes(c, 48, h[7], gy)))
-    lerp(vs(sz), lo, hi)
+    let d0 = dot_lanes(c, 0, h[0], dy)
+    let d1 = dot_lanes(c, 16, h[1], dy)
+    let d2 = dot_lanes(c, 0, h[2], gy)
+    let d3 = dot_lanes(c, 16, h[3], gy)
+    let l0 = d0 + sxv * (d1 - d0)
+    let l1 = d2 + sxv * (d3 - d2)
+    let lo = l0 + sy * (l1 - l0)
+    let d4 = dot_lanes(c, 32, h[4], dy)
+    let d5 = dot_lanes(c, 48, h[5], dy)
+    let d6 = dot_lanes(c, 32, h[6], gy)
+    let d7 = dot_lanes(c, 48, h[7], gy)
+    let h0 = d4 + sxv * (d5 - d4)
+    let h1 = d6 + sxv * (d7 - d6)
+    let hi = h0 + sy * (h1 - h0)
+    lo + vs(sz) * (hi - lo)
 }
 
 /// Adds `PerlinNoise.getValue(x * scale, ys[i] * scale, z * scale)` to `acc[i]` for one column of points.
@@ -170,12 +194,61 @@ priv fn perlin_run(tab: [f64], perm: [u8], first: u64, count: u64, scale: f64, x
         sides(fx, fz, mut c)
         let amp = vs(t[1])
         let vf = vs(t[2])
+        let vscale = vs(scale)
+        let vfreq = vs(f)
+        let vyoff = vs(t[4])
+        let p_ix_a: i32 = p[(ix & 255).to_u64()].to_i32()
+        let p_ix_b: i32 = p[((ix + 1) & 255).to_u64()].to_i32()
+        let sxv = vs(sx)
+        let szv = vs(sz)
+        let vm = vs(6755399441055744.0)
         let i: u64 = 0
         while i < n {
-            let e = vwrap(std.simd.f64x4.load_slice(ys, i) * vs(scale) * vs(f)) + vs(t[4])
-            let fl = vfloor(e)
+            let d = std.simd.f64x4.load_slice(ys, i) * vscale * vfreq
+            let ew = if std.simd.boolx4.all(std.simd.f64x4.abs(d) < vs(8388608.0)) { d } else {
+                let wx = d * vs(1.0 / 33554432.0) + vs(0.5)
+                let wr = (wx + vm) - vm
+                d - (wr - std.simd.f64x4.select(wr > wx, vs(1.0), vs(0.0))) * vs(33554432.0)
+            }
+            let e = ew + vyoff
+            let er = (e + vm) - vm
+            let fl = er - std.simd.f64x4.select(er > e, vs(1.0), vs(0.0))
             let fy = e - fl
-            let v = lattice(p, ix, iz, c, sx, sz, fl, fy, fy)
+            let l = std.simd.f64x4.to_array(fl)
+            let v = if l[0] == l[1] && l[0] == l[2] && l[0] == l[3] {
+                let iy: i32 = l[0].to_i32()
+                let sy = fy * fy * fy * (fy * (fy * vs(6.0) - vs(15.0)) + vs(10.0))
+                let gy = fy - vs(1.0)
+                let aa: i32 = p[((p_ix_a + iy) & 255).to_u64()].to_i32() + iz
+                let ab: i32 = p[((p_ix_a + iy + 1) & 255).to_u64()].to_i32() + iz
+                let ba: i32 = p[((p_ix_b + iy) & 255).to_u64()].to_i32() + iz
+                let bb: i32 = p[((p_ix_b + iy + 1) & 255).to_u64()].to_i32() + iz
+                let i0 = (p[(aa & 255).to_u64()] & 15).to_u64()
+                let i1 = (p[(ba & 255).to_u64()] & 15).to_u64()
+                let i2 = (p[(ab & 255).to_u64()] & 15).to_u64()
+                let i3 = (p[(bb & 255).to_u64()] & 15).to_u64()
+                let d0 = vs(c[i0]) + vs(GY[i0]) * fy
+                let d1 = vs(c[16 + i1]) + vs(GY[i1]) * fy
+                let d2 = vs(c[i2]) + vs(GY[i2]) * gy
+                let d3 = vs(c[16 + i3]) + vs(GY[i3]) * gy
+                let l0 = d0 + sxv * (d1 - d0)
+                let l1 = d2 + sxv * (d3 - d2)
+                let lo = l0 + sy * (l1 - l0)
+                let i4 = (p[((aa + 1) & 255).to_u64()] & 15).to_u64()
+                let i5 = (p[((ba + 1) & 255).to_u64()] & 15).to_u64()
+                let i6 = (p[((ab + 1) & 255).to_u64()] & 15).to_u64()
+                let i7 = (p[((bb + 1) & 255).to_u64()] & 15).to_u64()
+                let d4 = vs(c[32 + i4]) + vs(GY[i4]) * fy
+                let d5 = vs(c[48 + i5]) + vs(GY[i5]) * fy
+                let d6 = vs(c[32 + i6]) + vs(GY[i6]) * gy
+                let d7 = vs(c[48 + i7]) + vs(GY[i7]) * gy
+                let h0 = d4 + sxv * (d5 - d4)
+                let h1 = d6 + sxv * (d7 - d6)
+                let hi = h0 + sy * (h1 - h0)
+                lo + szv * (hi - lo)
+            } else {
+                lattice(p, ix, iz, c, sx, sz, fl, fy, fy)
+            }
             std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(acc, i) + amp * v * vf, mut acc, i)
             i += 4
         }
@@ -203,14 +276,59 @@ priv fn normal_run(noise: [i32], k: [f64], tab: [f64], perm: [u8], id: u64, x: f
     }
 }
 
+/// Scalar dot product for a single point in `perlin_point`.
+/// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.dot
+@inline(always)
+priv fn sdot(h: u8, x: f64, y: f64, z: f64) -> f64 {
+    let i = (h & 15).to_u64()
+    GX[i] * x + GZ[i] * z + GY[i] * y
+}
+
+/// Scalar `PerlinNoise.getValue(x * scale, y * scale, z * scale)` without stack zeroing or 4-lane SIMD overhead.
+/// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise.getValue
+@overflow(wrap)
+priv fn perlin_point(tab: [f64], perm: [u8], first: u64, count: u64, scale: f64, x: f64, y: f64, z: f64) -> f64 {
+    let acc: f64 = 0.0
+    for o in first..first + count {
+        let t = tab[o * OCTAVE..(o + 1) * OCTAVE]
+        let p = perm[o * 256..(o + 1) * 256]
+        let f = t[0]
+        let dx = wrap(x * scale * f) + t[3]
+        let dy = wrap(y * scale * f) + t[4]
+        let dz = wrap(z * scale * f) + t[5]
+        let ix = floor_int(dx)
+        let iy = floor_int(dy)
+        let iz = floor_int(dz)
+        let fx = dx - ix.to_f64()
+        let fy = dy - iy.to_f64()
+        let fz = dz - iz.to_f64()
+        let gx = fx - 1.0
+        let gy = fy - 1.0
+        let gz = fz - 1.0
+        let sx = smooth(fx)
+        let sy = smooth(fy)
+        let sz = smooth(fz)
+        let a: i32 = p[(ix & 255).to_u64()].to_i32()
+        let b: i32 = p[((ix + 1) & 255).to_u64()].to_i32()
+        let aa: i32 = p[((a + iy) & 255).to_u64()].to_i32() + iz
+        let ab: i32 = p[((a + iy + 1) & 255).to_u64()].to_i32() + iz
+        let ba: i32 = p[((b + iy) & 255).to_u64()].to_i32() + iz
+        let bb: i32 = p[((b + iy + 1) & 255).to_u64()].to_i32() + iz
+        let lo = mix(sy, mix(sx, sdot(p[(aa & 255).to_u64()], fx, fy, fz), sdot(p[(ba & 255).to_u64()], gx, fy, fz)),
+            mix(sx, sdot(p[(ab & 255).to_u64()], fx, gy, fz), sdot(p[(bb & 255).to_u64()], gx, gy, fz)))
+        let hi = mix(sy, mix(sx, sdot(p[((aa + 1) & 255).to_u64()], fx, fy, gz), sdot(p[((ba + 1) & 255).to_u64()], gx, fy, gz)),
+            mix(sx, sdot(p[((ab + 1) & 255).to_u64()], fx, gy, gz), sdot(p[((bb + 1) & 255).to_u64()], gx, gy, gz)))
+        acc += t[1] * mix(sz, lo, hi) * t[2]
+    }
+    acc
+}
+
 /// One point of a `NormalNoise`.
 /// @derived net/minecraft/world/level/levelgen/synth/NormalNoise.getValue
 priv fn normal_point(noise: [i32], k: [f64], tab: [f64], perm: [u8], id: u64, x: f64, y: f64, z: f64) -> f64 {
-    let ys: [f64; 64] = [0.0; 64]
-    let out: [f64; 64] = [0.0; 64]
-    ys[0] = y
-    normal_run(noise, k, tab, perm, id, x, z, ys, 1, mut out)
-    out[0]
+    let a = perlin_point(tab, perm, u(noise[id]), u(noise[id + 1]), 1.0, x, y, z)
+    let b = perlin_point(tab, perm, u(noise[id + 2]), u(noise[id + 3]), 1.0181268882175227, x, y, z)
+    (a + b) * k[u(noise[id + 4])]
 }
 
 /// Adds one octave of the old noise, divided by its scale `p`, to `acc` for a column of points; `mask[i / 4]` false skips four of them.
@@ -453,7 +571,7 @@ priv fn run(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: 
                 let b = vs(k[kk + 3])
                 while i < n {
                     let t = (std.simd.f64x4.load_slice(m, yb + i) - lo) / wide
-                    std.simd.f64x4.store_slice(std.simd.f64x4.select(t < vs(0.0), a, std.simd.f64x4.select(t > vs(1.0), b, lerp(t, a, b))), mut m, d + i)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.select(t < vs(0.0), a, std.simd.f64x4.select(t > vs(1.0), b, a + t * (b - a))), mut m, d + i)
                     i += 4
                 }
             }
@@ -472,10 +590,14 @@ priv fn run(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: 
                     let left: u64 = if stop - s < RUN { stop - s } else { RUN }
                     if op == 16 {
                         let scale = k[kk + 1]
-                        let len: u64 = if scale == 0.0 { 1 } else { left }
-                        for i in 0u64..len { ys[i] = m[yb + s + i] * scale }
-                        normal_run(noise, k, tab, perm, u(e0), x * k[kk], z * k[kk], ys, len, mut out)
-                        if scale == 0.0 { for i in 0u64..left { m[d + s + i] = out[0] } } else { for i in 0u64..left { m[d + s + i] = out[i] } }
+                        if scale == 0.0 {
+                            let v = normal_point(noise, k, tab, perm, u(e0), x * k[kk], 0.0, z * k[kk])
+                            for i in 0u64..left { m[d + s + i] = v }
+                        } else {
+                            for i in 0u64..left { ys[i] = m[yb + s + i] * scale }
+                            normal_run(noise, k, tab, perm, u(e0), x * k[kk], z * k[kk], ys, left, mut out)
+                            for i in 0u64..left { m[d + s + i] = out[i] }
+                        }
                     } else if op == 18 {
                         for i in 0u64..left { ys[i] = m[yb + s + i] }
                         blended_run(noise[u(e0)..u(e0) + 40], k[kk..kk + 5], tab, perm, x, z, ys, left, mut out)
@@ -647,14 +769,23 @@ priv fn interpolate(g: [i32], corners: [f64], c: u64, whole: bool, d: u64, mut m
     }
     // the four x at once
     let part = std.simd.f64x4.from_array([0.0, 0.25, 0.5, 0.75])
-    let a0 = lerp(part, vs(n000), vs(n100))
-    let a1 = lerp(part, vs(n010), vs(n110))
-    let b0 = lerp(part, vs(n001), vs(n101))
-    let b1 = lerp(part, vs(n011), vs(n111))
+    let a0 = vs(n000) + part * (vs(n100) - vs(n000))
+    let a1 = vs(n010) + part * (vs(n110) - vs(n010))
+    let b0 = vs(n001) + part * (vs(n101) - vs(n001))
+    let b1 = vs(n011) + part * (vs(n111) - vs(n011))
     for t in 0u64..ch {
         let dy = (ch - 1 - t).to_f64() / ch.to_f64()
-        let z0 = if whole { lerp(vs(dy), a0, a1) } else { lerp(part, vs(mix(dy, n000, n010)), vs(mix(dy, n100, n110))) }
-        let z1 = if whole { lerp(vs(dy), b0, b1) } else { lerp(part, vs(mix(dy, n001, n011)), vs(mix(dy, n101, n111))) }
+        let vdy = vs(dy)
+        let z0 = if whole { a0 + vdy * (a1 - a0) } else {
+            let m0 = vs(n000 + dy * (n010 - n000))
+            let m1 = vs(n100 + dy * (n110 - n100))
+            m0 + part * (m1 - m0)
+        }
+        let z1 = if whole { b0 + vdy * (b1 - b0) } else {
+            let m0 = vs(n001 + dy * (n011 - n001))
+            let m1 = vs(n101 + dy * (n111 - n101))
+            m0 + part * (m1 - m0)
+        }
         let from = std.simd.f64x4.to_array(z0)
         let step = std.simd.f64x4.to_array(z1 - z0)
         for x in 0u64..4u64 { std.simd.f64x4.store_slice(vs(from[x]) + part * vs(step[x]), mut m, o + x * 4) }

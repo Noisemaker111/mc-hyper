@@ -146,6 +146,17 @@ pub fn Climate.chunk_biomes(mut c: Climate, cx: i32, cz: i32) -> Vec<u8> {
         zs[i] = cz * 16 + (i >> 2u32).to_i64().to_i32() * 4
     }
     let climate = c.columns(xs, zs)
+    let qcol: [[f64; 8]; 16] = [[0.0; 8]; 16]
+    for i in 0u64..16u64 {
+        let o: u64 = i * 6u64
+        qcol[i][0] = quantized(climate[o])
+        qcol[i][1] = quantized(climate[o + 1u64])
+        qcol[i][2] = quantized(climate[o + 2u64])
+        qcol[i][3] = quantized(climate[o + 3u64])
+        qcol[i][5] = quantized(climate[o + 5u64])
+    }
+    let depths: [f64; 96] = [0.0; 96]
+    for up in 0u64..96u64 { depths[up] = depth_at(up.to_i64().to_i32() * 4 - 64) }
     // A tie goes to the biome found last; no chunk's answer may hang on which was asked before it.
     c.last = -1i64
     let out: Vec<u8> = Vec.filled<u8>(1536u64, 0u8)
@@ -153,10 +164,14 @@ pub fn Climate.chunk_biomes(mut c: Climate, cx: i32, cz: i32) -> Vec<u8> {
         // The game's order inside a section, which decides ties: x, y, z.
         for x in 0u64..4u64 {
             for y in 0u64..4u64 {
+                let up: u64 = section * 4u64 + y
+                let dy: f64 = depths[up]
                 for z in 0u64..4u64 {
                     let i: u64 = z * 4u64 + x
-                    let up: u64 = section * 4u64 + y
-                    out[up * 16u64 + i] = c.biome_at(climate[i * 6u64..i * 6u64 + 6u64], up.to_i64().to_i32() * 4 - 64)
+                    let q: [f64; 8] = qcol[i]
+                    q[4] = quantized(dy + climate[i * 6u64 + 4u64])
+                    c.last = dropin.climate_search(c.bounds.view_of(), c.next.view_of(), q, c.last)
+                    out[up * 16u64 + i] = c.biome[c.last.to_u64()]
                 }
             }
         }
@@ -209,6 +224,17 @@ priv fn Climate.remember(mut c: Climate, cx: i32, cz: i32) -> u64 {
         c.kept_keys[place] = key
     }
     place
+}
+
+/// A chunk's biomes from the `kept` cache, computing and caching them on a miss.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkAccess.fillBiomesFromNoise
+pub fn Climate.cached_chunk_biomes(mut c: Climate, cx: i32, cz: i32) -> Vec<u8> {
+    let place = c.remember(cx, cz)
+    let start: u64 = place * 1536u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(1536u64)
+    for i in 0u64..1536u64 { out.push(c.kept[start + i]) }
+    out
 }
 
 /// The biome of a cell, by its cell coordinates; above and below the world it is the last one inside.

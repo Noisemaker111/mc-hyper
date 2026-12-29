@@ -28,15 +28,47 @@ pub fn climate_search(bounds: [f64], next: [i32], q: [f64; 8], hint: i64) -> i64
         if best == 0.0 { return hint }
     }
     let i: u64 = 1
+    let zero = std.simd.f64x4.splat(0.0)
+    let q4 = q[4]
+    let q5 = q[5]
+    let has_67 = q[6] != 0.0 || q[7] != 0.0
     while i < n {
-        let d = box_distance(bounds, i, lo, hi)
+        let at: u64 = i * 16
+        let under = std.simd.f64x4.max(std.simd.f64x4.load_slice(bounds, at) - lo, zero)
+        let over = std.simd.f64x4.max(lo - std.simd.f64x4.load_slice(bounds, at + 8), zero)
+        let a = under + over
+        let d_lo = std.simd.f64x4.reduce_add(a * a)
         let after: u64 = next[i].to_u64()
-        if best > d {
-            if after == i + 1 {
-                best = d
-                leaf = i.to_i64()
+        if best > d_lo {
+            let d = if has_67 {
+                let under2 = std.simd.f64x4.max(std.simd.f64x4.load_slice(bounds, at + 4) - hi, zero)
+                let over2 = std.simd.f64x4.max(hi - std.simd.f64x4.load_slice(bounds, at + 12), zero)
+                let b = under2 + over2
+                d_lo + std.simd.f64x4.reduce_add(b * b)
+            } else {
+                let u4 = bounds[at + 4] - q4
+                let o4 = q4 - bounds[at + 12]
+                let a4 = (if u4 > 0.0 { u4 } else { 0.0 }) + (if o4 > 0.0 { o4 } else { 0.0 })
+                let d4 = d_lo + a4 * a4
+                if best > d4 {
+                    let u5 = bounds[at + 5] - q5
+                    let o5 = q5 - bounds[at + 13]
+                    let a5 = (if u5 > 0.0 { u5 } else { 0.0 }) + (if o5 > 0.0 { o5 } else { 0.0 })
+                    d4 + a5 * a5
+                } else {
+                    d4
+                }
             }
-            i += 1
+            if best > d {
+                if after == i + 1 {
+                    best = d
+                    leaf = i.to_i64()
+                    if best == 0.0 { return leaf }
+                }
+                i += 1
+            } else {
+                i = after
+            }
         } else {
             i = after
         }
