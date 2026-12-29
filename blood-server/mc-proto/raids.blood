@@ -1,0 +1,49 @@
+/// Village raids: wave counts, per-wave raider rosters, and bonus spawns from 1.21.1 `Raid`.
+///
+/// @derived net/minecraft/world/entity/raid/Raid
+namespace mc_proto
+
+/// Number of waves in a raid for a difficulty (`0=peaceful`, `1=easy`, `2=normal`, `3=hard`).
+///
+/// @derived net/minecraft/world/entity/raid/Raid.getNumGroups
+pub fn raid_num_groups(difficulty: u8) -> i32 {
+    match difficulty {
+        1u8 => 3,
+        2u8 => 5,
+        3u8 => 7,
+        _ => 0,
+    }
+}
+
+/// Base raider count for `who` (`vindicator`, `evoker`, `pillager`, `witch`, `ravager`) on `wave`
+/// (1..=7), or on the final wave when `bonus` is true.
+///
+/// @derived net/minecraft/world/entity/raid/Raid.getDefaultNumSpawns
+pub fn raid_default_spawns(who: str, difficulty: u8, wave: i32, bonus: bool) -> i32 {
+    let idx: i32 = if bonus { raid_num_groups(difficulty) } else { wave }
+    if idx < 0 || idx > 7 { return 0 }
+    let i: u64 = idx.to_u64()
+    match who {
+        "vindicator" => [0i32, 0, 2, 0, 1, 4, 2, 5][i],
+        "evoker" => [0i32, 0, 0, 0, 0, 1, 1, 2][i],
+        "pillager" => [0i32, 4, 3, 3, 4, 4, 4, 2][i],
+        "witch" => [0i32, 0, 0, 0, 3, 0, 0, 1][i],
+        "ravager" => [0i32, 0, 0, 1, 0, 1, 0, 2][i],
+        _ => 0,
+    }
+}
+
+/// Random bonus raider count for `who` on `wave` at `difficulty` (`1=easy`, `2=normal`, `3=hard`).
+///
+/// @derived net/minecraft/world/entity/raid/Raid.getPotentialBonusSpawns
+pub fn raid_bonus_spawns(who: str, difficulty: u8, wave: i32, bonus: bool, mut r: JavaRandom) -> i32 {
+    let easy: bool = difficulty == 1u8
+    let normal: bool = difficulty == 2u8
+    let bound: i32 = match who {
+        "witch" => if !easy && wave > 2 && wave != 4 { 1 } else { return 0 },
+        "vindicator" | "pillager" => if easy { java_next_int(mut r, 2) } else if normal { 1 } else { 2 },
+        "ravager" => if !easy && bonus { 1 } else { 0 },
+        _ => return 0,
+    }
+    if bound > 0 { java_next_int(mut r, bound + 1) } else { 0 }
+}
