@@ -54,3 +54,48 @@ test "named rolls share a sequence until reset and require operator permission" 
     assert random_command(source, named.view_of(), mut slots, mut host) == first
     host.release()
 }
+
+test "fill filters run before edits and outline keeps the interior that hollow clears" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let cfg = ServerConfig.default()
+        let center = mc_world.BlockPos { x: 5, y: 201, z: 5 }
+        let _ = try host.set_block(center, block_named("gold_block"))
+        for (line, count) in [
+            ("fill 4 200 4 6 202 6 stone outline", 26i32),
+            ("fill 4 200 4 6 202 6 cobblestone replace stone", 26i32),
+            ("fill 4 200 4 6 202 6 glass hollow", 27i32),
+        ] {
+            let _ = execute_admin_command(.None, line, cfg, mut slots, mut host)
+            assert host.command_value == .Some(count)
+            assert get_block_or_air(host, center) == (if count == 26 { block_named("gold_block") } else { mc_world.AIR_STATE })
+        }
+        let _ = execute_admin_command(.None, "fill 4 200 4 6 202 6 stone[unknown=true]", cfg, mut slots, mut host)
+        assert host.command_value.is_none() && get_block_or_air(host, center) == mc_world.AIR_STATE
+        host.release()
+    }
+}
+
+test "server text resolves selectors scores and stored data in a single message" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 2u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.username = "builder"
+        let cfg = ServerConfig.default()
+        for line in ["scoreboard objectives add points dummy", "scoreboard players set @s points 23", "data merge storage test:bag {n:9}"] {
+            let (reply, _) = execute_admin_command(.Some(0u64), line, cfg, mut slots, mut host)
+            assert !is_refused(reply)
+        }
+        let json = r#"[{"selector":"@s"},{"text":":"},{"score":{"name":"@s","objective":"points"}},{"text":"/"},{"nbt":"n","storage":"test:bag"}]"#
+        let .Some(tag) = component_tag(json) else { assert false; return }
+        let source = asker_of(slots, .Some(0u64), host)
+        let got = resolved_text(tag, source, 0u64, slots, mut host, 0u64)
+        let words: str = ""
+        push_words(mut words, got)
+        assert words == "builder:23/9"
+        host.release()
+    }
+}
