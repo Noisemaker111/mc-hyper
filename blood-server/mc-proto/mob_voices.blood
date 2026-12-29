@@ -81,13 +81,14 @@ pub fn mob_idle_voice(mut host: WorldHost, mi: u64) -> str {
             keep_dice(mut host, mi, dice)
             if still { "" } else { plain }
         },
+        "enderman" => if mob_target(host, mi) != 0 { "entity.enderman.scream" } else { plain },
         "wolf" => {
             let tags = mob_tags(host, mi)
             if (pd_int(tags, "AngerTime") ?? 0i64) > 0i64 { return "entity.wolf.growl" }
             let dice = mob_dice(host, mi)
             let pants: bool = java_next_int(mut dice, 3) == 0
             keep_dice(mut host, mi, dice)
-            if !pants { plain } else if tags.contains("Owner") && health < 20.0f32 { "entity.wolf.whine" } else { "entity.wolf.pant" }
+            if !pants { plain } else if (tags.contains("Owner") || tag_is_on(tags, "Tame")) && health < 20.0f32 { "entity.wolf.whine" } else { "entity.wolf.pant" }
         },
         "cat" => {
             if !mob_tags(host, mi).contains("Owner") { return plain }
@@ -159,8 +160,11 @@ priv fn step_idle_voices(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         mv.unheard[mi] += 1
         if speaks {
             hush(mut host, mi)
-            let name: str = mob_idle_voice(mut host, mi)
-            mob_says(mut slots, mut host, mi, name)
+            // Shulker.playAmbientSound checks the shell, getAmbientSound always names the sound.
+            if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) != "shulker" || has_tag(host, mi, "Peek") {
+                let name: str = mob_idle_voice(mut host, mi)
+                mob_says(mut slots, mut host, mi, name)
+            }
         }
         mob_sunburns(mut slots, mut host, mi)
     }
@@ -208,4 +212,57 @@ pub fn mob_worth(mut host: WorldHost, mi: u64) -> i32 {
     let fact: u32 = if mv.age[mi] < 0 { mc_world.KIND_YOUNG_DROP_EXPERIENCE } else { mc_world.KIND_DROPS_EXPERIENCE }
     if !mc_world.kind_is(mc_tick.mob_kind_entity_type(mv.kind[mi]), fact) { return 0 }
     mob_experience(mut host, mi)
+}
+
+/// @derived net/minecraft/world/entity/Entity.playSwimSound
+fn water_pitch(mut host: WorldHost, mi: u64, base: f32) -> f32 {
+    let dice = mob_dice(host, mi)
+    let pitch: f32 = base + (next_float(mut dice) - next_float(mut dice)) * 0.4f32
+    keep_dice(mut host, mi, dice)
+    pitch
+}
+
+/// @derived net/minecraft/world/entity/Entity.doWaterSplashEffect
+fn splash_pitch(mut host: WorldHost, mi: u64) -> f32 {
+    let pitch: f32 = water_pitch(mut host, mi, 1.0f32)
+    let dice = mob_dice(host, mi)
+    // Each local bubble uses three random coordinates and each splash two.
+    let width: f32 = (mob_width(host.mobs.mobs.view_of().kind[mi]) * age_scale(host, mi)).to_f32()
+    let i: i32 = 0
+    while i.to_f32() < 1.0f32 + width * 20.0f32 {
+        for _ in 0i32..5i32 { let _ = next_double(mut dice) }
+        i += 1
+    }
+    keep_dice(mut host, mi, dice)
+    pitch
+}
+
+/// @derived net/minecraft/world/entity/Entity.waterSwimSound
+/// @derived net/minecraft/world/entity/Entity.playEntityOnFireExtinguishedSound
+fn water_sounds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut e: MobExposure) {
+    let mv = host.mobs.mobs.view_of()
+    let source: i32 = mob_sound_source(mv.kind[mi])
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let v: [f64; 3] = e.water_motion
+    let speed: f32 = std.f64.sqrt((v[0] * v[0] + v[2] * v[2]) * 0.20000000298023224 + v[1] * v[1]).to_f32()
+    let silent: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
+    if !silent && e.splash_pitch > 0.0f32 {
+        let volume: f32 = std.num.min(1.0f32, speed * 0.2f32)
+        let sound: str = if source == SOURCE_HOSTILE && volume < 0.25f32 { "entity.hostile.splash" } else { "entity.generic.splash" }
+        play_named(mut slots, DIM_OVERWORLD, sound, source, x, y, z, volume, e.splash_pitch, 0)
+    }
+    if !silent && e.stroke_pitch > 0.0f32 {
+        let sound: str = if source == SOURCE_HOSTILE { "entity.hostile.swim" } else { "entity.generic.swim" }
+        play_named(mut slots, DIM_OVERWORLD, sound, source, x, y, z, std.num.min(1.0f32, speed * 0.35f32), e.stroke_pitch, 0)
+    }
+    if e.quench_pitch > 0.0f32 {
+        // Entity.move and LivingEntity.baseTick each see the previous burning state.
+        let again: f32 = water_pitch(mut host, mi, 1.6f32)
+        if !silent {
+            for pitch in [e.quench_pitch, again] { play_named(mut slots, DIM_OVERWORLD, "entity.generic.extinguish_fire", source, x, y, z, 0.7f32, pitch, 0) }
+        }
+    }
+    e.splash_pitch = 0.0f32
+    e.stroke_pitch = 0.0f32
+    e.quench_pitch = 0.0f32
 }

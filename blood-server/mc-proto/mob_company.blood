@@ -88,7 +88,7 @@ fn seeks_company(slots: [SessionSlot], host: WorldHost, mut m: Mind, mut goal: G
             goal.left -= 1
             return false
         }
-        let .Some(id) = tempter(slots, host, m.lures, mi) else { return false }
+        let .Some(id) = tempter(slots, host, m.lures[goal.whom.to_u64()], mi) else { return false }
         goal.seen = id
         // Where they stood is kept; how they looked is left from before.
         if company_at(slots, host, id) is .Some(at) { m.scare_from = [at[0u64], at[1u64], at[2u64], m.scare_from[3u64], m.scare_from[4u64]] }
@@ -132,7 +132,7 @@ fn keeps_company(slots: [SessionSlot], host: WorldHost, mut m: Mind, goal: Goal,
     let mv = host.mobs.mobs.view_of()
     if goal.sort == TEMPT {
         if goal.level && startles(slots, host, mut m, goal.seen, mi) { return false }
-        return tempter(slots, host, m.lures, mi).is_some()
+        return tempter(slots, host, m.lures[goal.whom.to_u64()], mi).is_some()
     }
     let .Some(i) = host.mobs.find_index_by_id(goal.seen) else { return false }
     if mv.alive[i] != mc_tick.MOB_LIVING { return false }
@@ -149,10 +149,10 @@ fn company_tick(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut goal
     let far: f64 = how_far(host, mi, at)
     let to: [f64; 3] = [at[0u64], at[1u64], at[2u64]]
     if goal.sort == TEMPT {
-        look_at(mut m, at[0u64], at[1u64] + at[3u64], at[2u64], 95.0f32, 40.0f32)
+        look_at(mut m, at[0u64], at[1u64] + at[3u64], at[2u64], m.max_yaw + 20.0f32, m.max_pitch)
         if far < 6.25 { walk_stop(mut m.walk) } else { let _ = walk_to(mut host, mut m.walk, mi, to, goal.reach) }
     } else if goal.sort == BREED {
-        look_at(mut m, at[0u64], at[1u64] + at[3u64], at[2u64], 10.0f32, 40.0f32)
+        look_at(mut m, at[0u64], at[1u64] + at[3u64], at[2u64], 10.0f32, m.max_pitch)
         let _ = walk_to(mut host, mut m.walk, mi, to, goal.reach)
         goal.left += 1
         if goal.left >= 30 && far < 9.0 { m.due = goal.seen }
@@ -172,10 +172,21 @@ pub fn after_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for mi in 0u64..std.num.min(host.mobs.len(), host.mech.minds.len()) {
         let mv = host.mobs.mobs.view_of()
         if host.mech.minds[mi].id != mv.id[mi] { continue }
-        let (eid, x, y, z): (i32, f64, f64, f64) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+        let (eid, x, y, z, kind): (i32, f64, f64, f64, u8) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
         if host.mech.minds[mi].relook {
             host.mech.minds[mi].relook = false
             retell(mut slots, mut host, mi)
+        }
+        if host.mech.minds[mi].changed_pose {
+            host.mech.minds[mi].changed_pose = false
+            let strider: bool = mc_tick.mob_kind_name(kind) == "strider"
+            let on: bool = if strider { host.mech.minds[mi].cold } else { host.mech.minds[mi].creepy }
+            show_animal(mut slots, host, mi, if strider { 18u8 } else { 17u8 }, 8, if on { 1u8 } else { 0u8 })
+        }
+        if host.mech.minds[mi].stand_sound {
+            host.mech.minds[mi].stand_sound = false
+            let sound: str = mob_idle_voice(mut host, mi)
+            mob_says(mut slots, mut host, mi, sound)
         }
         if host.mech.minds[mi].laid {
             host.mech.minds[mi].laid = false

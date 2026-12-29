@@ -8,7 +8,8 @@ priv fn is_grazer(name: str) -> bool { name == "horse" || name == "donkey" || na
 ///
 /// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.aiStep
 fn swishes(mut host: WorldHost, mi: u64) {
-    if !is_grazer(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])) { return }
+    let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    if !is_grazer(name) && name != "llama" && name != "trader_llama" { return }
     let dice = mob_dice(host, mi)
     let _ = java_next_int(mut dice, 200)
     keep_dice(mut host, mi, dice)
@@ -18,7 +19,12 @@ fn swishes(mut host: WorldHost, mi: u64) {
 /// @derived net/minecraft/world/entity/animal/Chicken.aiStep
 fn habits(mut host: WorldHost, mut m: Mind, mi: u64) {
     let kind: u8 = host.mobs.mobs.view_of().kind[mi]
-    if is_grazer(mc_tick.mob_kind_name(kind)) { grazes_on(mut host, mut m, mi) }
+    let name: str = mc_tick.mob_kind_name(kind)
+    if m.standing > 0 { m.standing -= 1 }
+    if host.mobs.mobs.view_of().in_love[mi] > 0u16 && host.mobs.mobs.view_of().in_love[mi] % 10u16 == 0u16 {
+        love_particles(mut host, mut m, mi)
+    }
+    if is_grazer(name) || name == "llama" || name == "trader_llama" { grazes_on(mut host, mut m, mi) }
     if kind != mc_tick.MOB_KIND_CHICKEN || host.mobs.mobs.view_of().age[mi] < 0 { return }
     let left: i32 = host.mobs.mobs.view_of().egg_in[mi]
     let next: i32 = if left > 1 { left - 1 } else {
@@ -39,6 +45,10 @@ priv fn grazes_on(mut host: WorldHost, mut m: Mind, mi: u64) {
         let well = host.mobs.mobs.view_of_mut()
         well.health[mi] = std.num.min(well.health[mi] + 1.0f32, top)
     }
+    if !is_grazer(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])) {
+        keep_dice(mut host, mi, dice)
+        return
+    }
     if m.grazing == 0 && java_next_int(mut dice, 300) == 0 {
         let mv = host.mobs.mobs.view_of()
         let under = mc_world.BlockPos { x: floor_f64_i32(mv.x[mi]), y: floor_f64_i32(mv.y[mi]) - 1, z: floor_f64_i32(mv.z[mi]) }
@@ -58,4 +68,129 @@ priv fn head_down(mut host: WorldHost, mut m: Mind, mi: u64, down: bool) {
     let mv = host.mobs.mobs.view_of()
     let (eid, kind): (i32, u8) = (mv.id[mi], mv.kind[mi])
     host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
+}
+
+/// @derived net/minecraft/world/level/levelgen/MarsagliaPolarGaussian.nextGaussian
+priv fn mob_normal(mut m: Mind, mut dice: JavaRandom) -> f64 {
+    if m.spare_normal is .Some(value) {
+        m.spare_normal = .None
+        return value
+    }
+    while true {
+        let a: f64 = 2.0 * next_double(mut dice) - 1.0
+        let b: f64 = 2.0 * next_double(mut dice) - 1.0
+        let r: f64 = a * a + b * b
+        if r >= 1.0 || r == 0.0 { continue }
+        let scale: f64 = std.f64.sqrt(-2.0 * std.f64.ln(r) / r)
+        m.spare_normal = .Some(b * scale)
+        return a * scale
+    }
+    0.0
+}
+
+/// ServerLevel.addParticle does not send these local particles, but they use the animal's own random source.
+/// @derived net/minecraft/world/entity/animal/Animal.aiStep
+priv fn love_particles(mut host: WorldHost, mut m: Mind, mi: u64) {
+    let dice = mob_dice(host, mi)
+    for _ in 0i32..3i32 { let _ = mob_normal(mut m, mut dice) }
+    for _ in 0i32..3i32 { let _ = next_double(mut dice) }
+    keep_dice(mut host, mi, dice)
+}
+
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.hurt
+fn horse_startles(mut host: WorldHost, mi: u64) {
+    let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    if !is_grazer(name) && name != "llama" && name != "trader_llama" { return }
+    if mob_roll(mut host, mi, 3) != 0 || !is_grazer(name) || mi >= host.mech.minds.len() { return }
+    let m = std.mem.replace(mut host.mech.minds[mi], Mind {})
+    if m.id == host.mobs.mobs.view_of().id[mi] {
+        if m.grazing > 0 { head_down(mut host, mut m, mi, false) }
+        m.standing = 20
+    }
+    host.mech.minds[mi] = m
+}
+
+/// @derived net/minecraft/world/entity/animal/horse/TraderLlama.maybeDespawn
+priv fn trader_llama_wait(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let tags = mob_tags(host, mi)
+    if tag_is_on(tags, "Tame") { return }
+    let id: i32 = host.mobs.mobs.view_of().id[mi]
+    for i in 0u64..slots.len() { if slots[i].active && slots[i].conn.seated_on == id { return } }
+    let delay: i32 = (pd_int(tags, "DespawnDelay") ?? 47999i64).to_i32()
+    if tags.contains("leash") {
+        let .Some(owner) = tied_to(tags) else { return }
+        let trader: i32 = held_by(everything(slots, host).view_of(), slots, host, owner.view_of())
+        let .Some(at) = host.mobs.find_index_by_id(trader) else { return }
+        if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[at]) != "wandering_trader" { return }
+        delay = tag_said(host, at, "DespawnDelay").to_i32()
+    }
+    if delay <= 1 { remove_mob(mut slots, mut host, id) }
+    else { set_mob_tag(mut host, mi, "DespawnDelay", anvil.NbtTag.Int { v: delay - 1 }) }
+}
+
+/// @derived net/minecraft/world/entity/animal/AbstractFish.aiStep
+/// @derived net/minecraft/world/entity/monster/Blaze.aiStep
+fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let name: str = mc_tick.mob_kind_name(mv.kind[mi])
+    if name == "trader_llama" { trader_llama_wait(mut slots, mut host, mi); return }
+    if mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
+    if name == "bee" && !has_tag(host, mi, "HasNectar") { mob_custom_server_ai_step(mut slots, mut host, mi); return }
+    if name == "blaze" && mv.on_ground[mi] == 0u8 && mv.vy[mi] < 0.0 {
+        let floating = host.mobs.mobs.view_of_mut()
+        floating.vy[mi] *= 0.6
+    }
+    if name != "cod" && name != "salmon" && name != "pufferfish" && name != "tropical_fish" && name != "tadpole" { return }
+    if name == "tadpole" { set_mob_tag(mut host, mi, "Age", anvil.NbtTag.Int { v: tag_said(host, mi, "Age").to_i32() + 1 }) }
+    let fish = host.mobs.mobs.view_of()
+    if fish.on_ground[mi] == 0u8 || fish.vy[mi] >= 0.0 || mob_is_wet(host, mi) { return }
+    let dice = mob_dice(host, mi)
+    let go = host.mobs.mobs.view_of_mut()
+    go.vx[mi] += ((next_float(mut dice) * 2.0f32 - 1.0f32) * 0.05f32).to_f64()
+    go.vy[mi] += 0.4000000059604645
+    go.vz[mi] += ((next_float(mut dice) * 2.0f32 - 1.0f32) * 0.05f32).to_f64()
+    go.on_ground[mi] = 0u8
+    keep_dice(mut host, mi, dice)
+    let voice: str = if name == "pufferfish" { "puffer_fish" } else { name }
+    mob_says(mut slots, mut host, mi, "entity.${voice}.flop")
+}
+
+/// @derived net/minecraft/world/entity/monster/Blaze.customServerAiStep
+/// @derived net/minecraft/world/entity/monster/Strider.tick
+/// @derived net/minecraft/world/entity/monster/Ravager.aiStep
+fn species_controls(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let kind: u8 = mv.kind[mi]
+    let name: str = mc_tick.mob_kind_name(kind)
+    if name == "strider" {
+        let cold: bool = !mc_world.is_lava_state(mob_block(host, mv.x[mi], mv.y[mi] - 0.2, mv.z[mi])) && mob_fluid_height(host, mi, FLUID_LAVA_KIND) == 0.0
+        if cold != m.cold { m.changed_pose = true }
+        m.cold = cold
+        m.walk.speed_factor = if cold { 1.0 - 0.3400000035762787 } else { 1.0 }
+    }
+    if name == "blaze" {
+        m.height_wait -= 1
+        if m.height_wait <= 0 {
+            let dice = mob_dice(host, mi)
+            m.allowed_height = (0.5 + 6.891 * (next_double(mut dice) - next_double(mut dice))).to_f32().to_f64()
+            m.height_wait = 100
+            keep_dice(mut host, mi, dice)
+        }
+        if m.target != 0 && sighted_again(slots, host, m.target) is .Some(s) {
+            let b = host.mobs.mobs.view_of_mut()
+            if s.y + s.eyes > b.y[mi] + m.eyes + m.allowed_height { b.vy[mi] += (0.30000001192092896 - b.vy[mi]) * 0.30000001192092896 }
+        }
+    }
+    if name == "ravager" {
+        let target: f64 = if m.target == 0 { 0.3 } else { 0.35 }
+        let tags = mob_tags(host, mi)
+        let changes: Vec<AttributeChange> = []
+        let base: f64 = own_attribute(tags, ATTR_MOVEMENT_SPEED, mut changes) ?? 0.3
+        if base == target { return }
+        let speed: f64 = base + (target - base) * 0.1
+        set_own_base(mut tags, mc_tick.mob_kind_entity_type(kind), ATTR_MOVEMENT_SPEED, speed)
+        host.preserved_entity_nbt.insert(m.id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+        let v = host.mobs.mobs.view_of_mut()
+        v.own_speed[mi] = speed.to_f32()
+    }
 }

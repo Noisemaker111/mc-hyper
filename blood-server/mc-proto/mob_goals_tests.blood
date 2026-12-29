@@ -1,0 +1,42 @@
+namespace mc_proto
+
+test "registered goals keep both temptations and the young walker's own width" {
+    let pig = new_mind(1, mc_tick.MOB_KIND_PIG, 0.0f32, 0.5, 0.5)
+    let choices: Vec<str> = []
+    for g in pig.goals.view_of() {
+        if g.sort == TEMPT { choices.push(pig.lures[g.whom.to_u64()].clone()) }
+    }
+    assert choices.len() == 2u64
+    assert choices[0] == "carrot_on_a_stick"
+    assert choices[1].split("+").contains("carrot")
+    let node = mc_rules.BlockPos { x: 3, y: 65, z: -1 }
+    assert node_point(node, 0.7f32) == [3.5, 65.0, -0.5]
+    assert node_point(node, 1.4f32) == [4.0, 65.0, 0.0]
+}
+
+test "registered goals distinguish target subclasses and preserve anger by player UUID" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.entity_id = 71000
+        slots[0].conn.game_mode = 0
+        slots[0].conn.uuid = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+        let eid = host.put_mob(mc_tick.parse_mob_kind("wolf") ?? 0u8, 4.5, 200.0, 4.5, 0)
+        let mi = host.mobs.find_index_by_id(eid) ?? 999u64
+        assert mi != 999u64
+        assert !keep_one_goal(mut host, mi, 5, "NearestAttackableTargetGoal")
+        assert keep_one_goal(mut host, mi, 5, "NonTameRandomTargetGoal")
+        set_mob_target(mut host, mi, 71000)
+        step_minds(slots.view_of(), mut host)
+        let time: i64 = tag_said(host, mi, "AngerTime")
+        assert time >= 400i64 && time <= 780i64
+        assert angry_at(host, mi, slots[0].conn.uuid.view_of())
+        step_minds(slots.view_of(), mut host)
+        assert tag_said(host, mi, "AngerTime") == time
+        slots[0].conn.uuid[0] = 16u8
+        assert !angry_at(host, mi, slots[0].conn.uuid.view_of())
+        host.release()
+    }
+}

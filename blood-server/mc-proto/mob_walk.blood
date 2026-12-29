@@ -13,6 +13,8 @@ priv const MOVE_JUMPS: u8 = 2u8
 pub struct Walk {
     pub path: Vec<mc_rules.BlockPos> = []
     pub next: u64 = 0u64
+    pub speed_factor: f64 = 1.0
+    pub avoid_sun: bool = false
     pub pace: f64 = 0.0
     pub ticks: i32 = 0
     pub checked_at: i32 = 0
@@ -237,6 +239,17 @@ pub fn walk_within(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace
         w.next = 0u64
     }
     if walk_done(w) { return false }
+    // GroundPathNavigation.trimPath stops at the last place under cover.
+    if w.avoid_sun && floor_f64_i32(who.y + 0.5) < host.surface_y_at(floor_f64_i32(who.x), floor_f64_i32(who.z)) {
+        for i in 0u64..w.path.len() {
+            let node = w.path[i]
+            if node.y >= host.surface_y_at(node.x, node.z) {
+                while w.path.len() > i { let _ = try w.path.pop() }
+                break
+            }
+        }
+    }
+    if walk_done(w) { return false }
     w.pace = pace
     w.checked_at = w.ticks
     w.checked = [who.x, std.f64.floor(who.y + 0.5), who.z]
@@ -246,8 +259,8 @@ pub fn walk_within(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace
 /// The point the mob makes for while its next place is this node.
 ///
 /// @derived net/minecraft/world/level/pathfinder/Path.getEntityPosAtNode
-priv fn node_point(node: mc_rules.BlockPos, kind: u8) -> [f64; 3] {
-    let middle: f64 = std.f64.floor(mob_width(kind) + 1.0) * 0.5
+priv fn node_point(node: mc_rules.BlockPos, width: f32) -> [f64; 3] {
+    let middle: f64 = std.f64.floor((width + 1.0f32).to_f64()) * 0.5
     [node.x.to_f64() + middle, node.y.to_f64(), node.z.to_f64() + middle]
 }
 
@@ -277,7 +290,7 @@ pub fn walk_tick(host: WorldHost, mut w: Walk, mi: u64) {
         }
     }
     if walk_done(w) { return }
-    let point: [f64; 3] = node_point(w.path[w.next], kind)
+    let point: [f64; 3] = node_point(w.path[w.next], wide)
     let under: u32 = walk_block(host, floor_f64_i32(point[0u64]), floor_f64_i32(point[1u64]) - 1, floor_f64_i32(point[2u64]))
     let height: f64 = if under == mc_world.AIR_STATE { point[1u64] } else {
         let top: f64 = 0.0
@@ -307,7 +320,7 @@ priv fn passed_node(w: Walk, node: mc_rules.BlockPos, feet: [f64; 3]) -> bool {
 ///
 /// @derived net/minecraft/world/entity/ai/control/MoveControl.tick
 pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
-    let speed: f32 = (w.pace * walking_speed(mut host, mi)).to_f32()
+    let speed: f32 = (w.pace * walking_speed(mut host, mi) * w.speed_factor).to_f32()
     let mv = host.mobs.mobs.view_of()
     let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
     let yaw: f32 = mv.yaw[mi]

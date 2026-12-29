@@ -22,6 +22,13 @@ public class Goals {
 
     /** What tells one registration of a goal from another of the same class; empty where nothing does. */
     static String numbers(Goal g) throws Exception {
+        if (g instanceof LeapAtTargetGoal) return "" + field(g, LeapAtTargetGoal.class, "yd");
+        if (g instanceof RandomStandGoal) return "" + field(g, RandomStandGoal.class, "nextStand");
+        if (g instanceof MoveTowardsRestrictionGoal) return "" + field(g, MoveTowardsRestrictionGoal.class, "speedModifier");
+        if (g instanceof RunAroundLikeCrazyGoal) return "" + field(g, RunAroundLikeCrazyGoal.class, "speedModifier");
+        if (g instanceof FleeSunGoal) return "" + field(g, FleeSunGoal.class, "speedModifier");
+        if (g instanceof MeleeAttackGoal) return field(g, MeleeAttackGoal.class, "speedModifier") + "," +
+            ((boolean) field(g, MeleeAttackGoal.class, "followingTargetEvenIfNotSeen") ? 1 : 0);
         if (g instanceof LookAtPlayerGoal l) {
             var whom = (Class<?>) field(l, LookAtPlayerGoal.class, "lookAtType");
             return whom.getSimpleName() + "," + field(l, LookAtPlayerGoal.class, "lookDistance") + "," + field(l, LookAtPlayerGoal.class, "probability")
@@ -89,10 +96,13 @@ public class Goals {
         var rows = new ArrayList<String>();
         // What each walker's navigation can do: `kind floats,doors,fall,type:cost…`, the costs that are not the type's own.
         var walkers = new ArrayList<String>();
+        var controls = new ArrayList<String>();
         for (EntityType<?> t : BuiltInRegistries.ENTITY_TYPE) {
             if (t == EntityType.PLAYER || !(t.create(Vanilla.level) instanceof Mob m)) continue;
             String name = BuiltInRegistries.ENTITY_TYPE.getKey(t).getPath();
-            if (m.getNavigation().getClass() == net.minecraft.world.entity.ai.navigation.GroundPathNavigation.class) {
+            controls.add(name + " " + m.getHeadRotSpeed() + "," + m.getMaxHeadXRot() + "," + m.getMaxHeadYRot()
+                + "," + (m instanceof NeutralMob ? 1 : 0) + "," + m.getNavigation().getClass().getSimpleName());
+            if (m.getNavigation() instanceof net.minecraft.world.entity.ai.navigation.GroundPathNavigation) {
                 var told = new StringJoiner(",");
                 told.add(m.getNavigation().canFloat() ? "1" : "0").add(m.getNavigation().getNodeEvaluator().canOpenDoors() ? "1" : "0").add("" + m.getMaxFallDistance());
                 for (var kind : net.minecraft.world.level.pathfinder.PathType.values()) if (m.getPathfindingMalus(kind) != kind.getMalus()) told.add(kind.ordinal() + ":" + m.getPathfindingMalus(kind));
@@ -111,6 +121,8 @@ public class Goals {
             + "// a registration, in the order each mob registers them.\nnamespace mc_proto\n\n"
             + "priv const GOALS_1211: str = \"" + String.join("|", rows).replace("$", "$$") + "\"\n\n"
             + "/// @derived net/minecraft/world/entity/Mob.registerGoals\nfn goals_1211() -> str { GOALS_1211 }\n\n"
+            + "// Head turn rate, pitch limit, yaw limit, persistent anger, navigation class.\n"
+            + "priv const CONTROLS_1211: str = \"" + String.join("|", controls) + "\"\n\n"
             + "priv const WALKERS_1211: str = \"" + String.join("|", walkers) + "\"\n\n"
             + "/// The kinds that walk on the ground, and what their navigation can do.\n///\n/// @derived net/minecraft/world/entity/Mob.createNavigation\nfn walkers_1211() -> str { WALKERS_1211 }\n");
         System.out.println(rows.size() + " goals");

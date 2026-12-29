@@ -16,6 +16,14 @@ pub struct MobExposure {
     pub air: i32 = MOB_AIR
     /// Its last tick found it in water, or proof against fire: whatever burned on it is out to nothing.
     pub doused: bool = false
+    /// Movement happens between environment passes. Retain the velocity before drag for its sounds.
+    pub water_motion: [f64; 3] = [0.0; 3]
+    /// Zombie.tick reads eye contact before super.tick updates the fluid sample.
+    pub eyes_wet: bool = false
+    pub previous_eyes_wet: bool = false
+    pub splash_pitch: f32 = 0.0f32
+    pub stroke_pitch: f32 = 0.0f32
+    pub quench_pitch: f32 = 0.0f32
     /// How far it has frozen, up to `FROZEN_STIFF`.
     pub frozen: i32 = 0
 }
@@ -102,7 +110,7 @@ priv fn hates_water(name: str) -> bool { name == "enderman" || name == "blaze" |
 priv fn sun_burns(kind: u8, begun_in: i32) -> bool {
     match mc_tick.mob_kind_name(kind) {
         // Zombified piglins and wither skeletons are proof against fire.
-        "zombie" | "zombie_villager" | "drowned" | "skeleton" | "stray" | "bogged" | "phantom" => true,
+        "zombie" | "zombie_villager" | "drowned" | "skeleton" | "stray" | "bogged" | "phantom" | "wither_skeleton" | "zombified_piglin" => true,
         "zombie_horse" | "zombie_nautilus" => begun_in >= ALLAY_READY_SINCE,
         _ => false,
     }
@@ -180,11 +188,11 @@ pub fn mob_sunburns(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     if mv.alive[mi] != mc_tick.MOB_LIVING || mi >= host.mech.mob_exposure.len() { return }
     let (eid, kind, x, y, z): (i32, u8, f64, f64, f64) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
     let e: MobExposure = host.mech.mob_exposure[mi]
-    if e.mob_id != eid || e.doused || mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "i") || !catches_sun(mut host, mi, eid, kind, x, y, z) || e.fire_ticks >= 160 { return }
+    if e.mob_id != eid || !catches_sun(mut host, mi, eid, kind, x, y, z) || e.doused || e.fire_ticks >= 160 { return }
     let was_lit: bool = e.fire_ticks > 0
     e.fire_ticks = 160
     host.mech.mob_exposure[mi] = e
-    if !was_lit { show_flames(mut slots, eid, true) }
+    if !was_lit && !mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "i") { show_flames(mut slots, eid, true) }
 }
 
 /// One tick of the world acting on every mob.
@@ -218,9 +226,13 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let head: u32 = mob_block(host, x, y + 1.5, z)
         let ground: u16 = state_around(host.books.pack.facts, mob_block(host, x, y - 0.2, z))
         let facts: u16 = state_around(host.books.pack.facts, feet) | state_around(host.books.pack.facts, head)
-        // A swimming mob bobs just clear of the surface between ticks; it is still in the water.
-        let wet: bool = (facts & FACT_WATER) != 0u16
-            || !grounded && (state_around(host.books.pack.facts, mob_block(host, x, y - 0.4, z)) & FACT_WATER) != 0u16
+        let wet: bool = mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
+        let contact = host.mobs.mobs.view_of_mut()
+        if wet { contact.wall_flags[mi] |= mc_tick.WALL_FLAG_IN_WATER }
+        else { contact.wall_flags[mi] &= ~mc_tick.WALL_FLAG_IN_WATER }
+        if e.splash_pitch > 0.0f32 || e.stroke_pitch > 0.0f32 {
+            water_sounds(mut slots, mut host, mi, mut e)
+        }
         let was_lit: bool = e.fire_ticks > 0
 
         if wet || (facts & FACT_COBWEB) != 0u16 {
@@ -230,7 +242,7 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         e.last_y = y
 
         // As Java, nothing feels lava on the tick it comes into the world.
-        let lava: bool = mv.lived[mi] > 0u32 && (mc_world.is_lava_state(feet) || mc_world.is_lava_state(head))
+        let lava: bool = host.mobs.mobs.view_of().lived[mi] > 0u32 && (mc_world.is_lava_state(feet) || mc_world.is_lava_state(head))
         if wet {
             e.fire_ticks = 0
         } else {
@@ -244,12 +256,15 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let had_fire: bool = e.fire_ticks > 0
         if e.fire_ticks > 0 { e.fire_ticks = std.num.max(e.fire_ticks - (if proof { e.fire_ticks } else { 1 }), 0) }
         e.doused = wet || (proof && had_fire)
-        let drowning: bool = mob_breathes(mut slots, mut host, mi, eid, kind, mut e, under_water(host, DIM_OVERWORLD, x, y + mob_height(kind) * 0.85, z))
+        e.previous_eyes_wet = e.eyes_wet
+        e.eyes_wet = under_water(host, DIM_OVERWORLD, x, y + mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)) * age_scale(host, mi), z)
+        let drowning: bool = mob_breathes(mut slots, mut host, mi, eid, kind, mut e, e.eyes_wet)
         host.mech.mob_exposure[mi] = e
 
         let lit: bool = e.fire_ticks > 0
         // Said again on each beat, so a player who just came near sees the flames.
         if lit != was_lit || beat { show_flames(mut slots, eid, lit) }
+        if mc_tick.mob_kind_name(kind) != "vex" && mc_tick.mob_kind_name(kind) != "ender_dragon" && mob_in_wall(host, mi) { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_IN_WALL) }
         if drowning { scorch(mut slots, mut host, mi, eid, 2.0f32, DAMAGE_TYPE_DROWN) }
         mob_comes_down(mut slots, mut host, mi, went, grounded, ground)
         if hates_water(mc_tick.mob_kind_name(kind)) && (wet || rained_on(host, mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) })) {
@@ -260,7 +275,7 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if grounded && (ground & FACT_MAGMA) != 0u16 && mob_body(host, mi) is .Some(b) { step_on_magma(mut slots, mut host, b, false) }
         // Java counts a tick off a blow's wait after the tick's own blows have landed.
         let after = host.mobs.mobs.view_of_mut()
-        if after.hurt_cooldown[mi] > cooling { after.hurt_cooldown[mi] -= 1u8 }
+        if after.hurt_cooldown[mi] > cooling && after.harm[mi] != DAMAGE_TYPE_IN_WALL { after.hurt_cooldown[mi] -= 1u8 }
     }
 }
 
@@ -294,4 +309,20 @@ pub fn set_mob_alight(mut host: WorldHost, mi: u64, ticks: i32) {
     let e: MobExposure = if held.mob_id == eid { held } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: host.mobs.mobs.view_of().y[mi], air: most_air(host.mobs.mobs.view_of().kind[mi]) } }
     e.fire_ticks = std.num.max(e.fire_ticks, ticks)
     host.mech.mob_exposure[mi] = e
+}
+
+/// @derived net/minecraft/world/entity/Entity.isInWall
+priv fn mob_in_wall(host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let kind: u8 = mv.kind[mi]
+    let scale: f64 = age_scale(host, mi)
+    let half: f64 = (mob_width(kind).to_f32() * 0.8f32).to_f64() * scale * 0.5
+    let eye: f64 = mv.y[mi] + mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)) * scale
+    for x in floor_f64_i32(mv.x[mi] - half)..=floor_f64_i32(mv.x[mi] + half) {
+        for z in floor_f64_i32(mv.z[mi] - half)..=floor_f64_i32(mv.z[mi] + half) {
+            let state: u32 = walk_block(host, x, floor_f64_i32(eye), z)
+            if state_around(host.books.pack.facts, state) & FACT_SUFFOCATES != 0u16 { return true }
+        }
+    }
+    false
 }
