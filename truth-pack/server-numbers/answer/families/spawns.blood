@@ -1,0 +1,62 @@
+/// Natural mob spawning (`ask/AskSpawns.java`), answered by `natural_spawner.blood`.
+namespace mc_proto
+
+priv fn spawn_digit36(n: i32) -> u8 {
+    if n < 10 { (48 + n).to_u8() } else { (87 + n).to_u8() }
+}
+
+priv fn spawn_scene_seed(n: i32) -> i64 {
+    (worldgen.mix_stafford_13((n + 1).to_u64()) & 0xffff_ffff_ffffu64).to_i64()
+}
+
+fn Asking.route_spawns(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if !thing.starts_with("spawn/") { return false }
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    let first: str = thing.split("+")[0u64].clone()
+    let parts = first[6u64..first.len()].clone().split("~")
+    if parts.len() < 3u64 { out.push_byte(63u8); return true }
+    let biome: str = parts[0u64].clone()
+    let category: str = parts[1u64].clone()
+    let mob: str = parts[2u64].clone()
+    let asked: str = asked_word(words, "asked")
+    if asked == "pick" {
+        let picks: Vec<str> = []
+        for n in 0i32..200i32 {
+            let dice = JavaRandom.from_long(spawn_scene_seed(n))
+            if pick_natural_spawn(biome, category, mut dice) is .Some((m, c)) {
+                picks.push("$m*$c")
+            }
+        }
+        out.push_str(std.text.join(picks, ","))
+        return true
+    }
+    if asked == "place" {
+        let height: i32 = (std.num.parse_i64(asked_word(words, "height")) catch { _ => 200i64 }).to_i32()
+        let world_seed: i64 = std.num.parse_i64(asked_word(words, "world")) catch { _ => 7i64 }
+        let y_shift: i32 = height - ASKED_Y
+        let spots = asked_word(words, "spots").split("+")
+        host.rules.difficulty = DIFFICULTY_NORMAL
+        let day_out = std.bytes.Bytes.with_capacity(spots.len())
+        let night_out = std.bytes.Bytes.with_capacity(spots.len())
+        for night in [false, true] {
+            host.set_day_time(if night { 18000i64 } else { 6000i64 })
+            for sp in spots.view_of() {
+                let c = sp.split(",")
+                let pos = mc_world.BlockPos {
+                    x: ASKED_X + (std.num.parse_i64(c[0u64]) catch { _ => 0i64 }).to_i32(),
+                    y: ASKED_Y + (std.num.parse_i64(c[1u64]) catch { _ => 0i64 }).to_i32(),
+                    z: ASKED_Z + (std.num.parse_i64(c[2u64]) catch { _ => 0i64 }).to_i32(),
+                }
+                let yes: i32 = count_natural_spawns(mut host, biome, mob, pos, world_seed, y_shift, 35)
+                if night { night_out.push_byte(spawn_digit36(yes)) } else { day_out.push_byte(spawn_digit36(yes)) }
+            }
+        }
+        let dstr = std.text.from_utf8_slice(day_out.view_of()) catch { _ => "" }
+        let nstr = std.text.from_utf8_slice(night_out.view_of()) catch { _ => "" }
+        out.push_str("day=$dstr night=$nstr")
+        return true
+    }
+    out.push_byte(63u8)
+    true
+}
