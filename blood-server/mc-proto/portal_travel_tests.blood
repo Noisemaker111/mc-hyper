@@ -1,0 +1,24 @@
+namespace mc_proto
+
+test "an End gateway keeps its exit on disk and starts its beam after 2400 ticks" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let pos = mc_world.BlockPos { x: 6, y: 196, z: 6 }
+        let state = block_named("end_gateway")
+        let _ = put_state(mut host, pos, state, SET_NOW)
+        let tags = read_snbt("{Age:2399L,exit_portal:[I;9,191,8],ExactTeleport:1b}") ?? anvil.NbtCompound.new()
+        assert install_block_data(tags, state, DIM_OVERWORLD, pos, mut host)
+        let raw = host.block_entities.nbt_at(pos, host.books)
+        assert host.block_entities.load_at(pos, raw.view_of(), mut host.books)
+        let i = host.block_entities.get_index(pos) ?? host.block_entities.entries.len()
+        assert gateway_tick(mut host, i, pos, state)
+        assert host.block_entities.entries[i].busy.gateway_cooldown == 40
+        assert gateway_destination(mut host, DIM_OVERWORLD, pos) == .Some(mc_world.BlockPos { x: 9, y: 191, z: 8 })
+        for _ in 0i32..40 { let _ = gateway_tick(mut host, i, pos, state) }
+        assert host.block_entities.entries[i].busy.gateway_cooldown == 0
+        let _ = put_state(mut host, off(pos, 2, 12, 0), mc_world.STONE_STATE, SET_NOW)
+        let _ = put_state(mut host, off(pos, 3, 14, 0), block_named("bedrock"), SET_NOW)
+        assert gateway_ground(mut host, DIM_OVERWORLD, pos, 4, false) == off(pos, 2, 12, 0)
+        host.release()
+    }
+}

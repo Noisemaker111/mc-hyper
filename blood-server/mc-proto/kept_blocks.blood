@@ -16,6 +16,7 @@ pub struct Busy {
     frame: i32 = 0
     hums_after: i64 = 0i64
     prey: i32 = 0
+    gateway_cooldown: i32 = 0
     vault_rejected: i64 = 0i64
     brushed_from: i32 = -1
     strokes: i32 = 0
@@ -44,6 +45,7 @@ fn untouched_tags(kind: BlockEntityKind) -> anvil.NbtCompound {
             out.push("triggered", anvil.NbtTag.Int { v: 0 })
         },
         .SculkSensor | .CalibratedSensor | .Shrieker => read_listener(mut out, kind, anvil.NbtCompound.new()),
+        .EndGateway => out.push("Age", .Long { v: 0i64 }),
         .Bookshelf => out.push("last_interacted_slot", anvil.NbtTag.Int { v: -1 }),
         .Beacon => out.push("Levels", anvil.NbtTag.Int { v: 0 }),
         .Spawner => {
@@ -99,6 +101,11 @@ fn loaded_tags(kind: BlockEntityKind, saved: [anvil.NbtEntry], books: BookStore)
             for key in ["CustomName", "Lock"] { if !pd_str(given, key).is_empty() { out.set(key.clone(), anvil.NbtTag.String { v: pd_str(given, key) }) } }
         },
         .SculkSensor | .CalibratedSensor | .Shrieker => read_listener(mut out, kind, given),
+        .EndGateway => {
+            out.set("Age", .Long { v: pd_int(given, "Age") ?? 0i64 })
+            if gateway_link(given) is .Some(exit) { link_gateway(mut out, exit) }
+            if tag_is_on(given, "ExactTeleport") { out.set("ExactTeleport", nbt_flag(true)) }
+        },
         .Conduit => if given.get_view("Target") is .Some(tag) { out.set("Target", tag.to_owned()) },
         .Spawner => {
             out.set("Delay", anvil.NbtTag.Short { v: (pd_int(given, "Delay") ?? 0i64).to_i16() })
@@ -179,6 +186,7 @@ fn step_kept_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64) nee
         .Beacon => beacon_ticks(mut slots, mut host, i, pos),
         .Conduit => conduit_ticks(mut slots, mut host, i, pos),
         .Spawner => spawner_ticks(mut slots, mut host, i, pos),
+        .EndGateway => gateway_tick(mut host, i, pos, state),
         .Vault => vault_tick(mut slots, mut host, i, pos, state),
         .Beehive => beehive_ticks(mut host, i, pos, state),
         _ => false,
