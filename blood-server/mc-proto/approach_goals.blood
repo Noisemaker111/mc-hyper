@@ -15,6 +15,16 @@ priv const STALK: u8 = 34u8
 priv const SWELL: u8 = 35u8
 priv const SQUID_SWIM: u8 = 36u8
 priv const SQUID_FLEE: u8 = 37u8
+priv const MOVE_VILLAGE: u8 = 38u8
+priv const CARAVAN: u8 = 39u8
+priv const OFFER_FLOWER: u8 = 40u8
+priv const SHOULDER: u8 = 41u8
+priv const CAT_BED: u8 = 42u8
+priv const CAT_SIT: u8 = 43u8
+priv const CAT_RELAX: u8 = 44u8
+priv const BREATH_AIR: u8 = 45u8
+priv const FIND_WATER: u8 = 46u8
+priv const FOLLOW_BOAT: u8 = 47u8
 
 priv fn approach_goal(class: str) -> u8 {
     match class {
@@ -32,6 +42,16 @@ priv fn approach_goal(class: str) -> u8 {
         "SwellGoal" => SWELL,
         "Squid$$SquidRandomMovementGoal" => SQUID_SWIM,
         "Squid$$SquidFleeGoal" => SQUID_FLEE,
+        "MoveThroughVillageGoal" => MOVE_VILLAGE,
+        "LlamaFollowCaravanGoal" => CARAVAN,
+        "OfferFlowerGoal" => OFFER_FLOWER,
+        "LandOnOwnersShoulderGoal" => SHOULDER,
+        "CatLieOnBedGoal" => CAT_BED,
+        "CatSitOnBlockGoal" => CAT_SIT,
+        "Cat$$CatRelaxOnOwnerGoal" => CAT_RELAX,
+        "BreathAirGoal" => BREATH_AIR,
+        "TryFindWaterGoal" => FIND_WATER,
+        "FollowBoatGoal" => FOLLOW_BOAT,
         _ => raider_goal(class),
     }
 }
@@ -173,6 +193,122 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         if far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 100.0 {
             if !g.running { g.age = 0; g.seen = hurter }
             return true
+        }
+        return false
+    }
+    if g.sort == MOVE_VILLAGE {
+        if g.running { return !walk_done(m.walk) }
+        if host.day_time % 24000i64 < 12000i64 { return false }
+        return false
+    }
+    if g.sort == CARAVAN {
+        let tags = mob_tags(host, mi)
+        if tags.contains("leash") { return false }
+        let mv = host.mobs.mobs.view_of()
+        let me = [mv.x[mi], mv.y[mi], mv.z[mi]]
+        let best: i32 = 0
+        let best_d: f64 = 81.0
+        for oi in 0u64..host.mobs.len() {
+            if oi == mi || mv.alive[oi] != mc_tick.MOB_LIVING { continue }
+            let oname = mc_tick.mob_kind_name(mv.kind[oi])
+            if oname != "llama" && oname != "trader_llama" { continue }
+            if !mob_tags(host, oi).contains("leash") { continue }
+            let d2 = far_apart(me, [mv.x[oi], mv.y[oi], mv.z[oi]])
+            if d2 < best_d && d2 > 4.0 { best_d = d2; best = mv.id[oi] }
+        }
+        if best == 0 { return false }
+        g.seen = best
+        return true
+    }
+    if g.sort == OFFER_FLOWER {
+        if g.running { return g.left > 0 }
+        if host.day_time % 24000i64 >= 12000i64 { return false }
+        if java_next_int(mut dice, 8000) != 0 { return false }
+        let mv = host.mobs.mobs.view_of()
+        let me = [mv.x[mi], mv.y[mi], mv.z[mi]]
+        for oi in 0u64..host.mobs.len() {
+            if oi == mi || mv.alive[oi] != mc_tick.MOB_LIVING { continue }
+            if mc_tick.mob_kind_name(mv.kind[oi]) != "villager" { continue }
+            if std.f64.abs(mv.x[oi] - me[0]) <= 6.0 && std.f64.abs(mv.y[oi] - me[1]) <= 2.0 && std.f64.abs(mv.z[oi] - me[2]) <= 6.0 {
+                g.seen = mv.id[oi]
+                g.left = 400
+                return true
+            }
+        }
+        return false
+    }
+    if g.sort == SHOULDER {
+        if !mob_tags(host, mi).contains("Owner") && !has_tag(host, mi, "Tame") { return false }
+        if has_tag(host, mi, "Sitting") { return false }
+        for s in slots {
+            if !s.active || s.conn.game_mode == 3 || s.conn.uuid.len() != 16u64 { continue }
+            if owns(host, mi, s.conn.uuid.view_of()) {
+                if far_apart(brain_feet(host, mi), [s.conn.x, s.conn.y, s.conn.z]) < 1.0 { return true }
+            }
+        }
+        return false
+    }
+    if g.sort == CAT_BED || g.sort == CAT_SIT {
+        if !mob_tags(host, mi).contains("Owner") && !has_tag(host, mi, "Tame") { return false }
+        if has_tag(host, mi, "Sitting") { return false }
+        if g.running { return g.age <= 1200 }
+        if g.cooldown > 0 { g.cooldown -= 1; return false }
+        let p = feet_of(host, mi)
+        let bed: bool = g.sort == CAT_BED
+        for dy in -1i32..2i32 {
+            for dx in -8i32..9i32 {
+                for dz in -8i32..9i32 {
+                    let q = mc_world.BlockPos { x: p.x + dx, y: p.y + dy, z: p.z + dz }
+                    let bn = short_name(get_block_or_air(host, q))
+                    let ok = if bed { bn.ends_with("_bed") } else { bn == "chest" || bn == "furnace" || bn.ends_with("_bed") }
+                    if ok && mc_world.is_air_state(get_block_or_air(host, step(q, UP))) {
+                        g.point = q
+                        g.age = 0
+                        return true
+                    }
+                }
+            }
+        }
+        g.cooldown = 100
+        return false
+    }
+    if g.sort == CAT_RELAX {
+        if !mob_tags(host, mi).contains("Owner") && !has_tag(host, mi, "Tame") { return false }
+        if has_tag(host, mi, "Sitting") { return false }
+        return false
+    }
+    if g.sort == BREATH_AIR {
+        let air: i32 = if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == host.mobs.mobs.view_of().id[mi] { host.mech.mob_exposure[mi].air } else { most_air(host.mobs.mobs.view_of().kind[mi]) }
+        return air < 140
+    }
+    if g.sort == FIND_WATER {
+        let mv = host.mobs.mobs.view_of()
+        if mv.on_ground[mi] == 0u8 || mc_world.is_water_state(get_block_or_air(host, feet_of(host, mi))) { return false }
+        let p = feet_of(host, mi)
+        for dx in -2i32..3i32 {
+            for dy in -2i32..1i32 {
+                for dz in -2i32..3i32 {
+                    let q = mc_world.BlockPos { x: p.x + dx, y: p.y + dy, z: p.z + dz }
+                    if mc_world.is_water_state(get_block_or_air(host, q)) {
+                        g.point = q
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    if g.sort == FOLLOW_BOAT {
+        let mv = host.mobs.mobs.view_of()
+        let me = [mv.x[mi], mv.y[mi], mv.z[mi]]
+        for oi in 0u64..host.mobs.len() {
+            if oi == mi || mv.alive[oi] != mc_tick.MOB_LIVING { continue }
+            let oname = mc_tick.mob_kind_name(mv.kind[oi])
+            if oname != "boat" && oname != "chest_boat" { continue }
+            if far_apart(me, [mv.x[oi], mv.y[oi], mv.z[oi]]) <= 25.0 && rider_id(slots, host, mv.id[oi]) != 0 {
+                g.seen = mv.id[oi]
+                return true
+            }
         }
         return false
     }
@@ -359,6 +495,31 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         }
         return
     }
+    if g.sort == CARAVAN {
+        if sighted_again(slots, host, g.seen) is .Some(at) {
+            let _ = walk_to(mut host, mut m.walk, mi, [at.x, at.y, at.z], g.reach)
+        }
+        return
+    }
+    if g.sort == OFFER_FLOWER {
+        g.left -= 1
+        if sighted_again(slots, host, g.seen) is .Some(at) {
+            look_at(mut m, at.x, at.y + at.eyes, at.z, 30.0f32, 30.0f32)
+        }
+        return
+    }
+    if g.sort == CAT_BED || g.sort == CAT_SIT {
+        g.age += 1
+        let to = [g.point.x.to_f64() + 0.5, (g.point.y + 1).to_f64(), g.point.z.to_f64() + 0.5]
+        if g.age % 40 == 1 { let _ = walk_to(mut host, mut m.walk, mi, to, 1.1) }
+        return
+    }
+    if g.sort == FIND_WATER {
+        let to = [g.point.x.to_f64() + 0.5, g.point.y.to_f64(), g.point.z.to_f64() + 0.5]
+        let _ = walk_to(mut host, mut m.walk, mi, to, 1.0)
+        return
+    }
+    if g.sort == MOVE_VILLAGE || g.sort == SHOULDER || g.sort == CAT_RELAX || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT { return }
     if g.sort == CLIMB_SNOW { m.swim_jump = true; return }
     if g.sort == BUCK {
         if mob_roll(mut host, mi, 25) == 0 { m.bucking = g.seen }
