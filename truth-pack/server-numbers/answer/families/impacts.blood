@@ -17,7 +17,7 @@ fn observed_spawns(host: WorldHost) -> str {
 fn Asking.route_impacts(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     let op = thing.split("/")[0].clone()
     let known = match op {
-        "block-onExplosionHit" | "block-wasExploded" | "block-onLand" | "block-onBrokenAfterFall" | "block-onProjectileHit" | "block-performBonemeal" => true,
+        "block-onExplosionHit" | "block-wasExploded" | "block-onLand" | "block-onBrokenAfterFall" | "block-onProjectileHit" | "block-performBonemeal" | "block-handlePrecipitation" => true,
         _ => false,
     }
     if !known { return false }
@@ -39,7 +39,9 @@ fn Asking.route_impacts(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             let loot = blast_loot(mut host, DIM_OVERWORLD, pos, state, share)
             for st in loot.view_of() { stacks.push(if st.is_empty() { "empty" } else { asked_stack(st, host.books.extras) }) }
             let _ = put_state(mut host, pos, mc_world.AIR_STATE, SET_NEIGHBORS | SET_CLIENTS)
-        } else { asked_clear(mut host, mut slots); out.push_byte(63u8); return true }
+        } else if op == "block-handlePrecipitation" {
+        fill_cauldron(mut host, pos, if asked_word(words, "falls") == "rain" { .Rain } else { .Snow })
+    } else { asked_clear(mut host, mut slots); out.push_byte(63u8); return true }
         seen.insert("answer", if stacks.is_empty() { "nothing" } else { std.text.join(stacks, "+") })
     } else if op == "block-wasExploded" {
         if !mc_world.is_tnt_state(state) { asked_clear(mut host, mut slots); out.push_byte(63u8); return true }
@@ -60,6 +62,8 @@ fn Asking.route_impacts(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             trident: by == "trident", speed: 1.5, breaks: host.rules.is_on("projectilesCanBreakBlocks"),
         }
         shot_strikes(mut host, pos, state, blow)
+    } else if op == "block-handlePrecipitation" {
+        fill_cauldron(mut host, pos, if asked_word(words, "falls") == "rain" { .Rain } else { .Snow })
     } else {
         let name = short_name(state)
         match asked_word(words, "asked") {

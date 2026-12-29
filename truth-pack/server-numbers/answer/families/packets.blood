@@ -734,6 +734,16 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
             let _ = execute_admin_command(.Some(1u64), "transfer a 1 @s", cfg, mut slots, mut host)
             packet_find_frame(slots[1u64].conn.tx.view_of(), S2C_TRANSFER, mut out)
         },
+        "play/to-client/chunks_biomes" => {
+            let empty_c: [(mc_world.ChunkPos, Vec<u8>)] = []
+            let empty_s: [u64] = []
+            packet_wire_out(S2C_CHUNKS_BIOMES, encode_biome_changes(empty_c, empty_s).view_of(), mut out)
+            true
+        },
+        "play/to-client/tag_query" => {
+            packet_wire_out(S2C_TAG_QUERY, encode_tag_query(1, .Some(anvil.NbtCompound.new())).view_of(), mut out)
+            true
+        },
         _ => false,
     }
 }
@@ -1011,7 +1021,16 @@ priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut hos
             }
             false
         },
-        _ => false,
+        _ => {
+            if key.starts_with("play/to-server/") && (operator_packet(packet_id) || menu_packet(packet_id)) {
+                let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+                if actions.len() == 1u64 && (actions[0u64] is ClientAction.OperatorAction { .. } || actions[0u64] is ClientAction.MenuAction { .. }) {
+                    out.push_str("ok=true")
+                    return true
+                }
+            }
+            false
+        },
     }
 }
 
