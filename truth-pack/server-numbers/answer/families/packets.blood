@@ -98,6 +98,17 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, jar: str, mut host: W
             let .Ok(_) = try handle_status(mut conn, 1, req.view_of(), cfg, 0) else { return false }
             packet_first_frame(conn.tx.view_of(), mut out)
         },
+        "login/to-client/hello" => {
+            packet_wire_out(0x01, hello_payload("a", [], [], false).view_of(), mut out)
+            true
+        },
+        "login/to-client/custom_query" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Login
+            c.login.step = LoginStep.Verifying
+            if !login_query(mut c, 1, "minecraft:test", []) { return false }
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
         "login/to-client/login_disconnect" => {
             let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
             login_disconnect(mut conn, "\"${asked_word(words, "text")}\"")
@@ -314,6 +325,167 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, jar: str, mut host: W
             slots[1u64].conn.open_window_id = 0u8
             packet_find_frame(slots[1u64].conn.tx.view_of(), S2C_PLACE_GHOST_RECIPE, mut out)
         },
+        "play/to-client/bundle_delimiter" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            if !send_bundle(mut c, []) { return false }
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/command_suggestions" => {
+            packet_wire_out(0x10, suggestion_packet(1, 1, 0, []).view_of(), mut out)
+            true
+        },
+        "play/to-client/commands" => {
+            packet_wire_out(0x11, command_tree(1, 0u8, [], [], []).view_of(), mut out)
+            true
+        },
+        "play/to-client/custom_chat_completions" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            if !chat_choices(mut c, 0, []) { return false }
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/debug_sample" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            send_tick_sample(mut c, [])
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/delete_chat" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            if !delete_chat(mut c, .Some(1), []) { return false }
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/explode" => {
+            let b = Blast { dim: DIM_OVERWORLD, x: 10.5, y: 64.0, z: -5.25, power: 4.0f32, source: 0, by_block: false }
+            let payload = encode_explosion(b, [mc_world.BlockPos { x: 10, y: 64, z: -5 }], false, 0.5f32, 0.25f32, -0.5f32)
+            packet_wire_out(0x20, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/horse_screen_open" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            horse_screen(mut c, 1u8, 1, 1)
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/level_particles" => {
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            let saved_x = slots[1u64].conn.x
+            let saved_y = slots[1u64].conn.y
+            let saved_z = slots[1u64].conn.z
+            slots[1u64].conn.x = 10.5
+            slots[1u64].conn.y = 64.0
+            slots[1u64].conn.z = -5.25
+            slots[1u64].conn.tx.clear()
+            send_particles(mut slots, DIM_OVERWORLD, 31, 10.5, 64.0, -5.25, 0.1f32, 0.2f32, 0.3f32, 0.5f32, 4)
+            slots[1u64].conn.x = saved_x
+            slots[1u64].conn.y = saved_y
+            slots[1u64].conn.z = saved_z
+            packet_find_frame(slots[1u64].conn.tx.view_of(), 0x29, mut out)
+        },
+        "play/to-client/light_update" | "play/to-client/level_chunk_with_light" => {
+            let chunk = mc_world.Chunk.new_empty(mc_world.ChunkPos { x: 0, z: 0 })
+            let layers: [u32; 4] = [block_named("bedrock"), block_named("dirt"), block_named("dirt"), block_named("grass_block")]
+            let sec: Vec<u32> = Vec.with_capacity<u32>(4096u64)
+            for y in 0u64..16u64 {
+                let st: u32 = if y < 4u64 { layers[y] } else { mc_world.AIR_STATE }
+                for _ in 0u64..256u64 { sec.push(st) }
+            }
+            for x in 0u8..16u8 { for z in 0u8..16u8 { for y in 0u64..4u64 { let _ = try chunk.set_block(x, y.to_i64().to_i32() - 64, z, layers[y]) } } }
+            let volume = mc_world.LightVolume.new(-5, -2)
+            for dx in 0u64..3u64 { for dz in 0u64..3u64 { volume.set_section(dx, dz, -4, sec.view_of()) } }
+            volume.run(host.light_props, true)
+            let light = encode_volume_light(volume, 26u64, true)
+            if key == "play/to-client/light_update" {
+                let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+                c.phase = ConnPhase.Play
+                send_light(mut c, mc_world.ChunkPos { x: 0, z: 0 }, light.view_of())
+                packet_first_frame(c.tx.view_of(), mut out)
+            } else {
+                let sections = chunk.encode_wire_data(15u8, [])
+                let heights = chunk.heightmaps(-64, 319)
+                let payload = encode_chunk_data_packet(0, 0, sections.view_of(), heights, [], [], [], light.view_of(), host.books.pack.blocks)
+                packet_wire_out(0x27, payload.view_of(), mut out)
+                true
+            }
+        },
+        "play/to-client/login" => {
+            let payload = play_login_payload(42, 20, 10, 0u8, true, DIM_OVERWORLD, 10, 0i64, GameRules.new(), .None, [DIM_OVERWORLD])
+            packet_wire_out(0x2b, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/map_item_data" => {
+            let .Some(payload) = map_patch(1, 1, false, true, 1u8, 1u8, 1u8, 1u8, []) else { return false }
+            packet_wire_out(0x2c, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/merchant_offers" => {
+            let payload = encode_merchant_offers(1, VillagerTradeState { job: 0, kind: 0, level: 1, xp: 1, trades: [] }, host.books, false, false)
+            packet_wire_out(0x2d, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/player_chat" => {
+            let payload = player_chat_body(0, packet_uuid_a().view_of(), "hero", "hi", "", 1000i64, 7i64)
+            packet_wire_out(0x39, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/respawn" => {
+            let payload = respawn_payload(0, "minecraft:overworld", 0i64, 0u8, 0u8, true, .None)
+            packet_wire_out(0x47, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/section_blocks_update" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            if !section_blocks(mut c, 0, 4, 0, [(mc_world.BlockPos { x: 0, y: 64, z: 0 }, mc_world.AIR_STATE)]) { return false }
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/set_border_lerp_size" => {
+            let b = std.bytes.Bytes.new()
+            write_border_lerp(mut b, WorldBorder {})
+            packet_wire_out(0x4e, b.view_of(), mut out)
+            true
+        },
+        "play/to-client/set_chunk_cache_radius" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            update_distances(mut c, .Some(1), .None)
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/set_entity_data" => {
+            packet_wire_out(0x58, entity_data_payload(1, []).view_of(), mut out)
+            true
+        },
+        "play/to-client/set_simulation_distance" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            update_distances(mut c, .None, .Some(1))
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/sound_entity" => {
+            let payload = entity_sound(sound_id("block.anvil.land"), 0, 42, 1.0f32, 1.0f32, 1i64)
+            packet_wire_out(0x67, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/start_configuration" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            if !request_configuration(mut c) { return false }
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/update_advancements" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            send_advancement_delta(mut c, host, false, [], [], [])
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/projectile_power" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            projectile_power(mut c, 1, 1.0)
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
         "play/to-client/server_links" => {
             packet_wire_out(0x7b, server_links([]).view_of(), mut out)
             true
@@ -525,6 +697,8 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, jar: str, mut host: W
                 packet_parse_f64(words, "yaw").to_f32(),
                 packet_parse_f64(words, "pitch").to_f32(),
                 packet_parse_i32(words, "data"),
+                (packet_parse_f64(words, "vx"), packet_parse_f64(words, "vy"), packet_parse_f64(words, "vz")),
+                .Some(packet_uuid_a()),
             )
             packet_wire_out(S2C_ADD_ENTITY, b.view_of(), mut out)
             true
@@ -604,11 +778,12 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, jar: str, mut host: W
             true
         },
         "play/to-client/damage_event" => {
-            let payload = encode_damage_event(
+            let payload = damage_event_payload(
                 packet_parse_i32(words, "id"),
-                11, // DamageTypes.GENERIC in 1.21.1 registry order
-                packet_parse_i32(words, "cause"),
-                packet_parse_i32(words, "direct"),
+                DAMAGE_TYPE_GENERIC,
+                .Some(packet_parse_i32(words, "cause")),
+                .Some(packet_parse_i32(words, "direct")),
+                .None,
             )
             packet_wire_out(S2C_DAMAGE_EVENT, payload.view_of(), mut out)
             true
@@ -975,6 +1150,11 @@ priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut hos
             out.push_str("name=${c.username} uuid=${packet_uuid_str(c.uuid.view_of())}")
             true
         },
+        "login/to-server/key" => {
+            let .Ok(_) = try key_response(payload) else { return false }
+            out.push_str("ok=true")
+            true
+        },
         "login/to-server/custom_query_answer" | "login/to-server/cookie_response" => {
             let cfg = ServerConfig.default()
             let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
@@ -1089,6 +1269,58 @@ priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut hos
             if c.phase != ConnPhase.Play { return false }
             out.push_str("ok=true")
             true
+        },
+        "play/to-server/chat_ack" | "play/to-server/chat_session_update" | "play/to-server/debug_sample_subscription" | "play/to-server/command_suggestion" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            out.push_str("ok=true")
+            true
+        },
+        "play/to-server/chat_command_signed" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.ChatCommand { cmd } {
+                out.push_str("cmd=${cmd.replace(" ", "%20")}")
+                return true
+            }
+            false
+        },
+        "play/to-server/configuration_acknowledged" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            if !request_configuration(mut c) { return false }
+            let .Ok(_) = try configuration_ack(mut c, payload, ServerConfig.default(), build_shared_payloads()) else { return false }
+            out.push_str("ok=true")
+            true
+        },
+        "play/to-server/paddle_boat" => {
+            let .Ok((left, right)) = try boat_paddles(payload) else { return false }
+            out.push_str("left=${if left { "true" } else { "false" }} right=${if right { "true" } else { "false" }}")
+            true
+        },
+        "play/to-server/player_command" => {
+            let .Ok((id, action, data)) = try player_command(payload) else { return false }
+            out.push_str("id=$id action=$action data=$data")
+            true
+        },
+        "play/to-server/player_input" => {
+            let .Ok((xxa, zza, jump, shift)) = try player_input(payload) else { return false }
+            out.push_str("xxa=${asked_number(xxa.to_f64())} zza=${asked_number(zza.to_f64())} jump=${if jump { "true" } else { "false" }} shift=${if shift { "true" } else { "false" }}")
+            true
+        },
+        "play/to-server/teleport_to_entity" => {
+            let saved_mode = conn.game_mode
+            conn.game_mode = 3
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { conn.game_mode = saved_mode; return false }
+            conn.game_mode = saved_mode
+            out.push_str("ok=true")
+            true
+        },
+        "play/to-server/jigsaw_generate" | "play/to-server/set_command_minecart" | "play/to-server/set_jigsaw_block" | "play/to-server/set_structure_block" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.OperatorAction { .. } {
+                out.push_str("ok=true")
+                return true
+            }
+            false
         },
         "play/to-server/accept_teleportation" => {
             let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
