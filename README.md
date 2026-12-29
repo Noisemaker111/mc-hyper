@@ -14,4 +14,4 @@ Written by the merge queue from the locked scorer's own output at [`48f2c729e`](
 Trunk is missing, and still expected to have:
 
 - version-1-8-9.mobs-3-appear#entities, version-1-8-9.mobs-3-appear#player, since #486
-- truth-pack/server-numbers/score.ts: goal/villager brain 3 idle ShowTradesToPlayer, truth-pack/server-numbers/score.ts: goal/villager brain 10 meet ShowTradesToPlayer, truth-pack/server-numbers/score.ts: goal/villager brain 10 work ShowTradesToPlayer, since a merge that is being looked for
+- truth-pack/server-numbers/score.ts: goal/villager brain 3 idle ShowTradesToPlayer, truth-pack/server-numbers/score.ts: goal/villager brain 10 meet ShowTradesToPlayer, truth-pack/server-numbers/score.ts: goal/villager brain 10 work ShowTradesToPlayer, since #634
