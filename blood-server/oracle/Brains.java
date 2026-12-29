@@ -77,6 +77,11 @@ public class Brains {
             parameter = String.join(",", args);
         }
         if (b instanceof CountDownCooldownTicks) parameter = memory(Goals.field(b, CountDownCooldownTicks.class, "cooldownTicks"));
+        if (b instanceof RandomLookAround) {
+            var interval = (net.minecraft.util.valueproviders.IntProvider) Goals.field(b, RandomLookAround.class, "interval");
+            parameter = interval.getMinValue() + "," + interval.getMaxValue() + "," + Goals.field(b, RandomLookAround.class, "maxYaw")
+                    + "," + Goals.field(b, RandomLookAround.class, "minPitch") + "," + Goals.field(b, RandomLookAround.class, "pitchRange");
+        }
         if (b instanceof Swim) parameter = "" + Goals.field(b, Swim.class, "chance");
         if (b instanceof AnimalMakeLove) parameter = Goals.field(b, AnimalMakeLove.class, "speedModifier") + "," + Goals.field(b, AnimalMakeLove.class, "closeEnoughDistance");
         if (b instanceof GateBehavior<?>) {

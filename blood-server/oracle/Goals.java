@@ -112,7 +112,8 @@ public class Goals {
             String name = BuiltInRegistries.ENTITY_TYPE.getKey(t).getPath();
             controls.add(name + " " + m.getHeadRotSpeed() + "," + m.getMaxHeadXRot() + "," + m.getMaxHeadYRot()
                 + "," + (m instanceof NeutralMob ? 1 : 0) + "," + m.getNavigation().getClass().getSimpleName());
-            if (m.getNavigation() instanceof net.minecraft.world.entity.ai.navigation.GroundPathNavigation) {
+            if (m.getNavigation() instanceof net.minecraft.world.entity.ai.navigation.GroundPathNavigation ||
+                m.getNavigation() instanceof net.minecraft.world.entity.ai.navigation.WaterBoundPathNavigation) {
                 var told = new StringJoiner(",");
                 told.add(m.getNavigation().canFloat() ? "1" : "0").add(m.getNavigation().getNodeEvaluator().canOpenDoors() ? "1" : "0").add("" + m.getMaxFallDistance());
                 for (var kind : net.minecraft.world.level.pathfinder.PathType.values()) if (m.getPathfindingMalus(kind) != kind.getMalus()) told.add(kind.ordinal() + ":" + m.getPathfindingMalus(kind));
@@ -134,7 +135,7 @@ public class Goals {
             + "// Head turn rate, pitch limit, yaw limit, persistent anger, navigation class.\n"
             + "priv const CONTROLS_1211: str = \"" + String.join("|", controls) + "\"\n\n"
             + "priv const WALKERS_1211: str = \"" + String.join("|", walkers) + "\"\n\n"
-            + "/// The kinds that walk on the ground, and what their navigation can do.\n///\n/// @derived net/minecraft/world/entity/Mob.createNavigation\nfn walkers_1211() -> str { WALKERS_1211 }\n");
+            + "/// Ground and water navigation capabilities and path costs.\n///\n/// @derived net/minecraft/world/entity/Mob.createNavigation\nfn walkers_1211() -> str { WALKERS_1211 }\n");
         System.out.println(rows.size() + " goals");
         System.exit(0);
     }

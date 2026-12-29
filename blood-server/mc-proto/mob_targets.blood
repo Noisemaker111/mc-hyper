@@ -416,3 +416,18 @@ fn update_anger(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64)
     host.preserved_entity_nbt.insert(m.id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
     m.relook = true
 }
+
+/// @derived net/minecraft/world/entity/NeutralMob.playerDied
+pub fn neutral_player_died(mut host: WorldHost, mi: u64, player: ConnState) {
+    let mv = host.mobs.mobs.view_of()
+    if !host.rules.is_on("forgiveDeadPlayers") || !host.preserved_entity_nbt.contains(mv.id[mi]) { return }
+    let tags = mob_tags(host, mi)
+    let .Some(.IntArray { items }) = tags.get_view("AngryAt") else { return }
+    if items.view_of() != uuid_ints(player.uuid.view_of()).view_of() { return }
+    forget_tag(mut host, mi, "AngryAt")
+    set_mob_tag(mut host, mi, "AngerTime", anvil.NbtTag.Int { v: 0 })
+    set_mob_target(mut host, mi, 0)
+    let cleared = host.mobs.mobs.view_of_mut()
+    cleared.hurt_by[mi] = 0
+    cleared.engaged[mi] = 0u8
+}

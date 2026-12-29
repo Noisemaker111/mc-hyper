@@ -220,6 +220,7 @@ pub fn health_changed(mut mech: MechanicalState, eid: i32) {
 /// @derived net/minecraft/world/effect/MobEffect.applyEffectTick
 pub fn step_mob_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     effects_for_mobs(mut slots, mut host, .None)
+    if !host.mech.mob_effects.is_empty() { for mi in 0u64..host.mobs.len() { effect_particles(mut host, mi) } }
 }
 
 priv fn effects_for_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, only: Option<i32>) {
@@ -259,4 +260,23 @@ priv fn effects_for_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, only:
             refresh_mob(mut slots, mut host, mi)
         }
     }
+}
+
+/// The server level ignores local particles, but LivingEntity chooses the
+/// particle and position before handing it to the level.
+/// @derived net/minecraft/world/entity/LivingEntity.tickEffects
+priv fn effect_particles(mut host: WorldHost, mi: u64) {
+    if host.mech.mob_effects.is_empty() { return }
+    let id = host.mobs.mobs.view_of().id[mi]
+    let effects = mob_effect_list(host.mech.mob_effects.view_of(), id)
+    let particles = visible_swirls(effects.view_of())
+    if particles.is_empty() { return }
+    let hidden = mob_effect_level(host.mech.mob_effects.view_of(), id, EFFECT_INVISIBILITY) > 0
+    let period: i32 = (if hidden { 15 } else { 4 }) * (if all_ambient(effects.view_of()) { 5 } else { 1 })
+    let dice = mob_dice(host, mi)
+    if java_next_int(mut dice, period) == 0 {
+        let _ = java_next_int(mut dice, particles.len().to_i64().to_i32())
+        for _ in 0..3 { let _ = next_double(mut dice) }
+    }
+    keep_dice(mut host, mi, dice)
 }

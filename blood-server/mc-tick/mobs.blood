@@ -271,7 +271,10 @@ pub struct Mob {
     pub on_ground: u8
     pub moved: u8
     pub wall_flags: u8
+    /// LivingEntity.hurtTime is the visible injury. invulnerableTime lasts
+    /// another ten ticks after the window for rejecting weaker hits closes.
     pub hurt_cooldown: u8
+    pub invulnerable_time: u8
     pub attack_cooldown: u8
     /// Summoned with `NoAI`: it neither moves nor strikes.
     pub no_ai: u8
@@ -477,13 +480,16 @@ pub fn MobPool.damage_mob(
         return .None
     }
     let mv = pool.mobs.view_of_mut()
-    let glancing: bool = mv.hurt_cooldown[idx] > 0u8
+    let glancing: bool = mv.invulnerable_time[idx] > 10u8 || mv.hurt_cooldown[idx] > 0u8
     if mv.alive[idx] != MOB_LIVING || glancing && damage <= mv.last_hurt[idx] {
         return .None
     }
     let next_hp: f32 = mv.health[idx] - taken
     mv.last_hurt[idx] = damage
-    if !glancing { mv.hurt_cooldown[idx] = 10u8 }
+    if !glancing {
+        mv.hurt_cooldown[idx] = 10u8
+        mv.invulnerable_time[idx] = 20u8
+    }
     if next_hp <= 0.0f32 {
         mv.health[idx] = 0.0f32
         mv.alive[idx] = MOB_DYING
@@ -638,6 +644,7 @@ pub fn MobPool.spawn_full(
         mv.moved[reuse_idx] = 0u8
         mv.wall_flags[reuse_idx] = 0u8
         mv.hurt_cooldown[reuse_idx] = 0u8
+        mv.invulnerable_time[reuse_idx] = 0u8
         mv.attack_cooldown[reuse_idx] = 0u8
         mv.fuse_ticks[reuse_idx] = 0u16
         mv.ai_timer[reuse_idx] = 0u16
@@ -717,6 +724,7 @@ pub fn MobPool.spawn_full(
             moved: 0u8,
             wall_flags: 0u8,
             hurt_cooldown: 0u8,
+            invulnerable_time: 0u8,
             attack_cooldown: 0u8,
             fuse_ticks: 0u16,
             ai_timer: 0u16,
@@ -857,8 +865,11 @@ pub fn MobPool.tick_zero_alloc(
             continue
         }
         let hc: u8 = mv.hurt_cooldown[i]
-        if hc > 0u8 {
-            mv.hurt_cooldown[i] = hc - 1u8
+        // The live server counts down after base-tick hazards. The standalone
+        // pool has no environment pass.
+        if !use_probed_terrain {
+            if mv.invulnerable_time[i] > 0u8 { mv.invulnerable_time[i] -= 1u8 }
+            if hc > 0u8 { mv.hurt_cooldown[i] = hc - 1u8 }
         }
         let ac: u8 = mv.attack_cooldown[i]
         if ac > 0u8 {

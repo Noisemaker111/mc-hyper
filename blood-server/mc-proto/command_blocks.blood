@@ -25,7 +25,7 @@ priv fn command_block_tags(given: anvil.NbtCompound) -> anvil.NbtCompound {
 }
 
 /// @derived net/minecraft/world/level/block/CommandBlock.getAnalogOutputSignal
-priv fn command_success(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
+pub fn command_success(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
     let .Some(i) = host.block_entities.get_index(pos) else { return 0 }
     if host.block_entities.entries[i].kind != .CommandBlock { return 0 }
     mc_world.compound_int_or(host.block_entities.entries[i].named, "SuccessCount", 0)
@@ -112,7 +112,7 @@ priv fn command_result(mut host: WorldHost, pos: mc_world.BlockPos, i: u64, coun
 /// The dispatcher expects dimensions in normal order. Commands can replace
 /// their own block, so look up the holder again after running one.
 /// @derived net/minecraft/world/level/BaseCommandBlock.performCommand
-priv fn perform_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world.BlockPos, i: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn perform_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world.BlockPos, i: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let data = host.block_entities.entries[i].named.clone()
     if pd_int(data, "LastExecution") == .Some(host.world_age) { return false }
     let line = pd_str(data, "Command")
@@ -129,6 +129,10 @@ priv fn perform_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_
         host.swap_dim(dim)
         host.functions.block_name = .Some(if name.is_empty() { json_string("@") } else { name.clone() })
         let (said, _) = run_command(source, line, cfg, mut slots, mut host)
+        if host.rules.is_on("commandBlockOutput") && host.rules.is_on("sendCommandFeedback") && !said.is_empty() && !is_refused(said) {
+            let issuer = if name.is_empty() { "@" } else { custom_name_text(name) }
+            tell_admins(mut slots, host, .None, said, issuer)
+        }
         host.functions.block_name = .None
         count = host.functions.successes ?? (if is_refused(said) { 0 } else { 1 })
         host.functions.successes = .None

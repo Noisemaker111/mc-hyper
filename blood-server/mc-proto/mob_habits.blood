@@ -142,14 +142,20 @@ priv fn trader_llama_wait(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: 
 /// @derived net/minecraft/world/entity/animal/AbstractFish.aiStep
 /// @derived net/minecraft/world/entity/monster/Blaze.aiStep
 fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    swishes(mut host, mi)
     mob_sunburns(mut slots, mut host, mi)
     let mv = host.mobs.mobs.view_of()
     let name: str = mc_tick.mob_kind_name(mv.kind[mi])
+    if name == "guardian" || name == "elder_guardian" {
+        if mv.on_ground[mi] != 0u8 && mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER == 0u8 {
+            flop(mut host, mi, 0.4f32, 0.5, true)
+        }
+        return
+    }
     if name == "trader_llama" { trader_llama_wait(mut slots, mut host, mi); return }
     if mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
     if name == "witch" { witch_drinks(mut slots, mut host, mi); return }
     if name == "bat" { mob_custom_server_ai_step(mut slots, mut host, mi); return }
-    if name == "armadillo" { shed_scute(mut slots, mut host, mi); return }
     if name == "villager" { villager_gossip_clock(mut host, mi); return }
     if name == "allay" && mv.lived[mi] % 10u32 == 0u32 { mob_heals(mut host, mi, 1.0f32); return }
     if name == "bee" && !has_tag(host, mi, "HasNectar") { mob_custom_server_ai_step(mut slots, mut host, mi); return }
@@ -157,17 +163,11 @@ fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
         let floating = host.mobs.mobs.view_of_mut()
         floating.vy[mi] *= 0.6
     }
-    if name != "cod" && name != "salmon" && name != "pufferfish" && name != "tropical_fish" && name != "tadpole" { return }
+    if !is_fish(name) { return }
     if name == "tadpole" { set_mob_tag(mut host, mi, "Age", anvil.NbtTag.Int { v: tag_said(host, mi, "Age").to_i32() + 1 }) }
     let fish = host.mobs.mobs.view_of()
-    if fish.on_ground[mi] == 0u8 || fish.vy[mi] >= 0.0 || mob_is_wet(host, mi) { return }
-    let dice = mob_dice(host, mi)
-    let go = host.mobs.mobs.view_of_mut()
-    go.vx[mi] += ((next_float(mut dice) * 2.0f32 - 1.0f32) * 0.05f32).to_f64()
-    go.vy[mi] += 0.4000000059604645
-    go.vz[mi] += ((next_float(mut dice) * 2.0f32 - 1.0f32) * 0.05f32).to_f64()
-    go.on_ground[mi] = 0u8
-    keep_dice(mut host, mi, dice)
+    if fish.on_ground[mi] == 0u8 || fish.vy[mi] >= 0.0 || fish.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 { return }
+    flop(mut host, mi, 0.05f32, 0.4000000059604645, false)
     let voice: str = if name == "pufferfish" { "puffer_fish" } else { name }
     mob_says(mut slots, mut host, mi, "entity.${voice}.flop")
 }
@@ -180,7 +180,9 @@ fn species_controls(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: 
     let kind: u8 = mv.kind[mi]
     let name: str = mc_tick.mob_kind_name(kind)
     // @derived net/minecraft/world/entity/ai/control/SmoothSwimmingMoveControl.tick
-    if (name == "frog" || name == "tadpole") && mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 {
+    let swims = name == "frog" || name == "tadpole" || name == "dolphin"
+    let eyes = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].eyes_wet
+    if swims && mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || !swims && is_fish(name) && eyes {
         let up = host.mobs.mobs.view_of_mut()
         up.vy[mi] += 0.005
         return
@@ -235,7 +237,7 @@ priv fn witch_drinks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
             host.mech.minds[mi].walk.speed_factor = 1.0
             let tags = mob_tags(host, mi)
             set_gear(mut tags, 0u64, anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() })
-            be_as_tagged(mut host, mi, move tags)
+            host.preserved_entity_nbt.insert(id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
             show_animal(mut slots, host, mi, 17u8, 8, 0u8)
             for e in potion_effects(held).view_of() {
                 if e.id == EFFECT_HEAL { mob_heals(mut host, mi, (4 << e.amplifier).to_f32()) }
@@ -262,7 +264,7 @@ priv fn witch_drinks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
             host.mech.minds[mi].walk.speed_factor = 0.0
             let tags = mob_tags(host, mi)
             set_gear(mut tags, 0u64, stack_tag(stack, host.books))
-            be_as_tagged(mut host, mi, move tags)
+            host.preserved_entity_nbt.insert(id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
             show_animal(mut slots, host, mi, 17u8, 8, 1u8)
             let mv = host.mobs.mobs.view_of()
             if mv.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
@@ -274,4 +276,37 @@ priv fn witch_drinks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(id, 15u8).view_of())
     }
     keep_dice(mut host, mi, dice)
+}
+
+/// @derived net/minecraft/world/entity/ambient/Bat.tick
+priv fn bat_after_travel(mut host: WorldHost, mi: u64) {
+    if bat_hangs(host, mi) {
+        let mv = host.mobs.mobs.view_of()
+        let y = std.f64.floor(mv.y[mi]) + 1.0 - mob_height(mv.kind[mi])
+        set_rider_at(mut host, mi, (mv.x[mi], y, mv.z[mi]))
+    } else {
+        let flying = host.mobs.mobs.view_of_mut()
+        flying.vy[mi] *= 0.6
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/SnowGolem.aiStep
+priv fn snow_trail(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let from = brain_feet(host, mi)
+    let feet = feet_of(host, mi)
+    if spawn_biome_in_tag("snow_golem_melts", plain_name(biome_at(host, feet))) {
+        let id = host.mobs.mobs.view_of().id[mi]
+        scorch(mut slots, mut host, mi, id, 1.0f32, DAMAGE_TYPE_ON_FIRE)
+    }
+    if !host.rules.is_on("mobGriefing") { return }
+    for dz in [-0.25f64, 0.25] {
+        for dx in [-0.25f64, 0.25] {
+            let pos = falling_place(from[0] + dx, from[1], from[2] + dz)
+            let below = step(pos, DOWN)
+            if !mc_world.is_air_state(get_block_or_air(host, pos)) || !holds_snow(host, below) { continue }
+            if !put_state(mut host, pos, block_named("snow"), 3u32) { continue }
+            let state = get_block_or_air(host, below)
+            if shape_prop(state, "snowy") == "false" { let _ = put_state(mut host, below, with_flag(state, "snowy", true), 3u32) }
+        }
+    }
 }

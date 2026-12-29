@@ -369,6 +369,16 @@ priv fn merge_drop(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64) -> 
 fn player_death_loot(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64) {
     if !slots[si].conn.death_loot_due { return }
     slots[si].conn.death_loot_due = false
+    // @derived net/minecraft/server/level/ServerPlayer.tellNeutralMobsThatIDied
+    if slots[si].conn.dimension == DIM_OVERWORLD && slots[si].conn.game_mode != 3 && host.rules.is_on("forgiveDeadPlayers") {
+        let player = slots[si].conn
+        for mi in 0u64..host.mobs.len() {
+            let mv = host.mobs.mobs.view_of()
+            if mv.alive[mi] == mc_tick.MOB_LIVING && abs_f64(mv.x[mi] - player.x) < 32.0 && abs_f64(mv.z[mi] - player.z) < 32.0 && abs_f64(mv.y[mi] - player.y) < 10.0 {
+                neutral_player_died(mut host, mi, player)
+            }
+        }
+    }
     if !host.rules.is_on("doMobLoot") || slots[si].conn.game_mode == 3 || host.loot.files.is_empty() { return }
     let ctx = LootContext { rng: host.dice }
     let table = table_of_any(host.loot, "entities/player")

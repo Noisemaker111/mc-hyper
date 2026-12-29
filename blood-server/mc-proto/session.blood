@@ -157,7 +157,7 @@ fn send_play_state(mut conn: ConnState, cfg: ServerConfig, mut host: WorldHost) 
     send_packet(mut conn, S2C_SET_CENTER_CHUNK, center.view_of())
 
     // 7. The chunks in view wait their turn at the end of each tick.
-    host.load_unsent_corners(conn.dimension, join_cx, join_cz)
+    if !skip_chunk_player(host, conn) { host.load_unsent_corners(conn.dimension, join_cx, join_cz) }
     rejoin_vehicle(mut conn, mut host)
     let coords = collect_tracked_chunk_coords(join_cx, join_cz, player_radius(conn, host.chunk_radius))
     conn.sent_chunks.clear()
@@ -217,7 +217,7 @@ pub fn stream_chunks_for_player(
         if chunk_tracked(cp.x - new_cx, cp.z - new_cz, radius) { still.push(cp) }
     }
     slots[actor_idx].conn.pending_chunk_queue = move still
-    host.load_unsent_corners(slots[actor_idx].conn.dimension, new_cx, new_cz)
+    if !skip_chunk_player(host, slots[actor_idx].conn) { host.load_unsent_corners(slots[actor_idx].conn.dimension, new_cx, new_cz) }
     let target = collect_tracked_chunk_coords(new_cx, new_cz, radius)
     for i in 0u64..target.len() {
         let cp = target[i]
@@ -1118,9 +1118,7 @@ priv fn think_and_move(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         start_strolls(mut host)
         step_minds(slots.view_of(), mut host)
         after_minds(mut slots, mut host)
-        let moved: u64 = move_with_riders(mut host, slots.view_of())
-        for mi in 0u64..host.mobs.len() { water_hurts(mut slots, mut host, mi) }
-        moved
+        move_active_mobs(mut slots, mut host)
     } else {
         0u64
     }

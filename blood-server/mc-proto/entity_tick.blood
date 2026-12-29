@@ -7,13 +7,18 @@ namespace mc_proto
 pub fn step_entity_base_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     if mi >= host.mobs.len() { return }
     let mv = host.mobs.mobs.view_of_mut()
-    if mv.alive[mi] != mc_tick.MOB_LIVING { return }
+    if mv.alive[mi] == mc_tick.MOB_GONE { return }
     let eid = mv.id[mi]
-    let cooling = mv.hurt_cooldown[mi]
     expose_mobs(mut slots, mut host, mi, mi + 1u64)
+    advance_injury(mut host, mi)
     let after = host.mobs.mobs.view_of_mut()
-    if cooling > 0u8 && after.hurt_cooldown[mi] == cooling { after.hurt_cooldown[mi] -= 1u8 }
+    if after.alive[mi] == mc_tick.MOB_DYING {
+        after.dying[mi] += 1u8
+        if after.dying[mi] >= DEATH_TICKS { finish_death(mut slots, mut host, mi) }
+        return
+    }
     effects_for_mobs(mut slots, mut host, .Some(eid))
+    effect_particles(mut host, mi)
     idle_voices(mut slots, mut host, mi, mi + 1u64)
 }
 
@@ -37,7 +42,8 @@ pub fn step_entity_ai(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
     }
     let _ = move_mob_range(mut host, slots.view_of(), mi, stop)
     water_hurts(mut slots, mut host, mi)
-    if !enabled && kind == "chicken" {
+    if kind == "snow_golem" { snow_trail(mut slots, mut host, mi) }
+    if !enabled && (kind == "chicken" || is_grazer(kind) || kind == "llama" || kind == "trader_llama") {
         let rest = Mind {}
         habits(mut host, mut rest, mi)
     }
@@ -51,8 +57,20 @@ pub fn step_entity_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
     if mv.alive[mi] == mc_tick.MOB_GONE { return }
     if mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 && tick_slot_projectile(mut slots, mut host, mi) { return }
     step_entity_base_tick(mut slots, mut host, mi)
+    let state = host.mobs.mobs.view_of().alive[mi]
+    if state == mc_tick.MOB_GONE { return }
+    if state == mc_tick.MOB_DYING {
+        if host.mobs.mobs.view_of().no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
+        let dying = host.mobs.mobs.view_of_mut()
+        dying.way_x[mi] = 0.0
+        dying.way_z[mi] = 0.0
+        clamp_mob_velocity(mut host, mi)
+        let _ = mob_travel(mut host, mi, [0.0; 3], 0.0f32)
+        return
+    }
     if !turns_in_overworld(kind) { turning_mobs(mut slots, mut host, mi, mi + 1u64) }
     step_entity_ai(mut slots, mut host, mi)
+    after_travel(mut slots, mut host, mi)
     if mi < host.mech.minds.len() { turn_mobs(mut host, mi, mi + 1u64) }
 }
 

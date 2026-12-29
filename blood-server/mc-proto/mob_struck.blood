@@ -38,6 +38,7 @@ priv fn is_players(slots: [SessionSlot], eid: i32) -> bool {
 pub fn own_way(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: str, hit: MobHit, killer: Option<u64>) -> Taken {
     let shot: bool = hit.direct_eid != 0 && (hit.source == DAMAGE_TYPE_ARROW || hit.source == DAMAGE_TYPE_TRIDENT)
     match name {
+        "armadillo" if curled(host, mi) => return .Goes { damage: std.num.max(0.0f32, (hit.dmg - 1.0f32) / 2.0f32) },
         "armor_stand" => return .Over { struck: strike_stand(mut slots, mut host, mi, hit, killer) },
         "ender_dragon" => {
             // Whatever hits the body: only its head takes the whole of it.
@@ -96,7 +97,7 @@ pub fn after_blow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, nam
 ///
 /// @derived net/minecraft/world/entity/ambient/Bat.isResting
 pub fn bat_hangs(host: WorldHost, mi: u64) -> bool {
-    (pd_int(mob_tags(host, mi), "BatFlags") ?? (if host.mobs.mobs.view_of().lived[mi] == 0u32 { 1i64 } else { 0i64 })) & 1i64 != 0i64
+    (pd_int(mob_tags(host, mi), "BatFlags") ?? 1i64) & 1i64 != 0i64
 }
 
 /// @derived net/minecraft/world/entity/ambient/Bat.setResting
@@ -341,4 +342,48 @@ priv fn stand_splinters(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
     let (wide, tall): (f64, f64) = (mob_width(kind), mob_height(kind))
     send_particles(mut slots, DIM_OVERWORLD, PARTICLE_BLOCK, x, y + tall * 0.6666666666666666, z,
         (wide / 4.0).to_f32(), (tall / 4.0).to_f32(), (wide / 4.0).to_f32(), 0.05f32, 10, .Some(block_named("oak_planks")))
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.actuallyHurt
+pub fn mob_actually_hurt(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit) {
+    let loss = mob_loses(mut host, mi, hit.dmg, hit.source)
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.health[mi] = std.num.max(0.0f32, mv.health[mi] - loss)
+    if mv.health[mi] > 0.0f32 { after_health_loss(mut slots, mut host, mi, hit) }
+}
+
+priv fn curled(host: WorldHost, mi: u64) -> bool {
+    let state = pd_str(mob_tags(host, mi), "state")
+    !state.is_empty() && state != "idle"
+}
+
+/// @derived net/minecraft/world/entity/animal/armadillo/Armadillo.actuallyHurt
+priv fn after_health_loss(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit) {
+    let mv = host.mobs.mobs.view_of()
+    let kind = mv.kind[mi]
+    if mc_tick.mob_kind_name(kind) != "armadillo" || mv.no_ai[mi] & mc_tick.STILL_TOLD != 0u8 { return }
+    let id = mv.id[mi]
+    let danger = is_players(slots.view_of(), hit.cause_eid) || host.mobs.find_index_by_id(hit.cause_eid).is_some()
+    if danger {
+        brain_remember(mut host, mi, "minecraft:danger_detected_recently", anvil.NbtTag.Byte { v: 1i8 }, 80i64)
+        if mi < host.mech.minds.len() && host.mech.minds[mi].id == id {
+            let end = host.mech.minds[mi].brain.now + 81i64
+            host.mech.minds[mi].brain.known.insert("danger_detected_recently", Recollection { value: 1i64, until: end })
+        }
+        if curled(host, mi) || mob_is_wet(host, mi) || mob_tags(host, mi).contains("leash") || mob_vehicle(host, id) != 0 || rider_id(slots.view_of(), host, id) != 0 || memories(host, mi).contains("minecraft:is_panicking") { return }
+    } else if !scares(hit.source) || !curled(host, mi) { return }
+    armadillo_state(mut slots, mut host, mi, if danger { "rolling" } else { "idle" })
+}
+
+priv fn armadillo_state(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, state: str) {
+    let mv = host.mobs.mobs.view_of_mut()
+    let id = mv.id[mi]
+    let kind = mv.kind[mi]
+    if state == "rolling" { mv.in_love[mi] = 0u16 }
+    if state == "rolling" || state == "idle" {
+        mob_says(mut slots, mut host, mi, if state == "rolling" { "entity.armadillo.roll" } else { "entity.armadillo.unroll_finish" })
+    }
+    set_mob_tag(mut host, mi, "state", anvil.NbtTag.String { v: state.clone() })
+    host.mech.looks.insert(id, look_from_tags(kind, mob_tags(host, mi), mut host.books))
+    show_animal(mut slots, host, mi, 17u8, 28, place_of("idle rolling scared unrolling", state).to_u8())
 }

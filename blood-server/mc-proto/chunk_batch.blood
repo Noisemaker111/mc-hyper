@@ -14,10 +14,15 @@ priv fn flush_next_chunk_batch(
         return 0u64
     }
     let dim: u8 = conn.dimension
+    let observes = skip_chunk_player(host, conn)
     // The nearest whose ground is there; the others keep their turn.
     let ready: Vec<mc_world.ChunkPos> = []
     let still: Vec<mc_world.ChunkPos> = []
     for cp in conn.pending_chunk_queue.view_of() {
+        if observes && !(if dim == DIM_NETHER { host.nether.chunk_index.contains(cp) } else if dim == DIM_END { host.the_end.chunk_index.contains(cp) } else { host.chunk_index.contains(cp) }) {
+            still.push(cp)
+            continue
+        }
         if ready.len() < max_batch && host.ground_there(dim, cp) { ready.push(cp) } else { still.push(cp) }
     }
     let batch_n: u64 = ready.len()
@@ -167,4 +172,9 @@ pub fn step_chunk_batches(mut slots: Vec<SessionSlot>, mut host: WorldHost) need
         slots[i].conn.chunk_quota = quota_now(slots[i].conn)
         if n > 0u64 { slots[i].conn.chunk_quota -= flush_next_chunk_batch(mut slots[i].conn, mut host, n).to_f32() }
     }
+}
+
+/// @derived net/minecraft/server/level/ChunkMap.skipPlayer
+pub fn skip_chunk_player(host: WorldHost, conn: ConnState) -> bool {
+    conn.game_mode == 3 && !host.rules.is_on("spectatorsGenerateChunks")
 }

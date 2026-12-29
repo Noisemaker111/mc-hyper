@@ -13,6 +13,7 @@ pub struct MobExposure {
     pub fire_ticks: i32
     /// The shared flag sampled at baseTick, before aiStep can ignite the mob.
     pub flames: bool = false
+    pub landed_distance: f32 = 0.0f32
     pub fallen: f32
     pub last_y: f64
     pub air: i32 = MOB_AIR
@@ -199,15 +200,28 @@ pub fn mob_sunburns(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     host.mech.mob_exposure[mi] = e
 }
 
-/// One tick of the world acting on every mob.
+/// Contact for callers that have already aged existing injuries. A new
+/// fire or lava hit still passes through the end of Entity.baseTick.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.baseTick
 pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let stop = host.mobs.len()
-    expose_mobs(mut slots, mut host, 0u64, stop)
+    expose_mobs(mut slots, mut host, 0u64, stop, true)
 }
 
-priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64, stop: u64) {
+/// @derived net/minecraft/world/entity/LivingEntity.baseTick
+pub fn step_mob_base_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let stop = host.mobs.len()
+    expose_mobs(mut slots, mut host, 0u64, stop)
+    for mi in 0u64..stop {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] != mc_tick.MOB_GONE && mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8 {
+            advance_injury(mut host, mi)
+        }
+    }
+}
+
+priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64, stop: u64, aged: bool = false) {
     for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { continue }
@@ -279,6 +293,10 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
             if lives_in_water(kind) { host.mech.mob_exposure[mi].dry_damage = true }
             else { scorch(mut slots, mut host, mi, eid, 2.0f32, DAMAGE_TYPE_DROWN) }
         }
+        if e.landed_distance > 0.0f32 {
+            host.mech.mob_exposure[mi].landed_distance = 0.0f32
+            let _ = mob_lands(mut slots, mut host, mi, e.landed_distance, ground)
+        }
         mob_comes_down(mut slots, mut host, mi, went, grounded, ground)
         if lava { host.mech.mob_exposure[mi].fallen *= 0.5f32 }
         if lava && !proof {
@@ -292,9 +310,8 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         }
         if beat && !lava { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_ON_FIRE) }
         if grounded && (ground & FACT_MAGMA) != 0u16 && mob_body(host, mi) is .Some(b) { step_on_magma(mut slots, mut host, b, false) }
-        // Java counts a tick off a blow's wait after the tick's own blows have landed.
-        let after = host.mobs.mobs.view_of_mut()
-        if after.hurt_cooldown[mi] > cooling && after.harm[mi] != DAMAGE_TYPE_IN_WALL { after.hurt_cooldown[mi] -= 1u8 }
+        let after = host.mobs.mobs.view_of()
+        if aged && after.hurt_cooldown[mi] > cooling && after.harm[mi] != DAMAGE_TYPE_IN_WALL { advance_injury(mut host, mi) }
     }
 }
 
@@ -303,10 +320,7 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
 ///
 /// @derived net/minecraft/world/entity/Entity.checkFallDamage
 pub fn mob_comes_down(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, went: f64, landed: bool, ground: u16) {
-    match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
-        "allay" | "bat" | "bee" | "parrot" | "ghast" | "phantom" => return,
-        _ => {},
-    }
+    if !counts_fall(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])) { return }
     let fallen: f32 = host.mech.mob_exposure[mi].fallen
     if !landed {
         if went < 0.0 { host.mech.mob_exposure[mi].fallen = fallen - went.to_f32() }
@@ -344,4 +358,11 @@ priv fn mob_in_wall(host: WorldHost, mi: u64) -> bool {
         }
     }
     false
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.baseTick
+priv fn advance_injury(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of_mut()
+    if mv.hurt_cooldown[mi] > 0u8 { mv.hurt_cooldown[mi] -= 1u8 }
+    if mv.invulnerable_time[mi] > 0u8 { mv.invulnerable_time[mi] -= 1u8 }
 }
