@@ -142,7 +142,15 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     let snow_before: Option<u32> = .None
     for is in flags.view_of() {
         match is {
-            "" | "stared" | "others-young" | "owner-hits" | "owner-hit" => {},
+            "" | "others-young" | "owner-hits" | "owner-hit" => {},
+            "stared" => {
+                let dx: f64 = (ASKED_X.to_f64() + 0.5) - slots[1].conn.x
+                let dy: f64 = (ASKED_Y.to_f64() + mob_height(kind) * 0.85) - (slots[1].conn.y + 1.62)
+                let dz: f64 = (ASKED_Z.to_f64() + 0.5) - slots[1].conn.z
+                let horiz: f64 = std.f64.sqrt(dx * dx + dz * dz)
+                slots[1].conn.yaw = ((std.f64.atan2(dz, dx) * 180.0 / 3.141592653589793) - 90.0).to_f32()
+                slots[1].conn.pitch = (-(std.f64.atan2(dy, horiz) * 180.0 / 3.141592653589793)).to_f32()
+            },
             "trades" => {
                 slots[1].conn.open_window_id = 1u8
                 slots[1].conn.open_container_kind = CONTAINER_MERCHANT
@@ -271,16 +279,93 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
             "owner-sleeps" => {
                 slots[1].conn.x = (ASKED_X + 4).to_f64() + 0.5
                 slots[1].conn.z = (ASKED_Z - 4).to_f64() + 0.5
+                slots[1].conn.sleeping = true
+                slots[1].conn.sleep_pos = mc_world.BlockPos { x: ASKED_X + 4, y: ASKED_Y, z: ASKED_Z - 4 }
             },
             "own" => {
-                // As vanilla's asker sets up each kind: most that walk are given a home nine blocks off.
-                let kind: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
-                if keeps_home(kind) {
-                    let mv_home = host.mobs.mobs.view_of_mut()
-                    mv_home.home_x[mi] = ASKED_X + 9
-                    mv_home.home_y[mi] = ASKED_Y
-                    mv_home.home_z[mi] = ASKED_Z
-                    mv_home.home_reach[mi] = 3
+                // As vanilla's asker sets up each kind (`AskGoals.own`).
+                let kind_s: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+                match kind_s {
+                    "drowned" => { let tags = mob_tags(host, mi); set_gear(mut tags, 0u64, one_item("trident")); be_as_tagged(mut host, mi, move tags) },
+                    "skeleton" | "stray" | "wither_skeleton" | "bogged" | "illusioner" => { let tags = mob_tags(host, mi); set_gear(mut tags, 0u64, one_item("bow")); be_as_tagged(mut host, mi, move tags) },
+                    "pillager" | "piglin" => { let tags = mob_tags(host, mi); set_gear(mut tags, 0u64, one_item("crossbow")); be_as_tagged(mut host, mi, move tags) },
+                    "vindicator" => {
+                        let tags = mob_tags(host, mi)
+                        set_gear(mut tags, 0u64, one_item("iron_axe"))
+                        tags.set("CustomName", anvil.NbtTag.String { text: "\"Johnny\"" })
+                        be_as_tagged(mut host, mi, move tags)
+                    },
+                    "allay" => { let tags = mob_tags(host, mi); set_gear(mut tags, 0u64, one_item("apple")); be_as_tagged(mut host, mi, move tags) },
+                    "villager" => {
+                        let v = host.mech.villagers.remove(eid) ?? VillagerTradeState.new()
+                        v.job = place_of(VILLAGER_JOBS_1211, "farmer")
+                        v.level = 2
+                        host.mech.villagers.insert(eid, move v)
+                    },
+                    "wandering_trader" => {
+                        let mv_home = host.mobs.mobs.view_of_mut()
+                        mv_home.home_x[mi] = ASKED_X + 9
+                        mv_home.home_y[mi] = ASKED_Y
+                        mv_home.home_z[mi] = ASKED_Z + 9
+                        mv_home.home_reach[mi] = 4
+                        let wt = anvil.NbtCompound.with_capacity(3u64)
+                        wt.push("X", anvil.NbtTag.Int { v: ASKED_X + 9 })
+                        wt.push("Y", anvil.NbtTag.Int { v: ASKED_Y })
+                        wt.push("Z", anvil.NbtTag.Int { v: ASKED_Z + 9 })
+                        set_mob_tag(mut host, mi, "WanderTarget", anvil.NbtTag.Compound { compound: move wt })
+                    },
+                    "enderman" => {
+                        let cb = anvil.NbtCompound.with_capacity(1u64)
+                        cb.push("Name", anvil.NbtTag.String { text: "minecraft:dirt" })
+                        set_mob_tag(mut host, mi, "carriedBlockState", anvil.NbtTag.Compound { compound: move cb })
+                    },
+                    "bee" => {
+                        let tags = mob_tags(host, mi)
+                        tags.set("HasNectar", nbt_flag(true))
+                        tags.set("hive_pos", anvil.NbtTag.IntArray { items: [ASKED_X - 3, ASKED_Y, ASKED_Z + 5] })
+                        tags.set("flower_pos", anvil.NbtTag.IntArray { items: [ASKED_X + 2, ASKED_Y, ASKED_Z - 3] })
+                        be_as_tagged(mut host, mi, move tags)
+                    },
+                    "turtle" => {
+                        let tags = mob_tags(host, mi)
+                        tags.set("HasEgg", nbt_flag(true))
+                        tags.set("HomePosX", anvil.NbtTag.Int { v: ASKED_X - 5 })
+                        tags.set("HomePosY", anvil.NbtTag.Int { v: ASKED_Y })
+                        tags.set("HomePosZ", anvil.NbtTag.Int { v: ASKED_Z - 7 })
+                        be_as_tagged(mut host, mi, move tags)
+                    },
+                    "vex" => {
+                        let tags = mob_tags(host, mi)
+                        tags.set("BoundX", anvil.NbtTag.Int { v: ASKED_X })
+                        tags.set("BoundY", anvil.NbtTag.Int { v: ASKED_Y })
+                        tags.set("BoundZ", anvil.NbtTag.Int { v: ASKED_Z })
+                        be_as_tagged(mut host, mi, move tags)
+                    },
+                    "panda" => {
+                        let tags = mob_tags(host, mi)
+                        tags.set("MainGene", anvil.NbtTag.String { text: "playful" })
+                        tags.set("HiddenGene", anvil.NbtTag.String { text: "playful" })
+                        be_as_tagged(mut host, mi, move tags)
+                    },
+                    "rabbit" => { set_mob_tag(mut host, mi, "MoreCarrotTicks", anvil.NbtTag.Int { v: 0 }) },
+                    "dolphin" => {
+                        let tags = mob_tags(host, mi)
+                        tags.set("GotFish", nbt_flag(true))
+                        tags.set("TreasurePosX", anvil.NbtTag.Int { v: ASKED_X + 8 })
+                        tags.set("TreasurePosY", anvil.NbtTag.Int { v: ASKED_Y })
+                        tags.set("TreasurePosZ", anvil.NbtTag.Int { v: ASKED_Z + 8 })
+                        be_as_tagged(mut host, mi, move tags)
+                    },
+                    "goat" => { set_mob_tag(mut host, mi, "IsScreamingGoat", nbt_flag(true)) },
+                    _ => {
+                        if keeps_home(kind_s) {
+                            let mv_home = host.mobs.mobs.view_of_mut()
+                            mv_home.home_x[mi] = ASKED_X + 9
+                            mv_home.home_y[mi] = ASKED_Y
+                            mv_home.home_z[mi] = ASKED_Z
+                            mv_home.home_reach[mi] = 3
+                        }
+                    },
                 }
             },
             "target" => {
