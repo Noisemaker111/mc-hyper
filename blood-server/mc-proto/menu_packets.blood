@@ -1,0 +1,156 @@
+/// Actions that do not arrive as ordinary inventory clicks.
+namespace mc_proto
+
+pub const C2S_CONTAINER_SLOT_STATE_CHANGED: i32 = 16
+pub const C2S_PICK_ITEM: i32 = 32
+pub const C2S_SET_BEACON: i32 = 46
+
+pub enum MenuAction {
+    Pick { index: i32 },
+    Enable { index: i32, window: i32, enabled: bool },
+    Powers { primary: i32, secondary: i32 },
+}
+
+fn menu_packet(id: i32) -> bool {
+    id == C2S_PICK_ITEM || id == C2S_CONTAINER_SLOT_STATE_CHANGED || id == C2S_SET_BEACON
+}
+
+/// @derived net/minecraft/network/protocol/game/ServerboundSetBeaconPacket
+priv fn read_power(payload: [u8], start: u64) -> (i32, u64) fails { WireError } {
+    let (present, at) = read_u8(payload, start)?
+    if present == 0u8 { return (-1, at) }
+    let (id, end) = read_varint(payload, at)?
+    if id < 0 || id >= own_effects() { fail WireError.InvalidData }
+    (id, end)
+}
+
+/// @derived net/minecraft/network/protocol/game/ServerboundContainerSlotStateChangedPacket
+/// @derived net/minecraft/network/protocol/game/ServerboundPickItemPacket
+fn decode_menu_packet(id: i32, payload: [u8]) -> MenuAction fails { WireError } {
+    if id == C2S_SET_BEACON {
+        let (primary, at) = read_power(payload, 0u64)?
+        let (secondary, end) = read_power(payload, at)?
+        if end != payload.len() { fail WireError.InvalidLength }
+        return .Powers { primary, secondary }
+    }
+    let (index, at) = read_varint(payload, 0u64)?
+    if id == C2S_PICK_ITEM {
+        if at != payload.len() { fail WireError.InvalidLength }
+        return .Pick { index }
+    }
+    let (window, next) = read_varint(payload, at)?
+    let (on, end) = read_u8(payload, next)?
+    if end != payload.len() { fail WireError.InvalidLength }
+    .Enable { index, window, enabled: on != 0u8 }
+}
+
+/// @derived net/minecraft/world/entity/player/Inventory.getSuitableHotbarSlot
+priv fn pick_destination(conn: ConnState) -> u64 {
+    let start = conn.held_slot.to_u64()
+    for empty in [true, false] {
+        for i in 0u64..9u64 {
+            let at = (start + i) % 9u64
+            let st = conn.hotbar[at]
+            if st.is_empty() || !empty && st.data.enchants[0] == 0u32 { return at }
+        }
+    }
+    start
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handlePickItem
+priv fn pick_inventory_slot(mut conn: ConnState, index: i32, books: BookStore) {
+    if index < 0 || index >= 36 || conn.hotbar.len() < 36u64 { return }
+    let from = index.to_u64()
+    let to = pick_destination(conn)
+    let other = conn.hotbar[to]
+    conn.hotbar[to] = conn.hotbar[from]
+    conn.hotbar[from] = other
+    conn.held_slot = to.to_i16()
+    for at in [to, from] {
+        let packet = encode_container_set_slot_stack(254u8, 0, at.to_i16(), conn.hotbar[at], books)
+        send_packet(mut conn, S2C_CONTAINER_SET_SLOT, packet.view_of())
+        slot_known(mut conn, at)
+    }
+    send_packet(mut conn, S2C_SET_HELD_ITEM, [to.to_u8()])
+}
+
+/// @derived net/minecraft/world/level/block/entity/CrafterBlockEntity.setSlotState
+priv fn toggle_crafter(mut host: WorldHost, pos: mc_world.BlockPos, index: u64, enabled: bool) {
+    let i = host.block_entities.ensure_at(pos, .Crafter)
+    if !host.block_entities.entries[i].slots[index].is_empty() || crafter_disabled(host.block_entities.entries[i], index) != enabled { return }
+    let disabled: Vec<i32> = []
+    for k in 0u64..9u64 {
+        if (if k == index { !enabled } else { crafter_disabled(host.block_entities.entries[i], k) }) { disabled.push(k.to_i32()) }
+    }
+    host.block_entities.entries[i].named.set("disabled_slots", anvil.NbtTag.IntArray { items: move disabled })
+    host.block_entities.entries[i].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    update_readers(mut host, pos, get_block_or_air(host, pos))
+}
+
+/// @derived net/minecraft/world/level/block/entity/BeaconBlockEntity.filterEffect
+priv fn set_power(mut data: anvil.NbtCompound, key: str, id: i32) {
+    let name = effect_name(id)
+    let power = name.replace("minecraft:", "")
+    if !power.is_empty() && BEACON_POWERS.contains(" $power ") { data.set(key.clone(), nbt_word(name)) }
+    else if data.find_index(key) is .Some(at) { let _ = try data.entries.remove(at) }
+}
+
+/// @derived net/minecraft/world/inventory/BeaconMenu.updateEffects
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerSlotStateChanged
+fn menu_action(mut slots: Vec<SessionSlot>, who: u64, action: MenuAction, mut host: WorldHost) {
+    if action is .Pick { index } { pick_inventory_slot(mut slots[who].conn, index, host.books); return }
+    let wid = slots[who].conn.open_window_id
+    if wid == 0u8 || slots[who].conn.game_mode == 3 { return }
+    let pos = slots[who].conn.open_container_pos
+    let dim = slots[who].conn.dimension
+    let block = slots[who].conn.menu.block
+    if block != block_menu(block_at(host, dim, pos)) { return }
+    if action is .Enable { index, window, enabled } {
+        if block != BLOCK_MENU_CRAFTER || index < 0 || index >= 9 || window != wid.to_i32() { return }
+        host.swap_dim(dim)
+        toggle_crafter(mut host, pos, index.to_u64(), enabled)
+        host.swap_dim(dim)
+    } else if action is .Powers { primary, secondary } {
+        if block != BLOCK_MENU_BEACON || slots[who].conn.menu.inputs.is_empty() { return }
+        let dx = slots[who].conn.x - pos.x.to_f64() - 0.5
+        let dy = slots[who].conn.y - pos.y.to_f64() - 0.5
+        let dz = slots[who].conn.z - pos.z.to_f64() - 0.5
+        if dx * dx + dy * dy + dz * dz > 64.0 { return }
+        let payment = slots[who].conn.menu.inputs[0]
+        if payment.is_empty() || mc_rules.menu_rules(mc_rules.BEACON_MENU, payment.item_id) & 1u64 == 0u64 { return }
+        host.swap_dim(dim)
+        let i = host.block_entities.ensure_at(pos, .Beacon)
+        set_power(mut host.block_entities.entries[i].named, "primary_effect", primary)
+        set_power(mut host.block_entities.entries[i].named, "secondary_effect", secondary)
+        host.block_entities.entries[i].dirty_save = true
+        host.mark_chunk_dirty_save(pos.chunk_pos())
+        if host.block_entities.entries[i].busy.beam { block_sound(mut host, pos, sound_id("block.beacon.power_select"), 1.0f32, 1.0f32, 0) }
+        host.swap_dim(dim)
+        slots[who].conn.menu.inputs[0] = ItemStack.empty()
+    }
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.open_window_id != 0u8 && slots[i].conn.menu.block == block && slots[i].conn.dimension == dim && slots[i].conn.open_container_pos == pos {
+            send_window(mut slots[i].conn, host)
+        }
+    }
+}
+
+/// The beacon data slots use zero for no power and one plus the registry id.
+/// The crafter sends disabled flags, followed by its redstone latch.
+/// @derived net/minecraft/world/inventory/BeaconMenu.encodeEffect
+/// @derived net/minecraft/world/level/block/entity/CrafterBlockEntity
+fn send_choice_data(mut conn: ConnState, be: LiveBlockEntity) {
+    let values: Vec<i32> = []
+    if conn.menu.block == BLOCK_MENU_BEACON {
+        values.push(mc_world.compound_int_or(be.named, "Levels", 0))
+        for key in ["primary_effect", "secondary_effect"] { values.push((effect_by_name(pd_str(be.named, key)) ?? -1) + 1) }
+    } else {
+        for k in 0u64..9u64 { values.push(if crafter_disabled(be, k) { 1 } else { 0 }) }
+        values.push(mc_world.compound_int_or(be.named, "triggered", 0))
+    }
+    for k in 0u64..values.len() {
+        let packet = encode_container_set_data(conn.open_window_id, k.to_i16(), values[k].to_i16())
+        send_packet(mut conn, S2C_CONTAINER_SET_DATA, packet.view_of())
+    }
+}

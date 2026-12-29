@@ -37,7 +37,7 @@ priv fn menu_inputs(kind: i32, st: ItemStack, shift: bool, book: RecipeBook) -> 
 
 /// The returned stack must be spawned once, after the changes are committed.
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.clicked
-pub fn menu_transaction(kind: i32, first: u64, size: u64, mut cells: Vec<ItemStack>, mut cursor: ItemStack, mut over: Vec<u64>, pkt: ClickContainerPacket, creative: bool, book: RecipeBook) -> ItemStack {
+pub fn menu_transaction(kind: i32, first: u64, size: u64, mut cells: Vec<ItemStack>, mut cursor: ItemStack, mut over: Vec<u64>, pkt: ClickContainerPacket, creative: bool, book: RecipeBook, disabled: u64 = 0u64) -> ItemStack {
     let c = mc_rules.MenuClick { slot: pkt.slot.to_i32(), button: pkt.button.to_i32(), mode: pkt.mode, creative }
     let source = if c.mode == 2 && c.button >= 0 && c.button <= 8 {
         first + 27u64 + c.button.to_u64()
@@ -46,6 +46,10 @@ pub fn menu_transaction(kind: i32, first: u64, size: u64, mut cells: Vec<ItemSta
     } else { cells.len() }
     let moving = if source < cells.len() { cells[source] } else { cursor }
     let inputs = menu_inputs(kind, moving, c.mode == 1, book)
+    if kind == mc_rules.CRAFTER_MENU && disabled != 0u64 {
+        let bits = mc_rules.menu_rules(kind, moving.item_id)
+        inputs = .Some(bits & ~(disabled | (disabled << 10u64)))
+    }
     let layout = mc_rules.MenuLayout { kind, first, slots: size, inputs }
     mc_rules.transact(layout, mut cells, mut cursor, mut over, c)
 }

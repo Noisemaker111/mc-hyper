@@ -34,8 +34,8 @@ priv fn difficulty_title(difficulty: u8) -> str {
 }
 
 /// @derived net/minecraft/network/protocol/game/ClientboundChangeDifficultyPacket
-pub fn send_difficulty(mut conn: ConnState, difficulty: u8) {
-    let pkt: Vec<u8> = [difficulty, 0u8]
+pub fn send_difficulty(mut conn: ConnState, difficulty: u8, locked: bool = false) {
+    let pkt: Vec<u8> = [difficulty, if locked { 1u8 } else { 0u8 }]
     send_packet(mut conn, S2C_CHANGE_DIFFICULTY, pkt.view_of())
 }
 
@@ -60,10 +60,7 @@ priv fn difficulty_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host:
     host.command_value = .Some(0)
     if wanted == host.rules.difficulty { return refused("commands.difficulty.failure", [tokens[1].clone()]) }
     host.rules.difficulty = wanted
-    for si in 0u64..slots.len() {
-        if slots[si].active && slots[si].conn.phase == ConnPhase.Play { send_difficulty(mut slots[si].conn, wanted) }
-    }
-    let _saved: bool = !host.world_read_only && save_game_rules(host.rules, host.world_dir)
+    difficulty_changed(mut slots, host)
     worded("commands.difficulty.success", [difficulty_title(wanted)])
 }
 
@@ -193,4 +190,12 @@ pub fn step_hunger(mut slots: Vec<SessionSlot>, host: WorldHost) {
 priv fn restore(mut conn: ConnState, amount: f32) {
     let next: f32 = conn.health + amount
     conn.health = std.num.min(next, player_max_health(conn))
+}
+
+/// @derived net/minecraft/server/MinecraftServer.updateMobSpawningFlags
+priv fn difficulty_changed(mut slots: Vec<SessionSlot>, host: WorldHost) needs { std.sys.Fs } {
+    for si in players_in_play(slots) {
+        send_difficulty(mut slots[si].conn, host.rules.difficulty, host.rules.difficulty_locked)
+    }
+    let _saved: bool = !host.world_read_only && save_game_rules(host.rules, host.world_dir)
 }

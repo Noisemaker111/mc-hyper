@@ -587,6 +587,7 @@ pub fn run_command(
     mut host: WorldHost,
 ) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     host.command_value = .None
+    host.functions.successes = .None
     let actor_idx_opt: Option<u64> = asker.who
     let clean: str = without_slash(raw_cmd.trim())
     let tokens: Vec<str> = []
@@ -595,7 +596,7 @@ pub fn run_command(
         return ("", false)
     }
     // A function runs at the server's function permission level, including redirects.
-    if host.functions.depth > 0u64 && (command_path_level(tokens.view_of()) ?? 4u8) > 2u8 { return (unknown_command(clean), false) }
+    if (host.functions.depth > 0u64 || host.functions.block_name.is_some()) && (command_path_level(tokens.view_of()) ?? 4u8) > 2u8 { return (unknown_command(clean), false) }
     if tokens[0] == "function" { return function_command(asker, tokens.view_of(), false, cfg, mut slots, mut host) }
     if tokens[0] == "return" { return return_command(asker, tokens.view_of(), cfg, mut slots, mut host) }
     if tokens[0] == "execute" || tokens[0] == "data" { pack_ready_tiles(mut host) }
@@ -609,7 +610,7 @@ pub fn run_command(
     let online: i32 = count_online_players(slots.view_of())
     let need_vis = false
     let reply: str = ""
-    if plugins_claim(mut host, mut slots, head) {
+    if host.functions.block_name.is_none() && plugins_claim(mut host, mut slots, head) {
         reply = run_any_plugin_command(head, clean, actor_idx_opt, mut slots, mut host) ?? ""
     } else if tokens.len() == 1u64 && stock_wants_more(head) {
         reply = unfinished_command(clean)
