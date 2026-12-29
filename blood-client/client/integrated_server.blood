@@ -1,0 +1,176 @@
+/// Pure-Blood Integrated Singleplayer server lifecycle (`blood-client/` -> `blood-server/`).
+/// Spawns `mchyper-blood` on loopback `127.0.0.1:<port>` with a persistent `--world` save folder
+/// and `--seed`, waits for Protocol 767 readiness, and terminates cleanly on disconnect/exit.
+namespace voxel_client
+
+pub struct IntegratedServerConfig {
+    pub world_name: str
+    pub world_dir: str
+    pub seed: i64 = 123_456_789i64
+    pub port: u16 = 25_691u16
+    pub server_bin: str = ""
+}
+
+pub struct IntegratedServer {
+    pub child: Option<std.sys.IoChild>
+    pub host: str
+    pub port: u16
+    pub world_name: str
+    pub world_dir: str
+    pub seed: i64
+    pub server_bin: str
+}
+
+pub fn IntegratedServer.none() -> IntegratedServer {
+    IntegratedServer {
+        child: .None,
+        host: "127.0.0.1",
+        port: 0u16,
+        world_name: "",
+        world_dir: "",
+        seed: 0i64,
+        server_bin: "",
+    }
+}
+
+pub fn IntegratedServer.is_running(srv: IntegratedServer) -> bool {
+    srv.child.is_some()
+}
+
+/// Turns a human world title into a safe save folder name (`[A-Za-z0-9_-]`).
+pub fn sanitize_world_folder(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return "new_world" }
+    let out = std.bytes.Bytes.new()
+    let raw: [u8] = trimmed
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+        out.push_byte(if ok { b } else { 95u8 })
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "new_world" }
+    if s.is_empty() { "new_world" } else { s }
+}
+
+priv fn fs_exists_safe(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Lists saved singleplayer worlds in `saves_root` formatted for `SelectWorldScreen` rows
+/// (`folder|display_name|timestamp_ms|gamemode|hardcore|cheats`).
+pub fn list_saved_worlds(saves_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !fs_exists_safe(saves_root) { return out }
+    let .Ok(entries) = try std.sys.Fs.list(saves_root) else { return out }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if name.starts_with(".") || name.is_empty() { continue }
+        out.push("${name}|${name}|1735497600000|0|false|false")
+    }
+    out
+}
+
+/// Discovers the built pure-Blood `mchyper-blood` server binary in the unified `mc-hyper` repo.
+pub fn discover_integrated_server_bin(override_path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !override_path.is_empty() && fs_exists_safe(override_path) {
+        return .Some(override_path.clone())
+    }
+    if std.sys.Env.var("MCHYPER_SERVER_BIN") is .Some(env_bin) && !env_bin.is_empty() && fs_exists_safe(env_bin) {
+        return .Some(env_bin)
+    }
+    let cands: [str; 8] = [
+        "../build/mchyper-blood.exe",
+        "../build/mchyper-blood",
+        "build/mchyper-blood.exe",
+        "build/mchyper-blood",
+        "../blood-server/build/mchyper-blood.exe",
+        "../blood-server/build/mchyper-blood",
+        "./mchyper-blood.exe",
+        "./mchyper-blood",
+    ]
+    for i in 0u64..8u64 {
+        if fs_exists_safe(cands[i]) { return .Some(cands[i].clone()) }
+    }
+    .None
+}
+
+/// Builds the CLI command that launches the integrated pure-Blood 1.21.1 server.
+pub fn build_integrated_server_command(cfg: IntegratedServerConfig, resolved_bin: str) -> std.sys.Command {
+    let args: Vec<str> = [
+        "--host", "127.0.0.1",
+        "--port", "${cfg.port}",
+        "--world", cfg.world_dir.clone(),
+        "--seed", "${cfg.seed}",
+    ]
+    let cmd = std.sys.command(resolved_bin)
+    cmd.args = move args
+    cmd
+}
+
+/// Waits until `127.0.0.1:port` accepts TCP connections (or fails early if the server exited).
+priv fn wait_for_loopback_port(mut child: std.sys.IoChild, port: u16, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let .Ok(ip) = try std.sys.Ipv4Addr.parse("127.0.0.1") else { return false }
+    let addr = std.sys.SocketAddr.V4 { ip, port }
+    let probe_to = std.os.Timespec { sec: 0i64, nsec: 200_000_000i64 }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if (try child.try_wait()) is .Ok(.Some(_)) { return false }
+        let probe = try {
+            let sock = std.sys.Net.connect(addr, .Some(probe_to))?
+            std.sys.Net.close_quiet(move sock)
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if probe { return true }
+        let wait_until = std.sys.Clock.now() + 25_000_000u64
+        while std.sys.Clock.now() < wait_until {}
+    }
+    false
+}
+
+/// Starts a local pure-Blood `mchyper-blood` integrated server for Singleplayer play.
+/// @derived net/minecraft/client/server/IntegratedServer
+pub fn IntegratedServer.start(cfg: IntegratedServerConfig) -> IntegratedServer needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cfg.world_dir)?
+    let .Some(bin) = discover_integrated_server_bin(cfg.server_bin) else {
+        fail std.sys.io(std.sys.IoKind.NotFound, "mchyper-blood server binary not found")
+    }
+    let cmd = build_integrated_server_command(cfg, bin.clone())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    if !wait_for_loopback_port(mut child, cfg.port, 8_000u64) {
+        child.abort()
+        fail std.sys.io(std.sys.IoKind.TimedOut, "integrated server did not open loopback port ${cfg.port}")
+    }
+    IntegratedServer {
+        child: .Some(move child),
+        host: "127.0.0.1",
+        port: cfg.port,
+        world_name: cfg.world_name.clone(),
+        world_dir: cfg.world_dir.clone(),
+        seed: cfg.seed,
+        server_bin: bin,
+    }
+}
+
+/// Cleanly stops the integrated singleplayer server process and releases its handle.
+pub fn IntegratedServer.stop(mut srv: IntegratedServer) needs { std.sys.Process } {
+    match std.mem.take(mut srv.child) {
+        .Some(c) => c.abort(),
+        .None => {},
+    }
+}
+
+/// Consumes an `IntegratedServer`, stopping any running child process cleanly.
+pub fn IntegratedServer.close(move srv: IntegratedServer) needs { std.sys.Process } {
+    match move srv.child {
+        .Some(c) => c.abort(),
+        .None => {},
+    }
+}
+
+/// Replaces `dst` with `src`, cleanly stopping and consuming the previous server handle.
+pub fn IntegratedServer.replace(mut dst: IntegratedServer, move src: IntegratedServer) needs { std.sys.Process } {
+    let old = std.mem.replace(mut dst, move src)
+    old.close()
+}

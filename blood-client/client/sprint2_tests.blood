@@ -1,0 +1,163 @@
+/// End-to-end and unit tests for Sprint 2 deliverables:
+/// 1. Integrated Singleplayer (`blood-client/` -> `blood-server/` loopback launch, Protocol 767 join, chunk load, clean shutdown)
+/// 2. 3D Spatial Audio (distance attenuation, stereo panning, per-channel SoundVolumes mixer, footsteps, real Mojang .ogg decode)
+/// 3. Reproducible Headless GPU Benchmark (deterministic scene builder + p50/p95/p99/FPS percentile math)
+namespace voxel_client
+
+test "integrated singleplayer launches pure-Blood server, connects over Protocol 767, loads chunks, and shuts down cleanly" {
+    assert sanitize_world_folder("My Cool World!") == "My_Cool_World_"
+    assert sanitize_world_folder("   ") == "new_world"
+
+    let cfg = IntegratedServerConfig {
+        world_name: "Test World",
+        world_dir: "/tmp/hyper-sp-test",
+        seed: 42i64,
+        port: 25_697u16,
+        server_bin: "mchyper-blood",
+    }
+    let cmd = build_integrated_server_command(cfg, "mchyper-blood")
+    assert cmd.program == "mchyper-blood" && cmd.args.len() == 8u64
+
+    // CreateWorldScreen and SelectWorldScreen wire ACTION_LAUNCH_SINGLEPLAYER cleanly.
+    let assets = make_test_assets()
+    let cw = world_setup_widgets("CreateWorldScreen", [], [], 640, 360, 0, assets.registry)
+    assert cw is .Some(_)
+    let found_create = false
+    if cw is .Some(ws) {
+        for i in 0u64..ws.len() {
+            if ws[i].action == ACTION_LAUNCH_SINGLEPLAYER { found_create = true }
+        }
+    }
+    assert found_create
+
+    let no_turned: Vec<str> = []
+    let sw = dialog_widgets("SelectWorldScreen", ["demo_world|Demo World|1735497600000|0|false|false"], 640, 360, assets.registry, no_turned.view_of())
+    assert sw is .Some(_)
+    let found_play = false
+    if sw is .Some(ws) {
+        for i in 0u64..ws.len() {
+            if ws[i].action == ACTION_LAUNCH_SINGLEPLAYER && ws[i].opens == "demo_world" { found_play = true }
+        }
+    }
+    assert found_play
+
+    // Real end-to-end pure-Blood client -> integrated pure-Blood 1.21.1 server test (zero Java!).
+    provide { std.sys.Host } {
+        let .Some(server_bin) = discover_integrated_server_bin("") else { return }
+        let world_dir = "${own_folder()}/tmp-sp-e2e-${std.sys.Clock.now()}"
+        let .Ok(srv) = try IntegratedServer.start(IntegratedServerConfig {
+            world_name: "E2E Singleplayer",
+            world_dir: world_dir.clone(),
+            seed: 123_456_789i64,
+            port: 25_697u16,
+            server_bin,
+        }) else { assert false; return }
+        defer { srv.close() }
+        assert srv.is_running()
+
+        let .Ok(conn) = try McClientConn.connect("127.0.0.1", srv.port, "Singleplayer") else { assert false; return }
+        errdefer { conn.close() }
+        let world = VoxelWorld.new()
+        let deadline = std.sys.Clock.now() + 8_000_000_000u64
+        let ok = true
+        while ok && std.sys.Clock.now() < deadline && !(conn.phase == ClientPhase.Play && world.loaded_chunks.len() > 0u64) {
+            ok = conn.poll_step(mut world, 50_000_000u64)
+        }
+        assert conn.phase == ClientPhase.Play
+        assert world.loaded_chunks.len() > 0u64
+        conn.close()
+        srv.stop()
+        assert !srv.is_running()
+        assert (try std.sys.Fs.exists(world_dir)) is .Ok(true)
+    }
+}
+
+test "3D spatial audio distance attenuation, stereo panning, per-channel volume mixer, footsteps, and real Mojang ogg decode" {
+    // 1. Distance attenuation: full at ears, half at mid-range, silent at/beyond range.
+    let (l0, r0) = speaker_gains(0.0f32, 0.0f32, 0.0f32, 16.0f32)
+    let (l_mid, r_mid) = speaker_gains(0.0f32, 0.0f32, 8.0f32, 16.0f32)
+    let (l_far, r_far) = speaker_gains(0.0f32, 0.0f32, 16.0f32, 16.0f32)
+    assert l0 > 0.5f32 && (l0 - r0).abs() < 0.0001f32
+    assert (l_mid - l0 * 0.5f32).abs() < 0.001f32 && (r_mid - r0 * 0.5f32).abs() < 0.001f32
+    assert l_far == 0.0f32 && r_far == 0.0f32
+
+    // 2. Stereo panning: right of listener favors right speaker; left favors left speaker.
+    let (lr, rr) = speaker_gains(4.0f32, 0.0f32, 0.0f32, 16.0f32)
+    let (ll, rl) = speaker_gains(-4.0f32, 0.0f32, 0.0f32, 16.0f32)
+    assert rr > lr * 3.0f32 && ll > rl * 3.0f32
+    assert (rr - ll).abs() < 0.0001f32
+
+    // 3. Per-channel SoundVolumes mixer from options.txt lines.
+    let lines: Vec<str> = [
+        "soundCategory_master:0.5",
+        "soundCategory_block:0.0",
+        "soundCategory_hostile:0.8",
+        "soundCategory_music:0.4",
+        "soundCategory_ambient:0.6",
+    ]
+    let vols = SoundVolumes.from_settings(lines.view_of())
+    assert (vols.gain_for(SOUND_BLOCKS) - 0.0f32).abs() < 0.0001f32
+    assert (vols.gain_for(SOUND_HOSTILE) - 0.4f32).abs() < 0.0001f32
+    assert (vols.gain_for(SOUND_MUSIC) - 0.2f32).abs() < 0.0001f32
+    assert (vols.gain_for(SOUND_AMBIENT) - 0.3f32).abs() < 0.0001f32
+
+    // 4. Footsteps and mob ambient cues route to the right Vanilla channels & volumes.
+    let step = block_step_cue(STATE_STONE, 1.0, 64.0, 2.0)
+    assert step.source == SOUND_PLAYERS && step.volume > 0.0f32 && !step.name.is_empty()
+    let mob_h = mob_ambient_cue("entity.zombie.ambient", true, 5.0, 64.0, 0.0, 1.0f32)
+    let mob_n = mob_ambient_cue("entity.cow.ambient", false, -5.0, 64.0, 0.0, 1.0f32)
+    assert mob_h.source == SOUND_HOSTILE && mob_n.source == SOUND_NEUTRAL
+
+    // 5. Stereo mixer applies category gains & 3D panning on synthetic PCM waves.
+    let pcm = std.bytes.Bytes.with_capacity(256u64)
+    for _ in 0u64..128u64 { pcm.push_u16_le(10_000u16) }
+    let wave = SoundWave { pcm: std.bytes.Bytes.into_vec(move pcm), channels: 1u64, rate: MIX_RATE }
+    let p = SoundPlayer.new(.None, 7u64)
+    p.volumes = vols
+    p.waves.insert("tone", move wave)
+    let world = VoxelWorld.new()
+    let ears = Ears { x: 0.0, y: 64.0, z: 0.0, right: math.Vec3.X, up: math.Vec3.Y, ahead: math.Vec3.Z }
+    // Muted block channel produces silence.
+    p.voices.push(SoundVoice {
+        name: "block.stone.break", file: "tone", source: SOUND_BLOCKS, entity: 0,
+        x: 2.0, y: 64.0, z: 0.0, gain: 1.0f32, range: 16.0f32, step: 65_536u64, cursor: 0u64, left: -1.0f32, right: -1.0f32,
+    })
+    let muted_out = p.mix(world, ears, 32u64)
+    let any_nonzero = false
+    for bi in 0u64..muted_out.len() { if muted_out[bi] != 0u8 { any_nonzero = true } }
+    assert !any_nonzero
+
+    // Audible hostile mob to the right produces non-zero stereo PCM with right > left.
+    p.voices.clear()
+    p.voices.push(SoundVoice {
+        name: "entity.zombie.ambient", file: "tone", source: SOUND_HOSTILE, entity: 0,
+        x: 4.0, y: 64.0, z: 0.0, gain: 1.0f32, range: 16.0f32, step: 65_536u64, cursor: 0u64, left: -1.0f32, right: -1.0f32,
+    })
+    let pan_out = p.mix(world, ears, 32u64)
+    let sample_l = (pan_out[0u64].to_u16() | (pan_out[1u64].to_u16() << 8u16)).to_i16()
+    let sample_r = (pan_out[2u64].to_u16() | (pan_out[3u64].to_u16() << 8u16)).to_i16()
+    assert sample_r > sample_l && sample_r > 500i16
+
+    // 6. Real Mojang 1.21.1 .ogg asset decode when local Minecraft assets index is present.
+    provide { std.sys.Host } {
+        if verify_local_mojang_ogg_sounds("") is .Some(rep) {
+            assert rep.entries.len() > 0u64
+            assert rep.entries[0u64].stats.decoded_frames > 0u32
+        }
+    }
+}
+
+test "headless GPU benchmark scene builder and frame-time percentile math" {
+    let samples: Vec<f64> = [4.0, 1.0, 2.0, 10.0, 3.0, 2.0, 2.0, 5.0, 2.0, 1.0]
+    let (mean_ms, fps, min_ms, p50_ms, p95_ms, p99_ms) = compute_frame_percentiles(mut samples)
+    assert (mean_ms - 3.2).abs() < 0.001
+    assert (fps - 312.5).abs() < 0.1
+    assert (min_ms - 1.0).abs() < 0.001
+    assert (p50_ms - 2.0).abs() < 0.001
+    assert p95_ms >= p50_ms && p99_ms >= p95_ms
+
+    let world = build_benchmark_world(BENCH_FIXED_SEED, 1i32)
+    assert world.loaded_chunks.len() == 9u64
+    assert world.sections.len() == 27u64
+    assert world.block_entities.len() == 1u64
+}

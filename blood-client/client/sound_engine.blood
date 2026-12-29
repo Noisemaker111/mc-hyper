@@ -3,6 +3,7 @@
 namespace voxel_client
 
 /// `SoundSource`, as the protocol counts them.
+pub const SOUND_MASTER: u8 = 0u8
 pub const SOUND_MUSIC: u8 = 1u8
 pub const SOUND_RECORDS: u8 = 2u8
 pub const SOUND_WEATHER: u8 = 3u8
@@ -11,6 +12,57 @@ pub const SOUND_HOSTILE: u8 = 5u8
 pub const SOUND_NEUTRAL: u8 = 6u8
 pub const SOUND_PLAYERS: u8 = 7u8
 pub const SOUND_AMBIENT: u8 = 8u8
+pub const SOUND_VOICE: u8 = 9u8
+
+/// Per-category 3D audio volume sliders (`SoundSource` / `options.txt` `soundCategory_*`).
+/// @derived net/minecraft/sounds/SoundSource & net/minecraft/client/Options.getSoundSourceVolume
+@derive(Copy, Eq)
+pub struct SoundVolumes {
+    pub master: f32 = 1.0f32
+    pub music: f32 = 1.0f32
+    pub records: f32 = 1.0f32
+    pub weather: f32 = 1.0f32
+    pub blocks: f32 = 1.0f32
+    pub hostile: f32 = 1.0f32
+    pub neutral: f32 = 1.0f32
+    pub players: f32 = 1.0f32
+    pub ambient: f32 = 1.0f32
+    pub voice: f32 = 1.0f32
+}
+
+pub fn SoundVolumes.full() -> SoundVolumes { SoundVolumes {} }
+
+/// Reads Vanilla `soundCategory_*` levels from `options.txt` lines.
+pub fn SoundVolumes.from_settings(lines: [str]) -> SoundVolumes {
+    SoundVolumes {
+        master: unit(setting_number(lines, "soundCategory_master", 1.0f32)),
+        music: unit(setting_number(lines, "soundCategory_music", 1.0f32)),
+        records: unit(setting_number(lines, "soundCategory_record", 1.0f32)),
+        weather: unit(setting_number(lines, "soundCategory_weather", 1.0f32)),
+        blocks: unit(setting_number(lines, "soundCategory_block", 1.0f32)),
+        hostile: unit(setting_number(lines, "soundCategory_hostile", 1.0f32)),
+        neutral: unit(setting_number(lines, "soundCategory_neutral", 1.0f32)),
+        players: unit(setting_number(lines, "soundCategory_player", 1.0f32)),
+        ambient: unit(setting_number(lines, "soundCategory_ambient", 1.0f32)),
+        voice: unit(setting_number(lines, "soundCategory_voice", 1.0f32)),
+    }
+}
+
+/// Effective channel gain (`master * category`) for `SoundSource`.
+pub fn SoundVolumes.gain_for(v: SoundVolumes, source: u8) -> f32 {
+    let cat = if source == SOUND_MASTER { 1.0f32 }
+        else if source == SOUND_MUSIC { v.music }
+        else if source == SOUND_RECORDS { v.records }
+        else if source == SOUND_WEATHER { v.weather }
+        else if source == SOUND_BLOCKS { v.blocks }
+        else if source == SOUND_HOSTILE { v.hostile }
+        else if source == SOUND_NEUTRAL { v.neutral }
+        else if source == SOUND_PLAYERS { v.players }
+        else if source == SOUND_AMBIENT { v.ambient }
+        else if source == SOUND_VOICE { v.voice }
+        else { 1.0f32 }
+    unit(v.master * cat)
+}
 
 /// `Library.DEFAULT_CHANNEL_COUNT` less the eight kept for music: a sound past these is not played.
 pub const MAX_VOICES: u64 = 247u64
@@ -62,6 +114,31 @@ pub fn block_place_cue(st: u16, x: i32, y: i32, z: i32) -> SoundCue {
 pub fn block_dig_cue(st: u16, x: i32, y: i32, z: i32) -> SoundCue {
     let s = block_sounds(st)
     block_cue(s.hit, x, y, z, (s.volume + 1.0f32) / 8.0f32, s.pitch * 0.5f32)
+}
+
+/// `Entity.playStepSound`: 3D footstep sound from the block walked on (`volume * 0.15`, `pitch`).
+/// @derived net/minecraft/world/entity/Entity.playStepSound
+pub fn block_step_cue(st: u16, x: f64, y: f64, z: f64) -> SoundCue {
+    let s = block_sounds(st)
+    SoundCue {
+        name: SOUND_EVENT_NAMES[s.step.to_u64()].clone(),
+        source: SOUND_PLAYERS,
+        x, y, z,
+        volume: s.volume * 0.15f32,
+        pitch: s.pitch,
+    }
+}
+
+/// Positional 3D mob sound cue routed to the `hostile` or `neutral` mixer channel.
+/// @derived net/minecraft/world/entity/Mob.playAmbientSound
+pub fn mob_ambient_cue(name: str, hostile: bool, x: f64, y: f64, z: f64, pitch: f32) -> SoundCue {
+    SoundCue {
+        name: name.clone(),
+        source: if hostile { SOUND_HOSTILE } else { SOUND_NEUTRAL },
+        x, y, z,
+        volume: 1.0f32,
+        pitch,
+    }
 }
 
 priv fn block_cue(sound: u16, x: i32, y: i32, z: i32, volume: f32, pitch: f32) -> SoundCue {
@@ -382,6 +459,7 @@ pub struct SoundPlayer {
     pub voices: Vec<SoundVoice>
     pub dice: JavaRandom
     pub self_id: i32 = 0
+    pub volumes: SoundVolumes = SoundVolumes.full()
 }
 
 /// Where the ears are, and which way is right, up and ahead of them.
@@ -609,14 +687,14 @@ priv fn sample_at(pcm: [u8], i: u64) -> f32 {
 }
 
 /// Adds a voice's next block to `sum`. `pcm` begins at frame `from` of its file.
-priv fn mix_voice(mut v: SoundVoice, pcm: [u8], channels: u64, from: u64, ears: Ears, mut sum: Vec<f32>) {
+priv fn mix_voice(mut v: SoundVoice, pcm: [u8], channels: u64, from: u64, ears: Ears, category_gain: f32, mut sum: Vec<f32>) {
     let frames = sum.len() / 2u64
     let d = math.Vec3.new((v.x - ears.x).to_f32(), (v.y - ears.y).to_f32(), (v.z - ears.z).to_f32())
     let placed = channels == 1u64
     let (l, r) = if !placed { (1.0f32, 1.0f32) }
     else if v.relative { speaker_gains(0.0f32, 0.0f32, 0.0f32, v.range) }
     else { speaker_gains(d.dot(ears.right), d.dot(ears.up), d.dot(ears.ahead), v.range) }
-    let (to_l, to_r) = (l * v.gain, r * v.gain)
+    let (to_l, to_r) = (l * v.gain * category_gain, r * v.gain * category_gain)
     if v.left < 0.0f32 {
         v.left = to_l
         v.right = to_r
@@ -658,18 +736,19 @@ pub fn SoundPlayer.mix(mut p: SoundPlayer, world: VoxelWorld, ears: Ears, frames
         }
         // The stream is taken out while the voice moves on: borrowed from inside it, it would be copied whole.
         let taken = std.mem.take(mut v.stream)
+        let cat_gain = p.volumes.gain_for(v.source)
         if taken is .Some(_) {
             let .Some(stream) = move taken else { continue }
             // Far enough for this block and the sample after its last.
             stream.fill(v.cursor >> 16u64, ((v.cursor + v.step * frames) >> 16u64) + 2u64, v.looping)
             let length = stream.from + stream.pcm.len() / 2u64 / stream.channels
-            mix_voice(mut v, stream.pcm.view_of(), stream.channels, stream.from, ears, mut sum)
+            mix_voice(mut v, stream.pcm.view_of(), stream.channels, stream.from, ears, cat_gain, mut sum)
             v.stream = .Some(move stream)
             if (v.cursor >> 16u64) < length { kept.push(move v) }
         } else {
             let .Some(wave) = p.waves.get_view(v.file) else { continue }
             let length = wave.pcm.len() / 2u64 / wave.channels
-            mix_voice(mut v, wave.pcm.view_of(), wave.channels, 0u64, ears, mut sum)
+            mix_voice(mut v, wave.pcm.view_of(), wave.channels, 0u64, ears, cat_gain, mut sum)
             if (v.cursor >> 16u64) < length { kept.push(move v) }
         }
     }
