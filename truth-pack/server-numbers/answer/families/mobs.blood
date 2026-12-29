@@ -269,12 +269,6 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
                 seen.insert("told.8", "${line.hooked + 1}")
             }
         }
-        let diff = std.bytes.Bytes.new()
-        a.changes(mut host, mut diff, false)
-        if diff.len() > 0u64 {
-            let blocks = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
-            seen.insert("blocks", blocks.replace(" ", "+"))
-        }
         send_world_notes(mut slots, mut host)
         let came: Vec<str> = []
         for i in 0u64..host.mobs.len() {
@@ -294,6 +288,12 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
         let heard: str = if whom == "player" { heard_at_block_with_blast(slots[1].conn.tx.view_of()) } else { heard_at_block(slots[0].conn.tx.view_of()) }
         if !heard.is_empty() { seen.insert("heard", heard) }
+        let diff = std.bytes.Bytes.new()
+        a.changes(mut host, mut diff, false)
+        if diff.len() > 0u64 {
+            let blocks = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
+            seen.insert("blocks", blocks.replace(" ", "+"))
+        }
         asked_clear(mut host, mut slots)
         asked_say(seen, mut out)
         return true
@@ -805,7 +805,10 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         "push" => {
             if by.is_empty() {
                 push_mob(mut slots, mut host, mi, 0.5, 0.25, -0.5)
-            } else if pushable_mob(host, mi) is .Some(me) && shove_apart(0.3, 0.1) is .Some((px, pz)) { pushed(mut slots, mut host, me, 0.0 - px, 0.0 - pz) }
+            } else {
+                let other: i32 = asked_helper(mut host, by, 0.3, 0.1)
+                if other != 0 { push_by_entity(mut slots, mut host, mi, other) }
+            }
             ""
         },
         _ => "?",
@@ -849,6 +852,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     let heard: str = if ticking || asks == "performRangedAttack" { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
     if !heard.is_empty() { seen.insert("heard", heard) }
     if (asks == "interact" || asks == "mobInteract") && seen.contains("removed") { seen.insert("removed", "discarded") }
+    if (asks == "interact" || asks == "mobInteract") && slots[1].conn.seated_on == eid { seen.insert("carries", "player") }
     asked_clear(mut host, mut slots)
     asked_say(seen, mut out)
     true
@@ -1053,6 +1057,7 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
         let tame_bit: u8 = if tags.contains("Owner") || tag_is_on(tags, "Tame") { 4u8 } else { 0u8 }
         let tflags: u8 = sit_bit | tame_bit
         if tflags != 0u8 { out.insert("told.17", "$tflags") } else { let _ = out.remove("told.17") }
+        if tags.contains("Owner") { out.insert("told.18", "somebody") }
     }
 }
 
