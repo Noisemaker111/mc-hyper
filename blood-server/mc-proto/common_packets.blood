@@ -110,6 +110,9 @@ fn challenge_player(mut conn: ConnState, value: i64) {
     send_packet(mut conn, id, time_payload(value).view_of())
 }
 
+/// Each listener starts its own clock. A periodic play broadcast can fall
+/// between a new connection's registry request and its finish acknowledgement.
+///
 /// @derived net/minecraft/server/network/ServerCommonPacketListenerImpl.keepConnectionAlive
 fn step_keepalive(mut slots: Vec<SessionSlot>, interval_ns: u64, id: i64, due: bool) {
     for i in 0u64..slots.len() {
@@ -117,10 +120,12 @@ fn step_keepalive(mut slots: Vec<SessionSlot>, interval_ns: u64, id: i64, due: b
         let phase = slots[i].conn.phase
         if phase != .Play && phase != .ConfigWaitKnownPacks && phase != .ConfigWaitFinishAck { continue }
         slots[i].conn.common.elapsed_ns += interval_ns
+        let elapsed = slots[i].conn.common.elapsed_ns >= 15_000_000_000u64
         if slots[i].conn.common.challenge.is_some() {
-            if slots[i].conn.common.elapsed_ns < 15_000_000_000u64 { continue }
-            common_disconnect(mut slots[i].conn, "disconnect.timeout", "")
-        } else if due { challenge_player(mut slots[i].conn, id) }
+            if elapsed { common_disconnect(mut slots[i].conn, "disconnect.timeout", "") }
+        } else if elapsed || phase == .Play && due {
+            challenge_player(mut slots[i].conn, id)
+        }
     }
 }
 
