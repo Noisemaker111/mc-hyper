@@ -228,11 +228,21 @@ pub fn nz_write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) 
             say_yes(mut out, 18u8)
         }
     }
-    if mob_effect_level(host.mech.mob_effects.view_of(), mv.id[mi], EFFECT_INVISIBILITY) > 0 {
+    if mv.lived[mi] > 0u32 && mob_effect_level(host.mech.mob_effects.view_of(), mv.id[mi], EFFECT_INVISIBILITY) > 0 {
         let burning: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].fire_ticks > 0
         out.push_byte(0u8)
         write_varint(mut out, 0)
         out.push_byte(32u8 | (if burning { 1u8 } else { 0u8 }))
+    }
+    if (kname == "guardian" || kname == "elder_guardian") && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
+        for g in host.mech.minds[mi].goals.view_of() {
+            if g.sort == GUARDIAN_BEAM && g.running && g.seen != 0 {
+                out.push_byte(17u8)
+                write_varint(mut out, 1)
+                write_varint(mut out, g.seen)
+                break
+            }
+        }
     }
     if kname == "polar_bear" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
         for g in host.mech.minds[mi].goals.view_of() {
@@ -767,6 +777,21 @@ pub fn nz_tick_extras(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
             if !silent {
                 let (vol, pitch) = mob_pitch(mut host, mi)
                 play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.polar_bear.warning", mob_sound_source(kind), px, py, pz, vol, pitch, 0)
+            }
+        }
+    }
+    if (kname == "guardian" || kname == "elder_guardian") && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid {
+        for gi in 0u64..host.mech.minds[mi].goals.len() {
+            if host.mech.minds[mi].goals[gi].sort == GUARDIAN_BEAM && host.mech.minds[mi].goals[gi].running && host.mech.minds[mi].goals[gi].left == 0 && host.mech.minds[mi].goals[gi].seen != 0 {
+                let tid: i32 = host.mech.minds[mi].goals[gi].seen
+                let out = std.bytes.Bytes.with_capacity(12u64)
+                write_varint(mut out, eid)
+                out.push_byte(17u8)
+                write_varint(mut out, 1)
+                write_varint(mut out, tid)
+                out.push_byte(0xffu8)
+                send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+                break
             }
         }
     }
