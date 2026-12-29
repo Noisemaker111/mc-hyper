@@ -47,7 +47,10 @@ pub fn attack_strength(conn: ConnState) -> f32 {
 /// What an item adds to a blow by itself: a mace, more the further its bearer has fallen.
 ///
 /// @derived net/minecraft/world/item/MaceItem.getAttackDamageBonus
-priv fn fall_bonus(held: ItemStack, fallen: f32, data: LootData, mut ctx: LootContext) -> f32 {
+fn item_attack_bonus(conn: ConnState, data: LootData, mut ctx: LootContext) -> f32 {
+    if !smashes(conn) { return 0.0f32 }
+    let held = striking_stack(conn)
+    let fallen = conn.fall_distance
     let by_height: f32 = if fallen <= 3.0f32 { 4.0f32 * fallen } else if fallen <= 8.0f32 { 12.0f32 + 2.0f32 * (fallen - 3.0f32) } else { 22.0f32 + fallen - 8.0f32 }
     by_height + enchanted(data, held, "smash_damage_per_fallen_block", 0.0f32, mut ctx) * fallen
 }
@@ -71,7 +74,7 @@ pub fn next_blow(conn: ConnState, mut host: WorldHost, victim: Vec<Seen>) -> Blo
     let ctx = (BlowScene { victim: victim.clone(), by: own.clone(), direct: move own, source: DAMAGE_TYPE_PLAYER_ATTACK }).context(host.dice)
     let bonus: f32 = (enchanted(host.loot, held, "damage", base, mut ctx) - base) * back
     let damage: f32 = base * (0.2f32 + back * back * 0.8f32)
-    if smashes(conn) { damage += fall_bonus(held, conn.fall_distance, host.loot, mut ctx) }
+    damage += item_attack_bonus(conn, host.loot, mut ctx)
     let shove: f32 = enchanted(host.loot, held, "knockback", player_value(conn, ATTR_ATTACK_KNOCKBACK, 0.0).to_f32(), mut ctx)
     host.dice = ctx.rng
     let strong: bool = back > 0.9f32
@@ -173,11 +176,10 @@ priv fn strike_a_mob(mut slots: Vec<SessionSlot>, actor_idx: u64, mi: u64, targe
     count(mut slots[actor_idx].conn, "damage_dealt", tenths(lost))
     let half: f64 = mob_height(host.mobs.mobs.view_of().kind[mi]) * 0.5
     show_damage(mut slots, slots[actor_idx].conn.dimension, x, y + half, z, lost)
-    if smashes(slots[actor_idx].conn) { smash_lands(mut slots, mut host, actor_idx, target_eid) }
+    let _ = weapon_hit(mut slots, mut host, actor_idx, target_eid)
     let weapon: ItemStack = striking_stack(slots[actor_idx].conn)
     blow_follows(mut slots, mut host, Landed { victim: target_eid, by: own, direct: own, source: DAMAGE_TYPE_PLAYER_ATTACK, dim: slots[actor_idx].conn.dimension }, weapon)
     spend_weapon(mut slots, actor_idx, .None, target_eid, mut host)
-    if smashes(slots[actor_idx].conn) { slots[actor_idx].conn.fall_distance = 0.0f32 }
 }
 
 /// @derived net/minecraft/world/entity/player/Player.attack
@@ -210,10 +212,9 @@ priv fn strike_a_player(mut slots: Vec<SessionSlot>, actor_idx: u64, ti: u64, bl
     if !lands { return }
     count(mut slots[actor_idx].conn, "damage_dealt", tenths(before - slots[ti].conn.health))
     show_damage(mut slots, slots[ti].conn.dimension, slots[ti].conn.x, slots[ti].conn.y + 0.9, slots[ti].conn.z, before - slots[ti].conn.health)
-    if smashes(slots[actor_idx].conn) { smash_lands(mut slots, mut host, actor_idx, target_eid) }
+    let _ = weapon_hit(mut slots, mut host, actor_idx, target_eid)
     blow_follows(mut slots, mut host, b, weapon)
     spend_weapon(mut slots, actor_idx, .Some(slots[ti].conn.id), target_eid, mut host)
-    if smashes(slots[actor_idx].conn) { slots[actor_idx].conn.fall_distance = 0.0f32 }
 }
 
 /// How a blow lifts what stands on the ground: half its fall is gone, and the knock added.
@@ -251,6 +252,12 @@ pub fn knock_back(mut slots: Vec<SessionSlot>, target_idx: u64, from_idx: u64, h
     slots[target_idx].conn.speed = was
 }
 
+/// @derived net/minecraft/world/item/ItemStack.hurtEnemy
+fn weapon_hit(mut slots: Vec<SessionSlot>, mut host: WorldHost, actor: u64, target: i32) -> bool {
+    if smashes(slots[actor].conn) { smash_lands(mut slots, mut host, actor, target) }
+    attack_wear(striking_stack(slots[actor].conn)) > 0
+}
+
 /// A mace that comes down out of a fall stops it, and throws back everyone round the one it hit.
 ///
 /// @derived net/minecraft/world/item/MaceItem.hurtEnemy
@@ -268,6 +275,7 @@ priv fn smash_lands(mut slots: Vec<SessionSlot>, mut host: WorldHost, actor_idx:
     send_packet(mut slots[actor_idx].conn, S2C_SET_ENTITY_MOTION, encode_set_entity_motion(own, speed[0u64], speed[1u64], speed[2u64]).view_of())
     let heavy: bool = slots[actor_idx].conn.fall_distance > 5.0f32
     let grounded: bool = if slot_of(slots, target_eid) is .Some(ti) { slots[ti].conn.on_ground } else if mob_with_id(host, target_eid) is .Some(mi) { host.mobs.mobs.view_of().on_ground[mi] != 0u8 } else { false }
+    if grounded { slots[actor_idx].conn.landing_particles = true }
     play_named(mut slots, dim, if !grounded { "item.mace.smash_air" } else if heavy { "item.mace.smash_ground_heavy" } else { "item.mace.smash_ground" }, SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, 0)
     let was: u8 = host.tick_sched.dim
     host.tick_sched.dim = dim
@@ -380,7 +388,7 @@ priv fn show_damage(mut slots: Vec<SessionSlot>, dim: u8, x: f64, y: f64, z: f64
 }
 
 /// @derived net/minecraft/world/item/ItemStack.postHurtEnemy
-priv fn spend_weapon(mut slots: Vec<SessionSlot>, idx: u64, struck: Option<u64>, seed: i32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+fn spend_weapon(mut slots: Vec<SessionSlot>, idx: u64, struck: Option<u64>, seed: i32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let held: ItemStack = striking_stack(slots[idx].conn)
     if held.is_empty() { return }
     // A mod's own `hurtEnemy` or `postHurtEnemy` says what a blow costs, in whatever it spends; it runs in the layer.
@@ -388,7 +396,9 @@ priv fn spend_weapon(mut slots: Vec<SessionSlot>, idx: u64, struck: Option<u64>,
         pack_struck(mut slots, idx, struck, seed, mut host)
         return
     }
+    let smash = smashes(slots[idx].conn)
     wear_held(mut slots[idx].conn, attack_wear(held), seed * 31 + held.data.damage, host.books)
+    if smash { slots[idx].conn.fall_distance = 0.0f32 }
 }
 
 /// Whether the hand has changed what it holds, which starts the arm's wait over.

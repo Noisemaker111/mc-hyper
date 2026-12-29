@@ -81,6 +81,8 @@ priv fn read_nested_stack(buf: [u8], pos: u64, mut books: BookStore, depth: i32)
     let extras: Vec<(i32, Vec<u8>)> = []
     let removed: Vec<i32> = []
     let inside: Vec<ItemStack> = []
+    let bundle: Vec<ItemStack> = []
+    let tracker: Option<anvil.NbtCompound> = .None
     let (count, p1) = read_varint(buf, pos)?
     if count < 0 {
         fail WireError.InvalidData
@@ -112,6 +114,10 @@ priv fn read_nested_stack(buf: [u8], pos: u64, mut books: BookStore, depth: i32)
         } else if comp_id == COMPONENT_BLOCK_PROPERTIES || comp_id == COMPONENT_BEES {
             cur = read_harvest(mut harvest, buf, np1, comp_id)?
             extras.push((comp_id, buf[from..cur].to_vec()))
+        } else if comp_id == COMPASS_TRACKER {
+            let (tag, end) = read_tracker(buf, np1)?
+            tracker = .Some(move tag)
+            cur = end
         } else if comp_id == DATA_COMPONENT_ENCHANTMENTS || comp_id == DATA_COMPONENT_STORED_ENCHANTMENTS {
             let (ecnt, ep) = read_varint(buf, np1)?
             if ecnt < 0 || ecnt > 64 {
@@ -156,12 +162,14 @@ priv fn read_nested_stack(buf: [u8], pos: u64, mut books: BookStore, depth: i32)
                 if books.extras.measuring && comp_id == COMPONENT_POTION_CONTENTS && data.potion == 0 {
                     extras.push((comp_id, buf[from..cur].to_vec()))
                 }
-            } else if comp_id == COMPONENT_CHARGED_PROJECTILES || comp_id == COMPONENT_CONTAINER {
+            } else if comp_id == COMPONENT_CHARGED_PROJECTILES || comp_id == COMPONENT_CONTAINER || comp_id == COMPONENT_BUNDLE_CONTENTS {
                 let (held, end) = read_wire_contents(buf, np1, mut books, depth + 1)?
                 if books.extras.measuring && held.is_empty() {
                     extras.push((comp_id, buf[from..end].to_vec()))
                 } else if comp_id == COMPONENT_CHARGED_PROJECTILES {
                     books.load_shots(mut data, move held)
+                } else if comp_id == COMPONENT_BUNDLE_CONTENTS {
+                    bundle = move held
                 } else {
                     inside = held
                 }
@@ -185,6 +193,8 @@ priv fn read_nested_stack(buf: [u8], pos: u64, mut books: BookStore, depth: i32)
     }
     set_enchants(mut data, enchants.view_of())
     data.extra = books.extras.sent_with_removed(mut extras, mut removed, harvest.entries.view_of())
-    let bare: ItemStack = books.pack.stack(item_id, count, data)
-    (filled_with(mut books, bare, inside.view_of()), cur)
+    if tracker is .Some(tag) { data.extra = with_tracker(mut books, data.extra, move tag) }
+    let bare = filled_with(mut books, books.pack.stack(item_id, count, data), inside.view_of())
+    if !bundle.is_empty() { return (pack_bundle(mut books, bare, bundle.view_of()), cur) }
+    (bare, cur)
 }

@@ -43,13 +43,9 @@ fn complete_block_break(
         // A block wears the tool whether or not it drops for it. A mod's own `mineBlock` says what it costs, where it has one.
         if gm == 0 && host.pack.runs() && tool_facts(tool) is .Some(t) && t.runs {
             pack_mined(mut slots, actor_idx, pos, old_state, mut host)
-        } else {
-            let wear_pts: i32 = mining_wear(tool)
-            if gm == 0 && wear_pts > 0 { used(mut slots[actor_idx].conn, tool) }
-            if gm == 0 && wear_pts > 0 && block_hardness(host.books.pack.facts, old_state) > 0.0f32 {
-                let seed: i32 = slots[actor_idx].conn.entity_id * 31 + host.world_age.to_u64().to_u32().to_i32()
-                wear_held(mut slots[actor_idx].conn, wear_pts, seed, host.books)
-            }
+        } else if gm == 0 {
+            let seed: i32 = slots[actor_idx].conn.entity_id * 31 + host.world_age.to_u64().to_u32().to_i32()
+            if mine_with(mut slots[actor_idx].conn, tool, old_state, seed, host.books) { used(mut slots[actor_idx].conn, tool) }
         }
         if gm == 0 && (!enforce_harvest || fits) {
             count_of(mut slots[actor_idx].conn, "mined", mc_world.state_name(old_state), 1)
@@ -222,4 +218,23 @@ fn queue_use_item_on(mut conn: ConnState, payload: [u8], mut actions: Vec<Client
         let ack = encode_ack_block_change(sequence)
         send_packet(mut conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
     }
+}
+
+/// A tool can wear out even when it reports that it did not cut the block.
+/// @derived net/minecraft/world/item/ShearsItem.mineBlock
+/// @derived net/minecraft/world/item/Item.mineBlock
+fn mine_with(mut conn: ConnState, tool: ItemStack, state: u32, seed: i32, books: BookStore) -> bool {
+    if tool.is_empty() { return false }
+    if item_name_1211(tool.item_id) == "shears" {
+        let name = mc_world.state_name(state)
+        if name != "minecraft:fire" && name != "minecraft:soul_fire" { wear_held(mut conn, 1, seed, books) }
+        return name.ends_with("_leaves") || name.ends_with("_wool") || match name {
+            "minecraft:cobweb" | "minecraft:short_grass" | "minecraft:fern" | "minecraft:dead_bush" | "minecraft:hanging_roots" | "minecraft:vine" | "minecraft:tripwire" => true,
+            _ => false,
+        }
+    }
+    let points = mining_wear(tool)
+    if points <= 0 { return false }
+    if block_hardness(books.pack.facts, state) > 0.0f32 { wear_held(mut conn, points, seed, books) }
+    true
 }

@@ -1,0 +1,44 @@
+namespace mc_rules
+
+/// One unit is 1/64 of a bundle. Vanilla stack limits are powers of two.
+/// @derived net/minecraft/world/item/component/BundleContents.getWeight
+pub fn bundle_weight(limit: i32, nested: Option<i32>, bees: bool) -> i32 {
+    if nested is .Some(weight) { return 4 + weight }
+    if bees { return 64 }
+    if limit <= 0 || limit > 64 || 64 % limit != 0 { return 0 }
+    64 / limit
+}
+
+/// Return the number moved into the bundle, negative when taking the first stack out.
+/// @derived net/minecraft/world/item/component/BundleContents$Mutable.tryInsert
+/// @derived net/minecraft/world/item/component/BundleContents$Mutable.removeOne
+pub fn bundle_move<S: Copy + MenuStack>(mut stacks: Vec<S>, mut other: S, occupied: i32, each: i32, room: i32) -> i32 {
+    if other.units() == 0 {
+        if stacks.is_empty() || room <= 0 { return 0 }
+        let first = stacks[0].amount(stacks[0].units())
+        let n = std.num.min(first.units(), room)
+        other = first.amount(n)
+        if n == first.units() { let _ = try stacks.remove(0u64) }
+        else { stacks[0] = first.amount(first.units() - n) }
+        return -n
+    }
+    if each <= 0 || occupied >= 64 { return 0 }
+    let n = std.num.min(other.units(), (64 - occupied) / each)
+    if n <= 0 { return 0 }
+    let total = n
+    if other.capacity() > 1 {
+        for i in 0u64..stacks.len() {
+            if !stacks[i].combines(other) { continue }
+            total += stacks[i].units()
+            let _ = try stacks.remove(i)
+            break
+        }
+    }
+    let fresh = other.amount(total)
+    other = other.amount(other.units() - n)
+    stacks.push(fresh.amount(total))
+    let i = stacks.len() - 1u64
+    while i > 0u64 { stacks[i] = stacks[i - 1u64].amount(stacks[i - 1u64].units()); i -= 1u64 }
+    stacks[0] = move fresh
+    n
+}

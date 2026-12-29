@@ -579,6 +579,19 @@ fn use_item_on(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockP
     let dim: u8 = slots[actor_idx].conn.dimension
     let who: i32 = slots[actor_idx].conn.entity_id
     let side: u64 = if face < 0 || face > 5 { UP } else { face.to_i64().to_u64() }
+    // @derived net/minecraft/world/item/CompassItem.useOn
+    if item == "compass" && is_block(state, "lodestone") {
+        let linked = held
+        linked.count = 1
+        linked.data.extra = with_tracker(mut host.books, held.data.extra, compass_target(dim_resource_name(dim), pos))
+        play_named(mut slots, dim, "item.lodestone_compass.lock", SOURCE_PLAYERS, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, 1.0f32, 1.0f32, 0)
+        if slots[actor_idx].conn.game_mode == 1 { hand_over(mut slots[actor_idx].conn, linked, host) }
+        else { turn_held(mut slots[actor_idx].conn, linked, host) }
+        acknowledge(mut slots[actor_idx].conn, sequence)
+        used(mut slots[actor_idx].conn, held)
+        click_counts(mut slots[actor_idx].conn, mut host, "item_used_on_block", pos, held)
+        return true
+    }
     if item == "brush" {
         if brush_hit(slots, actor_idx, host).is_some() { slots[actor_idx].conn.draw_ticks = 0 }
         acknowledge(mut slots[actor_idx].conn, sequence)

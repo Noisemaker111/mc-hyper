@@ -1,0 +1,25 @@
+namespace mc_proto
+
+test "paper around a map only allocates a scaled copy when the result fits" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let conn = empty_session_slot().conn
+        let old = host.block_entities.maps.chart(DIM_OVERWORLD, 16, 16)
+        conn.craft_grid = Vec.filled<ItemStack>(9u64, stack_named("paper", 1))
+        conn.craft_grid[4] = old
+        ask_table_craft(mut conn, 1u8, mut host)
+        assert table_answers(conn, 1u8) && conn.table_craft.made.data.map_post == MAP_POST_SCALE
+        let last = host.block_entities.maps.last_id
+        let pkt = ClickContainerPacket { window_id: 1u8, state_id: 0, slot: 0i16, button: 0i8, mode: 0 }
+        conn.carried = stack_named("stone", 1)
+        apply_conn_container_click(mut conn, pkt, mut host)
+        assert host.block_entities.maps.last_id == last && conn.craft_grid[4] == old
+        conn.carried = ItemStack.empty()
+        apply_conn_container_click(mut conn, pkt, mut host)
+        assert conn.carried.data.map_id == old.data.map_id + 1 && conn.carried.data.map_post == MAP_POST_NONE
+        assert conn.craft_grid[4].is_empty() && conn.craft_grid[0].is_empty()
+        assert host.block_entities.maps.maps.get_view(last + 1) is .Some(copy) && copy.scale == 1
+        assert host.block_entities.maps.maps.get_view(last) is .Some(first) && first.scale == 0
+        host.release()
+    }
+}

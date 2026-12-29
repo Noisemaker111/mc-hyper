@@ -283,6 +283,13 @@ pub fn step_environment(mut slots: Vec<SessionSlot>, host: WorldHost) {
         let landed: f32 = slots[si].conn.landed_fall
         slots[si].conn.landed_fall = 0.0f32
         let fell: f32 = landed
+        // @derived net/minecraft/server/level/ServerPlayer.doCheckFallDamage
+        if fell > 0.0f32 && slots[si].conn.landing_particles {
+            slots[si].conn.landing_particles = false
+            let (dim, x, y, z) = (slots[si].conn.dimension, slots[si].conn.x.floor(), (slots[si].conn.y - 0.2).floor(), slots[si].conn.z.floor())
+            let state = underfoot(host, slots[si].conn)
+            send_particles(mut slots, dim, PARTICLE_BLOCK, x + 0.5, y + 1.0, z + 0.5, 0.3f32, 0.3f32, 0.3f32, 0.15f32, std.num.min(200.0f32, 50.0f32 * fell).to_i32(), .Some(state))
+        }
         // A mace that came down on somebody took the fall down to where it did.
         if landed > 0.0f32 && slots[si].conn.softens && slots[si].conn.burst_at is .Some(at) { landed = std.num.min(landed, std.num.max(at[1u64] - slots[si].conn.y, 0.0).to_f32()) }
         if slots[si].conn.on_ground || slots[si].conn.flying || slots[si].conn.gliding || slots[si].conn.game_mode == 3 { no_longer_caught(mut slots[si].conn) }

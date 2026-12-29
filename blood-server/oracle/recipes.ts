@@ -366,7 +366,7 @@ made += column("COLOR_ITEM", "u16", "color", 0) + column("COLOR_ID", "u8", "colo
 made += column("BANNER_COLOR_ITEM", "u16", "banner_color", 0) + column("BANNER_COLOR_ID", "u8", "banner_color", 1);
 made += column("SHULKER_ITEM", "u16", "shulker", 0) + column("SHULKER_COLOR", "u8", "shulker", 1);
 made += column("STEW_ITEM", "u16", "stew", 0) + column("STEW_EFFECT", "u16", "stew", 1) + column("STEW_TICKS", "u16", "stew", 2);
-made += array("DYEABLE_ITEMS", "u16", tag("minecraft:dyeable"), special);
+made += itemLists("DYEABLE_ITEMS", tag("minecraft:dyeable"), special);
 const words = (name: string, list: string[], source: string) => `/// @derived ${source}\npub const ${name}: str = "${list.join(" ")}"\n\n`;
 const bare = (name: string) => name.replace("minecraft:", "");
 made += words("EFFECT_NAMES", [...registry("mob_effect")].sort((a, b) => a[1] - b[1]).map(([name]) => bare(name)), special);

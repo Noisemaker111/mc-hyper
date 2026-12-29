@@ -35,7 +35,7 @@ pub fn inventory_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickCo
     let outside: bool = pkt.slot == 0i16 - 999i16 && pkt.mode == 0
     let dragged: bool = pkt.mode == 5
     let keyed: bool = pkt.mode == 2 && pkt.button >= 0i8 && pkt.button <= 8i8 && pkt.slot > 0i16 && !(pkt.window_id == 0u8 && (pkt.slot >= 5i16 && pkt.slot <= 8i16 || pkt.slot == 45i16))
-    if (pkt.window_id == 0u8 || pkt.slot == 0i16) && !outside && !dragged && !keyed && pkt.mode != 3 && pkt.mode != 4 && pkt.mode != 6 {
+    if (pkt.window_id == 0u8 || pkt.slot == 0i16) && !outside && !dragged && !keyed && !player_bundle_click(slots[actor_idx].conn, pkt) && pkt.mode != 3 && pkt.mode != 4 && pkt.mode != 6 {
         slots[actor_idx].conn.menu.drag.clear()
         apply_conn_container_click(mut slots[actor_idx].conn, pkt, mut host)
         return
@@ -54,7 +54,11 @@ pub fn inventory_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickCo
     let kind = if pkt.window_id == 0u8 { mc_rules.PLAYER_MENU } else { mc_rules.CRAFTING_MENU }
     let creative = slots[actor_idx].conn.game_mode == 1
     let n = cells.len()
-    let thrown = menu_transaction(kind, size, n, mut cells, mut cursor, mut slots[actor_idx].conn.menu.drag, pkt, creative, host.books.recipes)
+    let thrown = if bundle_override(mut slots[actor_idx].conn, mut host, kind, size, mut cells, mut cursor, pkt) {
+        ItemStack.empty()
+    } else {
+        menu_transaction(kind, size, n, mut cells, mut cursor, mut slots[actor_idx].conn.menu.drag, pkt, creative, host.books.recipes)
+    }
     for i in 0u64..grid { slots[actor_idx].conn.craft_grid[i] = cells[1u64 + i] }
     for i in 0u64..worn { slots[actor_idx].conn.armor[i] = cells[1u64 + grid + i] }
     for i in HOTBAR_SLOTS..PLAYER_INV_SLOTS { slots[actor_idx].conn.hotbar[i] = cells[size + i - HOTBAR_SLOTS] }
