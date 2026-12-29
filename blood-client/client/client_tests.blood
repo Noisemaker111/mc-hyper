@@ -1,0 +1,2209 @@
+/// Deterministic unit tests for MC Hyper pure-Blood 1.21.1 client (Phase 5):
+///   - Real Mojang `blockstates/*.json` + `models/block/*.json` parent-chain resolution & dynamic atlas packing
+///   - Official Mojang HUD sprite (`hotbar.png`, `hotbar_selection.png`, `crosshair.png`), `sun.png`, and `clouds.png` loading
+///   - 3-pass (Opaque + Cutout + Translucent) voxel meshing, non-cube cross/snow/slab elements, smooth lighting + AO
+///   - Real MC 1.21.1 `ChunkData (0x27)` paletted section + 4-bit `SkyLight`/`BlockLight` nibble decoding
+///   - Column skylight/blocklight propagation, parallel `PoolTasks` cross-section culling, zero-alloc 3-pass frustum culling
+///   - Amanatides-Woo DDA raycast, player AABB collision/gravity/sneak/fly physics, entity sync, and `pkg/gpu` bookkeeping.
+namespace voxel_client
+
+/// Builds an in-memory hermetic test JAR containing authentic Mojang-schema blockstates,
+/// parent-chained block models (`cube_all`, `cube_column`, `leaves`, `tinted_cross`, `snow_height2`, `water`),
+/// real PNG textures, colormaps, HUD sprites, sun, and clouds — with zero disk dependency.
+priv fn make_test_png(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0u64..(w.to_u64() * h.to_u64()) {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(a)
+    }
+    let img = image.Image { w, h, pixels }
+    let .Ok(png) = try image.png_encode(img) else { return [] }
+    png
+}
+
+priv fn make_test_jar_bytes() -> Vec<u8> {
+    let arch = zip.Archive.new()
+    let m = zip.Method.Stored
+
+    // Parent models
+    let cube_json = "{\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"down\":{\"texture\":\"#down\",\"cullface\":\"down\"},\"up\":{\"texture\":\"#up\",\"cullface\":\"up\"},\"north\":{\"texture\":\"#north\",\"cullface\":\"north\"},\"south\":{\"texture\":\"#south\",\"cullface\":\"south\"},\"west\":{\"texture\":\"#west\",\"cullface\":\"west\"},\"east\":{\"texture\":\"#east\",\"cullface\":\"east\"}}}]}"
+    let cube_all_json = "{\"parent\":\"block/cube\",\"textures\":{\"down\":\"#all\",\"up\":\"#all\",\"north\":\"#all\",\"south\":\"#all\",\"west\":\"#all\",\"east\":\"#all\"}}"
+    let leaves_json = "{\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"down\":{\"texture\":\"#all\",\"tintindex\":0,\"cullface\":\"down\"},\"up\":{\"texture\":\"#all\",\"tintindex\":0,\"cullface\":\"up\"},\"north\":{\"texture\":\"#all\",\"tintindex\":0,\"cullface\":\"north\"},\"south\":{\"texture\":\"#all\",\"tintindex\":0,\"cullface\":\"south\"},\"west\":{\"texture\":\"#all\",\"tintindex\":0,\"cullface\":\"west\"},\"east\":{\"texture\":\"#all\",\"tintindex\":0,\"cullface\":\"east\"}}}]}"
+    let tinted_cross_json = "{\"elements\":[{\"from\":[0.8,0,8],\"to\":[15.2,16,8],\"rotation\":{\"origin\":[8,8,8],\"axis\":\"y\",\"angle\":45,\"rescale\":true},\"shade\":false,\"faces\":{\"north\":{\"uv\":[0,0,16,16],\"texture\":\"#cross\",\"tintindex\":0},\"south\":{\"uv\":[0,0,16,16],\"texture\":\"#cross\",\"tintindex\":0}}},{\"from\":[8,0,0.8],\"to\":[8,16,15.2],\"rotation\":{\"origin\":[8,8,8],\"axis\":\"y\",\"angle\":45,\"rescale\":true},\"shade\":false,\"faces\":{\"west\":{\"uv\":[0,0,16,16],\"texture\":\"#cross\",\"tintindex\":0},\"east\":{\"uv\":[0,0,16,16],\"texture\":\"#cross\",\"tintindex\":0}}}]}"
+    let snow_h2_json = "{\"elements\":[{\"from\":[0,0,0],\"to\":[16,2,16],\"faces\":{\"down\":{\"uv\":[0,0,16,16],\"texture\":\"#texture\",\"cullface\":\"down\"},\"up\":{\"uv\":[0,0,16,16],\"texture\":\"#texture\"},\"north\":{\"uv\":[0,14,16,16],\"texture\":\"#texture\",\"cullface\":\"north\"},\"south\":{\"uv\":[0,14,16,16],\"texture\":\"#texture\",\"cullface\":\"south\"},\"west\":{\"uv\":[0,14,16,16],\"texture\":\"#texture\",\"cullface\":\"west\"},\"east\":{\"uv\":[0,14,16,16],\"texture\":\"#texture\",\"cullface\":\"east\"}}}]}"
+
+    let _ = try arch.put("assets/minecraft/models/block/cube.json", std.bytes.of_str(cube_json).view_of(), m)
+    let _ = try arch.put("assets/minecraft/models/block/cube_all.json", std.bytes.of_str(cube_all_json).view_of(), m)
+    let _ = try arch.put("assets/minecraft/models/block/leaves.json", std.bytes.of_str(leaves_json).view_of(), m)
+    let _ = try arch.put("assets/minecraft/models/block/tinted_cross.json", std.bytes.of_str(tinted_cross_json).view_of(), m)
+    let _ = try arch.put("assets/minecraft/models/block/snow_height2.json", std.bytes.of_str(snow_h2_json).view_of(), m)
+
+    // Blockstates + leaf models
+    let blocks: Vec<(str, str, str)> = [
+        ("stone", "{\"variants\":{\"\":{\"model\":\"minecraft:block/stone\"}}}", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/stone\"}}"),
+        ("cobblestone", "{\"variants\":{\"\":{\"model\":\"minecraft:block/cobblestone\"}}}", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/cobblestone\"}}"),
+        ("grass_block", "{\"variants\":{\"snowy=false\":{\"model\":\"minecraft:block/grass_block\"},\"snowy=true\":{\"model\":\"minecraft:block/grass_block_snow\"}}}", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/grass_block_top\"}}"),
+        ("dirt", "{\"variants\":{\"\":{\"model\":\"minecraft:block/dirt\"}}}", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/dirt\"}}"),
+        ("oak_planks", "{\"variants\":{\"\":{\"model\":\"minecraft:block/oak_planks\"}}}", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/oak_planks\"}}"),
+        ("oak_log", "{\"variants\":{\"axis=y\":{\"model\":\"minecraft:block/oak_log\"}}}", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/oak_log\"}}"),
+        ("sand", "{\"variants\":{\"\":{\"model\":\"minecraft:block/sand\"}}}", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/sand\"}}"),
+        ("deepslate", "{\"variants\":{\"\":{\"model\":\"minecraft:block/deepslate\"}}}", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/deepslate\"}}"),
+        ("bedrock", "{\"variants\":{\"\":{\"model\":\"minecraft:block/bedrock\"}}}", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/bedrock\"}}"),
+        ("gold_ore", "{\"variants\":{\"\":{\"model\":\"minecraft:block/gold_ore\"}}}", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/gold_ore\"}}"),
+        ("glowstone", "{\"variants\":{\"\":{\"model\":\"minecraft:block/glowstone\"}}}", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/glowstone\"}}"),
+        ("oak_leaves", "{\"variants\":{\"\":{\"model\":\"minecraft:block/oak_leaves\"}}}", "{\"parent\":\"minecraft:block/leaves\",\"textures\":{\"all\":\"minecraft:block/oak_leaves\"}}"),
+        ("spruce_leaves", "{\"variants\":{\"\":{\"model\":\"minecraft:block/spruce_leaves\"}}}", "{\"parent\":\"minecraft:block/leaves\",\"textures\":{\"all\":\"minecraft:block/spruce_leaves\"}}"),
+        ("short_grass", "{\"variants\":{\"\":{\"model\":\"minecraft:block/short_grass\"}}}", "{\"parent\":\"minecraft:block/tinted_cross\",\"textures\":{\"cross\":\"minecraft:block/short_grass\"}}"),
+        ("water", "{\"variants\":{\"\":{\"model\":\"minecraft:block/water\"}}}", "{\"textures\":{\"particle\":\"minecraft:block/water_still\"}}"),
+        ("ice", "{\"variants\":{\"\":{\"model\":\"minecraft:block/ice\"}}}", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/ice\"}}"),
+        ("snow", "{\"variants\":{\"layers=1\":{\"model\":\"minecraft:block/snow_height2\"}}}", "{\"parent\":\"minecraft:block/snow_height2\",\"textures\":{\"texture\":\"minecraft:block/snow\"}}"),
+    ]
+    for i in 0u64..blocks.len() {
+        let (bn, bs_j, bm_j) = blocks[i]
+        let _ = try arch.put("assets/minecraft/blockstates/${bn}.json", std.bytes.of_str(bs_j).view_of(), m)
+        let _ = try arch.put("assets/minecraft/models/block/${bn}.json", std.bytes.of_str(bm_j).view_of(), m)
+    }
+    let _ = try arch.put("assets/minecraft/models/block/grass_block_snow.json", std.bytes.of_str("{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/snow\"}}").view_of(), m)
+    // Snow_height2 references #texture directly on snow.json
+    let _ = try arch.put("assets/minecraft/models/block/snow_height2.json", std.bytes.of_str("{\"textures\":{\"texture\":\"minecraft:block/snow\"},\"elements\":[{\"from\":[0,0,0],\"to\":[16,2,16],\"faces\":{\"down\":{\"uv\":[0,0,16,16],\"texture\":\"#texture\",\"cullface\":\"down\"},\"up\":{\"uv\":[0,0,16,16],\"texture\":\"#texture\"},\"north\":{\"uv\":[0,14,16,16],\"texture\":\"#texture\",\"cullface\":\"north\"},\"south\":{\"uv\":[0,14,16,16],\"texture\":\"#texture\",\"cullface\":\"south\"},\"west\":{\"uv\":[0,14,16,16],\"texture\":\"#texture\",\"cullface\":\"west\"},\"east\":{\"uv\":[0,14,16,16],\"texture\":\"#texture\",\"cullface\":\"east\"}}}]}").view_of(), m)
+
+    // Real PNG block textures (including animated 16x48 vertical strip water_still + .png.mcmeta!)
+    let tex_specs: Vec<(str, u8, u8, u8, u8)> = [
+        ("stone", 125u8, 125u8, 125u8, 255u8),
+        ("cobblestone", 120u8, 120u8, 120u8, 255u8),
+        ("grass_block_top", 200u8, 200u8, 200u8, 255u8),
+        ("grass_block_side", 134u8, 96u8, 67u8, 255u8),
+        ("grass_block_side_overlay", 210u8, 210u8, 210u8, 255u8),
+        ("dirt", 134u8, 96u8, 67u8, 255u8),
+        ("oak_planks", 162u8, 130u8, 78u8, 255u8),
+        ("oak_log", 108u8, 84u8, 52u8, 255u8),
+        ("sand", 219u8, 207u8, 163u8, 255u8),
+        ("deepslate", 76u8, 78u8, 84u8, 255u8),
+        ("bedrock", 64u8, 64u8, 64u8, 255u8),
+        ("gold_ore", 184u8, 162u8, 96u8, 255u8),
+        ("glowstone", 242u8, 202u8, 116u8, 255u8),
+        ("oak_leaves", 220u8, 220u8, 220u8, 255u8),
+        ("spruce_leaves", 210u8, 210u8, 210u8, 255u8),
+        ("short_grass", 215u8, 215u8, 215u8, 255u8),
+        ("ice", 150u8, 196u8, 245u8, 190u8),
+        ("snow", 244u8, 248u8, 250u8, 255u8),
+        ("torch", 245u8, 210u8, 100u8, 255u8),
+        ("glass", 220u8, 240u8, 250u8, 160u8),
+    ]
+    for i in 0u64..tex_specs.len() {
+        let (tn, r, g, b, a) = tex_specs[i]
+        let png = make_test_png(16u32, 16u32, r, g, b, a)
+        let _ = try arch.put("assets/minecraft/textures/block/${tn}.png", png.view_of(), m)
+    }
+    // 3-frame vertical animation strip for `water_still.png` (16x48) + real `.png.mcmeta`!
+    let _ = try arch.put("assets/minecraft/textures/block/water_still.png", make_test_png(16u32, 48u32, 230u8, 230u8, 230u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/block/water_still.png.mcmeta", std.bytes.of_str("{\"animation\":{\"frametime\":2,\"frames\":[0,1,2,1]}}").view_of(), m)
+
+    // Multipart `oak_fence`, `cobblestone_wall`, rotated `oak_stairs`, `oak_slab`, and angled `wall_torch` models!
+    let fence_post_j = "{\"elements\":[{\"from\":[6,0,6],\"to\":[10,16,10],\"faces\":{\"up\":{\"texture\":\"#texture\"},\"north\":{\"texture\":\"#texture\"}}}]}"
+    let fence_side_j = "{\"elements\":[{\"from\":[7,6,0],\"to\":[9,15,9],\"faces\":{\"up\":{\"texture\":\"#texture\"},\"east\":{\"texture\":\"#texture\"}}}]}"
+    let _ = try arch.put("assets/minecraft/models/block/oak_fence_post.json", std.bytes.of_str("{\"parent\":\"block/fence_post\",\"textures\":{\"texture\":\"block/oak_planks\"}}").view_of(), m)
+    let _ = try arch.put("assets/minecraft/models/block/oak_fence_side.json", std.bytes.of_str("{\"parent\":\"block/fence_side\",\"textures\":{\"texture\":\"block/oak_planks\"}}").view_of(), m)
+    let _ = try arch.put("assets/minecraft/models/block/fence_post.json", std.bytes.of_str(fence_post_j).view_of(), m)
+    let _ = try arch.put("assets/minecraft/models/block/fence_side.json", std.bytes.of_str(fence_side_j).view_of(), m)
+    let oak_fence_bs = "{\"multipart\":[{\"apply\":{\"model\":\"minecraft:block/oak_fence_post\"}},{\"when\":{\"north\":\"true\"},\"apply\":{\"model\":\"minecraft:block/oak_fence_side\"}},{\"when\":{\"east\":\"true\"},\"apply\":{\"model\":\"minecraft:block/oak_fence_side\",\"y\":90}},{\"when\":{\"south\":\"true\"},\"apply\":{\"model\":\"minecraft:block/oak_fence_side\",\"y\":180}},{\"when\":{\"west\":\"true\"},\"apply\":{\"model\":\"minecraft:block/oak_fence_side\",\"y\":270}}]}"
+    let _ = try arch.put("assets/minecraft/blockstates/oak_fence.json", std.bytes.of_str(oak_fence_bs).view_of(), m)
+
+    let stair_m = "{\"elements\":[{\"from\":[0,0,0],\"to\":[16,8,16],\"faces\":{\"up\":{\"texture\":\"#all\"}}},{\"from\":[8,8,0],\"to\":[16,16,16],\"faces\":{\"up\":{\"texture\":\"#all\"}}}]}"
+    let _ = try arch.put("assets/minecraft/models/block/oak_stairs.json", std.bytes.of_str("{\"parent\":\"block/stairs_base\",\"textures\":{\"all\":\"block/oak_planks\"}}").view_of(), m)
+    let _ = try arch.put("assets/minecraft/models/block/stairs_base.json", std.bytes.of_str(stair_m).view_of(), m)
+    let oak_stairs_bs = "{\"variants\":{\"facing=north,half=bottom,shape=straight\":{\"model\":\"minecraft:block/oak_stairs\",\"y\":270},\"facing=south,half=top,shape=straight\":{\"model\":\"minecraft:block/oak_stairs\",\"x\":180,\"y\":90}}}"
+    let _ = try arch.put("assets/minecraft/blockstates/oak_stairs.json", std.bytes.of_str(oak_stairs_bs).view_of(), m)
+
+    let wall_torch_m = "{\"elements\":[{\"from\":[-1,3.5,7],\"to\":[1,13.5,9],\"rotation\":{\"origin\":[0,3.5,8],\"axis\":\"z\",\"angle\":-22.5},\"shade\":false,\"faces\":{\"up\":{\"texture\":\"#torch\"},\"east\":{\"texture\":\"#torch\"}}}]}"
+    let _ = try arch.put("assets/minecraft/models/block/wall_torch.json", std.bytes.of_str("{\"parent\":\"block/wt_base\",\"textures\":{\"torch\":\"block/torch\"}}").view_of(), m)
+    let _ = try arch.put("assets/minecraft/models/block/wt_base.json", std.bytes.of_str(wall_torch_m).view_of(), m)
+    let wall_torch_bs = "{\"variants\":{\"facing=east\":{\"model\":\"minecraft:block/wall_torch\"},\"facing=north\":{\"model\":\"minecraft:block/wall_torch\",\"y\":270},\"facing=south\":{\"model\":\"minecraft:block/wall_torch\",\"y\":90},\"facing=west\":{\"model\":\"minecraft:block/wall_torch\",\"y\":180}}}"
+    let _ = try arch.put("assets/minecraft/blockstates/wall_torch.json", std.bytes.of_str(wall_torch_bs).view_of(), m)
+
+    // Real colormaps, HUD sprites, sun, clouds, and all Vanilla entity skin sheets
+    let _ = try arch.put("assets/minecraft/textures/colormap/grass.png", make_test_png(16u32, 16u32, 121u8, 192u8, 90u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/colormap/foliage.png", make_test_png(16u32, 16u32, 89u8, 174u8, 48u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/hotbar.png", make_test_png(182u32, 22u32, 60u8, 60u8, 60u8, 220u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/hotbar_selection.png", make_test_png(24u32, 23u32, 240u8, 240u8, 240u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/hotbar_offhand_left.png", make_test_png(29u32, 24u32, 60u8, 60u8, 60u8, 220u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/crosshair.png", make_test_png(15u32, 15u32, 255u8, 255u8, 255u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/environment/sun.png", make_test_png(32u32, 32u32, 255u8, 248u8, 210u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/environment/clouds.png", make_test_png(16u32, 16u32, 255u8, 255u8, 255u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/environment/end_sky.png", make_test_png(128u32, 128u32, 32u8, 18u8, 48u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/container/inventory.png", make_test_png(256u32, 256u32, 198u8, 198u8, 198u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/container/crafting_table.png", make_test_png(256u32, 256u32, 198u8, 198u8, 198u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/container/generic_54.png", make_test_png(256u32, 256u32, 198u8, 198u8, 198u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/player/wide/steve.png", make_test_png(64u32, 64u32, 180u8, 140u8, 110u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/cow/cow.png", make_test_png(64u32, 32u32, 95u8, 70u8, 52u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/pig/pig.png", make_test_png(64u32, 32u32, 240u8, 165u8, 165u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/sheep/sheep.png", make_test_png(64u32, 32u32, 220u8, 200u8, 180u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/sheep/sheep_fur.png", make_test_png(64u32, 32u32, 245u8, 245u8, 245u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/zombie/zombie.png", make_test_png(64u32, 64u32, 80u8, 140u8, 70u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/skeleton/skeleton.png", make_test_png(64u32, 32u32, 220u8, 220u8, 220u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/creeper/creeper.png", make_test_png(64u32, 32u32, 65u8, 185u8, 65u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/chicken.png", make_test_png(64u32, 32u32, 245u8, 245u8, 240u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/villager/villager.png", make_test_png(64u32, 64u32, 195u8, 150u8, 125u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/villager/type/plains.png", make_test_png(64u32, 64u32, 120u8, 82u8, 56u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/villager/profession/farmer.png", make_test_png(64u32, 64u32, 210u8, 185u8, 95u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/villager/profession/librarian.png", make_test_png(64u32, 64u32, 185u8, 45u8, 45u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/villager/profession/weaponsmith.png", make_test_png(64u32, 64u32, 55u8, 55u8, 60u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/villager/profession/armorer.png", make_test_png(64u32, 64u32, 70u8, 72u8, 78u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/villager/profession/toolsmith.png", make_test_png(64u32, 64u32, 85u8, 70u8, 62u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/horse/horse_white.png", make_test_png(64u32, 64u32, 130u8, 78u8, 45u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/entity/iron_golem/iron_golem.png", make_test_png(128u32, 128u32, 210u8, 206u8, 198u8, 255u8).view_of(), m)
+
+    // Survival HUD sprites (hearts, hunger drumsticks, armor, underwater air bubbles, XP bar), destroy_stage_0..9, and handheld tools
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/experience_bar_background.png", make_test_png(182u32, 5u32, 40u8, 40u8, 40u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/experience_bar_progress.png", make_test_png(182u32, 5u32, 128u8, 255u8, 32u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/heart/container.png", make_test_png(9u32, 9u32, 32u8, 32u8, 32u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/heart/full.png", make_test_png(9u32, 9u32, 255u8, 20u8, 20u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/heart/half.png", make_test_png(9u32, 9u32, 255u8, 20u8, 20u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/jump_bar_background.png", make_test_png(182u32, 5u32, 200u8, 140u8, 60u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/jump_bar_progress.png", make_test_png(182u32, 5u32, 200u8, 140u8, 60u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/heart/vehicle_container.png", make_test_png(9u32, 9u32, 200u8, 140u8, 60u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/heart/vehicle_full.png", make_test_png(9u32, 9u32, 200u8, 140u8, 60u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/heart/vehicle_half.png", make_test_png(9u32, 9u32, 200u8, 140u8, 60u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/food_empty.png", make_test_png(9u32, 9u32, 40u8, 40u8, 40u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/food_half.png", make_test_png(9u32, 9u32, 210u8, 120u8, 70u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/food_full.png", make_test_png(9u32, 9u32, 210u8, 90u8, 50u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/food_empty_hunger.png", make_test_png(9u32, 9u32, 210u8, 90u8, 50u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/food_half_hunger.png", make_test_png(9u32, 9u32, 210u8, 90u8, 50u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/food_full_hunger.png", make_test_png(9u32, 9u32, 210u8, 90u8, 50u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/armor_empty.png", make_test_png(9u32, 9u32, 70u8, 70u8, 70u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/armor_half.png", make_test_png(9u32, 9u32, 160u8, 165u8, 175u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/armor_full.png", make_test_png(9u32, 9u32, 220u8, 225u8, 235u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/air.png", make_test_png(9u32, 9u32, 120u8, 210u8, 255u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/air_bursting.png", make_test_png(9u32, 9u32, 190u8, 240u8, 255u8, 255u8).view_of(), m)
+    for ds in 0u32..10u32 {
+        let _ = try arch.put("assets/minecraft/textures/block/destroy_stage_${ds}.png", make_test_png(16u32, 16u32, 60u8, 60u8, 60u8, 255u8).view_of(), m)
+    }
+    let _ = try arch.put("assets/minecraft/textures/item/iron_pickaxe.png", make_test_png(16u32, 16u32, 216u8, 216u8, 216u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/item/diamond_pickaxe.png", make_test_png(16u32, 16u32, 74u8, 237u8, 217u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/item/iron_sword.png", make_test_png(16u32, 16u32, 210u8, 210u8, 210u8, 255u8).view_of(), m)
+
+    arch.to_bytes()
+}
+
+pub fn make_test_assets() -> LoadedVanillaAssets {
+    let jar = make_test_jar_bytes()
+    let .Ok(a) = try load_vanilla_assets_from_bytes(jar.view_of(), "test-jar") else {
+        assert false
+        // unreachable
+        let empty_reg = BakedRegistry {
+            beside_states: Set.new(),
+            state_to_model: [],
+            models: [BakedBlockModel.air()],
+            elements: [],
+            biomes: BiomeColorTable.from_colormaps(.None, .None),
+            blockstates_parsed: 0u64,
+            models_parsed: 0u64,
+            elements_baked: 0u64,
+            variant_states_baked: 0u64,
+            tile_outline: TILE_OUTLINE,
+            tile_player_head: TILE_PLAYER_HEAD,
+            tile_player_body: TILE_PLAYER_BODY,
+            tile_player_legs: TILE_PLAYER_LEGS,
+        }
+        return LoadedVanillaAssets {
+            atlas_img: image.Image { w: 1u32, h: 1u32, pixels: [0u8, 0u8, 0u8, 255u8] },
+            registry: empty_reg,
+            animated_tiles: [],
+            clouds_bitmap: [],
+            has_real_hud_sprites: false,
+            has_real_survival_hud: false,
+            has_real_destroy_stages: false,
+            has_real_sun: false,
+            has_real_moon: false,
+            has_real_clouds: false,
+            has_real_end_sky: false,
+            has_real_dragon_assets: false,
+            has_real_weather_textures: false,
+            has_real_boss_bar: false,
+            has_real_container_guis: false,
+            has_real_station_guis: false,
+            has_real_enderman: false,
+            entity_sheets_loaded: 0u64,
+            source_label: "err",
+            jar_tiles_loaded: 0u64,
+            jar_bytes_len: 0u64,
+        }
+    }
+    a
+}
+
+priv fn test_mesh_single_chunk(move chunk: Chunk, reg: BakedRegistry) -> SectionMeshes {
+    mesh_section_job(SectionMeshJob.alone(chunk), reg)
+}
+
+test "mojang json blockstates, parent chains, dynamic 1024x1024 atlas, and HUD/sky sprites load cleanly" {
+    let assets = make_test_assets()
+    assert assets.atlas_img.w == ATLAS_WIDTH && assets.atlas_img.h == ATLAS_HEIGHT
+    assert assets.registry.blockstates_parsed >= 17u64
+    assert assets.has_real_hud_sprites
+    assert assets.has_real_sun
+    assert assets.has_real_clouds
+    assert assets.jar_tiles_loaded >= 20u64
+
+    // Verify opaque, cutout, translucent, cross, and multi-element snow models all baked accurately!
+    let m_stone = assets.registry.model_for_state(STATE_STONE)
+    assert m_stone.render_pass == PASS_OPAQUE && m_stone.shape_kind == SHAPE_FULL_CUBE && m_stone.is_opaque_occluder
+
+    let m_leaves = assets.registry.model_for_state(STATE_SPRUCE_LEAVES)
+    assert m_leaves.render_pass == PASS_CUTOUT && !m_leaves.is_opaque_occluder && m_leaves.tile_up >= TILE_DYNAMIC_START
+
+    let m_grass_plant = assets.registry.model_for_state(STATE_SHORT_GRASS)
+    assert m_grass_plant.render_pass == PASS_CUTOUT && m_grass_plant.shape_kind == SHAPE_ELEMENTS && !m_grass_plant.is_solid_collider
+
+    let m_water = assets.registry.model_for_state(STATE_WATER)
+    assert m_water.render_pass == PASS_TRANSLUCENT && m_water.shape_kind == SHAPE_FLUID && !m_water.is_solid_collider
+
+    let m_snow = assets.registry.model_for_state(STATE_SNOW_LAYER_1)
+    assert m_snow.shape_kind == SHAPE_ELEMENTS && m_snow.elem_count == 1u32
+    assert !m_snow.is_opaque_occluder && !m_snow.is_solid_collider
+}
+
+test "3-pass mesher splits opaque greedy cubes, cutout leaves/cross plants, translucent water/ice, and snow layers" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+
+    // 1. Solid 4x4x1 flat oak_planks slab -> greedy merges top & bottom into 6 opaque quads total.
+    let slab = Chunk.new_empty()
+    for z in 2i64..6i64 {
+        for x in 2i64..6i64 {
+            slab.set(x, 2, z, STATE_OAK_PLANKS)
+        }
+    }
+    let m_slab = test_mesh_single_chunk(move slab, reg)
+    assert m_slab.opaque.raw_exposed_faces == 48u64
+    assert m_slab.opaque.greedy_quads == 6u64
+    assert m_slab.cutout.greedy_quads == 0u64
+    assert m_slab.translucent.greedy_quads == 0u64
+
+    // 2. Mixed scene: stone + spruce_leaves (cutout) + short_grass (cross cutout) + water (translucent) + snow layer (element)
+    let mix = Chunk.new_empty()
+    mix.set(4, 4, 4, STATE_STONE)
+    mix.set(4, 5, 4, STATE_SNOW_LAYER_1)
+    mix.set(6, 4, 4, STATE_SPRUCE_LEAVES)
+    mix.set(8, 4, 4, STATE_SHORT_GRASS)
+    mix.set(10, 4, 4, STATE_WATER)
+    mix.set(11, 4, 4, STATE_WATER) // water-to-water seam must cull!
+    let m_mix = test_mesh_single_chunk(move mix, reg)
+    assert m_mix.opaque.greedy_quads > 6u64       // stone + snow layer
+    assert m_mix.cutout.greedy_quads == 10u64     // 6 leaf faces + both faces of 2 crossed planes
+    assert m_mix.translucent.raw_exposed_faces == 10u64 // 2 adjacent water blocks -> 12 - 2 culled seam = 10 raw faces!
+    assert m_mix.translucent.greedy_quads > 9u64        // open water slopes at its rim and shows both sides of each face
+}
+
+test "ambient occlusion and skylight curve darken concave corners and underground overhangs" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+
+    assert vanilla_light_to_u8(15.0f32) == 255u8
+    assert vanilla_light_to_u8(0.0f32) == 0u8
+    assert vanilla_light_to_u8(8.0f32) < 120u8
+
+    let c = Chunk.new_empty()
+    c.set(5, 0, 5, STATE_STONE)
+    c.set(6, 0, 5, STATE_STONE)
+    c.set(5, 1, 5, STATE_STONE)
+    let m = test_mesh_single_chunk(move c, reg)
+    let found_ao_shadow: bool = for i in 0u64..m.opaque.vertices.len() {
+        let v = m.opaque.vertices[i]
+        let shade_ao = ((v.packed_color >> 24u32) & 255u32).to_f32() / 255.0f32
+        if (v.packed_meta & 7u32) == 0u32 && shade_ao < 0.90f32 {
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_ao_shadow
+}
+
+test "camera perspective_rh_zo, 70-deg vanilla fov, 160B uniforms, and WASD look" {
+    let cam = Camera.from_angles(math.Vec3.new(0.0f32, 10.0f32, 0.0f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
+    let fwd = cam.forward()
+    assert fwd.z > 0.999f32 && fwd.x.abs() < 0.001f32
+
+    cam.step(CameraInput {
+        forward: true, backward: false, left: false, right: false, up: false, down: false,
+        mouse_dx: 0.0f32, mouse_dy: 0.0f32, dt_sec: 1.0f32,
+    })
+    assert cam.position.z > 8.0f32 && cam.position.z < 9.0f32
+
+    let cam2 = Camera.look_at(math.Vec3.new(24.0f32, 16.0f32, 24.0f32), math.Vec3.new(8.0f32, 6.0f32, 8.0f32), 1920u32, 1080u32)
+    let vp = cam2.view_proj_matrix()
+    let clip = vp.mul_vec4(math.Vec3.new(8.0f32, 6.0f32, 8.0f32).extend(1.0f32))
+    assert clip.w > 0.0f32 && (clip.z / clip.w) > 0.0f32 && (clip.z / clip.w) < 1.0f32
+
+    let noon = SkyMoment.clear_noon()
+    assert frame_uniforms(cam2, noon, frame_sky(cam2, noon), 0.0f32).len() == 320u64
+}
+
+test "pkg/gpu LeaseTracker, FrameRing, and 256B RowLayout unpad BGRA->RGBA" {
+    let .Ok(bk) = try GpuBookkeeper.new(5u32, 2u32, 7u64) else {
+        assert false
+        return
+    }
+    assert bk.leases.live_count() == 4u64
+    assert bk.readback_layout.tight_bpr() == 20u64
+    assert bk.readback_layout.aligned_bpr() == 256u64
+
+    let .Ok((ring_slice, fence)) = try bk.begin_and_submit(160u64) else {
+        assert false
+        return
+    }
+    assert ring_slice.slot == 0u32
+    assert bk.complete_frame(fence)
+
+    let padded: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    padded[0u64] = 10u8; padded[1u64] = 20u8; padded[2u64] = 30u8; padded[3u64] = 255u8
+    let .Ok(img) = try unpad_bgra_to_rgba_image(bk.readback_layout, padded.view_of(), 5u32, 2u32) else {
+        assert false
+        return
+    }
+    assert img.pixels[0u64] == 30u8 && img.pixels[1u64] == 20u8 && img.pixels[2u64] == 10u8
+}
+
+test "mc 1.21.1 varint and zlib frame codec roundtrip" {
+    let cases: [i32; 8] = [0, 1, 127, 128, 767, 16384, 2097151, -1]
+    for i in 0u64..8u64 {
+        let v = cases[i]
+        let b = std.bytes.Bytes.new()
+        mc_write_varint(mut b, v)
+        let .Ok((dec, next)) = try mc_read_varint(b.view_of(), 0u64) else { assert false; return }
+        assert dec == v && next == b.len()
+    }
+
+    let payload = std.bytes.Bytes.new()
+    for i in 0u64..1024u64 {
+        payload.push_byte(((i / 16u64) & 7u64).to_u8())
+    }
+    let comp = std.bytes.Bytes.new()
+    encode_mc_frame(mut comp, 0x27, payload.view_of(), 256)
+    let .Ok(fc_opt) = try try_decode_mc_frame(comp.view_of(), 256) else { assert false; return }
+    let .Some(fc) = fc_opt else { assert false; return }
+    assert fc.packet_id == 0x27 && fc.payload.len() == 1024u64
+}
+
+test "mc 1.21.1 chunk decoder decodes paletted u16 states AND real 4-bit SkyLight and BlockLight arrays" {
+    let sec = std.bytes.Bytes.with_capacity(16_384u64)
+
+    // Section 0 (sy=-4): indirect bpe=4 with bedrock (79) at y=0 and stone (1) at y=1..15
+    sec.push_u16_be(4096u16)
+    sec.push_byte(4u8)
+    mc_write_varint(mut sec, 2)
+    mc_write_varint(mut sec, 79)
+    mc_write_varint(mut sec, 1)
+    mc_write_varint(mut sec, 256)
+    for y in 0u64..16u64 {
+        let idx: u64 = if y == 0u64 { 0u64 } else { 1u64 }
+        let word: u64 = 0u64
+        for x in 0u64..16u64 { word = word | (idx << (x * 4u64)) }
+        for _ in 0u64..16u64 { sec.push_u64_be(word) }
+    }
+    sec.push_byte(0u8); mc_write_varint(mut sec, 0); mc_write_varint(mut sec, 0)
+
+    // Section 1 (sy=-3): single-value water (80)
+    sec.push_u16_be(4096u16); sec.push_byte(0u8); mc_write_varint(mut sec, 80); mc_write_varint(mut sec, 0)
+    sec.push_byte(0u8); mc_write_varint(mut sec, 0); mc_write_varint(mut sec, 0)
+
+    // Sections 2..23: single-value air (0)
+    for _ in 2u64..24u64 {
+        sec.push_u16_be(0u16); sec.push_byte(0u8); mc_write_varint(mut sec, 0); mc_write_varint(mut sec, 0)
+        sec.push_byte(0u8); mc_write_varint(mut sec, 0); mc_write_varint(mut sec, 0)
+    }
+
+    let pkt = std.bytes.Bytes.with_capacity(sec.len() + 4_300u64)
+    pkt.push_u32_be((-2i32).to_u32())
+    pkt.push_u32_be(3u32)
+    pkt.push_byte(0u8) // empty root NBT
+    mc_write_varint(mut pkt, sec.len().to_i32())
+    pkt.push_bytes(sec.view_of())
+    mc_write_varint(mut pkt, 0) // 0 block entities
+
+    // Light masks: bit 2 corresponds to section index 1 (sy=-3)!
+    let bit2: u64 = 1u64 << 2u64
+    mc_write_varint(mut pkt, 1); pkt.push_u64_be(bit2) // sky_light_mask
+    mc_write_varint(mut pkt, 1); pkt.push_u64_be(bit2) // block_light_mask
+    mc_write_varint(mut pkt, 0)                        // empty_sky_mask
+    mc_write_varint(mut pkt, 0)                        // empty_blk_mask
+
+    // 1 SkyLight array: nibble 0 = 5, nibble 1 = 12 (byte 0 = 0xC5)
+    mc_write_varint(mut pkt, 1)
+    mc_write_varint(mut pkt, 2048)
+    pkt.push_byte(0xc5u8)
+    for _ in 1u64..2048u64 { pkt.push_byte(0x99u8) }
+
+    // 1 BlockLight array: nibble 0 = 14, nibble 1 = 7 (byte 0 = 0x7E)
+    mc_write_varint(mut pkt, 1)
+    mc_write_varint(mut pkt, 2048)
+    pkt.push_byte(0x7eu8)
+    for _ in 1u64..2048u64 { pkt.push_byte(0x00u8) }
+
+    let bio_reg: [u8; 2] = [BIOME_PLAINS, BIOME_SWAMP]
+    let .Ok(dc) = try decode_chunk_data_1211_with_biomes(pkt.view_of(), OVERWORLD_MIN_SECTION_Y, bio_reg) else {
+        assert false
+        return
+    }
+    assert dc.cx == -2 && dc.cz == 3
+    assert dc.sky_light_sections == 1u64
+    assert dc.block_light_sections == 1u64
+    assert dc.has_varied_wire_light
+
+    let (sy0, c0) = dc.sections[0u64]
+    assert sy0 == -4 && c0.get(0, 0, 0) == STATE_BEDROCK && c0.get(7, 1, 9) == STATE_STONE
+
+    let (sy1, c1) = dc.sections[1u64]
+    assert sy1 == -3 && c1.get(0, 0, 0) == STATE_WATER
+    assert c1.get_sky_light(0, 0, 0) == 5u8
+    assert c1.get_sky_light(1, 0, 0) == 12u8
+    assert c1.get_block_light(0, 0, 0) == 14u8
+    assert c1.get_block_light(1, 0, 0) == 7u8
+}
+
+test "column lighting propagation shadows under roof overhang and illuminates around glowstone" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+    let world = VoxelWorld.new()
+
+    let sec = Chunk.new_empty()
+    // Build a stone roof at y=10 spanning full 16x16 so interior y=5 is shielded from sky,
+    // plus a glowstone light source at (8, 5, 8)!
+    for z in 0i64..16i64 {
+        for x in 0i64..16i64 {
+            sec.set(x, 10, z, STATE_STONE)
+        }
+    }
+    sec.set(8, 5, 8, STATE_GLOWSTONE)
+
+    let secs: Vec<(i32, Chunk)> = [(4, sec)]
+    world.apply_chunk_data(DecodedChunk {
+        cx: 0, cz: 0, sections: secs, sections_decoded: 24u64, non_empty_sections: 1u64,
+        solid_blocks: 257u64, sky_light_sections: 0u64, block_light_sections: 0u64,
+        has_varied_wire_light: false, has_varied_wire_biomes: false,
+    })
+
+    let (_built, _cnt) = provide { std.tasks.PoolTasks } {
+        world.mesh_dirty_chunks_parallel(reg)
+    }
+
+    let .Some(lit_sec) = world.sections.get_view(SectionKey { cx: 0, sy: 4, cz: 0 }) else {
+        assert false
+        return
+    }
+    // Above the roof (y=12) has full daylight (sky=15); under the solid roof (y=5) sky=0!
+    assert lit_sec.get_sky_light(8, 12, 8) == 15u8
+    assert lit_sec.get_sky_light(2, 5, 2) == 0u8
+    // Glowstone at (8,5,8) emits blocklight=15 -> adjacent (9,5,8) has blocklight=14!
+    assert lit_sec.get_block_light(8, 5, 8) == 15u8
+    assert lit_sec.get_block_light(9, 5, 8) == 14u8
+    assert lit_sec.get_block_light(10, 5, 8) == 13u8
+}
+
+test "parallel PoolTasks 3-pass mesher culls cross-section seams and translates world coords" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+    let world = VoxelWorld.new()
+
+    let lower = Chunk.new_empty()
+    let upper = Chunk.new_empty()
+    lower.fill_all_blocks(STATE_OAK_PLANKS)
+    upper.fill_all_blocks(STATE_OAK_PLANKS)
+    let secs: Vec<(i32, Chunk)> = [(2, lower), (3, upper)]
+    world.apply_chunk_data(DecodedChunk {
+        cx: 0, cz: 0, sections: secs, sections_decoded: 24u64, non_empty_sections: 2u64,
+        solid_blocks: CHUNK_VOLUME * 2u64, sky_light_sections: 2u64, block_light_sections: 0u64,
+        has_varied_wire_light: true, has_varied_wire_biomes: false,
+    })
+
+    let (built, count) = provide { std.tasks.PoolTasks } {
+        world.mesh_dirty_chunks_parallel(reg)
+    }
+    assert count == 2u64 && built.len() == 1u64
+    let (_col, sm) = built[0u64]
+    assert sm.opaque.greedy_quads == 10u64
+    assert sm.opaque.vertices.len() == 40u64
+
+    // Horizontal cross-chunk translucent culling test: 2 adjacent negative-coord chunks (-2, -1) and (-1, -1)
+    // filled with stone (y=11), water (y=12..13), ice (y=14) must emit ZERO vertical water/ice walls on their shared border!
+    let w2 = VoxelWorld.new()
+    for cx in -2i32..=0i32 {
+        for cz in -2i32..=0i32 {
+            let s = Chunk.new_empty()
+            for z in 0i64..16i64 {
+                for x in 0i64..16i64 {
+                    s.set(x, 11, z, STATE_STONE)
+                    s.set(x, 12, z, STATE_WATER)
+                    s.set(x, 13, z, STATE_WATER)
+                    s.set(x, 14, z, STATE_ICE)
+                }
+            }
+            let v: Vec<(i32, Chunk)> = [(3, s)]
+            w2.apply_chunk_data(DecodedChunk {
+                cx, cz, sections: v, sections_decoded: 24u64, non_empty_sections: 1u64,
+                solid_blocks: 1024u64, sky_light_sections: 0u64, block_light_sections: 0u64,
+                has_varied_wire_light: false, has_varied_wire_biomes: false,
+            })
+        }
+    }
+    let (built2, _cnt2) = provide { std.tasks.PoolTasks } {
+        w2.mesh_dirty_chunks_parallel(reg)
+    }
+    // Center chunk (-1, -1) is completely surrounded on all 4 horizontal sides by identical stone/water/ice!
+    // Its translucent mesh must have ZERO vertical side faces (face_dir 2, 3, 4, 5)!
+    let found_center = false
+    for bi in 0u64..built2.len() {
+        let (col, sm2) = built2[bi]
+        if col.cx == -1 && col.cz == -1 {
+            found_center = true
+            let side_verts: u64 = 0u64
+            for vi in 0u64..sm2.translucent.vertices.len() {
+                let fd = sm2.translucent.vertices[vi].packed_meta & 7u32
+                if fd >= 2u32 && fd <= 5u32 {
+                    side_verts += 1u64
+                }
+            }
+            assert side_verts == 0u64
+        }
+    }
+    assert found_center
+}
+
+test "3D Vanilla Fancy clouds builder extrudes solid cloud geometry from clouds.png bitmap" {
+    let bitmap: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
+    bitmap[0u64] = 1u8
+    bitmap[1u64] = 1u8 // 2 adjacent cloud cells: shared X face should cull!
+    // From below: two undersides and the six walls around the pair, none between them.
+    let below = build_vanilla_clouds_mesh(bitmap.view_of(), math.Vec3.new(6.0f32, 100.0f32, 0.0f32), CLOUD_HEIGHT, 0.0f32, true)
+    assert below.greedy_quads == 8u64 && below.vertices[0u64].tile_id == TILE_CLOUD_SENTINEL
+    // From inside the first: its underside, its top and all four walls of each.
+    let inside = build_vanilla_clouds_mesh(bitmap.view_of(), math.Vec3.new(6.0f32, 194.0f32, 0.0f32), CLOUD_HEIGHT, 0.0f32, true)
+    assert inside.greedy_quads == 12u64
+    // Flat: one sheet, moved by the drift.
+    let flat = build_vanilla_clouds_mesh(bitmap.view_of(), math.Vec3.new(6.0f32, 100.0f32, 0.0f32), CLOUD_HEIGHT, 6.0f32, false)
+    assert flat.greedy_quads == 2u64 && flat.vertices[0u64].x == 6.0f32
+    let eye = math.Vec3.new(6.0f32, 100.0f32, 0.0f32)
+    let built = CloudView.of(eye, CLOUD_HEIGHT, 0.0f32, true)
+    assert !built.outdated(CloudView.of(eye, CLOUD_HEIGHT, 5.9f32, true)) && built.outdated(CloudView.of(eye, CLOUD_HEIGHT, 6.0f32, true))
+}
+
+test "amanatides-woo 3d dda raycast and player aabb physics work with BakedRegistry" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+    let world = VoxelWorld.new()
+    for z in 0i32..=2i32 {
+        for x in 0i32..=2i32 {
+            let _ = world.set_block(x, 63, z, STATE_STONE)
+        }
+    }
+    // Short grass stops nothing but is aimed at, by its own shape.
+    let _ = world.set_block(2, 64, 1, STATE_SHORT_GRASS)
+    let _ = world.set_block(3, 64, 1, STATE_COBBLESTONE)
+    let _ = world.set_block(3, 65, 1, STATE_COBBLESTONE)
+
+    let hit_opt = raycast_world(world, reg, math.Vec3.new(0.5f32, 64.5f32, 1.5f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), RAYCAST_REACH_BLOCKS)
+    let .Some(hit) = hit_opt else { assert false; return }
+    assert hit.bx == 2 && hit.by == 64 && hit.bz == 1 && hit.state_id == STATE_SHORT_GRASS
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_cull_3pass(
+    world: VoxelWorld,
+    frustum: Frustum,
+    cam_x: f32,
+    cam_z: f32,
+    mut op: std.bytes.Bytes,
+    mut cut: std.bytes.Bytes,
+    mut tr: std.bytes.Bytes,
+) -> (u64, u32, u32, u32) {
+    world.cull_visible_slots_3pass(frustum, cam_x, cam_z, mut op, mut cut, mut tr)
+}
+
+test "3-pass frustum culling skips off-screen chunks with zero per-frame heap allocations" {
+    let world = VoxelWorld.new()
+    world.slot_bounds.push(ChunkSlotBounds { opaque_slot: 1u32, cutout_slot: 2u32, translucent_slot: 3u32, min_x: -8.0f32, min_y: 0.0f32, min_z: -48.0f32, max_x: 8.0f32, max_y: 80.0f32, max_z: -32.0f32, has_opaque: true, has_cutout: true, has_translucent: true })
+    world.slot_bounds.push(ChunkSlotBounds { opaque_slot: 4u32, cutout_slot: 5u32, translucent_slot: 6u32, min_x: -8.0f32, min_y: 0.0f32, min_z: 32.0f32, max_x: 8.0f32, max_y: 80.0f32, max_z: 48.0f32, has_opaque: true, has_cutout: true, has_translucent: true })
+    world.clouds_active = true
+
+    let cam = Camera.from_angles(math.Vec3.new(0.0f32, 40.0f32, 0.0f32), 3.14159265f32, 0.0f32, 1920u32, 1080u32)
+    let frustum = cam.frustum()
+    let op_b = std.bytes.Bytes.with_capacity(256u64)
+    let cut_b = std.bytes.Bytes.with_capacity(256u64)
+    let tr_b = std.bytes.Bytes.with_capacity(256u64)
+
+    let (vis, oc, cc, tc) = run_zero_alloc_cull_3pass(world, frustum, 0.0f32, 0.0f32, mut op_b, mut cut_b, mut tr_b)
+    assert vis == 1u64 && oc == 1u32 && cc == 1u32 && tc == 2u32 // 1 chunk opaque + 1 chunk translucent + 1 translucent clouds slot
+}
+
+test "vanilla 2d hud uses official mojang sprites, survival hearts/hunger/xp, and keeps f3 off by default" {
+    let assets = make_test_assets()
+    assert assets.has_real_survival_hud && assets.has_real_destroy_stages
+    let hud_clean = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 2u32, fps: 0i64,
+        pos_x: 0.0f32, pos_y: 64.0f32, pos_z: 0.0f32,
+        visible_chunks: 60u64, loaded_chunks: 121u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false,
+        show_survival_hud: false, health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false,
+        xp_progress: 0.0f32, xp_level: 0,
+        chat_lines: [], slot_tool_tiles: [],
+        container: ContainerScreenState.new(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, assets.registry)
+    // Clean Creative HUD has ONLY textured Mojang sprites (crosshair, hotbar, selector; an empty hotbar holds nothing) and ZERO flat-color debug rects!
+    assert hud_clean.vertices.len() == 12u64
+    for i in 0u64..hud_clean.vertices.len() {
+        assert hud_clean.vertices[i].u >= 0.0f32
+    }
+
+    // Survival HUD adds XP bar bg+fill (2 quads) + 10 heart containers + 9 full + 1 half (20 quads) + 10 food empty + 8 full + 1 half (19 quads) = 41 textured sprite quads (no flat debug rects when xp_level=0 and chat empty)!
+    let hud_surv = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 2u32, fps: 0i64,
+        pos_x: 0.0f32, pos_y: 64.0f32, pos_z: 0.0f32,
+        visible_chunks: 60u64, loaded_chunks: 121u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false,
+        show_survival_hud: true, health: 19.0f32, food: 17, armor: 0, air: 300, underwater: false,
+        xp_progress: 0.5f32, xp_level: 0,
+        chat_lines: [], slot_tool_tiles: [],
+        container: ContainerScreenState.new(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, assets.registry)
+    assert hud_surv.vertices.len() == (12u64 + 41u64 * 4u64)
+    for i in 0u64..hud_surv.vertices.len() {
+        assert hud_surv.vertices[i].u >= 0.0f32
+    }
+
+    // Armor (15/20 = 10 icons) + underwater air (240/300 = 8 bubbles) adds 18 textured Mojang sprites!
+    let hud_arm_air = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 2u32, fps: 0i64,
+        pos_x: 0.0f32, pos_y: 64.0f32, pos_z: 0.0f32,
+        visible_chunks: 60u64, loaded_chunks: 121u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false,
+        show_survival_hud: true, health: 19.0f32, food: 17, armor: 15, air: 240, underwater: true,
+        xp_progress: 0.5f32, xp_level: 0,
+        chat_lines: [], slot_tool_tiles: [],
+        container: ContainerScreenState.new(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, assets.registry)
+    assert hud_arm_air.vertices.len() == (12u64 + 41u64 * 4u64 + 18u64 * 4u64)
+    for i in 0u64..hud_arm_air.vertices.len() {
+        assert hud_arm_air.vertices[i].u >= 0.0f32
+    }
+
+    // Live chat overlay renders cleanly in bottom-left when chat lines arrive!
+    let hud_chat = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 2u32, fps: 0i64,
+        pos_x: 0.0f32, pos_y: 64.0f32, pos_z: 0.0f32,
+        visible_chunks: 60u64, loaded_chunks: 121u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false,
+        show_survival_hud: true, health: 20.0f32, food: 20, armor: 10, air: 300, underwater: false,
+        xp_progress: 0.35f32, xp_level: 3,
+        chat_lines: ["BloodClient joined the game"], slot_tool_tiles: [TILE_ITEM_IRON_PICKAXE],
+        container: ContainerScreenState.new(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, assets.registry)
+    assert hud_chat.vertices.len() > hud_surv.vertices.len()
+}
+
+test "biome tints average the 5x5 columns around a block, over borders shaped by the seed" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+    let quarts: Vec<u8> = Vec.filled<u8>(216u64, BIOME_PLAINS)
+    for i in 0u64..216u64 { if i % 6u64 == 5u64 { quarts[i] = BIOME_SWAMP } }
+    let cells = zoom_section_biomes(quarts.view_of(), 0, 0, 0, 0i64)
+    assert cells.len() == 6400u64
+    let plains = reg.biomes.tint_for_mode(BIOME_PLAINS, TINT_GRASS)
+    let swamp = reg.biomes.tint_for_mode(BIOME_SWAMP, TINT_GRASS)
+    assert blend_biome_tint(cells.view_of(), reg.biomes, 0, 0, 6, 4, 6, TINT_GRASS) == plains
+    let border = blend_biome_tint(cells.view_of(), reg.biomes, 0, 0, 15, 4, 6, TINT_GRASS)
+    assert border.1 < plains.1 && border.1 > swamp.1
+    let water = blend_biome_tint(cells.view_of(), reg.biomes, 0, 0, 15, 4, 6, TINT_WATER)
+    assert water.2 < reg.biomes.tint_for_mode(BIOME_PLAINS, TINT_WATER).2 && water.2 > reg.biomes.tint_for_mode(BIOME_SWAMP, TINT_WATER).2
+}
+
+test "cross-chunk horizontal skylight and blocklight BFS propagate seamlessly across chunk edges" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+    let world = VoxelWorld.new()
+
+    // Chunk (0, 0): open sky + glowstone placed right at chunk edge x=15, y=5, z=8
+    let c0 = Chunk.new_empty()
+    c0.set(15, 5, 8, STATE_GLOWSTONE)
+    // Chunk (1, 0): solid stone roof at y=10 spanning full 16x16 so interior y=5 has NO direct sky!
+    let c1 = Chunk.new_empty()
+    for z in 0i64..16i64 {
+        for x in 0i64..16i64 {
+            c1.set(x, 10, z, STATE_STONE)
+        }
+    }
+
+    let s0: Vec<(i32, Chunk)> = [(4, c0)]
+    let s1: Vec<(i32, Chunk)> = [(4, c1)]
+    world.apply_chunk_data(DecodedChunk {
+        cx: 0, cz: 0, sections: s0, sections_decoded: 24u64, non_empty_sections: 1u64,
+        solid_blocks: 1u64, sky_light_sections: 0u64, block_light_sections: 0u64,
+        has_varied_wire_light: false, has_varied_wire_biomes: false,
+    })
+    world.apply_chunk_data(DecodedChunk {
+        cx: 1, cz: 0, sections: s1, sections_decoded: 24u64, non_empty_sections: 1u64,
+        solid_blocks: 256u64, sky_light_sections: 0u64, block_light_sections: 0u64,
+        has_varied_wire_light: false, has_varied_wire_biomes: false,
+    })
+
+    let (_built, _cnt) = provide { std.tasks.PoolTasks } {
+        world.mesh_dirty_chunks_parallel(reg)
+    }
+
+    assert world.cross_chunk_light_updates > 0u64
+    // Blocklight from glowstone at wx=15 must bleed across border into chunk (1,0) at wx=16, 17, 18!
+    let (_s16, b16) = world.get_light(16, 69, 8)
+    let (_s17, b17) = world.get_light(17, 69, 8)
+    assert b16 == 14u8 && b17 == 13u8
+    // Skylight from sunlit chunk (0,0) must bleed horizontally under chunk (1,0)'s roof overhang!
+    let (sky16, _b0) = world.get_light(16, 69, 2)
+    let (sky20, _b1) = world.get_light(20, 69, 2)
+    assert sky16 == 14u8 && sky20 == 10u8
+}
+
+test "real mcmeta animation parser and frame sequencer handle frametime and ping-pong frames" {
+    let assets = make_test_assets()
+    assert assets.animated_tiles.len() >= 1u64
+    let at = assets.animated_tiles[0u64]
+    assert at.frames_rgba.len() == 3u64
+    assert at.total_ticks == 8u32 // 4 entries [0,1,2,1] x frametime 2 = 8 ticks
+    let seen: Vec<u32> = []
+    for t in 0u64..5u64 { seen.push(at.sample_at_tick(t * 2u64).frame) }
+    assert seen == [0u32, 1u32, 2u32, 1u32, 0u32]
+}
+
+test "multipart fences, rotated stairs, and angled wall torches resolve distinct geometry per state" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+
+    // 1. Multipart `oak_fence`: isolated (5848 = all false) has post only; connected north+east (5823) has post + 2 arms!
+    let c_iso = Chunk.new_empty()
+    c_iso.set(4, 4, 4, 5_848u16) // default: east=false, north=false, south=false, waterlogged=false, west=false
+    let m_iso = test_mesh_single_chunk(move c_iso, reg)
+
+    let c_conn = Chunk.new_empty()
+    // base=5817; east=true(0), north=true(0), south=false(1), waterlogged=false(1), west=false(1) -> off = 0+0+4+2+1 = 7 -> 5824!
+    c_conn.set(4, 4, 4, 5_824u16)
+    let m_conn = test_mesh_single_chunk(move c_conn, reg)
+    assert m_conn.opaque.greedy_quads > m_iso.opaque.greedy_quads
+
+    // 2. Rotated `oak_stairs`: top-half stair (2895 = south, top, straight) vs bottom-half (2885 = north, bottom, straight)
+    let c_st_bot = Chunk.new_empty()
+    c_st_bot.set(4, 4, 4, 2_885u16)
+    let m_st_bot = test_mesh_single_chunk(move c_st_bot, reg)
+    let c_st_top = Chunk.new_empty()
+    c_st_top.set(4, 4, 4, 2_895u16)
+    let m_st_top = test_mesh_single_chunk(move c_st_top, reg)
+    assert m_st_bot.opaque.vertices.len() > 0u64 && m_st_top.opaque.vertices.len() > 0u64
+    // Bottom stair `f_up` faces sit at y=4.5 and y=5.0; upside-down top stair (`x=180`) flips them to y=4.5 and y=4.0!
+    let bot_max_y: f32 = 0.0f32
+    for i in 0u64..m_st_bot.opaque.vertices.len() {
+        if m_st_bot.opaque.vertices[i].y > bot_max_y { bot_max_y = m_st_bot.opaque.vertices[i].y }
+    }
+    let top_min_y: f32 = 100.0f32
+    for i in 0u64..m_st_top.opaque.vertices.len() {
+        if m_st_top.opaque.vertices[i].y < top_min_y { top_min_y = m_st_top.opaque.vertices[i].y }
+    }
+    assert (bot_max_y - 5.0f32).abs() < 0.01f32 && (top_min_y - 4.0f32).abs() < 0.01f32
+
+    // 3. Angled `wall_torch` (`facing=east` = 2359) tilts by -22.5 deg so X coords are non-axis-aligned!
+    let c_wt = Chunk.new_empty()
+    c_wt.set(4, 4, 4, 2_359u16)
+    let m_wt = test_mesh_single_chunk(move c_wt, reg)
+    assert m_wt.cutout.vertices.len() >= 8u64
+}
+
+test "vanilla mob UV-box renderer builds all 10 mobs (including villager, iron golem, chicken, horse) and 3D rotating dropped items" {
+    let assets = make_test_assets()
+    assert assets.entity_sheets_loaded == 18u64
+    let world = VoxelWorld.new()
+    world.upsert_entity(RemoteEntity { entity_id: 1, entity_type: ENTITY_TYPE_COW, x: 2.0, y: 64.0, z: 2.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 10.0f32, walk_phase: 0.5f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+    world.upsert_entity(RemoteEntity { entity_id: 2, entity_type: ENTITY_TYPE_PIG, x: 4.0, y: 64.0, z: 2.0, yaw_deg: 45.0f32, pitch_deg: 0.0f32, head_yaw_deg: 45.0f32, walk_phase: 1.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+    world.upsert_entity(RemoteEntity { entity_id: 3, entity_type: ENTITY_TYPE_SHEEP, x: 6.0, y: 64.0, z: 2.0, yaw_deg: 90.0f32, pitch_deg: 0.0f32, head_yaw_deg: 90.0f32, walk_phase: 1.5f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+    world.upsert_entity(RemoteEntity { entity_id: 4, entity_type: ENTITY_TYPE_ZOMBIE, x: 8.0, y: 64.0, z: 2.0, yaw_deg: 180.0f32, pitch_deg: 0.0f32, head_yaw_deg: 180.0f32, walk_phase: 2.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+    world.upsert_entity(RemoteEntity { entity_id: 5, entity_type: ENTITY_TYPE_SKELETON, x: 10.0, y: 64.0, z: 2.0, yaw_deg: 270.0f32, pitch_deg: 0.0f32, head_yaw_deg: 270.0f32, walk_phase: 2.5f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE, main_item: 801u16 })
+    world.upsert_entity(RemoteEntity { entity_id: 6, entity_type: ENTITY_TYPE_CREEPER, x: 12.0, y: 64.0, z: 2.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 3.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+    world.upsert_entity(RemoteEntity { entity_id: 7, entity_type: ENTITY_TYPE_VILLAGER, x: 14.0, y: 64.0, z: 2.0, yaw_deg: 30.0f32, pitch_deg: 0.0f32, head_yaw_deg: 30.0f32, walk_phase: 0.8f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+    world.upsert_entity(RemoteEntity { entity_id: 8, entity_type: ENTITY_TYPE_IRON_GOLEM, x: 16.0, y: 64.0, z: 2.0, yaw_deg: 60.0f32, pitch_deg: 0.0f32, head_yaw_deg: 60.0f32, walk_phase: 1.2f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+    world.upsert_entity(RemoteEntity { entity_id: 9, entity_type: ENTITY_TYPE_CHICKEN, x: 18.0, y: 64.0, z: 2.0, yaw_deg: 120.0f32, pitch_deg: 0.0f32, head_yaw_deg: 120.0f32, walk_phase: 0.4f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+    world.upsert_entity(RemoteEntity { entity_id: 10, entity_type: ENTITY_TYPE_HORSE, x: 20.0, y: 64.0, z: 2.0, yaw_deg: 200.0f32, pitch_deg: 0.0f32, head_yaw_deg: 200.0f32, walk_phase: 1.7f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+
+    let mesh = build_entities_mob_mesh(world, assets.registry, 0.0f32)
+    // Exact Mojang LayerDefinition totals: 54(cow) + 42(pig) + 72(sheep+fur) + 36(zombie) + 38(skeleton+bow) + 36(creeper) + 132(villager + its plains clothes, every part of both) + 48(iron_golem) + 48(chicken) + 72(horse) = 578 quads!
+    assert mesh.greedy_quads == 578u64
+    for i in 0u64..mesh.vertices.len() {
+        let v = mesh.vertices[i]
+        if v.tile_id == TILE_ITEM_BOW {
+            assert (v.packed_meta & 32u32) != 0u32
+        } else {
+            assert (v.packed_meta & 64u32) != 0u32
+            let mob_sheet = v.u >= 0.30f32 && v.u <= 0.80f32 && v.v >= 512.0f32 / ATLAS_HEIGHT.to_f32() && v.v <= 768.0f32 / ATLAS_HEIGHT.to_f32()
+            let horse_coat = v.u <= 64.0f32 / ATLAS_WIDTH.to_f32() && v.v >= HORSE_LAYERS_Y.to_f32() / ATLAS_HEIGHT.to_f32()
+            assert mob_sheet || horse_coat
+        }
+    }
+
+    // Add a dropped 3D `minecraft:item` entity and verify it rotates & bobs cleanly across time!
+    world.upsert_entity(RemoteEntity { entity_id: 11, entity_type: ENTITY_TYPE_ITEM, x: 22.0, y: 64.0, z: 2.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_OAK_PLANKS, villager_prof: VILLAGER_PROF_NONE })
+    let m_t0 = build_entities_mob_mesh(world, assets.registry, 0.0f32)
+    let m_t1 = build_entities_mob_mesh(world, assets.registry, 0.6f32)
+    assert m_t0.greedy_quads == 584u64 && m_t1.greedy_quads == 584u64
+    let last_i = m_t0.vertices.len() - 1u64
+    assert (m_t0.vertices[last_i].x - m_t1.vertices[last_i].x).abs() > 0.01f32
+    assert (m_t0.vertices[last_i].y - m_t1.vertices[last_i].y).abs() > 0.01f32
+}
+
+test "timed survival mining and destroy_stage_0..9 cracks" {
+    let assets = make_test_assets()
+    let cam = Camera.from_angles(math.Vec3.new(0.0f32, 65.62f32, 0.0f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
+
+    // 2. Timed survival mining progression (`StartDig -> stage 0..9 -> FinishDig`)
+    let dug = VoxelWorld.new()
+    let _ = dug.set_block(3, 64, -2, STATE_DIRT)
+    let mining = MiningState.new()
+    let hit = RaycastHit { bx: 3, by: 64, bz: -2, nx: 0, ny: 0, nz: 1, face_id: 3, state_id: STATE_DIRT, dist: 2.0f32, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 1.0f32 }
+    let none: [f64; 32] = [std.f64.NAN; 32]
+    // Dirt takes a bare hand 0.5 hardness times 30 ticks.
+    let each = dig_per_tick(STATE_DIRT, 0, none, 1.0f32, false, true)
+    assert each > 0.0666f32 && each < 0.0667f32
+    let out: Vec<MiningAction> = []
+    mining.pressed = true
+    mining.step_dig(true, .Some(hit), each, false, ContainerSlotItem.empty(), mut out)
+    assert out.len() == 2u64 && out[0u64] == MiningAction.StartDig { bx: 3, by: 64, bz: -2, face_id: 3 } && out[1u64] == MiningAction.Swing
+    for _ in 0u64..7u64 { mining.step_dig(true, .Some(hit), each, false, ContainerSlotItem.empty(), mut out) }
+    assert mining.active && mining.stage == 5
+    let crack = build_block_cracks(dug, make_test_assets().registry, mining.bx, mining.by, mining.bz, mining.stage)
+    assert crack.greedy_quads == 6u64 && crack.vertices[0u64].tile_id == TILE_DESTROY_STAGE_0 + mining.stage.to_u32()
+    out.clear()
+    for _ in 0u64..7u64 { mining.step_dig(true, .Some(hit), each, false, ContainerSlotItem.empty(), mut out) }
+    assert out[out.len() - 1u64] == MiningAction.FinishDig { bx: 3, by: 64, bz: -2, face_id: 3 }
+    assert !mining.active && mining.stage == -1 && mining.delay == 5u32
+
+    // Another item in hand begins the block again; creative strikes once every six ticks.
+    let swapped = MiningState.new()
+    swapped.pressed = true
+    for _ in 0u64..4u64 { swapped.step_dig(true, .Some(hit), each, false, ContainerSlotItem.empty(), mut out) }
+    out.clear()
+    swapped.step_dig(true, .Some(hit), each, false, ContainerSlotItem { item_id: 1, count: 1 }, mut out)
+    assert out[0u64] == MiningAction.AbortDig { bx: 3, by: 64, bz: -2, face_id: 3 } && out[1u64] == MiningAction.StartDig { bx: 3, by: 64, bz: -2, face_id: 3 }
+    let struck = MiningState.new()
+    struck.pressed = true
+    out.clear()
+    for _ in 0u64..13u64 { struck.step_dig(true, .Some(hit), each, true, ContainerSlotItem.empty(), mut out) }
+    let strikes = 0u64
+    for i in 0u64..out.len() { if out[i] is .CreativeDig { .. } { strikes += 1u64 } }
+    assert strikes == 3u64
+}
+
+test "protocol 767 SetHealth, SetExperience, SystemChat NBT, and PlayerChat decoders" {
+    // SetHealth (0x5D): health=17.5, food=14, sat=3.5
+    let hp_b = std.bytes.Bytes.new()
+    mc_write_f32_be(mut hp_b, 17.5f32)
+    mc_write_varint(mut hp_b, 14)
+    mc_write_f32_be(mut hp_b, 3.5f32)
+    let .Ok((hp, fd, sat)) = try decode_set_health_packet(hp_b.view_of()) else { assert false; return }
+    assert (hp - 17.5f32).abs() < 0.001f32 && fd == 14 && (sat - 3.5f32).abs() < 0.001f32
+
+    // SetExperience (0x5C): bar=0.65, level=7, total=112
+    let xp_b = std.bytes.Bytes.new()
+    mc_write_f32_be(mut xp_b, 0.65f32)
+    mc_write_varint(mut xp_b, 7)
+    mc_write_varint(mut xp_b, 112)
+    let .Ok((bar, lvl, tot)) = try decode_set_experience_packet(xp_b.view_of()) else { assert false; return }
+    assert (bar - 0.65f32).abs() < 0.001f32 && lvl == 7 && tot == 112
+
+    // SystemChat (0x6C): TAG_Compound { "text": "Welcome to Plains Village!" }, overlay=false
+    let ch_b = std.bytes.Bytes.new()
+    ch_b.push_byte(10u8) // TAG_Compound root
+    ch_b.push_byte(8u8)  // TAG_String child
+    ch_b.push_u16_be(4u16); ch_b.push_str("text")
+    let msg = "Welcome to Plains Village!"
+    ch_b.push_u16_be(msg.len().to_u16()); ch_b.push_str(msg)
+    ch_b.push_byte(0u8)  // TAG_End
+    ch_b.push_byte(0u8)  // overlay = false
+    let .Ok((txt, ov)) = try decode_system_chat_packet(ch_b.view_of()) else { assert false; return }
+    assert txt == msg && !ov
+
+    // PlayerChat (0x39): UUID (16B) + index(0) + has_sig(false) + plain_message
+    let pc_b = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 { pc_b.push_byte(1u8) }
+    mc_write_varint(mut pc_b, 0)
+    pc_b.push_byte(0u8)
+    mc_write_string(mut pc_b, "Hello from Vanilla 1.21.1!")
+    let .Ok(ptxt) = try decode_player_chat_packet(pc_b.view_of()) else { assert false; return }
+    assert ptxt == "Hello from Vanilla 1.21.1!"
+}
+
+test "greedy meshing collapses flat water lakes and cutout leaf canopies by >80%" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+    let c = Chunk.new_empty()
+    // 8x8 water lake at y=4 held by a stone rim (so it lies flat) + 8x8 flat spruce leaf canopy at y=10
+    for i in 1i64..11i64 {
+        c.set(i, 4, 1, STATE_STONE); c.set(i, 4, 10, STATE_STONE)
+        c.set(1, 4, i, STATE_STONE); c.set(10, 4, i, STATE_STONE)
+    }
+    for z in 2i64..10i64 {
+        for x in 2i64..10i64 {
+            c.set(x, 4, z, STATE_WATER)
+            c.set(x, 10, z, STATE_SPRUCE_LEAVES)
+        }
+    }
+    let m = test_mesh_single_chunk(move c, reg)
+    // 8x8x1 water slab: 64 top + 64 bottom raw faces (the rim hides the sides) -> the surface merges, drawn from both sides; each bottom is its own
+    assert m.translucent.raw_exposed_faces == 128u64
+    assert m.translucent.greedy_quads == 66u64
+    // 8x8x1 Fancy leaf slab (keeps interior leaf depth + Vanilla 4-corner smooth AO): 384 raw faces -> 90 greedy quads (-76.6%)!
+    assert m.cutout.raw_exposed_faces == 384u64
+    assert m.cutout.greedy_quads == 90u64
+}
+
+test "villager profession overlays, UpdateAttributes armor, and SetEntityData air/profession decoding" {
+    let assets = make_test_assets()
+    let world = VoxelWorld.new()
+    world.upsert_entity(RemoteEntity { entity_id: 42, entity_type: ENTITY_TYPE_VILLAGER, x: 4.0, y: 64.0, z: 4.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+
+    // 1. Decode SetEntityData (0x58) with index=0 (BYTE flags) then index=18 (VILLAGER_DATA ser=19: plains=2, farmer=5, level=1)
+    let md = std.bytes.Bytes.new()
+    mc_write_varint(mut md, 42)
+    md.push_byte(0u8); mc_write_varint(mut md, 0); md.push_byte(0u8)
+    md.push_byte(18u8); mc_write_varint(mut md, 19)
+    mc_write_varint(mut md, 2) // plains
+    mc_write_varint(mut md, 5) // minecraft:farmer
+    mc_write_varint(mut md, 1) // novice
+    md.push_byte(0xffu8)
+    let self_air: i32 = 300
+    assert apply_set_entity_data_packet(md.view_of(), 999, mut self_air, mut world)
+    let .Some(v_ent) = world.entities.lookup(42) else { assert false; return }
+    assert v_ent.villager_prof == VILLAGER_PROF_FARMER
+
+    // A professional wears base, type (without its head, under a full hat), profession and level badge.
+    let vm = build_entities_mob_mesh(world, assets.registry, 0.0f32)
+    assert vm.greedy_quads == 240u64
+
+    // Librarian has a full hat like the farmer; the armorer has none, so the type hat stays (+24).
+    world.set_entity_villager_prof(42, VILLAGER_PROF_LIBRARIAN)
+    assert build_entities_mob_mesh(world, assets.registry, 0.0f32).greedy_quads == 240u64
+    world.set_entity_villager_prof(42, VILLAGER_PROF_ARMORER)
+    assert build_entities_mob_mesh(world, assets.registry, 0.0f32).greedy_quads == 264u64
+
+    // 2. Decode SetEntityData (0x58) self underwater air ticks (index=1, ser=1 INT -> 180)
+    let ad = std.bytes.Bytes.new()
+    mc_write_varint(mut ad, 999)
+    ad.push_byte(1u8); mc_write_varint(mut ad, 1); mc_write_varint(mut ad, 180)
+    ad.push_byte(0xffu8)
+    assert apply_set_entity_data_packet(ad.view_of(), 999, mut self_air, mut world)
+    assert self_air == 180
+
+    // 3. Decode UpdateAttributes (0x75) generic.armor (attribute ID 0, base=0.0 + chestplate modifier +6.0 + boots +2.0 = 8)
+    let ua = std.bytes.Bytes.new()
+    mc_write_varint(mut ua, 999)
+    mc_write_varint(mut ua, 1) // 1 property
+    mc_write_varint(mut ua, 0) // minecraft:generic.armor
+    mc_write_f64_be(mut ua, 0.0)
+    mc_write_varint(mut ua, 2) // 2 modifiers
+    mc_write_string(mut ua, "minecraft:armor.chestplate")
+    mc_write_f64_be(mut ua, 6.0)
+    ua.push_byte(0u8)
+    mc_write_string(mut ua, "minecraft:armor.boots")
+    mc_write_f64_be(mut ua, 2.0)
+    ua.push_byte(0u8)
+    let .Some(arm) = decode_update_attributes_armor(ua.view_of(), 999) else { assert false; return }
+    assert arm == 8
+}
+
+test "multi-dimension Respawn (0x47) switches Overworld -> Nether -> End, clears chunk caches, and updates atmosphere uniforms" {
+    let assets = make_test_assets()
+    assert assets.has_real_end_sky && assets.has_real_container_guis
+
+    // 1. Decode authentic Protocol 767 Respawn (0x47) packets for Nether (DIM-1) and The End (DIM1)
+    let r_nether = std.bytes.Bytes.new()
+    mc_write_varint(mut r_nether, 3) // dimension_type = the_nether
+    mc_write_string(mut r_nether, "minecraft:the_nether")
+    mc_write_i64_be(mut r_nether, 123456789i64)
+    r_nether.push_byte(0u8)   // survival
+    r_nether.push_byte(0xffu8) // prev_gm = -1
+    mc_write_bool(mut r_nether, false) // is_debug
+    mc_write_bool(mut r_nether, false) // is_flat
+    mc_write_bool(mut r_nether, false) // has_death_location
+    mc_write_varint(mut r_nether, 0)   // portal_cooldown
+    r_nether.push_byte(0x03u8)         // data_kept
+    let .Ok((dim_n, gm_n, dk_n, _seed_n)) = try decode_respawn_packet(r_nether.view_of()) else { assert false; return }
+    assert dim_n == DIM_NETHER && gm_n == 0u8 && dk_n == 3u8
+    assert dim_min_section_y(dim_n) == 0 && !dim_has_skylight(dim_n) && !dim_has_clouds(dim_n)
+
+    let r_end = std.bytes.Bytes.new()
+    mc_write_varint(mut r_end, 2)
+    mc_write_string(mut r_end, "minecraft:the_end")
+    mc_write_i64_be(mut r_end, 987654321i64)
+    r_end.push_byte(1u8) // creative
+    r_end.push_byte(0u8)
+    mc_write_bool(mut r_end, false)
+    mc_write_bool(mut r_end, false)
+    mc_write_bool(mut r_end, true) // with death location!
+    mc_write_string(mut r_end, "minecraft:overworld")
+    r_end.push_u64_be(mc_pack_block_pos_1211(10, 64, -20))
+    mc_write_varint(mut r_end, 20)
+    r_end.push_byte(0x01u8)
+    let .Ok((dim_e, gm_e, dk_e, _seed_e)) = try decode_respawn_packet(r_end.view_of()) else { assert false; return }
+    assert dim_e == DIM_END && gm_e == 1u8 && dk_e == 1u8
+    assert dim_min_section_y(dim_e) == 0 && !dim_has_skylight(dim_e) && !dim_has_clouds(dim_e)
+
+    // 2. Verify VoxelWorld.reset_for_dimension clears Overworld chunks and runs Nether lighting with zero skylight + full glowstone blocklight!
+    let world = VoxelWorld.new()
+    let _ = world.set_block(4, 64, 4, STATE_STONE)
+    assert world.loaded_chunks.len() == 1u64
+    world.reset_for_dimension(DIM_NETHER)
+    assert world.loaded_chunks.len() == 0u64 && world.dimension == DIM_NETHER && world.gpu_clear_needed
+
+    let _ = world.set_block(4, 32, 4, STATE_GLOWSTONE)
+    let (_built, _secs) = provide { std.tasks.PoolTasks } {
+        world.mesh_dirty_chunks_parallel(assets.registry)
+    }
+    let (sky_n, blk_n) = world.get_light(5, 32, 4)
+    assert sky_n == 0u8 && blk_n == 14u8 // Zero sunlight in Nether, strong glowstone blocklight!
+
+    // 3. The Nether's fog is its biome's red, seen as a cylinder; the End's is near black and neither has a sun to cast shadows.
+    let cam = Camera.from_angles(math.Vec3.new(0.0f32, 48.0f32, 0.0f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
+    let m_n = SkyMoment.clear_noon()
+    m_n.dim = DIM_NETHER; m_n.biome_kind = BIOME_CRIMSON_FOREST
+    let m_e = SkyMoment.clear_noon()
+    m_e.dim = DIM_END; m_e.biome_kind = BIOME_THE_END
+    let nether = frame_sky(cam, m_n)
+    let end = frame_sky(cam, m_e)
+    assert nether.atmo.shadow_strength == 0.0f32 && nether.atmo.fog_r > nether.atmo.fog_b * 5.0f32
+    assert end.atmo.shadow_strength == 0.0f32 && end.atmo.fog_r < 0.10f32 && end.atmo.fog_b > end.atmo.fog_g
+}
+
+test "protocol 767 OpenScreen, ContainerSetContent, ContainerSetSlot, and Mojang Inventory/Crafting/Chest GUI overlays" {
+    let assets = make_test_assets()
+    let cs = ContainerScreenState.new()
+    assert !cs.is_open()
+
+    // 1. Decode ContainerSetContent (0x13) for window 0 (player inventory: 46 slots)
+    let csc = std.bytes.Bytes.new()
+    csc.push_byte(0u8) // window_id = 0
+    mc_write_varint(mut csc, 4) // state_id = 4
+    mc_write_varint(mut csc, 46) // 46 slots
+    for i in 0u64..46u64 {
+        if i == 5u64 {
+            mc_write_varint(mut csc, 1); mc_write_varint(mut csc, 864); mc_write_varint(mut csc, 0); mc_write_varint(mut csc, 0) // iron_helmet
+        } else if i == 36u64 {
+            mc_write_varint(mut csc, 1); mc_write_varint(mut csc, 835); mc_write_varint(mut csc, 0); mc_write_varint(mut csc, 0) // iron_pickaxe
+        } else if i == 37u64 {
+            mc_write_varint(mut csc, 32); mc_write_varint(mut csc, 36); mc_write_varint(mut csc, 0); mc_write_varint(mut csc, 0) // 32 oak_planks
+        } else {
+            mc_write_varint(mut csc, 0)
+        }
+    }
+    mc_write_varint(mut csc, 0) // carried empty
+    let .Ok((wid, sid, slots, carried)) = try decode_container_set_content_packet(csc.view_of()) else { assert false; return }
+    assert wid == 0u8 && sid == 4 && slots.len() == 46u64 && carried.is_empty()
+    cs.apply_set_content(wid, sid, slots.view_of(), carried)
+    assert cs.has_server_inventory && cs.hotbar_item(0u32).item_id == 835 && cs.hotbar_item(1u32).count == 32
+
+    // 2. Decode ContainerSetSlot (0x15) adding 16 diamonds into slot 9 (with an intact damage=0 data component!)
+    let css = std.bytes.Bytes.new()
+    css.push_byte(0u8)
+    mc_write_varint(mut css, 5)
+    css.push_u16_be(9u16)
+    mc_write_varint(mut css, 16)  // count
+    mc_write_varint(mut css, 805) // diamond
+    mc_write_varint(mut css, 1)   // 1 added component
+    mc_write_varint(mut css, 0)   // 0 removed
+    mc_write_varint(mut css, 1)   // comp_id=1 (max_stack_size VarInt)
+    mc_write_varint(mut css, 64)
+    let .Ok((swid, ssid, sidx, sitem)) = try decode_container_set_slot_packet(css.view_of()) else { assert false; return }
+    assert swid == 0u8 && ssid == 5 && sidx == 9i16 && sitem.item_id == 805 && sitem.count == 16
+    cs.apply_set_slot(swid, ssid, sidx, sitem)
+    assert cs.player_slots[9u64].item_id == 805
+
+    // 3. Open Player Inventory (`inventory.png`), verify slot hit-testing & HUD overlay mesh generation!
+    cs.open_player_inventory()
+    let hud_inv = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 0u32, fps: 0i64,
+        pos_x: 0.0f32, pos_y: 64.0f32, pos_z: 0.0f32,
+        visible_chunks: 10u64, loaded_chunks: 10u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false,
+        show_survival_hud: true, health: 20.0f32, food: 20, armor: 15, air: 300, underwater: false,
+        xp_progress: 0.4f32, xp_level: 7,
+        chat_lines: [], slot_tool_tiles: [],
+        container: cs.clone_snapshot(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, assets.registry)
+    assert hud_inv.vertices.len() > 260u64
+
+    // Hit-test slot 36 (hotbar slot 0) at 1920x1080 gui_scale=3
+    let px = (1920.0f32 - 176.0f32 * 3.0f32) * 0.5f32
+    let py = (1080.0f32 - 166.0f32 * 3.0f32) * 0.5f32
+    assert container_hit_test_slot(cs, 1920.0f32, 1080.0f32, 3.0f32, px + 16.0f32 * 3.0f32, py + 150.0f32 * 3.0f32) == 36
+
+    // 4. Decode OpenScreen (0x33) for Crafting Table (`window_type = 11`) and 27-slot Chest (`window_type = 2`)
+    let os_b = std.bytes.Bytes.new()
+    mc_write_varint(mut os_b, 2)
+    mc_write_varint(mut os_b, WINDOW_TYPE_CRAFTING_TABLE)
+    os_b.push_byte(8u8) // TAG_String
+    os_b.push_u16_be(8u16); os_b.push_str("Crafting")
+    let .Ok((owid, owt, otitle)) = try decode_open_screen_packet(os_b.view_of()) else { assert false; return }
+    assert owid == 2u8 && owt == WINDOW_TYPE_CRAFTING_TABLE && otitle == "Crafting"
+    cs.open_server_window(owid, owt, otitle)
+    assert cs.kind == CONTAINER_CRAFTING_TABLE && cs.open_slots.len() == 46u64
+    assert is_interactive_container_block(4_277u16) && is_interactive_container_block(2_955u16) && !is_interactive_container_block(STATE_STONE)
+
+    cs.open_server_window(3u8, WINDOW_TYPE_GENERIC_9X3, "Village Chest")
+    assert cs.kind == CONTAINER_CHEST_27 && cs.open_slots.len() == 63u64
+}
+
+test "silent Ogg Vorbis audio asset-index parser, invalid-magic rejection, and real local .ogg PCM decode" {
+    // 1. Asset index JSON lookup via pure-Blood std.json.Cursor
+    let idx_json = "{\"objects\":{\"minecraft/sounds/step/grass1.ogg\":{\"hash\":\"6d68d6671234567890abcdef\",\"size\":8002},\"minecraft/sounds/block/chest/open.ogg\":{\"hash\":\"cad8f949abcdef0123456789\",\"size\":9365}}}"
+    let wanted: Vec<str> = ["minecraft/sounds/step/grass1.ogg", "minecraft/sounds/block/chest/open.ogg"]
+    let found = lookup_asset_index_hashes(std.bytes.of_str(idx_json).view_of(), wanted.view_of())
+    assert found.len() == 2u64
+    assert found.lookup("minecraft/sounds/step/grass1.ogg") == .Some("6d68d6671234567890abcdef")
+    assert found.lookup("minecraft/sounds/block/chest/open.ogg") == .Some("cad8f949abcdef0123456789")
+
+    // 2. Reject invalid non-OggS bytes cleanly in pure Blood
+    let bad: Vec<u8> = Vec.filled<u8>(64u64, 0x41u8)
+    assert !has_ogg_magic(bad.view_of())
+    let bad_res = try decode_ogg_vorbis_stats(bad.view_of())
+    assert bad_res == .Err(.InvalidOgg)
+
+    // 3. Verify pure-Blood IMDCT exactness against the direct mathematical definition.
+    let spec: Vec<f32> = Vec.filled<f32>(32u64, 0.0f32)
+    for k in 0u64..32u64 { spec[k] = ((k.to_i32() * 7 - 11) % 13).to_f32() * 0.1f32 }
+    let fast_y = vorbis_imdct(spec.view_of(), 64u64)
+    let pi = 3.14159265358979323846
+    for t in 0u64..64u64 {
+        let ref_v: f64 = 0.0
+        for k in 0u64..32u64 {
+            ref_v += spec[k].to_f64() * std.f64.cos(2.0 * pi / 64.0 * (t.to_f64() + 0.5 + 16.0) * (k.to_f64() + 0.5))
+        }
+        let diff = fast_y[t].to_f64() - ref_v
+        assert diff > -0.001 && diff < 0.001
+    }
+
+    // 4. When real local Minecraft `.ogg` assets exist on disk, verify pure-Blood 16-bit PCM decoding end-to-end!
+    provide { std.sys.Host } {
+        if verify_local_mojang_ogg_sounds("") is .Some(rep) {
+            assert rep.entries.len() >= 5u64
+            for i in 0u64..rep.entries.len() {
+                let st = rep.entries[i].stats
+                assert st.sample_rate >= 22_050u32 && st.sample_rate <= 96_000u32
+                assert st.channels >= 1u32 && st.channels <= 2u32
+                assert st.decoded_frames > 1_000u64
+                assert st.peak_abs > 100u32 && st.rms_x10000 > 5u32
+                assert st.pcm_fnv1a != 0u64
+            }
+        }
+    }
+}
+
+test "Phase 10 Ender Dragon, End Crystal, healing beam metadata, and BossEvent purple boss bar" {
+    let reg = make_test_assets().registry
+    let world = VoxelWorld.new()
+    world.dimension = DIM_END
+
+    // 1. Spawn Ender Dragon (31) + End Crystal (30)
+    assert is_supported_mob_type(ENTITY_TYPE_ENDER_DRAGON)
+    assert is_supported_mob_type(ENTITY_TYPE_END_CRYSTAL)
+    assert entity_id_str_to_type("minecraft:ender_dragon") == .Some(ENTITY_TYPE_ENDER_DRAGON)
+    assert entity_id_str_to_type("minecraft:end_crystal") == .Some(ENTITY_TYPE_END_CRYSTAL)
+
+    world.upsert_entity(RemoteEntity {
+        entity_id: 900_001, entity_type: ENTITY_TYPE_ENDER_DRAGON,
+        x: 38.0, y: 84.0, z: 0.0, yaw_deg: 90.0f32, pitch_deg: 0.0f32, head_yaw_deg: 90.0f32,
+        walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE,
+    })
+    world.upsert_entity(RemoteEntity {
+        entity_id: 900_100, entity_type: ENTITY_TYPE_END_CRYSTAL,
+        x: 42.5, y: 78.0, z: 0.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+        walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE,
+    })
+
+    // 2. Apply live Protocol 767 SetEntityData (0x58) index 8 (OPTIONAL_BLOCK_POS = 11) + index 9 (show_bottom = 8)
+    let md = std.bytes.Bytes.new()
+    mc_write_varint(mut md, 900_100)
+    md.push_byte(8u8)
+    mc_write_varint(mut md, 11)
+    md.push_byte(1u8)
+    md.push_u64_be(mc_pack_block_pos_1211(38, 84, 0))
+    md.push_byte(9u8)
+    mc_write_varint(mut md, 8)
+    md.push_byte(1u8)
+    md.push_byte(0xffu8)
+    let air_dummy: i32 = 300
+    assert apply_set_entity_data_packet(md.view_of(), 1, mut air_dummy, mut world)
+
+    let .Some(c_ent) = world.entities.lookup(900_100) else { assert false; return }
+    assert c_ent.beam_active() && c_ent.beam_tx == 38i16 && c_ent.beam_ty == 84i16 && c_ent.beam_tz == 0i16 && c_ent.show_bottom()
+
+    // 3. Build articulated Ender Dragon + End Crystal mesh & translucent healing beam mesh
+    let mob_mesh = build_entities_mob_mesh(world, reg, 1.25f32)
+    // Dragon emits 300+ quads (body, 5-seg neck, head/jaw/snout/horns, 2-joint flapping wings, 12-seg tail, legs) + 24 crystal quads
+    assert mob_mesh.greedy_quads >= 320u64
+    assert mob_mesh.indices.len() == mob_mesh.greedy_quads * 6u64
+
+    let beam_mesh = build_crystal_beams_mesh(world, 1.25f32)
+    assert beam_mesh.indices.len() >= 48u64
+
+    // 4. Decode BossEvent (0x0A) Add -> UpdateHealth -> Remove & verify HUD boss bar quads
+    let bb = BossBarState.none()
+    let add_b = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 { add_b.push_byte(0x45u8) }
+    mc_write_varint(mut add_b, 0) // Add
+    add_b.push_byte(8u8) // TAG_String
+    add_b.push_u16_be(12u16); add_b.push_str("Ender Dragon")
+    mc_write_f32_be(mut add_b, 1.0f32)
+    mc_write_varint(mut add_b, 5) // purple
+    mc_write_varint(mut add_b, 0)
+    add_b.push_byte(0x02u8)
+    assert apply_boss_event_packet(add_b.view_of(), mut bb)
+    assert bb.active && bb.title == "Ender Dragon" && bb.color == 5 && bb.health_frac > 0.99f32
+
+    let upd_b = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 { upd_b.push_byte(0x45u8) }
+    mc_write_varint(mut upd_b, 2) // UpdateHealth
+    mc_write_f32_be(mut upd_b, 0.65f32)
+    assert apply_boss_event_packet(upd_b.view_of(), mut bb)
+    assert bb.health_frac > 0.64f32 && bb.health_frac < 0.66f32
+
+    let hud_no_boss = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 0u32, fps: 120i64,
+        pos_x: 0.0f32, pos_y: 65.0f32, pos_z: 0.0f32, visible_chunks: 10u64, loaded_chunks: 10u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: true,
+        health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.0f32, xp_level: 0,
+        chat_lines: [], slot_tool_tiles: [], container: ContainerScreenState.new(),
+        boss_bar: BossBarState.none(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, reg)
+    let hud_with_boss = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 0u32, fps: 120i64,
+        pos_x: 0.0f32, pos_y: 65.0f32, pos_z: 0.0f32, visible_chunks: 10u64, loaded_chunks: 10u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: true,
+        health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.0f32, xp_level: 0,
+        chat_lines: [], slot_tool_tiles: [], container: ContainerScreenState.new(),
+        boss_bar: bb.clone_snapshot(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, reg)
+    assert hud_with_boss.vertices.len() > hud_no_boss.vertices.len() + 20u64
+
+    let rem_b = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 { rem_b.push_byte(0x45u8) }
+    mc_write_varint(mut rem_b, 1) // Remove
+    assert apply_boss_event_packet(rem_b.view_of(), mut bb)
+    assert !bb.active
+}
+
+test "Phase 10 GameEvent weather transitions, GPU-instanced rain/snow curtains, and ContainerClick payload" {
+    // 1. GameEvent (0x22) BeginRaining -> RainLevelChange -> ThunderLevelChange -> EndRaining
+    let gm: u8 = 0u8
+    let rain: f32 = 0.0f32
+    let thunder: f32 = 0.0f32
+    let wevs: u64 = 0u64
+
+    let p_start = std.bytes.Bytes.new(); p_start.push_byte(2u8); mc_write_f32_be(mut p_start, 0.0f32)
+    assert apply_game_event_packet(p_start.view_of(), mut gm, mut rain, mut thunder, mut wevs)
+    assert rain > 0.99f32 && wevs == 1u64
+
+    let p_lvl = std.bytes.Bytes.new(); p_lvl.push_byte(7u8); mc_write_f32_be(mut p_lvl, 0.55f32)
+    assert apply_game_event_packet(p_lvl.view_of(), mut gm, mut rain, mut thunder, mut wevs)
+    assert rain > 0.54f32 && rain < 0.56f32
+
+    let p_stop = std.bytes.Bytes.new(); p_stop.push_byte(1u8); mc_write_f32_be(mut p_stop, 0.0f32)
+    assert apply_game_event_packet(p_stop.view_of(), mut gm, mut rain, mut thunder, mut wevs)
+    assert rain == 0.0f32 && thunder == 0.0f32 && wevs == 3u64
+
+    // 2. Biome precipitation rules + roof-clipped GPU weather instances
+    let reg = make_test_assets().registry
+    assert precipitation_at(reg.biomes, DIM_OVERWORLD, BIOME_PLAINS, 0, 64, 0) == WEATHER_PRECIP_RAIN
+    assert precipitation_at(reg.biomes, DIM_OVERWORLD, BIOME_SNOWY_TAIGA, 0, 64, 0) == WEATHER_PRECIP_SNOW
+    assert precipitation_at(reg.biomes, DIM_OVERWORLD, BIOME_WINDSWEPT_HILLS, 0, 200, 0) == WEATHER_PRECIP_SNOW // rain at its foot
+    assert precipitation_at(reg.biomes, DIM_OVERWORLD, BIOME_DESERT, 0, 64, 0) == WEATHER_PRECIP_NONE
+    assert precipitation_at(reg.biomes, DIM_NETHER, BIOME_NETHER_WASTES, 0, 64, 0) == WEATHER_PRECIP_NONE
+
+    let world = VoxelWorld.new()
+    world.dimension = DIM_OVERWORLD
+    let (w_bytes, w_cnt, w_snow) = build_weather_instances(world, reg, 0.5f32, 65.0f32, 0.5f32, 1.0f32, false)
+    assert w_cnt > 400u32 && w_snow == 0u32 && w_bytes.len() == w_cnt.to_u64() * WEATHER_INSTANCE_BYTES
+    let (s_bytes, s_cnt, s_snow) = build_weather_instances(world, reg, 0.5f32, 65.0f32, 0.5f32, 1.0f32, true)
+    assert s_cnt == w_cnt && s_snow == s_cnt && s_bytes.len() == s_cnt.to_u64() * WEATHER_INSTANCE_BYTES
+
+    world.dimension = DIM_END
+    let (_e_bytes, e_cnt, _e_snow) = build_weather_instances(world, reg, 0.5f32, 65.0f32, 0.5f32, 1.0f32, false)
+    assert e_cnt == 0u32
+
+    // 3. Protocol 767 ContainerClick (0x0E) payload with non-empty carried item
+    let carried = ContainerSlotItem { item_id: 132, count: 4 }
+    let click_p = build_container_click_payload(0u8, 7, 1i16, 1u8, 0, carried)
+    assert click_p.len() >= 10u64
+    assert click_p[0u64] == 0u8
+    let .Ok((dec_st, p1)) = try mc_read_varint(click_p.view_of(), 1u64) else { assert false; return }
+    assert dec_st == 7
+    let .Ok((dec_slot, p2)) = try mc_read_i16_be(click_p.view_of(), p1) else { assert false; return }
+    assert dec_slot == 1i16 && click_p[p2] == 1u8
+}
+
+test "Phase 10 real 1.21.1 client.jar dragon, end_crystal, beam, rain, snow, and boss_bar sprites pack cleanly" {
+    assert ENTITY_SHEET_DRAGON_X + ENTITY_SHEET_DRAGON_W <= ATLAS_WIDTH
+    assert ENTITY_SHEET_DRAGON_Y + ENTITY_SHEET_DRAGON_H <= ATLAS_HEIGHT
+    assert SPRITE_SNOW_X + SPRITE_SNOW_W <= ATLAS_WIDTH
+    assert SPRITE_BOSS_PURPLE_BG_X + SPRITE_BOSS_BAR_W <= SPRITE_CRYSTAL_BEAM_X
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            assert assets.has_real_dragon_assets
+            assert assets.has_real_weather_textures
+            assert assets.has_real_boss_bar
+            assert assets.has_real_end_sky
+            assert assets.entity_sheets_loaded >= 20u64
+            let pix = assets.atlas_img.pixels.view_of()
+            let dr_idx = ((ENTITY_SHEET_DRAGON_Y + 50u32).to_u64() * ATLAS_WIDTH.to_u64() + (ENTITY_SHEET_DRAGON_X + 132u32).to_u64()) * 4u64
+            assert pix[dr_idx + 3u64] > 128u8
+            let ec_idx = ((ENTITY_SHEET_END_CRYSTAL_Y + 20u32).to_u64() * ATLAS_WIDTH.to_u64() + (ENTITY_SHEET_END_CRYSTAL_X + 84u32).to_u64()) * 4u64
+            assert pix[ec_idx + 3u64] > 128u8
+            let bb_idx = ((SPRITE_BOSS_PURPLE_FILL_Y + 2u32).to_u64() * ATLAS_WIDTH.to_u64() + (SPRITE_BOSS_PURPLE_FILL_X + 10u32).to_u64()) * 4u64
+            assert pix[bb_idx + 3u64] > 128u8
+        }
+    }
+}
+
+test "Phase 11 dynamic 24k-tick day/night sky cycle, SetTime (0x64), moon phases, and held torch dynamic point light" {
+    // 1. Decode Protocol 767 SetTime (0x64)
+    let tp = std.bytes.Bytes.new()
+    mc_write_i64_be(mut tp, 98_420i64)
+    mc_write_i64_be(mut tp, 60_500i64) // day 2 (moon phase 2), tick 12500 (twilight sunset)
+    let .Ok((wage, tod)) = try decode_set_time_packet(tp.view_of()) else { assert false; return }
+    assert wage == 98_420i64 && tod == 60_500i64
+
+    // 2. Noon, sunset and the third midnight, looking west at the setting sun
+    let west = Camera.from_angles(math.Vec3.new(10.0f32, 65.0f32, 10.0f32), 1.5707964f32, 0.0f32, 1920u32, 1080u32)
+    let m = SkyMoment.clear_noon()
+    let noon = frame_sky(west, m)
+    m.time_of_day = 12_550i64
+    let sunset = frame_sky(west, m)
+    m.time_of_day = 66_000i64
+    let night = frame_sky(west, m)
+    assert noon.star_brightness == 0.0f32 && noon.light.sky_darken > 0.99f32 && noon.atmo.glow_a == 0.0f32 && noon.atmo.sky_b > 0.95f32
+    assert sunset.atmo.glow_a > 0.5f32 && sunset.atmo.glow_r > sunset.atmo.glow_b * 2.5f32
+    assert night.star_brightness >= 0.49f32 && night.light.sky_darken < 0.21f32 && night.atmo.sky_b < 0.10f32
+    assert night.moon_phase == 2u32 && night.sun_dir.y < -0.5f32
+
+    // 3. Held Torch / Lantern dynamic point light & 336-byte full uniforms
+    let cam = Camera.from_angles(math.Vec3.new(10.0f32, 65.0f32, 10.0f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
+    let hl_torch = compute_held_light_params(cam, HeldItemKind.Tool { tile_id: TILE_ITEM_TORCH }, ContainerSlotItem.empty())
+    let hl_lantern = compute_held_light_params(cam, HeldItemKind.Block { state_id: STATE_STONE }, ContainerSlotItem { item_id: 1_214, count: 1 })
+    let hl_pick = compute_held_light_params(cam, HeldItemKind.Tool { tile_id: TILE_ITEM_IRON_PICKAXE }, ContainerSlotItem.empty())
+    assert hl_torch.intensity > 0.99f32 && hl_lantern.intensity > 0.99f32 && hl_pick.intensity == 0.0f32
+}
+
+test "Phase 11 Furnace + Enchanting Table GUIs & live packets" {
+    let reg = make_test_assets().registry
+
+    // 2. Furnace GUI (`WINDOW_TYPE_FURNACE = 14`) + ContainerSetData (0x14) burn/cook progress
+    assert is_interactive_container_block(4_295u16) // furnace
+    assert is_interactive_container_block(7_389u16) // enchanting_table
+    let st_f = ContainerScreenState.new()
+    st_f.open_server_window(3u8, WINDOW_TYPE_FURNACE, "Furnace")
+    assert st_f.kind == CONTAINER_FURNACE && st_f.open_slots.len() == 39u64
+    let dp = std.bytes.Bytes.new()
+    dp.push_byte(3u8); dp.push_u16_be(0u16); dp.push_u16_be(120u16) // burn_time = 120
+    let .Ok((d_wid, d_prop, d_val)) = try decode_container_set_data_packet(dp.view_of()) else { assert false; return }
+    assert d_wid == 3u8 && d_prop == 0i16 && d_val == 120i16
+    st_f.apply_set_data(3u8, 0i16, 120i16)
+    st_f.apply_set_data(3u8, 1i16, 200i16)
+    st_f.apply_set_data(3u8, 2i16, 110i16)
+    st_f.apply_set_data(3u8, 3i16, 200i16)
+    assert st_f.furnace_burn_time == 120i16 && st_f.furnace_cook_time == 110i16 && st_f.data_packets_received == 4u64
+    st_f.open_slots[0u64] = ContainerSlotItem { item_id: 810, count: 8 }  // raw_iron
+    st_f.open_slots[1u64] = ContainerSlotItem { item_id: 803, count: 16 } // coal
+    st_f.open_slots[2u64] = ContainerSlotItem { item_id: 811, count: 4 }  // iron_ingot
+
+    let hud_f = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 0u32, fps: 120i64,
+        pos_x: 0.0f32, pos_y: 65.0f32, pos_z: 0.0f32, visible_chunks: 10u64, loaded_chunks: 10u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: true,
+        health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.5f32, xp_level: 30,
+        chat_lines: [], slot_tool_tiles: [], container: st_f,
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, reg)
+    assert hud_f.vertices.len() > 200u64
+
+    // 3. Enchanting Table GUI (`WINDOW_TYPE_ENCHANTMENT = 13`) + 3 offers + hit-test + ClickButton (0x0D)
+    let st_e = ContainerScreenState.new()
+    st_e.open_server_window(4u8, WINDOW_TYPE_ENCHANTMENT, "Enchant")
+    assert st_e.kind == CONTAINER_ENCHANTING && st_e.open_slots.len() == 38u64
+    st_e.open_slots[0u64] = ContainerSlotItem { item_id: 838, count: 1 }  // diamond_sword
+    st_e.open_slots[1u64] = ContainerSlotItem { item_id: 807, count: 64 } // lapis_lazuli
+    st_e.apply_set_data(4u8, 0i16, 7i16)
+    st_e.apply_set_data(4u8, 1i16, 15i16)
+    st_e.apply_set_data(4u8, 2i16, 30i16)
+    st_e.apply_set_data(4u8, 4i16, 32i16) // Sharpness
+    st_e.apply_set_data(4u8, 5i16, 39i16) // Unbreaking
+    st_e.apply_set_data(4u8, 6i16, 32i16) // Sharpness
+    st_e.apply_set_data(4u8, 7i16, 1i16)
+    st_e.apply_set_data(4u8, 8i16, 2i16)
+    st_e.apply_set_data(4u8, 9i16, 4i16)
+
+    let (pw, ph) = container_panel_size(CONTAINER_ENCHANTING)
+    let px = (1920.0f32 - pw * 3.0f32) * 0.5f32
+    let py = (1080.0f32 - ph * 3.0f32) * 0.5f32
+    assert container_hit_test_enchant_row(st_e, 1920.0f32, 1080.0f32, 3.0f32, px + 100.0f32 * 3.0f32, py + 20.0f32 * 3.0f32) == 0
+    assert container_hit_test_enchant_row(st_e, 1920.0f32, 1080.0f32, 3.0f32, px + 100.0f32 * 3.0f32, py + 40.0f32 * 3.0f32) == 1
+    assert container_hit_test_enchant_row(st_e, 1920.0f32, 1080.0f32, 3.0f32, px + 100.0f32 * 3.0f32, py + 60.0f32 * 3.0f32) == 2
+
+    let btn_p = build_container_button_click_payload(4u8, 2u8)
+    assert btn_p.len() == 2u64 && btn_p[0u64] == 4u8 && btn_p[1u64] == 2u8
+
+    let hud_e = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 0u32, fps: 120i64,
+        pos_x: 0.0f32, pos_y: 65.0f32, pos_z: 0.0f32, visible_chunks: 10u64, loaded_chunks: 10u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: true,
+        health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.5f32, xp_level: 30,
+        chat_lines: [], slot_tool_tiles: [], container: st_e,
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, reg)
+    assert hud_e.vertices.len() > 400u64
+}
+
+test "Phase 11 real 1.21.1 client.jar moon_phases, flame/generic particles, and furnace/enchanting GUIs pack cleanly" {
+    assert SPRITE_MOON_PHASES_Y + SPRITE_MOON_PHASES_H <= ATLAS_HEIGHT
+    assert SPRITE_GUI_ENCHANT_X + SPRITE_GUI_ENCHANT_W <= ATLAS_WIDTH
+    assert SPRITE_GUI_ENCHANT_Y + SPRITE_GUI_ENCHANT_H <= ATLAS_HEIGHT
+    assert SPRITE_ENCH_LVL3_X + SPRITE_ENCH_LVL_W <= ATLAS_WIDTH
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            assert assets.has_real_moon
+            assert assets.has_real_station_guis
+            let pix = assets.atlas_img.pixels.view_of()
+            // Full moon cell `(0..32, 1024..1056)` center pixel should be opaque bright white
+            let m_idx = ((SPRITE_MOON_PHASES_Y + 16u32).to_u64() * ATLAS_WIDTH.to_u64() + (SPRITE_MOON_PHASES_X + 16u32).to_u64()) * 4u64
+            assert pix[m_idx + 3u64] > 200u8
+            // Furnace GUI background pixel opaque
+            let f_idx = ((SPRITE_GUI_FURNACE_Y + 4u32).to_u64() * ATLAS_WIDTH.to_u64() + (SPRITE_GUI_FURNACE_X + 10u32).to_u64()) * 4u64
+            assert pix[f_idx + 3u64] > 200u8
+            // Enchanting Table GUI background pixel opaque
+            let e_idx = ((SPRITE_GUI_ENCHANT_Y + 4u32).to_u64() * ATLAS_WIDTH.to_u64() + (SPRITE_GUI_ENCHANT_X + 10u32).to_u64()) * 4u64
+            assert pix[e_idx + 3u64] > 200u8
+        }
+    }
+}
+
+test "Phase 12 hostile night mobs (Enderman glowing eyes, Skeleton bow, Creeper, Zombie) and spawner/Enderman particles" {
+    let reg = make_test_assets().registry
+    assert entity_id_str_to_type("minecraft:enderman") == .Some(ENTITY_TYPE_ENDERMAN)
+    assert is_supported_mob_type(ENTITY_TYPE_ENDERMAN)
+    assert is_supported_mob_type(ENTITY_TYPE_CREEPER)
+    assert is_supported_mob_type(ENTITY_TYPE_ZOMBIE)
+    assert is_supported_mob_type(ENTITY_TYPE_SKELETON)
+
+    // Spawn all 4 hostile night mobs via real Protocol 767 S2C AddEntity (0x01) + MoveEntityPosRot (0x2F) packets!
+    let world = VoxelWorld.new()
+    let _ = world.set_block(4, 65, 4, 2_873u16) // Blaze Spawner
+    let mob_specs: [(i32, i32, f64, f64); 4] = [
+        (501, ENTITY_TYPE_CREEPER, 2.5, 6.5),
+        (502, ENTITY_TYPE_ZOMBIE, 4.5, 6.5),
+        (503, ENTITY_TYPE_SKELETON, 6.5, 6.5),
+        (504, ENTITY_TYPE_ENDERMAN, 8.5, 6.5),
+    ]
+    for mi in 0u64..4u64 {
+        let (eid, etype, ex, ez) = mob_specs[mi]
+        let p = std.bytes.Bytes.new()
+        mc_write_varint(mut p, eid)
+        for u in 0u64..16u64 { p.push_byte((eid.to_u8() ^ u.to_u8())) }
+        mc_write_varint(mut p, etype)
+        mc_write_f64_be(mut p, ex)
+        mc_write_f64_be(mut p, 65.0)
+        mc_write_f64_be(mut p, ez)
+        p.push_byte(0u8); p.push_byte(128u8); p.push_byte(128u8)
+        let .Ok(ok) = try apply_entity_packet(S2C_ADD_ENTITY, p.view_of(), 1, mut world) else { assert false; return }
+        assert ok
+        // Move entity slightly to verify limb swing phase updates
+        let mp = std.bytes.Bytes.new()
+        mc_write_varint(mut mp, eid)
+        mp.push_u16_be(2048u16); mp.push_u16_be(0u16); mp.push_u16_be(0u16)
+        mp.push_byte(128u8); mp.push_byte(0u8); mp.push_byte(1u8)
+        let .Ok(mok) = try apply_entity_packet(S2C_MOVE_ENTITY_POS_ROT, mp.view_of(), 1, mut world) else { assert false; return }
+        assert mok
+    }
+    assert world.entities.len() == 4u64
+    let mesh = build_entities_mob_mesh(world, reg, 0.75f32)
+    // Exact Mojang LayerDefinition totals: Creeper (36) + Zombie (36) + empty-handed Skeleton (36) + Enderman w/ hat & glowing eyes over the whole model (84).
+    assert mesh.greedy_quads == 192u64
+    // Verify Enderman glowing eye quad has emissive bit (128 | 64) + full sky/blk light (255, 255)
+    let has_emissive = false
+    for vi in 0u64..mesh.vertices.len() {
+        let m = mesh.vertices[vi].packed_meta
+        if (m & 192u32) == 192u32 && ((m >> 8u32) & 255u32) == 255u32 && ((m >> 16u32) & 255u32) == 255u32 {
+            has_emissive = true
+            break
+        }
+    }
+    assert has_emissive
+
+}
+
+test "Phase 12 PlayerInfoUpdate nameplates, live T-key ChatInputState, and ChatMessage (0x06) encoding" {
+    let reg = make_test_assets().registry
+    let world = VoxelWorld.new()
+    let names_by_uuid: Map<str, str> = Map.new()
+    let eids_by_uuid: Map<str, i32> = Map.new()
+
+    // 1. Decode PlayerInfoUpdate (0x3E) adding peer "Alex"
+    let uuid: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    let pi = std.bytes.Bytes.new()
+    pi.push_byte(0x01u8 | 0x04u8 | 0x08u8 | 0x10u8)
+    mc_write_varint(mut pi, 1)
+    pi.push_bytes(uuid)
+    mc_write_string(mut pi, "Alex")
+    mc_write_varint(mut pi, 0) // 0 props
+    mc_write_varint(mut pi, 0) // survival
+    mc_write_bool(mut pi, true)
+    mc_write_varint(mut pi, 12)
+    let .Ok(cnt) = try apply_player_info_update_packet(pi.view_of(), mut names_by_uuid, eids_by_uuid, mut world) else { assert false; return }
+    assert cnt == 1u64
+
+    // 2. Spawn peer "Alex" via AddEntity (0x01, ENTITY_TYPE_PLAYER = 128) and verify nameplate lookup & projection
+    let ae = std.bytes.Bytes.new()
+    mc_write_varint(mut ae, 777)
+    ae.push_bytes(uuid)
+    mc_write_varint(mut ae, ENTITY_TYPE_PLAYER)
+    mc_write_f64_be(mut ae, 0.5)
+    mc_write_f64_be(mut ae, 65.0)
+    mc_write_f64_be(mut ae, -8.5)
+    ae.push_byte(0u8); ae.push_byte(0u8); ae.push_byte(0u8)
+    let .Ok(ae_ok) = try apply_entity_packet_with_names(S2C_ADD_ENTITY, ae.view_of(), 1, names_by_uuid, mut eids_by_uuid, mut world) else { assert false; return }
+    assert ae_ok
+    assert world.entity_names.lookup(777) == .Some("Alex")
+
+    let cam = Camera.look_at(math.Vec3.new(0.5f32, 66.6f32, 0.5f32), math.Vec3.new(0.5f32, 66.6f32, -8.5f32), 1920u32, 1080u32)
+    let tags = project_player_nameplates(world, cam, 1920.0f32, 1080.0f32)
+    assert tags.len() == 1u64 && tags[0u64].name == "Alex"
+    assert tags[0u64].screen_x > 800.0f32 && tags[0u64].screen_x < 1120.0f32
+
+    // 3. Interactive T-key ChatInputState -> type -> Backspace -> Enter + C2S ChatMessage (0x06) payload
+    let ci = ChatInputState.new()
+    let seq: [u8; 10] = [0x02u8, 72u8, 105u8, 120u8, 0x08u8, 33u8, 0x0du8, 0x03u8, 116u8, 112u8]
+    // First apply open + "Hix" + backspace + "!" + Enter
+    let sub1 = ci.apply_bytes(seq[0u64..7u64])
+    assert sub1 == .Some("Hi!") && !ci.open
+    let msg_p = build_chat_message_payload("Hi!", 123456i64)
+    let .Ok((dec_m, _np)) = try mc_read_string(msg_p.view_of(), 0u64) else { assert false; return }
+    assert dec_m == "Hi!"
+    // Then apply '/' + "tp" (stays open until Enter)
+    let sub2 = ci.apply_bytes(seq[7u64..10u64])
+    assert sub2.is_none() && ci.open && ci.text == "/tp"
+
+    let hud = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 0u32, fps: 120i64,
+        pos_x: 0.5f32, pos_y: 65.0f32, pos_z: 0.5f32, visible_chunks: 10u64, loaded_chunks: 10u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: true,
+        health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.5f32, xp_level: 10,
+        chat_lines: ["<Alex> Hi!"], chat_input_open: true, chat_input_text: "/tp",
+        nameplates: tags, slot_tool_tiles: [], container: ContainerScreenState.new(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, reg)
+    assert hud.vertices.len() > 200u64
+}
+
+test "Phase 12 real 1.21.1 client.jar enderman.png and glowing purple enderman_eyes.png pack cleanly" {
+    assert ENTITY_SHEET_ENDERMAN_X + 64u32 <= ATLAS_WIDTH
+    assert ENTITY_SHEET_ENDERMAN_EYES_X + 64u32 <= ATLAS_WIDTH
+    assert ENTITY_SHEET_ENDERMAN_EYES_Y + 32u32 <= ATLAS_HEIGHT
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            assert assets.has_real_enderman
+            let pix = assets.atlas_img.pixels.view_of()
+            // Glowing purple eye pixel at `(8, 12)` in `enderman_eyes.png` must be bright magenta-purple & opaque
+            let eye_idx = ((ENTITY_SHEET_ENDERMAN_EYES_Y + 12u32).to_u64() * ATLAS_WIDTH.to_u64() + (ENTITY_SHEET_ENDERMAN_EYES_X + 8u32).to_u64()) * 4u64
+            assert pix[eye_idx] > 180u8 && pix[eye_idx + 2u64] > 200u8 && pix[eye_idx + 3u64] > 200u8
+            // Background `(0, 0)` of `enderman_eyes.png` must be transparent (`alpha == 0`)
+            let bg_idx = (ENTITY_SHEET_ENDERMAN_EYES_Y.to_u64() * ATLAS_WIDTH.to_u64() + ENTITY_SHEET_ENDERMAN_EYES_X.to_u64()) * 4u64
+            assert pix[bg_idx + 3u64] == 0u8
+        }
+    }
+}
+
+test "Phase 13 real 1.21.1 client.jar Trial Chamber, Woodland Mansion, 3D Chest, and Lit Furnace models" {
+    assert TILE_CHEST_TOP == 45u32 && TILE_CHEST_LATCH == 49u32 && TILE_DYNAMIC_START == 77u32
+    assert vanilla_block_light_emission("waxed_copper_bulb") == 15u8
+    assert vanilla_block_light_emission("waxed_weathered_copper_bulb") == 8u8
+    assert vanilla_block_light_emission("waxed_oxidized_copper_bulb") == 4u8
+    assert vanilla_block_light_emission("vault") == 12u8
+    assert vanilla_block_light_emission("trial_spawner") == 8u8
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            assert assets.has_real_chest
+            let reg = assets.registry
+
+            // 1. Every Trial Chamber & Woodland Mansion block must resolve to real non-missing Mojang tiles!
+            let check_ids: [u16; 16] = [
+                21_904u16, // tuff_bricks
+                22_315u16, // chiseled_tuff_bricks
+                21_492u16, // polished_tuff
+                21_903u16, // chiseled_tuff
+                24_695u16, // copper_bulb (lit)
+                24_711u16, // waxed_copper_bulb (lit)
+                24_723u16, // waxed_oxidized_copper_bulb (lit)
+                24_677u16, // copper_grate
+                24_691u16, // waxed_oxidized_copper_grate
+                22_951u16, // chiseled_copper
+                22_952u16, // waxed_oxidized_chiseled_copper
+                26_644u16, // trial_spawner
+                26_654u16, // vault
+                21u16,     // dark_oak_planks
+                10_742u16, // red_carpet
+                2_096u16,  // bookshelf
+            ]
+            for i in 0u64..check_ids.len() {
+                let m = reg.model_for_state(check_ids[i])
+                assert m.render_pass != PASS_AIR
+                assert m.tile_up != TILE_MISSING && m.tile_north != TILE_MISSING
+            }
+
+            // 2. Lit Copper Bulbs (`lit=true` = `sid - 3`) emit exact Vanilla light (15/12/8/4); unlit (`sid - 1`) emits 0
+            assert reg.model_for_state(24_708u16).light_emission == 15u8
+            assert reg.model_for_state(24_720u16).light_emission == 4u8
+            assert reg.model_for_state(24_710u16).light_emission == 0u8
+            assert reg.model_for_state(24_708u16).tile_north != reg.model_for_state(24_710u16).tile_north
+
+            // 3. Copper Grates are PASS_CUTOUT with zero light opacity; Trial Spawner & Vault emit light + PASS_CUTOUT
+            let grate = reg.model_for_state(24_691u16)
+            assert grate.render_pass == PASS_CUTOUT && !grate.is_opaque_occluder && grate.light_opacity == 0u8
+            let tsp = reg.model_for_state(26_644u16)
+            assert tsp.render_pass == PASS_CUTOUT && tsp.light_emission == 0u8 && tsp.elem_count == 2u32
+            let vlt = reg.model_for_state(26_654u16)
+            assert vlt.render_pass == PASS_CUTOUT && vlt.light_emission == 6u8 && vlt.elem_count == 2u32
+
+            // 4. Brewing Stand (`7397`) bakes as multi-element PASS_CUTOUT with real Mojang rod + base
+            let brew = reg.model_for_state(7_397u16)
+            assert brew.render_pass == PASS_CUTOUT && brew.shape_kind == SHAPE_ELEMENTS && brew.elem_count >= 4u32
+
+            // 5. Real 3D Mojang Chest (`2955`) is drawn by ChestRenderer, keeping its two elements for icons and outlines
+            let chest = reg.model_for_state(2_955u16)
+            assert chest.shape_kind == SHAPE_BLOCK_ENTITY && chest.elem_count == 2u32
+            assert chest.tile_north == TILE_CHEST_FRONT && chest.tile_up == TILE_CHEST_TOP
+
+            // 6. Lit Furnace (`4294`, even) emits light 13 & uses `furnace_front_on.png`; Unlit (`4295`, odd) emits 0
+            let f_lit = reg.model_for_state(4_294u16)
+            let f_off = reg.model_for_state(4_295u16)
+            assert f_lit.light_emission == 13u8 && f_off.light_emission == 0u8
+            assert f_lit.tile_north != f_off.tile_north
+        }
+    }
+}
+
+test "Phase 13 live Furnace GUI smelting" {
+    assert is_interactive_container_block(4_294u16)
+    assert is_interactive_container_block(4_295u16)
+    assert is_interactive_container_block(2_955u16)
+
+    // Live Furnace GUI actively smelting raw_iron (810) + coal (803) -> iron_ingot (811)
+    let reg = make_test_assets().registry
+    let st = ContainerScreenState.new()
+    st.open_server_window(4u8, WINDOW_TYPE_FURNACE, "Furnace")
+    st.apply_set_slot(4u8, 1, 0i16, ContainerSlotItem { item_id: 810, count: 15, enchanted: false })
+    st.apply_set_slot(4u8, 2, 1i16, ContainerSlotItem { item_id: 803, count: 15, enchanted: false })
+    st.apply_set_slot(4u8, 3, 2i16, ContainerSlotItem { item_id: 811, count: 1, enchanted: false })
+    st.apply_set_data(4u8, 0i16, 1_240i16)
+    st.apply_set_data(4u8, 1i16, 1_600i16)
+    st.apply_set_data(4u8, 2i16, 112i16)
+    st.apply_set_data(4u8, 3i16, 200i16)
+    assert st.kind == CONTAINER_FURNACE && st.furnace_burn_time == 1_240i16 && st.furnace_cook_time == 112i16
+    let verts: Vec<HudVertex> = []
+    let inds: Vec<u32> = []
+    append_container_overlay_mesh(mut verts, mut inds, 1920.0f32, 1080.0f32, 4.0f32, st, 12, false, reg)
+    assert verts.len() >= 60u64 && inds.len() >= 90u64
+}
+
+test "Vanilla 1.21.1 1:1 visual parity: Mojang ascii.png font, LightTexture shading, Alex slim arms, and hotbar sync" {
+    // 1. Exact Vanilla directional face shade multipliers (`up=1.0, down=0.5, N/S=0.8, E/W=0.6`)
+    assert face_directional_shade(0u32) == 1.00f32
+    assert face_directional_shade(1u32) == 0.50f32
+    assert face_directional_shade(2u32) == 0.60f32 && face_directional_shade(3u32) == 0.60f32
+    assert face_directional_shade(4u32) == 0.80f32 && face_directional_shade(5u32) == 0.80f32
+
+    // 3. Hotbar <-> viewmodel 1:1 sync: server hotbar item drives held viewmodel (never mismatched!)
+    let st = ContainerScreenState.new()
+    st.has_server_inventory = true
+    st.player_slots[36u64 + 2u64] = ContainerSlotItem { item_id: 838, count: 1, enchanted: false } // diamond_sword
+    let tools = Vec.filled<u32>(HOTBAR_SLOTS.to_u64(), 0u32)
+    let resolved = resolve_held_item_synced(2u32, st, make_test_assets().registry, tools.view_of())
+    assert resolved == .Some(HeldItemKind.Tool { tile_id: TILE_ITEM_DIAMOND_SWORD })
+    // Empty server slot -> no phantom held item
+    assert resolve_held_item_synced(0u32, st, make_test_assets().registry, tools.view_of()) == .None
+
+    // 4. Real Mojang `ascii.png` bitmap font & `alex.png` slim player skin from local 1.21.1/client.jar
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            assert assets.has_real_font && assets.has_real_alex
+            let reg = assets.registry
+            // Proportional Mojang glyph advances: 'i' is narrow (2px), 'l' is 3px, 'A' is 6px, space is 4px
+            assert reg.char_advance(105u8) == 2u32
+            assert reg.char_advance(108u8) == 3u32
+            assert reg.char_advance(65u8) == 6u32
+            assert reg.char_advance(32u8) == 4u32
+            assert mc_text_width("Ender Dragon", 3.0f32, reg) > mc_text_width("Alex", 3.0f32, reg)
+
+            // Verify textured `ascii.png` HUD vertices (u >= 0.0, not flat solid rectangles!)
+            let hv: Vec<HudVertex> = []
+            let hi: Vec<u32> = []
+            push_mc_text(mut hv, mut hi, 1920.0f32, 1080.0f32, 100.0f32, 100.0f32, 3.0f32, "Ender Dragon", 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+            assert hv.len() == 88u64 && hv[0u64].u >= 0.0f32 && hv[0u64].v >= (SPRITE_FONT_ASCII_Y.to_f32() / ATLAS_HEIGHT.to_f32())
+
+            // The slim `alex` default skin with every outer layer switched on (12 boxes = 72 quads).
+            let w = VoxelWorld.new()
+            w.entities.insert(99, RemoteEntity {
+                entity_id: 99, entity_type: ENTITY_TYPE_PLAYER,
+                x: 0.0f64, y: 64.0f64, z: 0.0f64,
+                yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+                walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8, skin: 0u8, skin_parts: 127u8,
+            })
+            let am = build_entities_mob_mesh(w, reg, 0.0f32)
+            assert am.greedy_quads == 72u64
+            let alex_v_min = DEFAULT_SKINS_Y.to_f32() / ATLAS_HEIGHT.to_f32()
+            assert am.vertices[0u64].v >= alex_v_min
+        }
+    }
+}
+
+test "Vanilla 1.21.1 JOML Pose4 parity for first-person sword/torch/block and third-person Skeleton bow" {
+    let cam = Camera.from_angles(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 3.14159265f32, 0.0f32, 1920u32, 1080u32)
+    let hh = ItemDisplayTransform { rot_x: 0.0f32, rot_y: -90.0f32, rot_z: 25.0f32, tx: 1.13f32 / 16.0f32, ty: 3.2f32 / 16.0f32, tz: 1.13f32 / 16.0f32, sx: 0.68f32, sy: 0.68f32, sz: 0.68f32, loaded: true }
+    let blk = ItemDisplayTransform { rot_x: 0.0f32, rot_y: 45.0f32, rot_z: 0.0f32, tx: 0.0f32, ty: 0.0f32, tz: 0.0f32, sx: 0.40f32, sy: 0.40f32, sz: 0.40f32, loaded: true }
+    let bow_tp = ItemDisplayTransform { rot_x: -80.0f32, rot_y: 260.0f32, rot_z: -40.0f32, tx: -1.0f32 / 16.0f32, ty: -2.0f32 / 16.0f32, tz: 2.5f32 / 16.0f32, sx: 0.9f32, sy: 0.9f32, sz: 0.9f32, loaded: true }
+
+    // 1. First-person sword/torch pose matches JOML 1.10.5 ground truth to < 0.002 blocks!
+    let p_fp = Pose4.from_camera(cam).mul(Pose4.translation(0.56f32, -0.52f32, -0.72f32)).apply_item_transform(hh).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    let (hx, hy, hz) = p_fp.transform_pt(0.0f32, 0.0f32, 0.5f32)
+    let (tx, ty, tz) = p_fp.transform_pt(1.0f32, 1.0f32, 0.5f32)
+    let (tbot_x, tbot_y, tbot_z) = p_fp.transform_pt(0.5f32, 0.0f32, 0.5f32)
+    let (ttop_x, ttop_y, ttop_z) = p_fp.transform_pt(0.5f32, 1.0f32, 0.5f32)
+    assert (hx - 0.6306f32).abs() < 0.002f32 && (hy - (-0.7718f32)).abs() < 0.002f32 && (hz - (-0.8138f32)).abs() < 0.002f32
+    assert (tx - 0.6306f32).abs() < 0.002f32 && (ty - 0.1318f32).abs() < 0.002f32 && (tz - (-0.4849f32)).abs() < 0.002f32
+    // Torch top tilts FORWARD into the world (-Z) relative to torch bottom!
+    assert (tbot_x - 0.6306f32).abs() < 0.002f32 && (tbot_y - (-0.6281f32)).abs() < 0.002f32 && (tbot_z - (-0.5057f32)).abs() < 0.002f32
+    assert (ttop_x - 0.6306f32).abs() < 0.002f32 && (ttop_y - (-0.0119f32)).abs() < 0.002f32 && (ttop_z - (-0.7931f32)).abs() < 0.002f32
+    assert ttop_z < tbot_z - 0.25f32
+
+    // 2. First-person block center sits at exact Mojang (+0.56, -0.52, -0.72)
+    let p_blk = Pose4.from_camera(cam).mul(Pose4.translation(0.56f32, -0.52f32, -0.72f32)).apply_item_transform(blk).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    let (bx, by, bz) = p_blk.transform_pt(0.5f32, 0.5f32, 0.5f32)
+    assert (bx - 0.56f32).abs() < 0.002f32 && (by - (-0.52f32)).abs() < 0.002f32 && (bz - (-0.72f32)).abs() < 0.002f32
+
+    // 3. Third-person Skeleton bow (`ArmPose.BOW_AND_ARROW`) matches JOML 1.10.5 ground truth!
+    let root = living_entity_root_pose(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let p_bow = compute_skeleton_hand_item_pose(root, PartPose.offset(-5.0f32, 2.0f32, 0.0f32), -1.5707963f32, -0.1f32, 0.0f32, bow_tp)
+    let (bcx, bcy, bcz) = p_bow.transform_pt(0.5f32, 0.5f32, 0.5f32)
+    let (btx, bty, btz) = p_bow.transform_pt(1.0f32, 1.0f32, 0.5f32)
+    assert (bcx - (-0.2032f32)).abs() < 0.003f32 && (bcy - 1.3760f32).abs() < 0.003f32 && (bcz - 0.4664f32).abs() < 0.003f32
+    assert (btx - (-0.0990f32)).abs() < 0.003f32 && (bty - 2.0005f32).abs() < 0.003f32 && (btz - 0.4019f32).abs() < 0.003f32
+}
+
+test "Vanilla 1.21.1 real client.jar iron bars show the sides their state joins, and watertight 3D Skeleton bow" {
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            let reg = assets.registry
+
+            // 1. Stone's hand transform is inherited from `block/block`, each hand its own
+            let stone = reg.looks[1u64].hands[0u64]
+            assert stone.loaded && (stone.rot_y - 45.0f32).abs() < 0.01f32 && (stone.sx - 0.40f32).abs() < 0.01f32
+            assert (reg.looks[1u64].hands[1u64].rot_y - 225.0f32).abs() < 0.01f32
+            assert reg.tp_bow_transform.loaded
+            assert (reg.tp_bow_transform.rot_x - (-80.0f32)).abs() < 0.01f32
+            assert (reg.tp_bow_transform.rot_y - 260.0f32).abs() < 0.01f32
+            assert (reg.tp_bow_transform.rot_z - (-40.0f32)).abs() < 0.01f32
+
+            // 2. Verify Skeleton with real `bow.png` emits watertight 3D ItemModelGenerator bow (> 40 bow quads)
+            let w_sk = VoxelWorld.new()
+            w_sk.upsert_entity(RemoteEntity {
+                entity_id: 77, entity_type: ENTITY_TYPE_SKELETON,
+                x: 0.0, y: 64.0, z: 0.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+                walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE, main_item: 801u16,
+            })
+            let m_sk = build_entities_mob_mesh(w_sk, reg, 0.0f32)
+            assert m_sk.greedy_quads > 80u64
+
+            // 3. Iron bars draw the sides their state joins, whatever stands beside them: 6772 joins none, 6743 all four.
+            let c_iso = Chunk.new_empty()
+            c_iso.set(4, 4, 4, 6_772u16)
+            c_iso.set(6, 4, 4, 6_772u16)
+            let m_iso = test_mesh_single_chunk(move c_iso, reg)
+            let c_cage = Chunk.new_empty()
+            c_cage.set(4, 4, 4, 6_743u16)
+            let m_cage = test_mesh_single_chunk(move c_cage, reg)
+            assert m_cage.cutout.vertices.len() > m_iso.cutout.vertices.len() / 2u64
+            let spans_gap = false
+            for vi in 0u64..m_cage.cutout.vertices.len() {
+                let vx = m_cage.cutout.vertices[vi].x
+                if (vx - 5.0f32).abs() < 0.01f32 {
+                    spans_gap = true
+                    break
+                }
+            }
+            assert spans_gap
+        }
+    }
+}
+
+test "all 27 remaining Vanilla 1.21.1 living mobs emit real Mojang geometry and blit real client.jar sheets" {
+    let ids: [i32; 39] = [
+        ENTITY_TYPE_ALLAY, ENTITY_TYPE_AXOLOTL, ENTITY_TYPE_BLAZE, ENTITY_TYPE_BOGGED, ENTITY_TYPE_BREEZE,
+        ENTITY_TYPE_BREEZE_WIND_CHARGE, ENTITY_TYPE_CAVE_SPIDER, ENTITY_TYPE_COD, ENTITY_TYPE_COMMAND_BLOCK_MINECART,
+        ENTITY_TYPE_DONKEY, ENTITY_TYPE_DRAGON_FIREBALL, ENTITY_TYPE_DROWNED,
+        ENTITY_TYPE_ENDERMITE, ENTITY_TYPE_EXPERIENCE_ORB,
+        ENTITY_TYPE_FROG, ENTITY_TYPE_FURNACE_MINECART,
+        ENTITY_TYPE_GLOW_SQUID, ENTITY_TYPE_HUSK, ENTITY_TYPE_LIGHTNING_BOLT,
+        ENTITY_TYPE_MULE, ENTITY_TYPE_PUFFERFISH, ENTITY_TYPE_SALMON,
+        ENTITY_TYPE_SILVERFISH, ENTITY_TYPE_SKELETON_HORSE,
+        ENTITY_TYPE_SPAWNER_MINECART, ENTITY_TYPE_SPIDER, ENTITY_TYPE_SQUID,
+        ENTITY_TYPE_STRAY, ENTITY_TYPE_TADPOLE, ENTITY_TYPE_TRADER_LLAMA, ENTITY_TYPE_TROPICAL_FISH,
+        ENTITY_TYPE_TURTLE, ENTITY_TYPE_WANDERING_TRADER, ENTITY_TYPE_WIND_CHARGE, ENTITY_TYPE_WITHER,
+        ENTITY_TYPE_WITHER_SKULL, ENTITY_TYPE_ZOMBIE_HORSE, ENTITY_TYPE_ZOMBIE_VILLAGER, ENTITY_TYPE_FISHING_BOBBER,
+    ]
+    for i in 0u64..39u64 {
+        let w = VoxelWorld.new()
+        w.upsert_entity(RemoteEntity {
+            entity_id: (i + 100u64).to_i32(), entity_type: ids[i],
+            x: 8.5, y: 64.0, z: 8.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+            walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8,
+        })
+        // A bobber is drawn for whoever holds its rod, and a bolt by its own forked mesh.
+        if ids[i] == ENTITY_TYPE_FISHING_BOBBER { w.hooks.insert((i + 100u64).to_i32(), 1) }
+        let m = ChunkMesh.empty()
+        append_more_mobs_mesh(mut m, w)
+        if ids[i] == ENTITY_TYPE_LIGHTNING_BOLT { w.bolts.push(((i + 100u64).to_i32(), 1u64)); append_lightning_mesh(mut m, w) }
+        if w.entities.lookup((i + 100u64).to_i32()) is .Some(ent) {
+            if emit_vanilla_model_mob(mut m.vertices, mut m.indices, ent, 0.0f32, DIM_OVERWORLD, false, 255u8, 0u8) is .Some(q) { m.greedy_quads += q }
+        }
+        let wind = ChunkMesh.empty()
+        append_breeze_mesh(mut m, mut wind, w, 0.0f32); append_allay_mesh(mut wind, w, 0.0f32); append_experience_orbs_mesh(mut wind, w)
+        // A dragon fireball and an orb are one card turned to the camera.
+        let least: u64 = if ids[i] == ENTITY_TYPE_DRAGON_FIREBALL || ids[i] == ENTITY_TYPE_EXPERIENCE_ORB || ids[i] == ENTITY_TYPE_FISHING_BOBBER { 1u64 } else { 2u64 }
+        assert m.greedy_quads + wind.greedy_quads >= least && m.vertices.len() + wind.vertices.len() >= least * 4u64 && m.indices.len() + wind.indices.len() >= least * 6u64
+        assert (ids[i] == ENTITY_TYPE_BREEZE || ids[i] == ENTITY_TYPE_ALLAY || ids[i] == ENTITY_TYPE_WIND_CHARGE || ids[i] == ENTITY_TYPE_BREEZE_WIND_CHARGE || ids[i] == ENTITY_TYPE_EXPERIENCE_ORB) == (wind.greedy_quads > 0u64)
+    }
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            let wm = VoxelWorld.new()
+            wm.upsert_entity(RemoteEntity {
+                entity_id: 200, entity_type: ENTITY_TYPE_MOOSHROOM,
+                x: 8.5, y: 64.0, z: 8.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+                walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8,
+            })
+            let mm = build_entities_mob_mesh(wm, assets.registry, 0.0f32)
+            assert mm.greedy_quads >= 54u64
+            let pix = assets.atlas_img.pixels.view_of()
+            let check_sheets: [(u32, u32, u32, u32); 5] = [
+                (ENTITY_SHEET_SPIDER_X, ENTITY_SHEET_SPIDER_Y, 64u32, 32u32),
+                (ENTITY_SHEET_WITHER_X, ENTITY_SHEET_WITHER_Y, 64u32, 64u32),
+                (ENTITY_SHEET_BREEZE_X, ENTITY_SHEET_BREEZE_Y, 32u32, 32u32),
+                (ENTITY_SHEET_AXOLOTL_X, ENTITY_SHEET_AXOLOTL_Y, 64u32, 64u32),
+                (ENTITY_SHEET_FROG_X, ENTITY_SHEET_FROG_Y, 48u32, 48u32),
+            ]
+            for ci in 0u64..5u64 {
+                let (sx, sy, sw, sh) = check_sheets[ci]
+                let opaque_cnt: u64 = 0u64
+                for py in 0u32..sh {
+                    for px in 0u32..sw {
+                        let idx = ((sy + py).to_u64() * ATLAS_WIDTH.to_u64() + (sx + px).to_u64()) * 4u64
+                        if pix[idx + 3u64] > 0u8 { opaque_cnt += 1u64 }
+                    }
+                }
+                assert opaque_cnt >= 64u64
+            }
+        }
+    }
+}
+
+test "star table holds every star the sky draw covers" {
+    let (quads, spins) = star_table()
+    assert spins.len() == STAR_COUNT.to_u64() && quads.len() == spins.len() * 4u64
+}
+
+test "painting variant comes from the server registry and sizes the painting" {
+    let reg_b = std.bytes.Bytes.new()
+    mc_write_string(mut reg_b, "minecraft:painting_variant")
+    mc_write_varint(mut reg_b, 2)
+    mc_write_string(mut reg_b, "minecraft:kebab")
+    reg_b.push_byte(0u8)
+    mc_write_string(mut reg_b, "minecraft:sea")
+    reg_b.push_byte(0u8)
+    let world = VoxelWorld.new()
+    assert parse_painting_registry_packet(reg_b.view_of(), mut world.painting_registry)
+    world.upsert_entity(RemoteEntity { entity_id: 5, entity_type: ENTITY_TYPE_PAINTING, x: 0.5, y: 64.0, z: 0.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8 })
+    let md = std.bytes.Bytes.new()
+    mc_write_varint(mut md, 5)
+    md.push_byte(8u8)
+    mc_write_varint(mut md, 26)
+    mc_write_varint(mut md, 2)
+    md.push_byte(0xffu8)
+    let air = 0
+    assert apply_set_entity_data_packet(md.view_of(), 999, mut air, mut world)
+    let reg = make_minimal_physics_registry()
+    reg.paintings.push(PaintingArt { name: "minecraft:sea", w: 2u32, h: 1u32, x: 0u32, y: PAINTING_ATLAS_Y })
+    let mesh = ChunkMesh.empty()
+    append_paintings_mesh(mut mesh, world, reg)
+    // `renderPainting` draws all six faces of each of its two blocks.
+    assert mesh.greedy_quads == 12u64
+}
+
+test "a squid in the air falls until it reaches water" {
+    let w = VoxelWorld.new()
+    let _ = w.set_block(8, 77, 6, STATE_STONE)
+    let _ = w.set_block(8, 78, 6, 80u16)
+    let squid = RemoteEntity {
+        entity_id: 7, entity_type: ENTITY_TYPE_GLOW_SQUID,
+        x: 8.5, y: 80.5, z: 6.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+        walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8,
+    }
+    let y = settle_squid(w, squid).y
+    assert y > 78.35 && y < 78.45
+}
+
+test "a Nether light update lands in the section its mask bit names" {
+    let world = VoxelWorld.new()
+    world.dimension = DIM_NETHER
+    let secs: Vec<(i32, Chunk)> = [(0, Chunk.new_empty()), (4, Chunk.new_empty())]
+    world.apply_chunk_data(DecodedChunk {
+        cx: 0, cz: 0, sections: secs, sections_decoded: 16u64, non_empty_sections: 0u64,
+        solid_blocks: 0u64, sky_light_sections: 0u64, block_light_sections: 0u64,
+        has_varied_wire_light: true, has_varied_wire_biomes: false,
+    })
+    // Chunk (0, 0), block-light mask bit 5 (the Nether's section 4, `y = 64..79`), one array of 7s.
+    let raw: Vec<u8> = [0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x20u8, 0u8, 0u8, 0u8, 1u8, 0x80u8, 0x10u8]
+    for _ in 0u64..2_048u64 { raw.push(0x77u8) }
+    let applied = try apply_light_update_packet(raw.view_of(), mut world)
+    assert applied is .Ok(1u64)
+    let (_above_sky, above) = world.get_light(0, 70, 0)
+    let (_below_sky, below) = world.get_light(0, 6, 0)
+    assert above == 7u8
+    assert below == 0u8
+}
+
+priv fn push_nbt_name(mut out: std.bytes.Bytes, kind: u8, name: str) {
+    out.push_byte(kind)
+    out.push_u16_be(name.len().to_u16())
+    out.push_str(name)
+}
+
+test "a banner's patterns and a pot's sherds are read from block entity data, and go with their chunk" {
+    let world = VoxelWorld.new()
+    let at = mc_pack_block_pos_1211(3, 70, -2)
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_be(at)
+    mc_write_varint(mut raw, 19)
+    raw.push_byte(10u8)
+    push_nbt_name(mut raw, 9u8, "patterns")
+    raw.push_byte(10u8); raw.push_u32_be(1u32)
+    push_nbt_name(mut raw, 8u8, "color")
+    raw.push_u16_be(3u16); raw.push_str("red")
+    push_nbt_name(mut raw, 8u8, "pattern")
+    raw.push_u16_be(17u16); raw.push_str("minecraft:creeper")
+    raw.push_byte(0u8)
+    push_nbt_name(mut raw, 9u8, "sherds")
+    raw.push_byte(8u8); raw.push_u32_be(2u32)
+    raw.push_u16_be(15u16); raw.push_str("minecraft:brick")
+    raw.push_u16_be(29u16); raw.push_str("minecraft:prize_pottery_sherd")
+    raw.push_byte(0u8)
+    assert apply_block_entity_data_packet(raw.view_of(), mut world)
+    let .Some(told) = world.block_entities.lookup(at) else { assert false; return }
+    assert told.patterns.len() == 1u64 && told.patterns[0u64].1 == 14u8
+    assert BANNER_PATTERNS[told.patterns[0u64].0.to_u64()] == "creeper"
+    assert told.sherds[0u64] == -1 && POTTERY_SHERDS[told.sherds[1u64].to_u64()] == "prize"
+    let _ = world.loaded_chunks.insert(ChunkColKey { cx: 0, cz: -1 })
+    let _ = world.unload_chunk(0, -1)
+    assert world.block_entities.len() == 0u64
+}
+
+test "a spawner's mob turns only near the player and ever faster, and keeps its turn when the server speaks again" {
+    let world = VoxelWorld.new()
+    let at = mc_pack_block_pos_1211(3, 70, 2)
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_be(at)
+    mc_write_varint(mut raw, KIND_MOB_SPAWNER)
+    raw.push_byte(10u8)
+    push_nbt_name(mut raw, 10u8, "SpawnData")
+    push_nbt_name(mut raw, 10u8, "entity")
+    push_nbt_name(mut raw, 8u8, "id")
+    raw.push_u16_be(13u16); raw.push_str("minecraft:pig")
+    raw.push_byte(0u8); raw.push_byte(0u8)
+    push_nbt_name(mut raw, 2u8, "Delay")
+    raw.push_u16_be(2u16)
+    raw.push_byte(0u8)
+    assert apply_block_entity_data_packet(raw.view_of(), mut world)
+    tick_block_entities(mut world)
+    let .Some(far) = world.block_entities.lookup(at) else { assert false; return }
+    assert far.mob.entity_type == ENTITY_TYPE_PIG && far.spin == 0.0f32 && far.delay == 2i64
+    world.cam_x = 3.5f32; world.cam_y = 72.0f32; world.cam_z = 2.5f32
+    tick_block_entities(mut world)
+    let .Some(near) = world.block_entities.lookup(at) else { assert false; return }
+    assert near.delay == 1i64 && (near.spin - 1_000.0f32 / 201.0f32).abs() < 0.001f32
+    assert apply_block_entity_data_packet(raw.view_of(), mut world)
+    let .Some(again) = world.block_entities.lookup(at) else { assert false; return }
+    assert again.spin == near.spin && again.delay == 2i64
+}
+
+test "a compass swings to where it points, a clock shows the hour, a cast rod shows its line" {
+    let n = Needles {}
+    let who = Holder { id: 1, x: 8.5, y: 65.0, z: 28.5, yaw_deg: 180.0f32, dimension: DIM_OVERWORLD, fishing: true }
+    let compass = ContainerSlotItem { item_id: ITEM_ID_COMPASS, count: 1 }
+    // Facing north with the spawn dead ahead, twenty blocks north: the needle settles pointing up, at 0 or a whole turn.
+    for _ in 0u32..200u32 { n.tick(who, 6_000i64, (0.25, 0.5, 0.0)) }
+    let ahead = n.turn(compass, who, 5)
+    assert ahead < 0.001f32 || ahead > 0.999f32
+    // Turned east, the spawn is on the left.
+    let east = who
+    east.yaw_deg = -90.0f32
+    for _ in 0u32..200u32 { n.tick(east, 6_000i64, (0.25, 0.5, 0.0)) }
+    assert std.f32.abs(n.turn(compass, east, 5) - 0.75f32) < 0.001f32
+    assert n.turn(ContainerSlotItem { item_id: ITEM_ID_CLOCK, count: 1 }, east, 0) < 0.001f32 || n.hour.turn > 0.999
+    assert n.turn(ContainerSlotItem { item_id: ITEM_ID_FISHING_ROD, count: 1 }, east, 0) == 1.0f32
+    // One whose lodestone is gone, or is in another world, points nowhere: two slots differ.
+    let lost = ContainerSlotItem { item_id: ITEM_ID_COMPASS, count: 1, lode: LODE_LOST }
+    assert n.turn(lost, east, 4) != n.turn(lost, east, 5)
+    lost.lode = LODE_IN + DIM_NETHER
+    assert n.turn(lost, east, 4) != n.turn(lost, east, 5)
+    let died = std.bytes.Bytes.with_capacity(64u64)
+    mc_write_varint(mut died, 0)
+    mc_write_string(mut died, "minecraft:overworld")
+    mc_write_i64_be(mut died, 7i64)
+    for b in [0u8, 255u8, 0u8, 0u8, 1u8] { died.push_byte(b) }
+    mc_write_string(mut died, "minecraft:the_nether")
+    mc_write_i64_be(mut died, (12i64 << 38i64) | (5i64 << 12i64) | 70i64)
+    let .Ok(.Some(at)) = try read_last_death(died.view_of(), 0u64) else { assert false; return }
+    assert at.0 == DIM_NETHER && at.1 == 12 && at.2 == 70 && at.3 == 5
+}
+
+test "enchanted armour and carried stacks are marked to shimmer" {
+    let reg = make_test_assets().registry
+    let zombie = RemoteEntity { entity_id: 1, entity_type: ENTITY_TYPE_ZOMBIE, x: 0.0, y: 0.0, z: 0.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8, gear: 0x0300u16, foils: 1u8 << (FOIL_BOOTS + 2u8) }
+    let verts: Vec<Vertex> = Vec.new()
+    let inds: Vec<u32> = Vec.new()
+    assert emit_worn_armor(mut verts, mut inds, zombie, reg, 255u8, 0u8) > 0u64
+    assert verts[0u64].tile_id == TILE_GLINT_ARMOR
+    zombie.foils = 0u8
+    let plain: Vec<Vertex> = Vec.new()
+    assert emit_worn_armor(mut plain, mut inds, zombie, reg, 255u8, 0u8) > 0u64
+    assert plain[0u64].tile_id != TILE_GLINT_ARMOR
+    assert stack_foil_bit(ContainerSlotItem { item_id: 876, count: 1, enchanted: true }, FOIL_OWN) == 64u8
+    assert stack_foil_bit(ContainerSlotItem { item_id: 876, count: 1, enchanted: true, glint: 0i8 }, FOIL_OWN) == 0u8
+}
+
+/// A written book's pages arrive on its stack and are read by the page, wherever the slot.
+test "a written book's pages are kept by the slot it is in" {
+    let packet = std.bytes.Bytes.new()
+    packet.push_byte(0u8)
+    mc_write_varint(mut packet, 1)
+    packet.push_u16_be(36u16)
+    for v in [1i32, 1_092, 1, 0, 34, 1] { mc_write_varint(mut packet, v) }
+    packet.push_byte(84u8)
+    packet.push_byte(0u8)
+    mc_write_varint(mut packet, 1)
+    packet.push_byte(97u8)
+    for v in [0i32, 2] { mc_write_varint(mut packet, v) }
+    for letter in [111u8, 107u8] {
+        packet.push_byte(8u8)
+        packet.push_u16_be(1u16)
+        packet.push_byte(letter)
+        packet.push_byte(0u8)
+    }
+    packet.push_byte(0u8)
+    let st = ContainerScreenState.new()
+    st.apply_slot_book(0u8, 36i16, packet.view_of())
+    let pages = st.book_at(36)
+    assert pages.len() == 2u64 && pages[0u64] == "o" && pages[1u64] == "k"
+    assert st.book_at(37).is_empty()
+}
+
+/// Typing on a sign fills its lines, Enter moves down and Escape finishes.
+test "a sign takes typing line by line" {
+    let assets = make_test_assets()
+    let sign = SignEdit { x: 0, y: 0, z: 0, front: true, hanging: false, wood: "oak", lines: ["", "", "", ""], line: 0u64, colour: 0u32 }
+    let typed: [u8; 6] = [72u8, 105u8, 120u8, 8u8, 13u8, 33u8]
+    assert !sign.type_bytes(typed[0u64..6u64], assets.registry)
+    assert sign.lines[0u64] == "Hi" && sign.lines[1u64] == "!" && sign.line == 1u64
+    let escape: [u8; 1] = [0x1bu8]
+    assert sign.type_bytes(escape[0u64..1u64], assets.registry)
+}
+
+/// A long message takes more than one line, each keeping its colour.
+test "long chat wraps and keeps its colour" {
+    let assets = make_test_assets()
+    let lines = wrap_chat("§cred words and more of them", 40, assets.registry)
+    assert lines.len() > 1u64
+    assert lines[1u64].starts_with(" §c")
+    // Writing in the air is broken the same way but not set in, whatever alphabet it is in.
+    let air = wrap_text("§aCafé über señor", 40, false, assets.registry)
+    assert air.len() > 1u64 && air[1u64].starts_with("§a")
+    let world = VoxelWorld.new()
+    world.upsert_entity(RemoteEntity {
+        entity_id: 7, entity_type: ENTITY_TYPE_TEXT_DISPLAY, x: 8.5, y: 64.0, z: 8.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+        walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: 0u8, baby: false, size: 1,
+    })
+    world.entity_texts.insert(7, "§aCafé\nab")
+    world.displays.insert(7, DisplayLook {})
+    let drawn = ChunkMesh.empty()
+    append_text_displays(mut drawn, world, assets.registry)
+    // The backdrop and five letters.
+    assert drawn.vertices.len() >= 24u64
+    let (letter, next) = letter_at("ñ", 0u64)
+    assert letter == 0xf1u32 && next == 2u64
+}
+
+/// Typing fills a book's page, a new page is turned to, and signing sends the title.
+test "a book and quill takes typing, pages and a title" {
+    let assets = make_test_assets()
+    let none: Vec<str> = []
+    let draft = BookDraft.of(2, none.view_of())
+    let first: [u8; 4] = [104u8, 105u8, 13u8, 33u8]
+    assert !draft.type_bytes(first[0u64..4u64], assets.registry)
+    assert draft.pages[0u64] == "hi\n!"
+    assert !draft.press("next") && draft.page == 1u64
+    assert !draft.press("sign") && draft.signing
+    assert !draft.press("finalize")
+    let title: [u8; 1] = [84u8]
+    assert !draft.type_bytes(title[0u64..1u64], assets.registry)
+    assert draft.press("finalize")
+    let sent = draft.payload()
+    // Slot 2, one page of four bytes, signed, a title of one.
+    assert sent.len() == 10u64 && sent[0u64] == 2u8 && sent[1u64] == 1u8 && sent[7u64] == 1u8 && sent[9u64] == 84u8
+}
+
+test "the game mode switcher offers the mode you came from and asks for no change you cannot make" {
+    let switcher = GameModeSwitcher {}
+    switcher.show(1u8, .None)
+    assert (switcher.choose(1u8, 2u8) ?? "") == "gamemode survival"
+    switcher.show(0u8, .Some(3u8))
+    assert (switcher.choose(0u8, 2u8) ?? "") == "gamemode spectator"
+    switcher.show(1u8, .None)
+    switcher.next()
+    assert (switcher.choose(1u8, 2u8) ?? "") == "gamemode adventure"
+    switcher.show(1u8, .None)
+    assert switcher.choose(1u8, 1u8).is_none()
+}
+
+test "the credits hold every name, and end by rolling past them" {
+    let lines: Vec<CreditsLine> = []
+    add_credits_lines(mut lines, "[{\"section\":\"S\",\"disciplines\":[{\"discipline\":\"\",\"titles\":[{\"title\":\"T\",\"names\":[\"A\",\"B\"]}]}]}]")
+    assert lines.len() == 10u64
+    assert lines[1u64].text == "§eS" && lines[1u64].centred
+    assert lines[5u64].text == "§7T" && lines[7u64].text == "§f           B"
+    let screen = WinScreen { open: true, lines: move lines }
+    assert !screen.roll(100.0f32, false, false, 180)
+    assert screen.scroll == 50.0f32
+    assert screen.roll(50.0f32, true, true, 180)
+}

@@ -42,8 +42,7 @@ Builders' notes on what works and what is missing (not checked) are in [scoreboa
 
 | Repository | What it is |
 | --- | --- |
-| **[mc-hyper](https://github.com/Noisemaker111/mc-hyper)** (this one, branch `hyper-v1`) | The home of MC Hyper, client and server (public, MIT) |
-| [mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper) | The pure-Blood client. It belongs in this repository and has not been moved yet |
+| **[mc-hyper](https://github.com/Noisemaker111/mc-hyper)** (this one, branch `hyper-v1`) | The home of MC Hyper, client (`blood-client/`) and server (`blood-server/`) (public, MIT) |
 | [minecraft-modding-tools](https://github.com/Noisemaker111/minecraft-modding-tools) | Minecraft Modding Tools (MMT): the home of the mod-loader tooling |
 
 ## Layout
@@ -51,7 +50,8 @@ Builders' notes on what works and what is missing (not checked) are in [scoreboa
 | Path | Role |
 | --- | --- |
 | [`blood-server/`](blood-server/README.md) | The 1.21.1 (protocol 767) server, including [mob selectors, brain registrations and entity lifecycle data](blood-server/oracle/README.md) with direct lookup in generated rows, villager jobs and gifts, raid waves, player progress and shared projectile impacts |
-| [`truth-pack/`](truth-pack/README.md) | What stock Minecraft does, recorded, and the locked scorer |
+| [`blood-client/`](blood-client/README.md) | The pure-Blood 1.21.1 3D Minecraft client paired with thin C11 `wgpu-native` and Win32 window FFI bridges (consolidated from `mc-client-hyper`, zero legacy Rust) |
+| [`truth-pack/`](truth-pack/README.md) | What stock Minecraft does, recorded, and the locked scorer (`server-numbers/` for the server, `client-numbers/` for the client) |
 | [`blood-jvm/`](blood-jvm/README.md) | Java class loader, interpreter (fallback only), x86-64 compiler for hot methods, garbage collector and JDK boundary |
 | [`blood-mixin/`](blood-mixin/README.md) | Mixin, MixinExtras, access widener and access transformer weaver |
 | [`blood-mod-aot/`](blood-mod-aot/README.md) | Compiles mod bytecode to cached native code |

@@ -1,0 +1,546 @@
+/// Authentic Vanilla Minecraft 1.21.1 biome climate table, real `grass.png` / `foliage.png`
+/// colormap sampler, and smooth 5x5 cross-chunk biome tint blender.
+namespace voxel_client
+
+pub const BIOME_PLAINS: u8 = 0u8
+pub const BIOME_FOREST: u8 = 1u8
+pub const BIOME_BIRCH_FOREST: u8 = 2u8
+pub const BIOME_DARK_FOREST: u8 = 3u8
+pub const BIOME_TAIGA: u8 = 4u8
+pub const BIOME_SNOWY_TAIGA: u8 = 5u8
+pub const BIOME_SNOWY_PLAINS: u8 = 6u8
+pub const BIOME_FROZEN_RIVER: u8 = 7u8
+pub const BIOME_RIVER: u8 = 8u8
+pub const BIOME_SWAMP: u8 = 9u8
+pub const BIOME_DESERT: u8 = 10u8
+pub const BIOME_SAVANNA: u8 = 11u8
+pub const BIOME_JUNGLE: u8 = 12u8
+pub const BIOME_BADLANDS: u8 = 13u8
+pub const BIOME_MEADOW: u8 = 14u8
+pub const BIOME_CHERRY_GROVE: u8 = 15u8
+pub const BIOME_WARM_OCEAN: u8 = 16u8
+pub const BIOME_COLD_OCEAN: u8 = 17u8
+pub const BIOME_FROZEN_OCEAN: u8 = 18u8
+pub const BIOME_SNOWY_BEACH: u8 = 19u8
+pub const BIOME_BEACH: u8 = 20u8
+pub const BIOME_FLOWER_FOREST: u8 = 21u8
+pub const BIOME_MANGROVE_SWAMP: u8 = 22u8
+pub const BIOME_WINDSWEPT_HILLS: u8 = 23u8
+pub const BIOME_MUSHROOM_FIELDS: u8 = 24u8
+pub const BIOME_OCEAN: u8 = 25u8
+pub const BIOME_NETHER_WASTES: u8 = 26u8
+pub const BIOME_CRIMSON_FOREST: u8 = 27u8
+pub const BIOME_WARPED_FOREST: u8 = 28u8
+pub const BIOME_SOUL_SAND_VALLEY: u8 = 29u8
+pub const BIOME_BASALT_DELTAS: u8 = 30u8
+pub const BIOME_THE_END: u8 = 31u8
+pub const BIOME_LUSH_CAVES: u8 = 32u8
+pub const BIOME_DRIPSTONE_CAVES: u8 = 33u8
+pub const BIOME_DEEP_DARK: u8 = 34u8
+pub const BIOME_THE_VOID: u8 = 35u8
+pub const BIOME_GROVE: u8 = 36u8
+pub const BIOME_SNOWY_SLOPES: u8 = 37u8
+pub const BIOME_JAGGED_PEAKS: u8 = 38u8
+pub const BIOME_STONY_PEAKS: u8 = 39u8
+pub const BIOME_LUKEWARM_OCEAN: u8 = 40u8
+pub const BIOME_DEEP_FROZEN_OCEAN: u8 = 41u8
+pub const BIOME_OLD_GROWTH_PINE_TAIGA: u8 = 42u8
+pub const BIOME_SPARSE_JUNGLE: u8 = 43u8
+pub const BIOME_STONY_SHORE: u8 = 44u8
+pub const BIOME_BAMBOO_JUNGLE: u8 = 45u8
+pub const BIOME_FROZEN_PEAKS: u8 = 46u8
+pub const BIOME_OLD_GROWTH_SPRUCE_TAIGA: u8 = 47u8
+pub const BIOME_COUNT: u64 = 48u64
+
+pub const SECTION_BIOME_CELLS: u64 = 64u64
+/// `Options.biomeBlendRadius` as a new player has it.
+pub const DEFAULT_BIOME_BLEND: i64 = 2i64
+
+@derive(Copy, Eq)
+pub struct BiomeColors {
+    pub grass_r: u8
+    pub grass_g: u8
+    pub grass_b: u8
+    pub foliage_r: u8
+    pub foliage_g: u8
+    pub foliage_b: u8
+    pub water_r: u8
+    pub water_g: u8
+    pub water_b: u8
+}
+
+/// Pre-sampled Vanilla 1.21.1 biome grass, foliage, and water tint lookup table built directly
+/// from real `assets/minecraft/textures/colormap/grass.png` and `foliage.png` inside `client.jar`.
+pub struct BiomeColorTable {
+    pub entries: Vec<BiomeColors>
+    /// The shuffled numbers of `Biome.BIOME_INFO_NOISE`, which mottles swamp grass.
+    /// `Biome.BIOME_INFO_NOISE`, `TEMPERATURE_NOISE` and the three octaves of `FROZEN_TEMPERATURE_NOISE`, 256 bytes each.
+    pub info_noise: Vec<u8>
+    pub temperature_noise: Vec<u8>
+    pub frozen_noise: Vec<u8>
+}
+
+/// Maps any Vanilla 1.21.1 biome resource ID (with or without `minecraft:`) to its `BiomeKind`.
+/// Maps Mojang biome resource key to compact `BIOME_*` ID.
+/// @derived net/minecraft/world/level/biome/Biomes & net/minecraft/client/multiplayer/ClientLevel
+pub fn biome_name_to_kind(raw_name: str) -> u8 {
+    let name = if raw_name.starts_with("minecraft:") {
+        raw_name[10u64..raw_name.len()].clone()
+    } else {
+        raw_name.clone()
+    }
+    if name == "plains" || name == "sunflower_plains" { return BIOME_PLAINS }
+    if name == "forest" { return BIOME_FOREST }
+    if name == "flower_forest" { return BIOME_FLOWER_FOREST }
+    if name == "birch_forest" || name == "old_growth_birch_forest" { return BIOME_BIRCH_FOREST }
+    if name == "dark_forest" { return BIOME_DARK_FOREST }
+    if name == "taiga" { return BIOME_TAIGA }
+    if name == "old_growth_spruce_taiga" { return BIOME_OLD_GROWTH_SPRUCE_TAIGA }
+    if name == "old_growth_pine_taiga" { return BIOME_OLD_GROWTH_PINE_TAIGA }
+    if name == "snowy_taiga" { return BIOME_SNOWY_TAIGA }
+    if name == "grove" { return BIOME_GROVE }
+    if name == "snowy_plains" || name == "ice_spikes" { return BIOME_SNOWY_PLAINS }
+    if name == "snowy_slopes" { return BIOME_SNOWY_SLOPES }
+    if name == "frozen_peaks" { return BIOME_FROZEN_PEAKS }
+    if name == "jagged_peaks" { return BIOME_JAGGED_PEAKS }
+    if name == "frozen_river" { return BIOME_FROZEN_RIVER }
+    if name == "river" { return BIOME_RIVER }
+    if name == "swamp" { return BIOME_SWAMP }
+    if name == "mangrove_swamp" { return BIOME_MANGROVE_SWAMP }
+    if name == "desert" { return BIOME_DESERT }
+    if name == "savanna" || name == "savanna_plateau" || name == "windswept_savanna" { return BIOME_SAVANNA }
+    if name == "jungle" { return BIOME_JUNGLE }
+    if name == "bamboo_jungle" { return BIOME_BAMBOO_JUNGLE }
+    if name == "sparse_jungle" { return BIOME_SPARSE_JUNGLE }
+    if name == "badlands" || name == "eroded_badlands" || name == "wooded_badlands" { return BIOME_BADLANDS }
+    if name == "meadow" { return BIOME_MEADOW }
+    if name == "cherry_grove" { return BIOME_CHERRY_GROVE }
+    if name == "warm_ocean" { return BIOME_WARM_OCEAN }
+    if name == "lukewarm_ocean" || name == "deep_lukewarm_ocean" { return BIOME_LUKEWARM_OCEAN }
+    if name == "cold_ocean" || name == "deep_cold_ocean" { return BIOME_COLD_OCEAN }
+    if name == "frozen_ocean" { return BIOME_FROZEN_OCEAN }
+    if name == "deep_frozen_ocean" { return BIOME_DEEP_FROZEN_OCEAN }
+    if name == "snowy_beach" { return BIOME_SNOWY_BEACH }
+    if name == "beach" { return BIOME_BEACH }
+    if name == "stony_shore" { return BIOME_STONY_SHORE }
+    if name == "windswept_hills" || name == "windswept_gravelly_hills" || name == "windswept_forest" { return BIOME_WINDSWEPT_HILLS }
+    if name == "stony_peaks" { return BIOME_STONY_PEAKS }
+    if name == "mushroom_fields" { return BIOME_MUSHROOM_FIELDS }
+    if name == "ocean" || name == "deep_ocean" { return BIOME_OCEAN }
+    if name == "nether_wastes" { return BIOME_NETHER_WASTES }
+    if name == "crimson_forest" { return BIOME_CRIMSON_FOREST }
+    if name == "warped_forest" { return BIOME_WARPED_FOREST }
+    if name == "soul_sand_valley" { return BIOME_SOUL_SAND_VALLEY }
+    if name == "basalt_deltas" { return BIOME_BASALT_DELTAS }
+    if name == "the_end" || name == "small_end_islands" || name == "end_midlands" || name == "end_highlands" || name == "end_barrens" { return BIOME_THE_END }
+    if name == "lush_caves" { return BIOME_LUSH_CAVES }
+    if name == "dripstone_caves" { return BIOME_DRIPSTONE_CAVES }
+    if name == "deep_dark" { return BIOME_DEEP_DARK }
+    if name == "the_void" { return BIOME_THE_VOID }
+    BIOME_PLAINS
+}
+
+/// Clamps biome climate scalar to `[0, 1]`.
+/// @derived net/minecraft/world/level/GrassColor & net/minecraft/client/multiplayer/ClientLevel
+priv fn clamp_unit(v: f32) -> f32 {
+    if v < 0.0f32 { return 0.0f32 }
+    if v > 1.0f32 { return 1.0f32 }
+    v
+}
+
+/// Samples Mojang's `256x256` triangular biome colormap (`grass.png` or `foliage.png`)
+/// at `(temperature, downfall)`, matching Vanilla `GrassColor.get` / `FoliageColor.get`.
+/// Samples Mojang 256x256 `grass.png` or `foliage.png` triangle colormap.
+/// @derived net/minecraft/world/level/GrassColor.get & assets/minecraft/textures/colormap/grass.png
+pub fn sample_mojang_colormap(img: image.Image, temp_raw: f32, downfall_raw: f32) -> (u8, u8, u8) {
+    let temp = clamp_unit(temp_raw)
+    let rain = clamp_unit(downfall_raw) * temp
+    let fx = (1.0f32 - temp) * (img.w - 1u32).to_f32()
+    let fy = (1.0f32 - rain) * (img.h - 1u32).to_f32()
+    let ix = if fx < 0.0f32 { 0u32 } else if fx.to_u32() >= img.w { img.w - 1u32 } else { fx.to_u32() }
+    let iy = if fy < 0.0f32 { 0u32 } else if fy.to_u32() >= img.h { img.h - 1u32 } else { fy.to_u32() }
+    let off: u64 = (iy.to_u64() * img.w.to_u64() + ix.to_u64()) * 4u64
+    (img.pixels[off], img.pixels[off + 1u64], img.pixels[off + 2u64])
+}
+
+/// Returns Mojang 1.21.1 `(temperature, downfall, water_r, water_g, water_b)` for `kind`.
+/// Returns Vanilla 1.21.1 biome climate `(temperature, downfall, water_r, water_g, water_b)`.
+/// @derived net/minecraft/world/level/biome/Biome & net/minecraft/client/multiplayer/ClientLevel
+priv fn vanilla_biome_climate(kind: u8) -> (f32, f32, u8, u8, u8) {
+    if kind == BIOME_PLAINS { return (0.80f32, 0.40f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_FOREST { return (0.70f32, 0.80f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_BIRCH_FOREST { return (0.60f32, 0.60f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_DARK_FOREST { return (0.70f32, 0.80f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_TAIGA { return (0.25f32, 0.80f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_SNOWY_TAIGA { return (-0.50f32, 0.40f32, 0x3du8, 0x57u8, 0xd6u8) }
+    if kind == BIOME_SNOWY_PLAINS { return (0.00f32, 0.50f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_FROZEN_RIVER { return (0.00f32, 0.50f32, 0x39u8, 0x38u8, 0xc9u8) }
+    if kind == BIOME_RIVER { return (0.50f32, 0.50f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_SWAMP { return (0.80f32, 0.90f32, 0x61u8, 0x7bu8, 0x64u8) }
+    if kind == BIOME_DESERT { return (2.00f32, 0.00f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_SAVANNA { return (2.00f32, 0.00f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_JUNGLE { return (0.95f32, 0.90f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_BADLANDS { return (2.00f32, 0.00f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_MEADOW { return (0.50f32, 0.80f32, 0x0eu8, 0x4eu8, 0xcfu8) }
+    if kind == BIOME_CHERRY_GROVE { return (0.50f32, 0.80f32, 0x5du8, 0xb7u8, 0xefu8) }
+    if kind == BIOME_WARM_OCEAN { return (0.50f32, 0.50f32, 0x43u8, 0xd5u8, 0xeeu8) }
+    if kind == BIOME_OLD_GROWTH_PINE_TAIGA { return (0.30f32, 0.80f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_SPARSE_JUNGLE { return (0.95f32, 0.80f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_STONY_SHORE { return (0.20f32, 0.30f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_LUKEWARM_OCEAN { return (0.50f32, 0.50f32, 0x45u8, 0xadu8, 0xf2u8) }
+    if kind == BIOME_DEEP_FROZEN_OCEAN { return (0.50f32, 0.50f32, 0x39u8, 0x38u8, 0xc9u8) }
+    if kind == BIOME_COLD_OCEAN { return (0.50f32, 0.50f32, 0x3du8, 0x57u8, 0xd6u8) }
+    if kind == BIOME_FROZEN_OCEAN { return (0.00f32, 0.50f32, 0x39u8, 0x38u8, 0xc9u8) }
+    if kind == BIOME_SNOWY_BEACH { return (0.05f32, 0.30f32, 0x3du8, 0x57u8, 0xd6u8) }
+    if kind == BIOME_BEACH { return (0.80f32, 0.40f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_FLOWER_FOREST { return (0.70f32, 0.80f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_MANGROVE_SWAMP { return (0.80f32, 0.90f32, 0x3au8, 0x7au8, 0x6au8) }
+    if kind == BIOME_WINDSWEPT_HILLS { return (0.20f32, 0.30f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_MUSHROOM_FIELDS { return (0.90f32, 1.00f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind >= BIOME_NETHER_WASTES && kind <= BIOME_BASALT_DELTAS { return (2.00f32, 0.00f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_THE_END { return (0.50f32, 0.50f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_LUSH_CAVES { return (0.50f32, 0.50f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_DRIPSTONE_CAVES { return (0.80f32, 0.40f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_DEEP_DARK { return (0.80f32, 0.40f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_THE_VOID { return (0.50f32, 0.50f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_GROVE { return (-0.20f32, 0.80f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_SNOWY_SLOPES { return (-0.30f32, 0.90f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_JAGGED_PEAKS { return (-0.70f32, 0.90f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_STONY_PEAKS { return (1.00f32, 0.30f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_BAMBOO_JUNGLE { return (0.95f32, 0.90f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_FROZEN_PEAKS { return (-0.70f32, 0.90f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_OLD_GROWTH_SPRUCE_TAIGA { return (0.25f32, 0.80f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    (0.50f32, 0.50f32, 0x3fu8, 0x76u8, 0xe4u8)
+}
+
+/// Returns the unclamped Mojang 1.21.1 biome temperature used by `OverworldBiomes.calculateSkyColor`.
+/// @derived net/minecraft/data/worldgen/biome/OverworldBiomes.calculateSkyColor & net/minecraft/world/level/biome/Biome
+pub fn biome_temperature(kind: u8) -> f32 {
+    let (temp, _downfall, _wr, _wg, _wb) = vanilla_biome_climate(kind)
+    temp
+}
+
+/// Converts HSV `(h, s, v=1)` to RGB `(r, g, b)` matching Mojang `Mth.hsvToRgb`.
+/// @derived net/minecraft/util/Mth.hsvToRgb & net/minecraft/client/multiplayer/ClientLevel
+priv fn hsv_to_rgb_unit(h: f32, s: f32) -> (f32, f32, f32) {
+    let h6 = h * 6.0f32
+    let sector = std.f32.floor(h6).to_i32() % 6
+    let frac = h6 - std.f32.floor(h6)
+    let p = 1.0f32 - s
+    let q = 1.0f32 - frac * s
+    let t = 1.0f32 - (1.0f32 - frac) * s
+    if sector == 0 { return (1.0f32, t, p) }
+    if sector == 1 { return (q, 1.0f32, p) }
+    if sector == 2 { return (p, 1.0f32, t) }
+    if sector == 3 { return (p, q, 1.0f32) }
+    if sector == 4 { return (t, p, 1.0f32) }
+    (1.0f32, p, q)
+}
+
+const MOJANG_SKY_HUE_BASE: f32 = 0.62222224f32
+const MOJANG_SKY_HUE_SLOPE: f32 = 0.05f32
+const MOJANG_SKY_SAT_BASE: f32 = 0.5f32
+const MOJANG_SKY_SAT_SLOPE: f32 = 0.1f32
+
+/// Exact Vanilla 1.21.1 `OverworldBiomes.calculateSkyColor(float temperature)` (`ClientLevel.getSkyColor`).
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyColor & net/minecraft/data/worldgen/biome/OverworldBiomes.calculateSkyColor
+pub fn calculate_vanilla_sky_color(temperature: f32) -> (f32, f32, f32) {
+    let raw_f = temperature / 3.0f32
+    let f = if raw_f < -1.0f32 { -1.0f32 } else if raw_f > 1.0f32 { 1.0f32 } else { raw_f }
+    hsv_to_rgb_unit(MOJANG_SKY_HUE_BASE - f * MOJANG_SKY_HUE_SLOPE, MOJANG_SKY_SAT_BASE + f * MOJANG_SKY_SAT_SLOPE)
+}
+
+/// Builds the full `BiomeColorTable` by sampling the real Mojang `grass.png` & `foliage.png`
+/// colormaps for every Vanilla 1.21.1 biome climate point (plus exact Mojang biome overrides).
+/// Builds lookup table from real Mojang `grass.png` and `foliage.png` colormaps.
+/// @derived net/minecraft/client/color/block/BlockColors & assets/minecraft/textures/colormap/grass.png & assets/minecraft/textures/colormap/foliage.png
+pub fn BiomeColorTable.from_colormaps(
+    grass_img_opt: Option<image.Image>,
+    foliage_img_opt: Option<image.Image>,
+) -> BiomeColorTable {
+    let entries: Vec<BiomeColors> = Vec.with_capacity(BIOME_COUNT)
+    for ki in 0u64..BIOME_COUNT {
+        let kind = ki.to_u8()
+        let (temp, rain, wr, wg, wb) = vanilla_biome_climate(kind)
+
+        let (gr, gg, gb) = if grass_img_opt is .Some(gimg) {
+            sample_mojang_colormap(gimg, temp, rain)
+        } else {
+            (121u8, 192u8, 90u8)
+        }
+        let (fr, fg, fb) = if foliage_img_opt is .Some(fimg) {
+            sample_mojang_colormap(fimg, temp, rain)
+        } else {
+            (89u8, 174u8, 48u8)
+        }
+
+        // Authentic Mojang special biome grass/foliage modifiers:
+        if kind == BIOME_DARK_FOREST {
+            // Vanilla DarkForest: ((rgb & 0xFEFEFE) + 0x28340A) >> 1
+            gr = (((gr.to_u32() & 0xfeu32) + 0x28u32) >> 1u32).to_u8()
+            gg = (((gg.to_u32() & 0xfeu32) + 0x34u32) >> 1u32).to_u8()
+            gb = (((gb.to_u32() & 0xfeu32) + 0x0au32) >> 1u32).to_u8()
+        } else if kind == BIOME_SWAMP {
+            gr = 0x6au8; gg = 0x70u8; gb = 0x39u8
+            fr = 0x6au8; fg = 0x70u8; fb = 0x39u8
+        } else if kind == BIOME_MANGROVE_SWAMP {
+            gr = 0x6au8; gg = 0x70u8; gb = 0x39u8
+            fr = 0x8du8; fg = 0xb1u8; fb = 0x27u8
+        } else if kind == BIOME_BADLANDS {
+            gr = 0x90u8; gg = 0x81u8; gb = 0x4du8
+            fr = 0x9eu8; fg = 0x81u8; fb = 0x4du8
+        } else if kind == BIOME_CHERRY_GROVE {
+            gr = 0xb6u8; gg = 0xdbu8; gb = 0x61u8
+            fr = 0xb6u8; fg = 0xdbu8; fb = 0x61u8
+        }
+
+        entries.push(BiomeColors {
+            grass_r: gr, grass_g: gg, grass_b: gb,
+            foliage_r: fr, foliage_g: fg, foliage_b: fb,
+            water_r: wr, water_g: wg, water_b: wb,
+        })
+    }
+    BiomeColorTable { entries, info_noise: simplex_tables(2_345u64, 1u64), temperature_noise: simplex_tables(1_234u64, 1u64), frozen_noise: simplex_tables(3_456u64, 3u64) }
+}
+
+/// Returns precomputed grass/foliage/water RGB tints for `kind`.
+/// @derived net/minecraft/client/color/block/BlockColors & net/minecraft/client/multiplayer/ClientLevel
+pub fn BiomeColorTable.colors_for(table: BiomeColorTable, kind: u8) -> BiomeColors {
+    let idx = kind.to_u64()
+    if idx < table.entries.len() {
+        return table.entries[idx]
+    }
+    if table.entries.len() > 0u64 {
+        return table.entries[0u64]
+    }
+    BiomeColors {
+        grass_r: 121u8, grass_g: 192u8, grass_b: 90u8,
+        foliage_r: 89u8, foliage_g: 174u8, foliage_b: 48u8,
+        water_r: 63u8, water_g: 118u8, water_b: 228u8,
+    }
+}
+
+/// Resolves block tint RGB for `(kind, tint_mode)` (grass/foliage/birch/spruce/water).
+/// @derived net/minecraft/client/color/block/BlockColors & net/minecraft/client/multiplayer/ClientLevel
+pub fn BiomeColorTable.tint_for_mode(table: BiomeColorTable, kind: u8, tint_mode: u8) -> (u8, u8, u8) {
+    if tint_mode == TINT_NONE {
+        return (255u8, 255u8, 255u8)
+    }
+    if tint_mode == TINT_FOLIAGE_SPRUCE {
+        return (97u8, 153u8, 97u8)
+    }
+    if tint_mode == TINT_FOLIAGE_BIRCH {
+        return (128u8, 167u8, 85u8)
+    }
+    if tint_mode == TINT_LILY_PAD {
+        // Exact Vanilla `BlockColors.lambda$createDefault$11` (`bc 12`: `int -14647248` = `0xFF208030`).
+        return (32u8, 128u8, 48u8)
+    }
+    if tint_mode == TINT_STEM_ATTACHED {
+        // Exact Vanilla `BlockColors.lambda$createDefault$9` (`int -2046180` = `0xFFE0C71C`).
+        return (224u8, 199u8, 28u8)
+    }
+    let c = table.colors_for(kind)
+    if tint_mode == TINT_GRASS {
+        return (c.grass_r, c.grass_g, c.grass_b)
+    }
+    if tint_mode == TINT_FOLIAGE_OAK {
+        return (c.foliage_r, c.foliage_g, c.foliage_b)
+    }
+    if tint_mode == TINT_WATER {
+        return (c.water_r, c.water_g, c.water_b)
+    }
+    (255u8, 255u8, 255u8)
+}
+
+@inline
+/// 4x4x4 biome quart flat index within a chunk section.
+/// @derived net/minecraft/world/level/chunk/LevelChunkSection & net/minecraft/client/multiplayer/ClientLevel
+pub fn biome_quart_index(qx: u64, qy: u64, qz: u64) -> u64 {
+    (qy * 4u64 + qz) * 4u64 + qx
+}
+
+/// `LinearCongruentialGenerator.next`.
+@inline
+priv fn zoom_next(seed: i64, salt: i64) -> i64 {
+    seed.wrapping_mul(seed.wrapping_mul(6_364_136_223_846_793_005i64).wrapping_add(1_442_695_040_888_963_407i64)).wrapping_add(salt)
+}
+
+/// How far a quart's middle is pushed along one axis, in quarts.
+@inline
+priv fn zoom_fiddle(l: i64) -> f64 {
+    (((l >> 24i64) & 1023i64).to_f64() / 1024.0f64 - 0.5f64) * 0.9f64
+}
+
+/// The first quart along a side of a section that a tint mixed from `blend` columns each way may ask for, and the one
+/// past the last: a block takes one of the two quarts around it, their middles two blocks in.
+pub fn tint_quarts(blend: i64) -> (i64, i64) { ((-blend - 2i64) >> 2i64, ((13i64 + blend) >> 2i64) + 2i64) }
+
+/// The biome of each block a section's tints may ask for: columns `-blend..16 + blend`, heights `0..=15`, x fastest,
+/// then z, then y. `quarts` are the quarts `tint_quarts` names each way across, by six from one below the section to one
+/// above it, and `(qx, qy, qz)` the section's first. Each block takes the nearest of the eight quarts around it, their middles pushed
+/// about by the seed.
+/// @derived net/minecraft/world/level/biome/BiomeManager.getBiome
+pub fn zoom_section_biomes(quarts: [u8], qx: i64, qy: i64, qz: i64, zoom_seed: i64, blend: i64 = DEFAULT_BIOME_BLEND) -> Vec<u8> {
+    let (first, last) = tint_quarts(blend)
+    let wide = (last - first).to_u64()
+    let push: Vec<(f64, f64, f64)> = Vec.with_capacity(6u64 * wide * wide)
+    for y in qy - 1i64..qy + 5i64 {
+        for z in qz + first..qz + last {
+            for x in qx + first..qx + last {
+                let l = zoom_next(zoom_next(zoom_next(zoom_next(zoom_next(zoom_next(zoom_seed, x), y), z), x), y), z)
+                let l2 = zoom_next(l, zoom_seed)
+                push.push((zoom_fiddle(l), zoom_fiddle(l2), zoom_fiddle(zoom_next(l2, zoom_seed))))
+            }
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity((16i64 * (16i64 + 2i64 * blend) * (16i64 + 2i64 * blend)).to_u64())
+    for by in 0i64..16i64 {
+        for bz in -blend..16i64 + blend {
+            for bx in -blend..16i64 + blend {
+                let (sx, sy, sz) = (bx - 2i64 - first * 4i64, by + 2i64, bz - 2i64 - first * 4i64)
+                let base = (sy >> 2i64).to_u64() * wide * wide + (sz >> 2i64).to_u64() * wide + (sx >> 2i64).to_u64()
+                let fx = (sx & 3i64).to_f64() / 4.0f64
+                let fy = (sy & 3i64).to_f64() / 4.0f64
+                let fz = (sz & 3i64).to_f64() / 4.0f64
+                let best = base
+                let least: f64 = 1.0e30f64
+                for k in 0u64..8u64 {
+                    let i = base + (k >> 2u64) + ((k >> 1u64) & 1u64) * wide * wide + (k & 1u64) * wide
+                    let dx = fx - (k >> 2u64).to_f64() + push[i].0
+                    let dy = fy - ((k >> 1u64) & 1u64).to_f64() + push[i].1
+                    let dz = fz - (k & 1u64).to_f64() + push[i].2
+                    let d = dz * dz + dy * dy + dx * dx
+                    if least > d {
+                        least = d
+                        best = i
+                    }
+                }
+                out.push(quarts[best])
+            }
+        }
+    }
+    out
+}
+
+/// The tables of `count` `SimplexNoise`s drawn one after another from one `LegacyRandomSource`: for each, three offsets
+/// drawn and unused, then 0..255 shuffled.
+/// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.<init> & net/minecraft/world/level/levelgen/synth/PerlinSimplexNoise.<init>
+priv fn simplex_tables(from: u64, count: u64) -> Vec<u8> {
+    let dice = JavaRandom.seeded(from)
+    let out: Vec<u8> = Vec.with_capacity(256u64 * count)
+    for _ in 0u64..count {
+        for _ in 0u64..6u64 { let _ = dice.bits(26u64) }
+        let first = out.len()
+        for i in 0u64..256u64 { out.push(i.to_u8()) }
+        for i in 0u64..256u64 {
+            let pick = dice.below(256u64 - i)
+            let held = out[first + i]
+            out[first + i] = out[first + i + pick]
+            out[first + i + pick] = held
+        }
+    }
+    out
+}
+
+/// How warm a place is: colder with height above 80, and mild in patches of the frozen oceans.
+/// @derived net/minecraft/world/level/biome/Biome.getHeightAdjustedTemperature & net/minecraft/world/level/biome/Biome$TemperatureModifier.FROZEN
+pub fn BiomeColorTable.temperature_at(table: BiomeColorTable, kind: u8, x: i32, y: i32, z: i32) -> f32 {
+    let warm = biome_temperature(kind)
+    let (fx, fz) = (x.to_f64(), z.to_f64())
+    let info = table.info_noise.view_of()
+    if kind == BIOME_FROZEN_OCEAN || kind == BIOME_DEEP_FROZEN_OCEAN {
+        let octaves = table.frozen_noise.view_of()
+        let sum: f64 = 0.0f64
+        let (scale, weight): (f64, f64) = (0.05f64, 1.0f64 / 7.0f64)
+        for i in 0u64..3u64 {
+            sum += simplex_value(octaves[i * 256u64..(i + 1u64) * 256u64], fx * scale, fz * scale) * weight
+            scale /= 2.0f64; weight *= 2.0f64
+        }
+        if sum * 7.0f64 + simplex_value(info, fx * 0.2f64, fz * 0.2f64) < 0.3f64 && simplex_value(info, fx * 0.09f64, fz * 0.09f64) < 0.8f64 {
+            warm = 0.2f32
+        }
+    }
+    if y <= 80i32 { return warm }
+    let sway = (simplex_value(table.temperature_noise.view_of(), fx / 8.0f64, fz / 8.0f64) * 8.0f64).to_f32()
+    warm - (sway + y.to_f32() - 80.0f32) * 0.05f32 / 40.0f32
+}
+
+priv fn simplex_corner(gradient: u8, x: f64, y: f64) -> f64 {
+    let left = 0.5f64 - x * x - y * y
+    if left < 0.0f64 { return 0.0f64 }
+    let across: (f64, f64) = match gradient {
+        0u8 => (1.0f64, 1.0f64), 1u8 => (-1.0f64, 1.0f64), 2u8 => (1.0f64, -1.0f64), 3u8 => (-1.0f64, -1.0f64),
+        4u8 => (1.0f64, 0.0f64), 5u8 => (-1.0f64, 0.0f64), 6u8 => (1.0f64, 0.0f64), 7u8 => (-1.0f64, 0.0f64),
+        8u8 => (0.0f64, 1.0f64), 9u8 => (0.0f64, -1.0f64), 10u8 => (0.0f64, 1.0f64), _ => (0.0f64, -1.0f64),
+    }
+    left * left * left * left * (across.0 * x + across.1 * y)
+}
+
+/// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.getValue
+priv fn simplex_value(p: [u8], x: f64, y: f64) -> f64 {
+    let f2: f64 = 0.3660254037844386f64
+    let g2: f64 = 0.21132486540518713f64
+    let skew = (x + y) * f2
+    let i = std.f64.floor(x + skew)
+    let j = std.f64.floor(y + skew)
+    let back = (i + j) * g2
+    let x0 = x - (i - back)
+    let y0 = y - (j - back)
+    let (di, dj): (u64, u64) = if x0 > y0 { (1u64, 0u64) } else { (0u64, 1u64) }
+    let ii = (i.to_i64() & 255i64).to_u64()
+    let jj = (j.to_i64() & 255i64).to_u64()
+    let g0 = p[(ii + p[jj].to_u64()) & 255u64] % 12u8
+    let g1 = p[(ii + di + p[(jj + dj) & 255u64].to_u64()) & 255u64] % 12u8
+    let g3 = p[(ii + 1u64 + p[(jj + 1u64) & 255u64].to_u64()) & 255u64] % 12u8
+    70.0f64 * (simplex_corner(g0, x0, y0)
+        + simplex_corner(g1, x0 - di.to_f64() + g2, y0 - dj.to_f64() + g2)
+        + simplex_corner(g3, x0 - 1.0f64 + 2.0f64 * g2, y0 - 1.0f64 + 2.0f64 * g2))
+}
+
+/// The tint of one column. Swamp grass is one of two colours, by a slow noise over the world.
+/// @derived net/minecraft/world/level/biome/BiomeSpecialEffects$GrassColorModifier.SWAMP
+priv fn BiomeColorTable.tint_at(table: BiomeColorTable, kind: u8, tint_mode: u8, wx: i64, wz: i64) -> (u8, u8, u8) {
+    if tint_mode == TINT_GRASS && (kind == BIOME_SWAMP || kind == BIOME_MANGROVE_SWAMP)
+        && simplex_value(table.info_noise.view_of(), wx.to_f64() * 0.0225f64, wz.to_f64() * 0.0225f64) < -0.1f64
+    {
+        return (0x4cu8, 0x76u8, 0x3cu8)
+    }
+    table.tint_for_mode(kind, tint_mode)
+}
+
+/// A block's grass, leaf or water colour: the mean of the columns up to `blend` away each way, 5x5 as a new player has it. `(ox, oz)` is the section's corner in the world, and `biomes` one biome for all of them, or what `zoom_section_biomes` gives.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.calculateBlockTint
+pub fn blend_biome_tint(
+    biomes: [u8],
+    table: BiomeColorTable,
+    ox: i64,
+    oz: i64,
+    bx: i64,
+    by: i64,
+    bz: i64,
+    tint_mode: u8,
+    blend: i64 = DEFAULT_BIOME_BLEND,
+) -> (u8, u8, u8) {
+    let one = biomes.len() == 1u64
+    let mottled = tint_mode == TINT_GRASS && (biomes[0u64] == BIOME_SWAMP || biomes[0u64] == BIOME_MANGROVE_SWAMP)
+    if one && !mottled { return table.tint_for_mode(biomes[0u64], tint_mode) }
+    if tint_mode != TINT_GRASS && tint_mode != TINT_FOLIAGE_OAK && tint_mode != TINT_WATER {
+        return table.tint_for_mode(BIOME_PLAINS, tint_mode)
+    }
+    let r: u32 = 0u32
+    let g: u32 = 0u32
+    let b: u32 = 0u32
+    let across = 16i64 + 2i64 * blend
+    for z in bz..=bz + 2i64 * blend {
+        for x in bx..=bx + 2i64 * blend {
+            let kind = biomes[if one { 0u64 } else { ((by * across + z) * across + x).to_u64() }]
+            let c = table.tint_at(kind, tint_mode, ox + x - blend, oz + z - blend)
+            r += c.0.to_u32()
+            g += c.1.to_u32()
+            b += c.2.to_u32()
+        }
+    }
+    let columns = ((2i64 * blend + 1i64) * (2i64 * blend + 1i64)).to_u32()
+    ((r / columns).to_u8(), (g / columns).to_u8(), (b / columns).to_u8())
+}

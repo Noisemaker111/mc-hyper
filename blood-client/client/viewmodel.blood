@@ -1,0 +1,736 @@
+/// First-person held block / tool 3D viewmodel with walk bob & swing animation,
+/// timed survival block-breaking (`StartDig -> FinishDig`) state machine, and
+/// real Mojang `destroy_stage_0..9.png` block-breaking crack overlay mesh builder.
+namespace voxel_client
+
+/// Held item representation for first-person viewmodel & hotbar icons.
+@derive(Copy, Eq)
+pub enum HeldItemKind {
+    Block { state_id: u16 }
+    Tool { tile_id: u32 }
+}
+
+/// Returns dynamic warm point-light intensity (`0.0..=1.0`) when holding a Torch, Lantern,
+/// Glowstone, Campfire, or Shroomlight in the active hotbar slot!
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer
+pub fn held_item_light_intensity(item: HeldItemKind, server_slot: ContainerSlotItem) -> f32 {
+    if !server_slot.is_empty() {
+        let id = server_slot.item_id
+        if id == 291 || id == 1_214 || id == 1_215 || id == 332 || id == 1_220 || id == 292 {
+            return 1.0f32
+        }
+    }
+    match item {
+        HeldItemKind.Tool { tile_id } => {
+            if tile_id == TILE_ITEM_TORCH || tile_id == TILE_ITEM_LANTERN { return 1.0f32 }
+            0.0f32
+        },
+        HeldItemKind.Block { state_id } => {
+            if state_id == STATE_TORCH || state_id == STATE_GLOWSTONE || state_id == 5_858u16
+                || (state_id >= 18_506u16 && state_id <= 18_513u16)
+                || (state_id >= 18_514u16 && state_id <= 18_577u16)
+            {
+                return 1.0f32
+            }
+            0.0f32
+        },
+    }
+}
+
+/// Computes world-space dynamic held-torch point light parameters around `cam`.
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer
+pub fn compute_held_light_params(cam: Camera, item: HeldItemKind, server_slot: ContainerSlotItem) -> HeldLightParams {
+    let intensity = held_item_light_intensity(item, server_slot)
+    if intensity <= 0.01f32 {
+        return HeldLightParams.none()
+    }
+    let fwd = cam.forward()
+    let right = fwd.cross(math.Vec3.Y).normalize_or_zero()
+    let up = right.cross(fwd).normalize_or_zero()
+    let pos = cam.position
+        .add(fwd.scale(0.55f32))
+        .add(right.scale(0.28f32))
+        .add(up.scale(-0.14f32))
+    HeldLightParams { pos, intensity }
+}
+
+/// Protocol/gameplay action emitted by one tick of `MiningState.step`.
+@derive(Copy, Eq)
+pub enum MiningAction {
+    Idle
+    StartDig { bx: i32, by: i32, bz: i32, face_id: i32 }
+    AbortDig { bx: i32, by: i32, bz: i32, face_id: i32 }
+    FinishDig { bx: i32, by: i32, bz: i32, face_id: i32 }
+    /// The block came apart the moment it was struck: nothing is said when it is done.
+    Broke { bx: i32, by: i32, bz: i32 }
+    /// The arm swings again.
+    Swing
+    /// Creative's strike: the block is gone at once and the server is told so.
+    CreativeDig { bx: i32, by: i32, bz: i32, face_id: i32 }
+}
+
+/// Timed survival block-breaking progress + first-person arm swing state.
+@derive(Copy, Eq)
+pub struct MiningState {
+    /// Ticks left before the attack key digs again, after it swung at nothing.
+    pub missed: u32 = 0u32
+    pub active: bool
+    pub bx: i32
+    pub by: i32
+    pub bz: i32
+    pub face_id: i32
+    pub progress: f32
+    pub stage: i32
+    /// Ticks before the next block is begun, after one is dug out.
+    pub delay: u32
+    /// The block and the stack in hand that the progress belongs to, until another is begun.
+    pub aimed: bool = false
+    pub held_item: i32 = 0
+    pub held_patch: u64 = 0u64
+    /// A click that no tick has taken yet.
+    pub pressed: bool
+    pub swing_progress: f32
+    pub swing_active: bool
+}
+
+/// Creates an idle survival block-breaking state.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode
+pub fn MiningState.new() -> MiningState {
+    MiningState {
+        active: false,
+        bx: 0,
+        by: 0,
+        bz: 0,
+        face_id: 1,
+        progress: 0.0f32,
+        stage: -1,
+        delay: 0u32,
+        pressed: false,
+        swing_progress: 0.0f32,
+        swing_active: false,
+    }
+}
+
+/// How much of `state` one tick digs away, 1 being all of it, by what is held, the player's own attributes (not a
+/// number where the server has said none) and `effects`, haste's and fatigue's share.
+/// @derived net/minecraft/world/entity/player/Player.getDestroySpeed & net/minecraft/world/level/block/state/BlockBehaviour.getDestroyProgress
+pub fn dig_per_tick(state: u16, item: i32, attributes: [f64; 32], effects: f32, underwater: bool, on_ground: bool) -> f32 {
+    let hard = mc_rules.hardness_1211(state)
+    if hard < 0.0f32 { return 0.0f32 }
+    if hard == 0.0f32 { return 1.0f32 }
+    let (tool, able) = mc_rules.digs_1211(state, item)
+    let speed = tool
+    // `Attributes.MINING_EFFICIENCY` 19, `BLOCK_BREAK_SPEED` 5, `SUBMERGED_MINING_SPEED` 28.
+    if speed > 1.0f32 { speed += attribute_or(attributes[19u64], 0.0) }
+    speed *= effects
+    speed *= attribute_or(attributes[5u64], 1.0)
+    if underwater { speed *= attribute_or(attributes[28u64], 0.2) }
+    if !on_ground { speed /= 5.0f32 }
+    speed / hard / (if able { 30.0f32 } else { 100.0f32 })
+}
+
+priv fn attribute_or(told: f64, unsaid: f64) -> f32 { (if told > 0.0 { told } else { unsaid }).to_f32() }
+
+/// Triggers a single right-hand swing animation (e.g. when placing a block or attacking).
+/// Triggers a first-person right-hand swing animation.
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer
+pub fn MiningState.trigger_swing(mut m: MiningState) {
+    m.swing_active = true
+    m.swing_progress = 0.0f32
+}
+
+/// The arm's swing goes on between ticks.
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer
+pub fn MiningState.animate(mut m: MiningState, dt: f32) {
+    if !m.swing_active { return }
+    m.swing_progress += dt * 3.85f32
+    if m.swing_progress >= 1.0f32 {
+        m.swing_progress = if m.active { m.swing_progress - 1.0f32 } else { 0.0f32 }
+        m.swing_active = m.active
+    }
+}
+
+/// One game tick of the attack key against the block picked, `per_tick` of which this tick digs. What is to be said
+/// and done goes onto `out`, in order.
+/// @derived net/minecraft/client/Minecraft.startAttack, net/minecraft/client/Minecraft.continueAttack & net/minecraft/client/multiplayer/MultiPlayerGameMode.continueDestroyBlock
+pub fn MiningState.step_dig(mut m: MiningState, held: bool, hit_opt: Option<RaycastHit>, per_tick: f32, creative: bool, in_hand: ContainerSlotItem, mut out: Vec<MiningAction>) {
+    let clicked = m.pressed
+    m.pressed = false
+    let on: Option<RaycastHit> = if held || clicked { hit_opt } else { .None }
+    let .Some(hit) = on else {
+        if m.active { out.push(MiningAction.AbortDig { bx: m.bx, by: m.by, bz: m.bz, face_id: 0 }) }
+        m.active = false
+        m.progress = 0.0f32
+        m.stage = -1
+        return
+    }
+    if clicked {
+        if creative {
+            out.push(MiningAction.CreativeDig { bx: hit.bx, by: hit.by, bz: hit.bz, face_id: hit.face_id })
+            m.delay = 5u32
+            m.swing_active = true
+            m.swing_progress = 0.0f32
+        } else if m.begin(hit, per_tick, in_hand, mut out) { return }
+        if !held { return }
+    }
+    if m.delay > 0u32 {
+        m.delay -= 1u32
+        out.push(MiningAction.Swing)
+    } else if creative {
+        out.push(MiningAction.CreativeDig { bx: hit.bx, by: hit.by, bz: hit.bz, face_id: hit.face_id })
+        out.push(MiningAction.Swing)
+        m.delay = 5u32
+    } else if m.aimed && m.same_target(hit, in_hand) {
+        m.active = true
+        m.face_id = hit.face_id
+        m.progress += per_tick
+        if m.progress >= 1.0f32 {
+            out.push(MiningAction.FinishDig { bx: m.bx, by: m.by, bz: m.bz, face_id: hit.face_id })
+            m.active = false
+            m.progress = 0.0f32
+            m.stage = -1
+            m.delay = 5u32
+        } else {
+            m.stage = (m.progress * 10.0f32).to_i64().to_i32()
+            out.push(MiningAction.Swing)
+        }
+    } else {
+        let _ = m.begin(hit, per_tick, in_hand, mut out)
+    }
+    m.swing_active = true
+}
+
+/// The same block, with a stack of the same item and components in hand.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.sameDestroyTarget
+priv fn MiningState.same_target(m: MiningState, hit: RaycastHit, in_hand: ContainerSlotItem) -> bool {
+    let item = if in_hand.is_empty() { 0 } else { in_hand.item_id }
+    let patch = if in_hand.is_empty() { 0u64 } else { in_hand.patch }
+    hit.bx == m.bx && hit.by == m.by && hit.bz == m.bz && item == m.held_item && patch == m.held_patch
+}
+
+/// `MultiPlayerGameMode.startDestroyBlock`; true if the block is already gone.
+priv fn MiningState.begin(mut m: MiningState, hit: RaycastHit, per_tick: f32, in_hand: ContainerSlotItem, mut out: Vec<MiningAction>) -> bool {
+    m.swing_active = true
+    if m.active && m.same_target(hit, in_hand) { return false }
+    if m.active { out.push(MiningAction.AbortDig { bx: m.bx, by: m.by, bz: m.bz, face_id: hit.face_id }) }
+    out.push(MiningAction.StartDig { bx: hit.bx, by: hit.by, bz: hit.bz, face_id: hit.face_id })
+    m.bx = hit.bx
+    m.by = hit.by
+    m.bz = hit.bz
+    m.face_id = hit.face_id
+    m.progress = 0.0f32
+    m.stage = -1
+    m.swing_progress = 0.0f32
+    m.active = per_tick < 1.0f32
+    if m.active {
+        m.aimed = true
+        m.held_item = if in_hand.is_empty() { 0 } else { in_hand.item_id }
+        m.held_patch = if in_hand.is_empty() { 0u64 } else { in_hand.patch }
+    } else {
+        m.aimed = false
+    }
+    if !m.active { out.push(MiningAction.Broke { bx: hit.bx, by: hit.by, bz: hit.bz }) }
+    !m.active
+}
+
+/// What the server is told of one thing digging did; false once it can no longer be told anything.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.startPrediction
+pub fn say_dig(mut conn: McClientConn, act: MiningAction) -> bool needs { std.sys.Net } {
+    match act {
+        MiningAction.StartDig { bx, by, bz, face_id } => conn.send_start_dig(bx, by, bz, face_id),
+        MiningAction.CreativeDig { bx, by, bz, face_id } => conn.send_break_block(bx, by, bz, face_id),
+        MiningAction.AbortDig { bx, by, bz, face_id } => conn.send_abort_dig(bx, by, bz, face_id),
+        MiningAction.FinishDig { bx, by, bz, face_id } => conn.send_finish_dig(bx, by, bz, face_id),
+        MiningAction.Swing => conn.send_swing(0),
+        _ => true,
+    }
+}
+
+/// Right-handed 4x3 affine pose matrix matching Mojang's `com.mojang.blaze3d.vertex.PoseStack`
+/// + JOML `Matrix4f` (`translate`, `scale`, `rotateX/Y/Z`, `rotationXYZ`, `rotationZYX`, `setAngleAxis`).
+/// @derived com/mojang/blaze3d/vertex/PoseStack & net/minecraft/client/renderer/block/model/ItemTransform.apply
+@derive(Copy, Eq)
+pub struct Pose4 {
+    pub m00: f32
+    pub m01: f32
+    pub m02: f32
+    pub m03: f32
+    pub m10: f32
+    pub m11: f32
+    pub m12: f32
+    pub m13: f32
+    pub m20: f32
+    pub m21: f32
+    pub m22: f32
+    pub m23: f32
+}
+
+/// Identity 3x4 affine pose matrix (`PoseStack.Pose`).
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer
+pub fn Pose4.identity() -> Pose4 {
+    Pose4 {
+        m00: 1.0f32, m01: 0.0f32, m02: 0.0f32, m03: 0.0f32,
+        m10: 0.0f32, m11: 1.0f32, m12: 0.0f32, m13: 0.0f32,
+        m20: 0.0f32, m21: 0.0f32, m22: 1.0f32, m23: 0.0f32,
+    }
+}
+
+/// Translation affine matrix (`PoseStack.translate`).
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer
+pub fn Pose4.translation(tx: f32, ty: f32, tz: f32) -> Pose4 {
+    Pose4 {
+        m00: 1.0f32, m01: 0.0f32, m02: 0.0f32, m03: tx,
+        m10: 0.0f32, m11: 1.0f32, m12: 0.0f32, m13: ty,
+        m20: 0.0f32, m21: 0.0f32, m22: 1.0f32, m23: tz,
+    }
+}
+
+/// Scaling affine matrix (`PoseStack.scale`).
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer
+pub fn Pose4.scaling(sx: f32, sy: f32, sz: f32) -> Pose4 {
+    Pose4 {
+        m00: sx,     m01: 0.0f32, m02: 0.0f32, m03: 0.0f32,
+        m10: 0.0f32, m11: sy,     m12: 0.0f32, m13: 0.0f32,
+        m20: 0.0f32, m21: 0.0f32, m22: sz,     m23: 0.0f32,
+    }
+}
+
+/// X-axis rotation matrix (`Axis.XP.rotation`).
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer
+pub fn Pose4.rot_x(rad: f32) -> Pose4 {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    Pose4 {
+        m00: 1.0f32, m01: 0.0f32, m02: 0.0f32, m03: 0.0f32,
+        m10: 0.0f32, m11: c,      m12: -s,     m13: 0.0f32,
+        m20: 0.0f32, m21: s,      m22: c,      m23: 0.0f32,
+    }
+}
+
+/// Y-axis rotation matrix (`Axis.YP.rotation`).
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer
+pub fn Pose4.rot_y(rad: f32) -> Pose4 {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    Pose4 {
+        m00: c,      m01: 0.0f32, m02: s,      m03: 0.0f32,
+        m10: 0.0f32, m11: 1.0f32, m12: 0.0f32, m13: 0.0f32,
+        m20: -s,     m21: 0.0f32, m22: c,      m23: 0.0f32,
+    }
+}
+
+/// Z-axis rotation matrix (`Axis.ZP.rotation`).
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer
+pub fn Pose4.rot_z(rad: f32) -> Pose4 {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    Pose4 {
+        m00: c,      m01: -s,     m02: 0.0f32, m03: 0.0f32,
+        m10: s,      m11: c,      m12: 0.0f32, m13: 0.0f32,
+        m20: 0.0f32, m21: 0.0f32, m22: 1.0f32, m23: 0.0f32,
+    }
+}
+
+/// Right-handed Rodrigues rotation around arbitrary unit axis `(ux, uy, uz)` by `rad`.
+/// @derived org/joml/Quaternionf.setAngleAxis
+pub fn Pose4.rot_axis(rad: f32, ux: f32, uy: f32, uz: f32) -> Pose4 {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    let t = 1.0f32 - c
+    Pose4 {
+        m00: t * ux * ux + c,      m01: t * ux * uy - s * uz, m02: t * ux * uz + s * uy, m03: 0.0f32,
+        m10: t * ux * uy + s * uz, m11: t * uy * uy + c,      m12: t * uy * uz - s * ux, m13: 0.0f32,
+        m20: t * ux * uz - s * uy, m21: t * uy * uz + s * ux, m22: t * uz * uz + c,      m23: 0.0f32,
+    }
+}
+
+/// Composes two 3x4 affine poses (`PoseStack.mulPose`).
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer
+pub fn Pose4.mul(a: Pose4, b: Pose4) -> Pose4 {
+    Pose4 {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20,
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21,
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22,
+        m03: a.m00 * b.m03 + a.m01 * b.m13 + a.m02 * b.m23 + a.m03,
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20,
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21,
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22,
+        m13: a.m10 * b.m03 + a.m11 * b.m13 + a.m12 * b.m23 + a.m13,
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20,
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21,
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22,
+        m23: a.m20 * b.m03 + a.m21 * b.m13 + a.m22 * b.m23 + a.m23,
+    }
+}
+
+/// Transforms a 3D point by affine pose `p`.
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer
+pub fn Pose4.transform_pt(p: Pose4, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    (
+        p.m00 * x + p.m01 * y + p.m02 * z + p.m03,
+        p.m10 * x + p.m11 * y + p.m12 * z + p.m13,
+        p.m20 * x + p.m21 * y + p.m22 * z + p.m23,
+    )
+}
+
+/// Right-handed camera-space (`+X = right, +Y = up, -Z = forward`) to world-space frame.
+/// Before the eyes and swaying with them, where the hand is drawn. It is seen `hand_fov_rad` high whatever the world is.
+/// @derived net/minecraft/client/renderer/GameRenderer.renderItemInHand & net/minecraft/client/renderer/GameRenderer.getFov
+pub fn Pose4.from_camera(cam: Camera) -> Pose4 {
+    let k = std.f32.tan(cam.fov_y_rad * 0.5f32) / std.f32.tan(cam.hand_fov_rad * 0.5f32)
+    let .Some(all) = cam.unsteady() else { return Pose4.steady(cam, k) }
+    Pose4.undone(cam, all, k).mul(Pose4.of_mat4(cam.sway()))
+}
+
+/// Laid on the screen itself, seen 70 degrees high: what the view does leaves it where it is.
+pub fn Pose4.from_screen(cam: Camera) -> Pose4 {
+    let k = std.f32.tan(cam.fov_y_rad * 0.5f32) / std.f32.tan(0.61086524f32)
+    match cam.unsteady() { .Some(all) => Pose4.undone(cam, all, k), .None => Pose4.steady(cam, k) }
+}
+
+priv fn Pose4.steady(cam: Camera, k: f32) -> Pose4 {
+    let (right, up, fwd) = (cam.right(), cam.up(), cam.forward())
+    let grown: f32 = if (k - 1.0f32).abs() > 0.00001f32 { k } else { 1.0f32 }
+    Pose4 {
+        m00: right.x * grown, m01: up.x * grown, m02: -fwd.x, m03: cam.position.x,
+        m10: right.y * grown, m11: up.y * grown, m12: -fwd.y, m13: cam.position.y,
+        m20: right.z * grown, m21: up.z * grown, m22: -fwd.z, m23: cam.position.z,
+    }
+}
+
+/// `steady` with what `all` does to the view taken back first.
+priv fn Pose4.undone(cam: Camera, all: math.Mat4, k: f32) -> Pose4 {
+    let still = Pose4.steady(cam, 1.0f32)
+    let .Some(back) = all.try_inverse() else { return still.mul(Pose4.scaling(k, k, 1.0f32)) }
+    still.mul(Pose4.of_mat4(back)).mul(Pose4.scaling(k, k, 1.0f32))
+}
+
+priv fn Pose4.of_mat4(m: math.Mat4) -> Pose4 {
+    Pose4 {
+        m00: m.x_axis.x, m01: m.y_axis.x, m02: m.z_axis.x, m03: m.w_axis.x,
+        m10: m.x_axis.y, m11: m.y_axis.y, m12: m.z_axis.y, m13: m.w_axis.y,
+        m20: m.x_axis.z, m21: m.y_axis.z, m22: m.z_axis.z, m23: m.w_axis.z,
+    }
+}
+
+/// Exact Mojang `ItemTransform.apply(leftHand=false, poseStack)`:
+/// `translate(t) -> mulPose(Quaternionf.rotationXYZ(rx, ry, rz)) -> scale(s)`.
+/// @derived net/minecraft/client/renderer/block/model/ItemTransform.apply
+pub fn Pose4.apply_item_transform(p: Pose4, disp: ItemDisplayTransform) -> Pose4 {
+    let d2r: f32 = 0.0174532925f32
+    p.mul(Pose4.translation(disp.tx, disp.ty, disp.tz))
+        .mul(Pose4.rot_x(disp.rot_x * d2r))
+        .mul(Pose4.rot_y(disp.rot_y * d2r))
+        .mul(Pose4.rot_z(disp.rot_z * d2r))
+        .mul(Pose4.scaling(disp.sx, disp.sy, disp.sz))
+}
+
+/// Exact Mojang `ModelPart.translateAndRotate(poseStack)`:
+/// `translate(x/16, y/16, z/16) -> mulPose(Quaternionf.rotationZYX(zRot, yRot, xRot))`.
+/// @derived net/minecraft/client/model/geom/ModelPart.translateAndRotate
+pub fn Pose4.apply_model_part(
+    p: Pose4,
+    x_px: f32,
+    y_px: f32,
+    z_px: f32,
+    x_rot: f32,
+    y_rot: f32,
+    z_rot: f32,
+) -> Pose4 {
+    let inv16: f32 = 1.0f32 / 16.0f32
+    p.mul(Pose4.translation(x_px * inv16, y_px * inv16, z_px * inv16))
+        .mul(Pose4.rot_z(z_rot))
+        .mul(Pose4.rot_y(y_rot))
+        .mul(Pose4.rot_x(x_rot))
+}
+
+/// One held-item quad under the world's two diffuse lights instead of the block face shades.
+/// @derived assets/minecraft/shaders/core/rendertype_item_entity_translucent_cull.vsh
+priv fn push_item_quad(
+    mut vertices: Vec<Vertex>,
+    mut indices: Vec<u32>,
+    p0: (f32, f32, f32), p1: (f32, f32, f32), p2: (f32, f32, f32), p3: (f32, f32, f32),
+    u0: f32, v0: f32, u1: f32, v1: f32,
+    tile_id: u32, face_dir: u32, tint: u32, pass: u8, sky8: u8, blk8: u8,
+) {
+    let s = vanilla_entity_mix_light(p0, p1, p2).to_u32()
+    let r = (s * (tint & 255u32) / 255u32).to_u8()
+    let g = (s * ((tint >> 8u32) & 255u32) / 255u32).to_u8()
+    let b = (s * ((tint >> 16u32) & 255u32) / 255u32).to_u8()
+    push_lit_quad(mut vertices, mut indices, p0, p1, p2, p3, u0, v0, u1, v1, tile_id, face_dir, pass, true, false, r, g, b, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+}
+
+/// A flat item's model, one shape for each of its textures.
+/// @derived net/minecraft/client/renderer/block/model/ItemModelGenerator.generateBlockModel
+pub fn emit_item_model_generator_mesh(
+    pose: Pose4,
+    tile_id: u32,
+    sky8: u8,
+    blk8: u8,
+    reg: BakedRegistry,
+    mut vertices: Vec<Vertex>,
+    mut indices: Vec<u32>,
+) -> u64 {
+    let .Some(layers) = reg.tile_layers.get_view(tile_id) else {
+        return emit_item_layer(pose, tile_id, 0x00ff_ffffu32, true, sky8, blk8, reg, mut vertices, mut indices)
+    }
+    let quads: u64 = 0u64
+    for i in 0u64..layers.len() { quads += emit_item_layer(pose, layers[i].0, layers[i].1, true, sky8, blk8, reg, mut vertices, mut indices) }
+    quads
+}
+
+/// One texture of a flat item: its picture front and back, and a one-pixel-deep wall for every row and column with an
+/// edge in it, reaching from the first such pixel to the last. `blended` lets half-clear pixels show what is behind them.
+/// @derived net/minecraft/client/renderer/block/model/ItemModelGenerator.processFrames & createSideElements & getSpans
+pub fn emit_item_layer(
+    pose: Pose4,
+    tile_id: u32,
+    tint: u32,
+    blended: bool,
+    sky8: u8,
+    blk8: u8,
+    reg: BakedRegistry,
+    mut vertices: Vec<Vertex>,
+    mut indices: Vec<u32>,
+) -> u64 {
+    let near: f32 = 7.5f32 / 16.0f32
+    let far: f32 = 8.5f32 / 16.0f32
+    let quads: u64 = 2u64
+    let pass = if blended && reg.is_see_through_tile(tile_id) { PASS_TRANSLUCENT } else { PASS_CUTOUT }
+    push_item_quad(
+        mut vertices, mut indices,
+        pose.transform_pt(0.0f32, 1.0f32, far), pose.transform_pt(0.0f32, 0.0f32, far),
+        pose.transform_pt(1.0f32, 0.0f32, far), pose.transform_pt(1.0f32, 1.0f32, far),
+        0.0f32, 0.0f32, 1.0f32, 1.0f32, tile_id, 0u32, tint, pass, sky8, blk8,
+    )
+    push_item_quad(
+        mut vertices, mut indices,
+        pose.transform_pt(1.0f32, 1.0f32, near), pose.transform_pt(1.0f32, 0.0f32, near),
+        pose.transform_pt(0.0f32, 0.0f32, near), pose.transform_pt(0.0f32, 1.0f32, near),
+        1.0f32, 0.0f32, 0.0f32, 1.0f32, tile_id, 4u32, tint, pass, sky8, blk8,
+    )
+    if !reg.has_tile_mask(tile_id) { return quads }
+    let step: f32 = 1.0f32 / 16.0f32
+    // Up, down, left, right: which neighbour must be clear for a pixel to have an edge there.
+    let toward: [(i32, i32); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)]
+    for side in 0u64..4u64 {
+        let flat = side < 2u64
+        for line in 0i32..16i32 {
+            let first: i32 = 16i32
+            let last: i32 = -1i32
+            for along in 0i32..16i32 {
+                let (px, py) = if flat { (along, line) } else { (line, along) }
+                if !reg.tile_pixel_opaque(tile_id, px.to_u32(), py.to_u32()) { continue }
+                let (nx, ny) = (px + toward[side].0, py + toward[side].1)
+                let clear = nx < 0i32 || ny < 0i32 || nx > 15i32 || ny > 15i32 || !reg.tile_pixel_opaque(tile_id, nx.to_u32(), ny.to_u32())
+                if clear {
+                    if along < first { first = along }
+                    last = along
+                }
+            }
+            if last < 0i32 { continue }
+            let from = first.to_f32() * step
+            let to = (last + 1i32).to_f32() * step
+            let at = line.to_f32() * step
+            let edge = if side == 1u64 || side == 3u64 { at + step } else { at }
+            let (a, b, c, d) = if side == 0u64 {
+                ((from, 1.0f32 - edge, near), (from, 1.0f32 - edge, far), (to, 1.0f32 - edge, far), (to, 1.0f32 - edge, near))
+            } else if side == 1u64 {
+                ((from, 1.0f32 - edge, far), (from, 1.0f32 - edge, near), (to, 1.0f32 - edge, near), (to, 1.0f32 - edge, far))
+            } else if side == 2u64 {
+                ((edge, 1.0f32 - from, near), (edge, 1.0f32 - to, near), (edge, 1.0f32 - to, far), (edge, 1.0f32 - from, far))
+            } else {
+                ((edge, 1.0f32 - from, far), (edge, 1.0f32 - to, far), (edge, 1.0f32 - to, near), (edge, 1.0f32 - from, near))
+            }
+            let (u0, v0, u1, v1) = if flat { (from, at, to, at + step) } else { (at, from, at + step, to) }
+            // `FaceBakery` draws each face's texture a 256th smaller, about its middle.
+            let mid = ((u0 + u1) * 0.5f32, (v0 + v1) * 0.5f32)
+            let lo = shrink_uv((u0, v0), mid)
+            let hi = shrink_uv((u1, v1), mid)
+            push_item_quad(
+                mut vertices, mut indices,
+                pose.transform_pt(a.0, a.1, a.2), pose.transform_pt(b.0, b.1, b.2),
+                pose.transform_pt(c.0, c.1, c.2), pose.transform_pt(d.0, d.1, d.2),
+                (if flat { lo.0 } else { hi.0 }), lo.1, (if flat { hi.0 } else { lo.0 }), hi.1, tile_id, side.to_u32(), tint, pass, sky8, blk8,
+            )
+            quads += 1u64
+        }
+    }
+    quads
+}
+
+/// Where a bare arm hangs in the view, `raised` of the way up and `swing` through its swing.
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderPlayerArm
+pub fn Pose4.player_arm(pose: Pose4, left: bool, raised: f32, swing: f32) -> Pose4 {
+    let d2r: f32 = 0.0174532925f32
+    let pi: f32 = 3.14159265f32
+    let i: f32 = if left { -1.0f32 } else { 1.0f32 }
+    let root = std.f32.sqrt(swing)
+    pose.mul(Pose4.translation(
+            i * (-0.3f32 * std.f32.sin(root * pi) + 0.64000005f32),
+            0.4f32 * std.f32.sin(root * pi * 2.0f32) - 0.6f32 - 0.6f32 * (1.0f32 - raised),
+            -0.4f32 * std.f32.sin(swing * pi) - 0.71999997f32,
+        ))
+        .mul(Pose4.rot_y(i * 45.0f32 * d2r))
+        .mul(Pose4.rot_y(i * std.f32.sin(root * pi) * 70.0f32 * d2r))
+        .mul(Pose4.rot_z(i * std.f32.sin(swing * swing * pi) * -20.0f32 * d2r))
+        .mul(Pose4.translation(i * -1.0f32, 3.6f32, 3.5f32))
+        .mul(Pose4.rot_z(i * 120.0f32 * d2r))
+        .mul(Pose4.rot_x(200.0f32 * d2r))
+        .mul(Pose4.rot_y(i * -135.0f32 * d2r))
+        .mul(Pose4.translation(i * 5.6f32, 0.0f32, 0.0f32))
+}
+
+/// Exact Vanilla 1.21.1 `DefaultPlayerSkin.get(UUID)` index (`Math.floorMod(uuid.hashCode(), 18)`).
+/// @derived net/minecraft/client/resources/DefaultPlayerSkin.get
+pub fn vanilla_default_skin_index(uuid_hi: u64, uuid_lo: u64) -> u8 {
+    let hilo = uuid_hi ^ uuid_lo
+    let h32 = (((hilo >> 32u64) ^ hilo) & 0xffff_ffffu64).to_u32().to_i32()
+    let m = h32 % 18
+    (if m < 0 { m + 18 } else { m }).to_u8()
+}
+
+/// Exact Vanilla 1.21.1 `DefaultPlayerSkin.DEFAULT_SKINS` (18 entries: `0..8` slim, `9..17` wide).
+/// @derived net/minecraft/client/resources/DefaultPlayerSkin
+pub fn vanilla_default_skin_path(idx: u8) -> (str, bool) {
+    let paths: [str; 18] = [
+        "assets/minecraft/textures/entity/player/slim/alex.png",
+        "assets/minecraft/textures/entity/player/slim/ari.png",
+        "assets/minecraft/textures/entity/player/slim/efe.png",
+        "assets/minecraft/textures/entity/player/slim/kai.png",
+        "assets/minecraft/textures/entity/player/slim/makena.png",
+        "assets/minecraft/textures/entity/player/slim/noor.png",
+        "assets/minecraft/textures/entity/player/slim/steve.png",
+        "assets/minecraft/textures/entity/player/slim/sunny.png",
+        "assets/minecraft/textures/entity/player/slim/zuri.png",
+        "assets/minecraft/textures/entity/player/wide/alex.png",
+        "assets/minecraft/textures/entity/player/wide/ari.png",
+        "assets/minecraft/textures/entity/player/wide/efe.png",
+        "assets/minecraft/textures/entity/player/wide/kai.png",
+        "assets/minecraft/textures/entity/player/wide/makena.png",
+        "assets/minecraft/textures/entity/player/wide/noor.png",
+        "assets/minecraft/textures/entity/player/wide/steve.png",
+        "assets/minecraft/textures/entity/player/wide/sunny.png",
+        "assets/minecraft/textures/entity/player/wide/zuri.png",
+    ]
+    let i = (idx % 18u8).to_u64()
+    (paths[i].clone(), i < 9u64)
+}
+
+/// Loads the player's Vanilla `DefaultPlayerSkin.get(UUID)` `64x64` PNG straight from `client.jar`
+/// and uploads its 4x4 tiles into `ENTITY_SHEET_STEVE_X/Y` on the GPU atlas; returns `is_slim`.
+/// @derived net/minecraft/client/resources/DefaultPlayerSkin.get & net/minecraft/client/renderer/entity/player/PlayerRenderer
+pub fn upload_player_skin_from_jar(jar_path: str, uuid_hi: u64, uuid_lo: u64) -> bool
+    needs { std.sys.Fs, WgpuHost }
+{
+    if jar_path.is_empty() || (uuid_hi == 0u64 && uuid_lo == 0u64) { return false }
+    let idx = vanilla_default_skin_index(uuid_hi, uuid_lo)
+    let (skin_path, is_slim) = vanilla_default_skin_path(idx)
+    let jar_bytes = try { std.sys.Fs.read(jar_path)? } catch { _ => return false }
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(jar_bytes.view_of(), opts)? } catch { _ => return false }
+    let scratch = zip.DecodeScratch.new()
+    let png_buf: Vec<u8> = Vec.with_capacity(16_384u64)
+    let .Some(img) = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, skin_path) else { return false }
+    if img.w < 64u32 || img.h < 64u32 { return false }
+    let base_tx = ENTITY_SHEET_STEVE_X / 16u32
+    let base_ty = ENTITY_SHEET_STEVE_Y / 16u32
+    let tile_buf = std.bytes.Bytes.with_capacity(1024u64)
+    for ty in 0u32..4u32 {
+        for tx in 0u32..4u32 {
+            tile_buf.clear()
+            for py in 0u32..16u32 {
+                for px in 0u32..16u32 {
+                    let sx = tx * 16u32 + px
+                    let sy = ty * 16u32 + py
+                    let o = (sy.to_u64() * img.w.to_u64() + sx.to_u64()) * 4u64
+                    tile_buf.push_byte(img.pixels[o])
+                    tile_buf.push_byte(img.pixels[o + 1u64])
+                    tile_buf.push_byte(img.pixels[o + 2u64])
+                    tile_buf.push_byte(img.pixels[o + 3u64])
+                }
+            }
+            let _ = WgpuHost.update_atlas_tile((base_ty + ty) * 64u32 + (base_tx + tx), tile_buf.view_of())
+        }
+    }
+    is_slim
+}
+
+/// Exact Vanilla 1.21.1 `Lighting.setupLevel` + `assets/minecraft/shaders/include/light.glsl`
+/// `minecraft_mix_light(Light0_Direction, Light1_Direction, world_normal)` for world-space entity/hand normals.
+/// @derived com/mojang/blaze3d/platform/Lighting.setupLevel & assets/minecraft/shaders/include/light.glsl
+pub fn vanilla_entity_mix_light_f32(v0: (f32, f32, f32), v1: (f32, f32, f32), v2: (f32, f32, f32)) -> f32 {
+    let e1x = v1.0 - v0.0; let e1y = v1.1 - v0.1; let e1z = v1.2 - v0.2
+    let e2x = v2.0 - v0.0; let e2y = v2.1 - v0.1; let e2z = v2.2 - v0.2
+    let n = math.Vec3.new(
+        e1y * e2z - e1z * e2y,
+        e1z * e2x - e1x * e2z,
+        e1x * e2y - e1y * e2x,
+    ).normalize_or_zero()
+    entity_light_of_normal(n)
+}
+
+/// The same for a normal that is not its quad's own: a baked block face carries the direction it counts as facing.
+/// @derived com/mojang/blaze3d/vertex/VertexConsumer.putBulkData & assets/minecraft/shaders/include/light.glsl
+pub fn entity_light_of_normal(n: math.Vec3) -> f32 {
+    // `Lighting.DIFFUSE_LIGHT_0 = normalize(0.2, 1.0, -0.7)`, `DIFFUSE_LIGHT_1 = normalize(-0.2, 1.0, 0.7)`
+    let l0x: f32 = 0.16169041f32
+    let l0y: f32 = 0.80845208f32
+    let l0z: f32 = -0.56591646f32
+    let d0 = n.x * l0x + n.y * l0y + n.z * l0z
+    let d1 = n.x * (-l0x) + n.y * l0y + n.z * (-l0z)
+    let a0 = if d0 > 0.0f32 { d0 } else { 0.0f32 }
+    let a1 = if d1 > 0.0f32 { d1 } else { 0.0f32 }
+    let acc = if a0 + a1 < 1.0f32 { a0 + a1 } else { 1.0f32 }
+    0.4f32 + 0.6f32 * acc
+}
+
+/// In a dimension with constant ambient light (the Nether) `Lighting.setupNetherLevel` points the second
+/// diffuse light straight against the first, so a face takes `|normal . light0|` alone. Relights every
+/// quad that carries the overworld's diffuse shade and leaves unshaded ones (eyes, block faces) be.
+/// @derived com/mojang/blaze3d/platform/Lighting.setupNetherLevel & net/minecraft/client/renderer/LevelRenderer.renderLevel
+pub fn relight_quads_for_nether(mut mesh: ChunkMesh) {
+    for q in 0u64..mesh.vertices.len() / 4u64 {
+        let b = q * 4u64
+        let p0 = (mesh.vertices[b].x, mesh.vertices[b].y, mesh.vertices[b].z)
+        let p1 = (mesh.vertices[b + 1u64].x, mesh.vertices[b + 1u64].y, mesh.vertices[b + 1u64].z)
+        let p2 = (mesh.vertices[b + 2u64].x, mesh.vertices[b + 2u64].y, mesh.vertices[b + 2u64].z)
+        let stored = (mesh.vertices[b].packed_color >> 24u32).to_i32()
+        let front = (vanilla_entity_mix_light_f32(p0, p1, p2) * 255.0f32 + 0.5f32).to_i32()
+        let back = (vanilla_entity_mix_light_f32(p2, p1, p0) * 255.0f32 + 0.5f32).to_i32()
+        if (stored - front).abs() > 1 && (stored - back).abs() > 1 { continue }
+        let n = math.Vec3.new(
+            (p1.1 - p0.1) * (p2.2 - p0.2) - (p1.2 - p0.2) * (p2.1 - p0.1),
+            (p1.2 - p0.2) * (p2.0 - p0.0) - (p1.0 - p0.0) * (p2.2 - p0.2),
+            (p1.0 - p0.0) * (p2.1 - p0.1) - (p1.1 - p0.1) * (p2.0 - p0.0),
+        ).normalize_or_zero()
+        let d0 = (n.x * 0.16169041f32 + n.y * 0.80845208f32 - n.z * 0.56591646f32).abs()
+        let shade = 0.4f32 + 0.6f32 * (if d0 < 1.0f32 { d0 } else { 1.0f32 })
+        let s8 = (shade * 255.0f32 + 0.5f32).to_u32()
+        for i in b..b + 4u64 {
+            mesh.vertices[i].packed_color = (mesh.vertices[i].packed_color & 0x00ff_ffffu32) | (s8 << 24u32)
+        }
+    }
+}
+
+priv fn vanilla_entity_mix_light(v0: (f32, f32, f32), v1: (f32, f32, f32), v2: (f32, f32, f32)) -> u8 {
+    let shade = vanilla_entity_mix_light_f32(v0, v1, v2)
+    let s = (shade * 255.0f32 + 0.5f32).to_u32()
+    if s > 255u32 { 255u8 } else { s.to_u8() }
+}
+
+/// An arm of the player's own and its sleeve, hung from its shoulder as the player's model hangs it.
+/// @derived net/minecraft/client/renderer/entity/player/PlayerRenderer.renderHand & net/minecraft/client/model/PlayerModel.createMesh & net/minecraft/client/model/AnimationUtils.bobModelPart
+pub fn emit_player_arm(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, left: bool, slim: bool, sky8: u8, blk8: u8) -> u64 {
+    let wide: f32 = if slim { 3.0f32 } else { 4.0f32 }
+    let from: f32 = if left { -1.0f32 } else { 1.0f32 - wide }
+    let hung = PartPose.offset_rot(if left { 5.0f32 } else { -5.0f32 }, 2.0f32, 0.0f32, 0.0f32, 0.0f32, if left { -0.1f32 } else { 0.1f32 })
+    let (arm, sleeve) = if left { ((32.0f32, 48.0f32), (48.0f32, 48.0f32)) } else { ((40.0f32, 16.0f32), (40.0f32, 32.0f32)) }
+    let layer = LayerDefinition { uv_scale: 1.0f32, parts: [
+        PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: hung, cubes: [
+            CubeDef { tex_u: arm.0, tex_v: arm.1, ox: from, oy: -2.0f32, oz: -2.0f32, dx: wide, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false },
+            CubeDef { tex_u: sleeve.0, tex_v: sleeve.1, ox: from, oy: -2.0f32, oz: -2.0f32, dx: wide, dy: 12.0f32, dz: 4.0f32, inflate: 0.25f32, mirror: false },
+        ] },
+    ] }
+    emit_still_model(mut verts, mut inds, layer, pose, ENTITY_SHEET_STEVE_X, ENTITY_SHEET_STEVE_Y, sky8, blk8)
+}

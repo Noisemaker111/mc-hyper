@@ -1,0 +1,89 @@
+/// A block put down as the client sees it at once, by the rules the server places it by (`mc_rules`).
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.useItemOn
+namespace voxel_client
+
+/// How far about the clicked block the rules may look: scaffolding reaches seven along.
+priv const PLACE_REACH: i32 = 8
+
+/// Changes the client's own world as a use of `item` on the block looked at would, before the server says so. The
+/// state that was put down, for its sound, or `.None` when nothing goes there.
+pub fn predict_place(mut world: VoxelWorld, item: i32, hit: RaycastHit, yaw: f32, pitch: f32, sneaking: bool, feet: math.Vec3, turning: bool = false) -> Option<mc_rules.Put> {
+    if !turning && !mc_rules.places_block(item) { return .None }
+    let host = mc_rules.WorldHost.new(0u8)
+    for dy in -PLACE_REACH..(PLACE_REACH + 1) {
+        for dz in -PLACE_REACH..(PLACE_REACH + 1) {
+            for dx in -PLACE_REACH..(PLACE_REACH + 1) {
+                let x = hit.bx + dx; let y = hit.by + dy; let z = hit.bz + dz
+                let state = world.get_block(x, y, z)
+                if state != STATE_AIR { let _ = host.cells.insert(mc_rules.BlockPos { x, y, z }, state.to_u32()) }
+            }
+        }
+    }
+    let puts = mc_rules.predict_placing(mut host, mc_rules.Use {
+        item, pos: mc_rules.BlockPos { x: hit.bx, y: hit.by, z: hit.bz }, face: hit.face_id.to_i64().to_u64(),
+        hit: (hit.cursor_x.to_f64(), hit.cursor_y.to_f64(), hit.cursor_z.to_f64()), yaw, pitch, sneaking
+    })
+    let half = PLAYER_HALF_WIDTH.to_f64()
+    let lo: [f64; 3] = [feet.x.to_f64() - half, feet.y.to_f64(), feet.z.to_f64() - half]
+    let hi: [f64; 3] = [feet.x.to_f64() + half, feet.y.to_f64() + PLAYER_HEIGHT.to_f64(), feet.z.to_f64() + half]
+    if !turning && mc_rules.put_in_body(host, puts.view_of(), lo, hi) { return .None }
+    let placed: Option<mc_rules.Put> = .None
+    for i in 0u64..puts.len() {
+        let at = puts[i].pos
+        // Only the server breaks what has lost its hold (`Block.updateOrDestroy`).
+        if puts[i].state == 0u32 { continue }
+        let _ = world.set_block(at.x, at.y, at.z, puts[i].state.to_u16())
+        if !turning && placed is .None && puts[i].state != 0u32 { placed = .Some(puts[i]) }
+    }
+    placed
+}
+
+/// Direction string opposite to the player's look vector (nearest 6-way axis).
+priv fn nearest_look_facing(yaw: f32, pitch: f32) -> str {
+    if pitch < -45.0f32 { return "down" }
+    if pitch > 45.0f32 { return "up" }
+    let q = (floor_f32_to_i32(yaw * 4.0f32 / 360.0f32 + 0.5f32) & 3)
+    if q == 0 { "north" } else if q == 1 { "east" } else if q == 2 { "south" } else { "west" }
+}
+
+/// Horizontal facing string from yaw.
+priv fn horizontal_look_facing(yaw: f32) -> str {
+    let q = (floor_f32_to_i32(yaw * 4.0f32 / 360.0f32 + 0.5f32) & 3)
+    if q == 0 { "south" } else if q == 1 { "west" } else if q == 2 { "north" } else { "east" }
+}
+
+/// Computes placement state for growing-plant stems (`cave_vines_plant`, `kelp_plant`, `twisting_vines_plant`, `weeping_vines_plant`).
+/// @derived net/minecraft/world/level/block/GrowingPlantBlock.getStateForPlacement
+pub fn growing_plant_placement(world: VoxelWorld, block: str, x: i32, y: i32, z: i32) -> Option<u16> {
+    let dy = if block == "kelp_plant" || block == "twisting_vines_plant" { 1 } else { -1 }
+    let ahead = short_of(world.get_block(x, y + dy, z))
+    let head = if block == "cave_vines_plant" { "cave_vines" }
+        else if block == "kelp_plant" { "kelp" }
+        else if block == "twisting_vines_plant" { "twisting_vines" }
+        else { "weeping_vines" }
+    if ahead == head || ahead == block { default_of(block) } else { default_of(head) }
+}
+
+/// Computes placement state for `command_block`, `chain_command_block`, and `repeating_command_block`.
+/// @derived net/minecraft/world/level/block/CommandBlock.getStateForPlacement
+pub fn command_block_placement(block: str, yaw: f32, pitch: f32) -> Option<u16> {
+    let base = default_of(block)?
+    .Some(with(base, "facing", nearest_look_facing(yaw, pitch)))
+}
+
+/// Computes placement `orientation` for `jigsaw` from clicked face and player horizontal facing.
+/// @derived net/minecraft/world/level/block/JigsawBlock.getStateForPlacement
+pub fn jigsaw_placement(face_id: i32, yaw: f32) -> Option<u16> {
+    let base = default_of("jigsaw")?
+    let front = if face_id == 0 { "down" } else if face_id == 1 { "up" } else if face_id == 2 { "north" } else if face_id == 3 { "south" } else if face_id == 4 { "west" } else { "east" }
+    let top = if face_id <= 1 { horizontal_look_facing(yaw) } else { "up" }
+    .Some(with(base, "orientation", "${front}_${top}"))
+}
+
+/// Computes placement state for `tall_seagrass` (requires water in the cell above).
+/// @derived net/minecraft/world/level/block/TallSeagrassBlock.getStateForPlacement
+pub fn tall_seagrass_placement(world: VoxelWorld, x: i32, y: i32, z: i32) -> Option<u16> {
+    if short_of(world.get_block(x, y + 1, z)) != "water" { return .None }
+    let base = default_of("tall_seagrass")?
+    .Some(with(base, "half", "lower"))
+}
