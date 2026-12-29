@@ -48,6 +48,13 @@ pub struct Goal {
     pub left: i32 = 0
     /// The entity looked at, by id.
     pub seen: i32 = 0
+    pub pathed: [f64; 3] = [0.0; 3]
+    pub age: i32 = 0
+    pub cooldown: i32 = 0
+    pub interval_min: i32 = 0
+    pub interval_max: i32 = 0
+    pub next_try: i64 = 0i64
+    pub point: mc_world.BlockPos = mc_world.BlockPos { x: 0, y: 0, z: 0 }
     pub way: f64 = 0.0
 }
 
@@ -56,6 +63,20 @@ pub struct Goal {
 /// @derived net/minecraft/world/entity/ai/control/LookControl
 pub struct Mind {
     pub brain: MobBrain = MobBrain {}
+    pub strike: i32 = 0
+    pub fire_at: i32 = 0
+    pub fire_power: f32 = 0.0f32
+    pub mounted: bool = false
+    pub sitting: bool = false
+    pub bucking: i32 = 0
+    pub arms_changed: bool = false
+    pub pending_walk: Walk = Walk {}
+    pub celebrating: bool = false
+    pub drink: i32 = 0
+    pub drinking_for: i32 = 0
+    pub visited: Vec<mc_world.BlockPos> = []
+    pub celebrate_voice: bool = false
+    pub took_banner: i32 = 0
     pub swimming_look: bool = false
     pub swimming_pitch: f32 = 0.0f32
     pub swim_jump: bool = false
@@ -65,6 +86,7 @@ pub struct Mind {
     pub max_pitch: f32 = HEAD_TILT
     pub max_yaw: f32 = HEAD_OFF_BODY
     pub neutral: bool = false
+    pub mouth_open: i32 = 0
     pub standing: i32 = 0
     pub stand_sound: bool = false
     pub height_wait: i32 = 0
@@ -172,6 +194,20 @@ priv fn goals_of(kind: u8) -> Vec<Goal> {
         listed = true
         let words = row.split(" ")
         let priority: i32 = row_number(words[2u64]).to_i64().to_i32()
+        let extra = approach_goal(words[3])
+        if extra != 0u8 {
+            let args = words[4].split(",")
+            let speed = if !words[4].is_empty() { row_number(args[0]) } else { 1.0 }
+            let way = if args.len() > 1u64 { row_number(args[1]) } else { 0.0 }
+            if extra == RANGED {
+                goals.push(Goal { sort: extra, priority, reach: speed, way, interval_min: aim_number(args[2]), interval_max: aim_number(args[3]) })
+                continue
+            }
+            let arm = if words[3] == "ZombieAttackGoal" || words[3].ends_with("DrownedAttackGoal") { 1u8 } else { 0u8 }
+            let stop = if extra == FOLLOW_OWNER { row_number(args[2]) } else { way }
+            goals.push(Goal { sort: extra, priority, reach: speed, way: stop, level: extra == MELEE && way == 1.0, chance: way.to_f32(), whom: arm })
+            continue
+        }
         if words[3u64] == "RandomStrollGoal" || words[3u64] == "WaterAvoidingRandomStrollGoal" {
             // Speed, how seldom, and for the sort that avoids water the chance it does not.
             let told = words[4u64].split(",")
@@ -317,7 +353,7 @@ pub fn keep_one_goal(mut host: WorldHost, mi: u64, priority: i32, class: str) ->
         "MoveTowardsRestrictionGoal" => RETURN_HOME,
         "BreedGoal" | "Fox$$FoxBreedGoal" => BREED,
         "RandomStrollGoal" | "WaterAvoidingRandomStrollGoal" => STROLL,
-        _ => if class.ends_with("AvoidEntityGoal") { AVOID } else if class.ends_with("PanicGoal") { PANIC } else if class.ends_with("TemptGoal") { TEMPT } else if class.ends_with("FollowParentGoal") { FOLLOW } else { 0u8 },
+        _ => if class.ends_with("AvoidEntityGoal") { AVOID } else if class.ends_with("PanicGoal") { PANIC } else if class.ends_with("TemptGoal") { TEMPT } else if class.ends_with("FollowParentGoal") { FOLLOW } else { approach_goal(class) },
     }
     let mv = host.mobs.mobs.view_of()
     let m: Mind = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
@@ -514,10 +550,15 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             let goal: Goal = m.goals[at]
             if !goal.running { continue }
             let gives_way: bool = goal.sort != FLOAT && goal.sort != PANIC && goal.sort != AVOID && (hunts || goal.sort == LOOK_AROUND && walks)
-            if gives_way || !goes_on(slots, host, mut m, goal, mi) {
-                ends(mut m, mut goal)
-                m.goals[at] = goal
+            let continues = if goal.sort >= MELEE {
+                approaches(slots, mut host, mi, mut m, mut goal, mut dice)
+            } else if goal.sort >= PATROL && goal.sort <= HOLD_GROUND {
+                can_raid(slots, mut host, mi, mut m, mut goal, mut dice)
+            } else { goes_on(slots, host, mut m, goal, mi) }
+            if gives_way || !continues {
+                ends(mut host, mi, mut m, mut goal)
             }
+            m.goals[at] = goal
         }
         for at in 0u64..m.goals.len() {
             let goal: Goal = m.goals[at]
@@ -527,6 +568,8 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             for other in m.goals.view_of() { if other.running && goal_holds(other.sort) & goal_holds(goal.sort) != 0u8 && other.priority <= goal.priority { held = true } }
             if held { continue }
             let starts: bool = match goal.sort {
+                PATROL | TAKE_BANNER | RAID_MARCH | RAID_HOMES | CELEBRATE | HOLD_GROUND => can_raid(slots, mut host, mi, mut m, mut goal, mut dice),
+                MELEE | RANGED | BUCK | CLIMB_SNOW | SIT_DOWN | FOLLOW_OWNER => approaches(slots, mut host, mi, mut m, mut goal, mut dice),
                 LEAP => can_leap(slots, host, m, mut goal, mut dice, mi),
                 STAND => can_stand(mut goal, mut dice, m),
                 RESTRICT_SUN => avoids_sun(host, mi),
@@ -545,15 +588,23 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             for other in 0u64..m.goals.len() {
                 let was: Goal = m.goals[other]
                 if !was.running || goal_holds(was.sort) & goal_holds(goal.sort) == 0u8 { continue }
-                ends(mut m, mut was)
+                ends(mut host, mi, mut m, mut was)
                 m.goals[other] = was
             }
             goal.running = true
             m.goals[at] = goal
+            if goal.sort == MELEE { m.walk = std.mem.replace(mut m.pending_walk, Walk {}) }
+            if goal.sort == SIT_DOWN { walk_stop(mut m.walk); m.sitting = true; m.relook = true }
+            if goal.sort == RAID_HOMES {
+                let p = goal.point
+                let _ = walk_to(mut host, mut m.walk, mi, [p.x.to_f64(), p.y.to_f64(), p.z.to_f64()], goal.reach)
+            }
+            if goal.sort == CELEBRATE { m.celebrating = true; m.changed_pose = true }
+            if goal.sort == HOLD_GROUND { walk_stop(mut m.walk); rally(mut host, mi, m.target, false) }
             if goal.sort == LEAP { mob_leap_at(slots, mut host, goal, mi) }
             if goal.sort == STAND { m.standing = 20; m.stand_sound = true }
             if goal.sort == RESTRICT_SUN { m.walk.avoid_sun = true }
-            if goal.sort == STROLL || goal.sort == PANIC || goal.sort == RETURN_HOME || goal.sort == FLEE_SUN {
+            if goal.sort == BUCK || goal.sort == STROLL || goal.sort == PANIC || goal.sort == RETURN_HOME || goal.sort == FLEE_SUN {
                 let to: [f64; 3] = m.stroll_to
                 let _ = walk_to(mut host, mut m.walk, mi, to, goal.reach)
             }
@@ -566,6 +617,18 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
     }
     for at in 0u64..m.goals.len() {
         if !m.goals[at].running || goal_has_no_tick(m.goals[at].sort) { continue }
+        if m.goals[at].sort >= MELEE {
+            let g = m.goals[at]
+            if full || g.sort == MELEE || g.sort == RANGED || g.sort == CLIMB_SNOW { approach_tick(slots, mut host, mi, mut m, mut g) }
+            m.goals[at] = g
+            continue
+        }
+        if m.goals[at].sort >= PATROL && m.goals[at].sort <= HOLD_GROUND {
+            let g = m.goals[at]
+            if full || g.sort == HOLD_GROUND { raid_goal_tick(slots, mut host, mi, mut m, mut g) }
+            m.goals[at] = g
+            continue
+        }
         if m.goals[at].sort == AVOID {
             if full { hurries(slots, host, mut m, m.goals[at], mi) }
             continue
@@ -594,8 +657,10 @@ priv fn goal_has_no_tick(sort: u8) -> bool {
 /// @derived net/minecraft/world/entity/ai/goal/Goal.getFlags
 fn goal_holds(sort: u8) -> u8 {
     match sort {
-        FLOAT => JUMPS,
-        STROLL | PANIC | AVOID | RETURN_HOME | FLEE_SUN => MOVES,
+        FLOAT | CLIMB_SNOW => JUMPS,
+        BUCK => MOVES,
+        SIT_DOWN => MOVES | JUMPS,
+        STROLL | PANIC | AVOID | RETURN_HOME | FLEE_SUN | PATROL | TAKE_BANNER | RAID_MARCH | RAID_HOMES | CELEBRATE => MOVES,
         LEAP => MOVES | JUMPS,
         RESTRICT_SUN | STAND => 0u8,
         LOOK_AT => LOOKS,
@@ -606,8 +671,12 @@ fn goal_holds(sort: u8) -> u8 {
 
 /// @derived net/minecraft/world/entity/ai/goal/RandomStrollGoal.stop
 /// @derived net/minecraft/world/entity/ai/goal/TemptGoal.stop
-priv fn ends(mut m: Mind, mut goal: Goal) {
+priv fn ends(mut host: WorldHost, mi: u64, mut m: Mind, mut goal: Goal) {
+    if goal.sort == MELEE { show_attack(mut host, mi, mut m, false) }
+    if goal.sort == MELEE || goal.sort == FOLLOW_OWNER { walk_stop(mut m.walk) }
+    if goal.sort == SIT_DOWN { m.sitting = false; m.relook = true }
     goal.running = false
+    if goal.sort == CELEBRATE { m.celebrating = false; m.changed_pose = true }
     if goal.sort == RESTRICT_SUN { m.walk.avoid_sun = false }
     if goal.sort == STROLL || goal.sort == TEMPT { walk_stop(mut m.walk) }
     // Half of a hundred ticks, as one asked only every other tick counts.
@@ -847,6 +916,7 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         let yaw: f32 = mv.yaw[mi]
         let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
         if m.id != id { m = new_mind(id, mv.kind[mi], yaw, x, z) }
+        m.mounted = rider_id(slots, host, id) != 0
         let fleeing = false
         for goal in m.goals.view_of() { if goal.sort == PANIC && goal.running { fleeing = true } }
         let hunts: bool = engaged && !m.alone && !fleeing

@@ -1,0 +1,102 @@
+/// Passenger admission, feeding and taming use the same mount state as steering and the goals.
+namespace mc_proto
+
+/// @derived net/minecraft/world/entity/Entity.startRiding
+priv fn mount_player(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, mi: u64, seats: u64) -> bool {
+    if slots[si].conn.sneaking || slots[si].conn.rides || slots[si].conn.seated_on != 0 { return false }
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[mi] != mc_tick.MOB_LIVING { return false }
+    let id = mv.id[mi]
+    if passengers(slots, host, id).len() >= seats { return false }
+    slots[si].conn.seated_on = id
+    show_passengers(mut slots, host, mi)
+    did(mut slots[si].conn, Feat { trigger: "started_riding" })
+    true
+}
+
+/// Food gives health, growth in seconds, temper, and sometimes love.
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.handleEating
+/// @derived net/minecraft/world/entity/animal/horse/Llama.handleEating
+priv fn mount_food(c: Click) -> Option<(f32, i32, i32, bool)> {
+    if c.kind == "camel" { return if c.item == "cactus" { .Some((2.0f32, 10, 0, true)) } else { .None } }
+    if c.kind == "llama" || c.kind == "trader_llama" {
+        return match c.item {
+            "wheat" => .Some((2.0f32, 10, 3, false)),
+            "hay_block" => .Some((10.0f32, 90, 6, true)),
+            _ => .None,
+        }
+    }
+    match c.item {
+        "wheat" => .Some((2.0f32, 20, 3, false)),
+        "sugar" => .Some((1.0f32, 30, 3, false)),
+        "hay_block" => .Some((20.0f32, 180, 0, false)),
+        "apple" => .Some((3.0f32, 60, 3, false)),
+        "golden_carrot" => .Some((4.0f32, 60, 5, true)),
+        "golden_apple" | "enchanted_golden_apple" => .Some((10.0f32, 240, 10, true)),
+        _ => .None,
+    }
+}
+
+priv fn mount_pose(mut host: WorldHost, c: Click, chewing: bool) {
+    while host.mech.minds.len() <= c.mi { host.mech.minds.push(Mind {}) }
+    if host.mech.minds[c.mi].id != c.eid {
+        let mv = host.mobs.mobs.view_of()
+        host.mech.minds[c.mi] = new_mind(c.eid, mv.kind[c.mi], mv.yaw[c.mi], c.x, c.z)
+    }
+    if chewing { host.mech.minds[c.mi].mouth_open = 30 }
+    else { host.mech.minds[c.mi].standing = 20 }
+}
+
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.mobInteract
+/// @derived net/minecraft/world/entity/animal/camel/Camel.mobInteract
+priv fn mount_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) -> str {
+    let camel = c.kind == "camel"
+    let llama = c.kind == "llama" || c.kind == "trader_llama"
+    let tame = camel || has_tag(host, c.mi, "Tame")
+    let voice = if llama { "llama" } else { c.kind.clone() }
+    if mount_food(c) is .Some((health, growth, gain, breeds)) {
+        let healed = hurt_of(host, c)
+        if healed { heal_mob(mut host, c, health) }
+        let young = c.age < 0
+        if young {
+            let mv = host.mobs.mobs.view_of_mut()
+            mv.age[c.mi] = std.num.min(0, c.age + growth * 20)
+            if mv.age[c.mi] == 0 { show_animal(mut slots, host, c.mi, 16u8, 8, 0u8) }
+        }
+        let love = tame && breeds && loves(mut slots, c, mut host)
+        let temper = tag_said(host, c.mi, "Temper").to_i32()
+        let cap = if llama { 30 } else { 100 }
+        let trained = gain > 0 && temper < cap && (!tame || young || healed || love)
+        if trained { set_mob_tag(mut host, c.mi, "Temper", anvil.NbtTag.Int { v: std.num.min(cap, temper + gain) }) }
+        if love || trained || young || healed {
+            if !love { take_one(mut slots, c, host) }
+            if !camel && !llama { mount_pose(mut host, c, true); retell(mut slots, mut host, c.mi) }
+            click_sound(mut slots, c, "entity.${voice}.eat", SOURCE_NEUTRAL, 1.0f32, voice_pitch(mut host, c))
+            return CLICK_SUCCESS
+        }
+        return CLICK_PASS
+    }
+    if c.age < 0 { return CLICK_PASS }
+    if !c.item.is_empty() && !tame {
+        if !llama { mount_pose(mut host, c, false); retell(mut slots, mut host, c.mi) }
+        click_sound(mut slots, c, "entity.${voice}.angry", SOURCE_NEUTRAL, 0.8f32, voice_pitch(mut host, c))
+        return CLICK_CONSUME
+    }
+    if c.item == "saddle" && !llama && !has_tag(host, c.mi, "Saddle") && !mob_tags(host, c.mi).contains("SaddleItem") {
+        set_mob_tag(mut host, c.mi, "SaddleItem", one_item("saddle"))
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.saddled[c.mi] = 1u8
+        retell(mut slots, mut host, c.mi)
+        take_one(mut slots, c, host)
+        return CLICK_CONSUME
+    }
+    if c.item == "name_tag" { return item_on_living(mut slots, c.si, c.mi, c.offhand, mut host) ?? CLICK_PASS }
+    if !camel && c.kind != "horse" && c.item == "chest" && !has_tag(host, c.mi, "ChestedHorse") {
+        flag(mut host, c.mi, "ChestedHorse", true)
+        retell(mut slots, mut host, c.mi)
+        take_one(mut slots, c, host)
+        click_sound(mut slots, c, "entity.${voice}.chest", SOURCE_NEUTRAL, 1.0f32, voice_pitch(mut host, c))
+        return CLICK_CONSUME
+    }
+    if mount_player(mut slots, c.si, host, c.mi, if camel { 2u64 } else { 1u64 }) { CLICK_CONSUME } else { CLICK_PASS }
+}
