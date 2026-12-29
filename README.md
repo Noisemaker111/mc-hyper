@@ -1,18 +1,17 @@
-# Hyper MC server: 1702 of 1708 recorded features match
+# Hyper MC server: 1706 of 1708 recorded features match
 
-# Hyper MC server against vanilla's own code: 29391 of 29677 recorded features match
+# Hyper MC server against vanilla's own code: 29409 of 29677 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`f3dd72b55`](https://github.com/Noisemaker111/mc-hyper/commit/f3dd72b5528c03e6c14756e1f31d691c98d4491b), 2026-12-29 18:38 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`36b993d8f`](https://github.com/Noisemaker111/mc-hyper/commit/36b993d8f17c9451180b140efc9a7a5ece8ac407), 2026-12-29 18:54 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
 | vanilla 1.21.1 | 960 of 960 |
 | clients | 96 of 96 |
 | plugins | 59 of 59 |
-| versions | 587 of 593 |
+| versions | 591 of 593 |
 
 Trunk is missing, and still expected to have:
 
 - version-1-8-9.mobs-3-appear#entities, version-1-8-9.mobs-3-appear#player, since #486
-- version-1-21-11.mobs-5-appear#entities, version-1-21-11.mobs-7-appear#entities, version-26-4-1.mobs-5-appear#entities, version-26-4-1.mobs-7-appear#entities, since #637
-- truth-pack/server-numbers/score.ts: goal/polar_bear does 4 FollowParentGoal, truth-pack/server-numbers/score.ts: entity-aiStep/phantom, truth-pack/server-numbers/score.ts: entity-rideTick/phantom, truth-pack/server-numbers/score.ts: entity-tick/strider, since #639
+- truth-pack/server-numbers/score.ts: entity-tick/strider, since #639
