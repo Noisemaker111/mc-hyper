@@ -155,7 +155,9 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     }
     let slick: f32 = ground_friction(host, under).to_f32()
     let hold: f32 = if grounded { slick * 0.91f32 } else { 0.91f32 }
-    let grip: f32 = if goes == HOVERS {
+    // Frog.travel and Axolotl.travel use the mob's own speed and damp all three axes equally.
+    let amphibian: bool = wet && (name == "frog" || name == "axolotl")
+    let grip: f32 = if goes == HOVERS || amphibian {
         speed
     } else if wet || lava {
         0.02f32
@@ -194,10 +196,10 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     if got[1u64] != way[1u64] { v[1u64] = if lands { mc_rules.landing_speed(landing_surface(state_around(host.books.pack.facts, under)), way[1u64], false, true) } else { 0.0 } }
     if lands && state_around(host.books.pack.facts, under) & FACT_SLIME != 0u16 { step_on_slime(mut v, false) }
     if goes != COASTS {
-        let keep: f64 = if wet { 0.800000011920929 } else if lava { 0.5 } else if goes == HOVERS { 0.91f32.to_f64() } else { hold.to_f64() }
+        let keep: f64 = if amphibian { 0.9 } else if wet { 0.800000011920929 } else if lava { 0.5 } else if goes == HOVERS { 0.91f32.to_f64() } else { hold.to_f64() }
         v[0u64] *= keep
         v[2u64] *= keep
-        v[1u64] = if wet {
+        v[1u64] = if amphibian { v[1u64] * keep } else if wet {
             v[1u64] * 0.800000011920929 - (if goes == WALKS { 0.005 } else { 0.0 })
         } else if lava {
             v[1u64] * 0.5 - (if goes == WALKS { 0.02 } else { 0.0 })

@@ -14,12 +14,14 @@ pub struct MobExposure {
     pub fallen: f32
     pub last_y: f64
     pub air: i32 = MOB_AIR
+    pub dry_damage: bool = false
     /// Its last tick found it in water, or proof against fire: whatever burned on it is out to nothing.
     pub doused: bool = false
     /// Movement happens between environment passes. Retain the velocity before drag for its sounds.
     pub water_motion: [f64; 3] = [0.0; 3]
     /// Zombie.tick reads eye contact before super.tick updates the fluid sample.
     pub eyes_wet: bool = false
+    pub fluid_depth: f64 = 0.0
     pub previous_eyes_wet: bool = false
     pub splash_pitch: f32 = 0.0f32
     pub stroke_pitch: f32 = 0.0f32
@@ -226,7 +228,8 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let head: u32 = mob_block(host, x, y + 1.5, z)
         let ground: u16 = state_around(host.books.pack.facts, mob_block(host, x, y - 0.2, z))
         let facts: u16 = state_around(host.books.pack.facts, feet) | state_around(host.books.pack.facts, head)
-        let wet: bool = mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
+        e.fluid_depth = mob_fluid_height(host, mi, FLUID_WATER_KIND)
+        let wet: bool = e.fluid_depth > 0.0
         let contact = host.mobs.mobs.view_of_mut()
         if wet { contact.wall_flags[mi] |= mc_tick.WALL_FLAG_IN_WATER }
         else { contact.wall_flags[mi] &= ~mc_tick.WALL_FLAG_IN_WATER }
@@ -265,7 +268,10 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         // Said again on each beat, so a player who just came near sees the flames.
         if lit != was_lit || beat { show_flames(mut slots, eid, lit) }
         if mc_tick.mob_kind_name(kind) != "vex" && mc_tick.mob_kind_name(kind) != "ender_dragon" && mob_in_wall(host, mi) { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_IN_WALL) }
-        if drowning { scorch(mut slots, mut host, mi, eid, 2.0f32, DAMAGE_TYPE_DROWN) }
+        if drowning {
+            if lives_in_water(kind) { host.mech.mob_exposure[mi].dry_damage = true }
+            else { scorch(mut slots, mut host, mi, eid, 2.0f32, DAMAGE_TYPE_DROWN) }
+        }
         mob_comes_down(mut slots, mut host, mi, went, grounded, ground)
         if hates_water(mc_tick.mob_kind_name(kind)) && (wet || rained_on(host, mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) })) {
             scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_DROWN)

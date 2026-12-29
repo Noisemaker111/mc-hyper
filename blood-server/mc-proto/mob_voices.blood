@@ -98,6 +98,8 @@ pub fn mob_idle_voice(mut host: WorldHost, mi: u64) -> str {
             keep_dice(mut host, mi, dice)
             if purrs { "entity.cat.purreow" } else { "entity.cat.ambient" }
         },
+        "piglin" => if mob_target(host, mi) != 0 { "" } else { plain },
+        "zoglin" | "piglin_brute" => if mob_target(host, mi) != 0 { "entity.${mc_tick.mob_kind_name(mv.kind[mi])}.angry" } else { plain },
         "villager" => if mob_tags(host, mi).contains("SleepingX") { "" } else { plain },
         _ => plain,
     }
@@ -161,10 +163,18 @@ priv fn step_idle_voices(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if speaks {
             hush(mut host, mi)
             // Shulker.playAmbientSound checks the shell, getAmbientSound always names the sound.
-            if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) != "shulker" || has_tag(host, mi, "Peek") {
+            // Breeze.playAmbientSound uses Level.playLocalSound, which sends no server packet.
+            let kind = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+            if kind != "breeze" && (kind != "shulker" || has_tag(host, mi, "Peek")) {
                 let name: str = mob_idle_voice(mut host, mi)
                 mob_says(mut slots, mut host, mi, name)
             }
+        }
+        // AbstractFish and Axolotl apply dry-air damage after Mob.baseTick has rolled its voice.
+        if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].dry_damage {
+            host.mech.mob_exposure[mi].dry_damage = false
+            let eid = host.mobs.mobs.view_of().id[mi]
+            scorch(mut slots, mut host, mi, eid, 2.0f32, DAMAGE_TYPE_DROWN)
         }
         mob_sunburns(mut slots, mut host, mi)
     }
@@ -248,7 +258,7 @@ fn water_sounds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut e
     let silent: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
     if !silent && e.splash_pitch > 0.0f32 {
         let volume: f32 = std.num.min(1.0f32, speed * 0.2f32)
-        let sound: str = if source == SOURCE_HOSTILE && volume < 0.25f32 { "entity.hostile.splash" } else { "entity.generic.splash" }
+        let sound: str = if mc_tick.mob_kind_name(mv.kind[mi]) == "axolotl" { "entity.axolotl.splash" } else if source == SOURCE_HOSTILE && volume < 0.25f32 { "entity.hostile.splash" } else { "entity.generic.splash" }
         play_named(mut slots, DIM_OVERWORLD, sound, source, x, y, z, volume, e.splash_pitch, 0)
     }
     if !silent && e.stroke_pitch > 0.0f32 {
