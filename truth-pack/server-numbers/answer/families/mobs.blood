@@ -1170,6 +1170,13 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     if !heard.is_empty() { seen.insert("heard", heard) }
     if (asks == "interact" || asks == "mobInteract") && seen.contains("removed") { seen.insert("removed", "discarded") }
     if (asks == "interact" || asks == "mobInteract") && slots[1].conn.seated_on == eid { seen.insert("carries", "player") }
+    if asks == "finalizeSpawn" {
+        for (rid, mount) in host.mech.riders.view_of() {
+            if mount == eid && host.mobs.find_index_by_id(rid) is .Some(rmi) {
+                seen.insert("carries", mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[rmi]))
+            }
+        }
+    }
     let diff = std.bytes.Bytes.new()
     a.changes(mut host, mut diff, false)
     if diff.len() > 0u64 {
@@ -1372,6 +1379,21 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
     }
     if vname == "warden" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && (host.mech.minds[mi].brain.pose_change == "digging" || host.mech.minds[mi].brain.pose_change == "emerging") {
         out.insert("told.6", host.mech.minds[mi].brain.pose_change.clone())
+    }
+    if vname == "warden" {
+        let tags = mob_tags(host, mi)
+        if tags.get_view("anger") is .Some(.Compound { compound: ang }) {
+            if ang.get_view("suspects") is .Some(.List { list: susp }) {
+                let max_anger: i64 = 0i64
+                for item in susp.items.view_of() {
+                    if item is .Compound { compound: c } {
+                        let a_val: i64 = pd_int(c, "anger") ?? 0i64
+                        if a_val > max_anger { max_anger = a_val }
+                    }
+                }
+                if max_anger > 0i64 { out.insert("told.16", "$max_anger") }
+            }
+        }
     }
     if vname == "sniffer" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.pose_change == "sniffing" {
         out.insert("told.17", "sniffing")
