@@ -11,6 +11,7 @@ public abstract class FamilyPatch {
         new GoalPatch(), // before AskPatch, which changes how the chunk cache is asked
         new AskPatch(),
         new ClimatePatch(),
+        new SamplerPatch(),
         new SavePatch(), // before the patches that write PalettedContainer again
         new SurfacePatch(), // before the patches that write its sections, biomes and containers again
         new FillPatch(), // before the patches that follow what is written into PalettedContainer

@@ -57,6 +57,7 @@ final class Compiler {
         "mchyper/bridge/Shadow.mismatch",
         "mchyper/bridge/ClimateTree.flatten",
         "mchyper/bridge/ClimateTree.walk",
+        "mchyper/bridge/BiomeSampler.compile",
         "mchyper/bridge/Surfaces.noise",
         "mchyper/bridge/Surfaces.shape",
         "mchyper/bridge/Surfaces.own",
@@ -80,8 +81,23 @@ final class Compiler {
         "net/minecraft/*HyperNear.same",
         "net/minecraft/*HyperPack.same",
         "net/minecraft/*HyperSave.same",
+        "net/minecraft/*HyperSave.keep",
         "net/minecraft/*HyperRecipes.same",
-        "net/minecraft/*HyperLongs.same"
+        "net/minecraft/*HyperLongs.same",
+        "net/minecraft/*HyperPath.*",
+        "net/minecraft/*HyperMind.*",
+        "net/minecraft/*HyperSweep.*",
+        "net/minecraft/*HyperSight.*",
+        "net/minecraft/*HyperBlocks.*",
+        "net/minecraft/*HyperPlaces.*",
+        "net/minecraft/*HyperTick.build",
+        "net/minecraft/*HyperTick.list",
+        "net/minecraft/*HyperAround.learn",
+        "net/minecraft/*HyperAround.hazard",
+        "net/minecraft/*HyperAround.add",
+        "net/minecraft/*HyperSpread.turns",
+        "net/minecraft/*HyperSpread.of",
+        "net/minecraft/*HyperSpread.learn"
     };
 
     /** On a thread of its own: Java's management classes take a moment to load, and nothing waits for this. */
