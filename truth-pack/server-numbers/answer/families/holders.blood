@@ -6,6 +6,31 @@ fn Asking.route_holders(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
     let words: Vec<str> = []
     while a.more() { words.push(a.word()) }
+    if !words.is_empty() && words[0u64] == "moving" {
+        let mid = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+        let moved: u32 = level_whole(asked_word(words, "moved")).to_u64().to_u32()
+        let dir: u64 = level_whole(asked_word(words, "dir")).to_u64()
+        let ext: bool = asked_word(words, "ext") == "1"
+        let src: bool = asked_word(words, "src") == "1"
+        let ticks: i64 = level_whole(asked_word(words, "ticks"))
+        asked_clear(mut host, mut slots)
+        host.updates.moving.clear()
+        host.updates.moving.push(MovingPiece { dim: DIM_OVERWORLD, pos: mid, state: moved, facing: dir, extending: ext, source: src })
+        for n in 0i64..ticks {
+            host.world_age = 1001i64 + n
+            step_moving_pieces(mut host)
+        }
+        let seen: Vec<str> = []
+        if moving_at(host, mid) is .Some(mi) {
+            seen.push("progress=${asked_number(host.updates.moving[mi].progress.to_f64())}")
+        }
+        host.updates.moving.clear()
+        let diff = std.bytes.Bytes.with_capacity(128u64)
+        a.changes(mut host, mut diff, false)
+        if diff.len() > 0u64 { seen.push(std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }) }
+        out.push_str(std.text.join(seen, " "))
+        return true
+    }
     let ticks: i64 = level_whole(asked_word(words, "ticks"))
     let holds: str = asked_word(words, "holds").replace("%20", " ").replace("%25", "%")
     let state: u32 = level_whole(asked_word(words, "state")).to_u64().to_u32()

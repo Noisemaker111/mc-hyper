@@ -20,6 +20,7 @@ import net.minecraft.world.level.GameRules;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.entity.*;
+import net.minecraft.world.level.block.piston.*;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.*;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
@@ -187,6 +188,58 @@ class AskDormantBlocks {
         }
     }
 
+    static void askMovingPiston() throws Exception {
+        var s = state(Blocks.MOVING_PISTON);
+        var level = Scene.level;
+        var p = Scene.MID;
+        record Case(BlockState moved, Direction dir, boolean extending, boolean source) {}
+        var cases = List.of(
+            new Case(state(Blocks.STONE), Direction.EAST, true, false),
+            new Case(state(Blocks.SLIME_BLOCK), Direction.UP, true, false),
+            new Case(state(Blocks.PISTON_HEAD).setValue(PistonHeadBlock.FACING, Direction.NORTH), Direction.NORTH, false, true)
+        );
+        for (var c : cases) {
+            for (int ticks : new int[] { 1, 2, 3 }) {
+                floor().put(0, 0, 0, s).lay();
+                var be = (PistonMovingBlockEntity) MovingPistonBlock.newMovingBlockEntity(p, s, c.moved, c.dir, c.extending, c.source);
+                level.setBlockEntity(be);
+                for (int n = 0; n < ticks; n++) {
+                    var now = level.getBlockEntity(p);
+                    if (!(now instanceof PistonMovingBlockEntity m)) break;
+                    PistonMovingBlockEntity.tick(level, p, level.getBlockState(p), m);
+                }
+                var result = new ArrayList<String>();
+                if (level.getBlockEntity(p) instanceof PistonMovingBlockEntity m) {
+                    result.add("progress=" + Watch.number(m.getProgress(1.0f)));
+                }
+                String changes = Scene.changes();
+                if (!changes.isEmpty()) result.add(changes);
+                Scene.question(
+                    "block-entity-tick/piston~moving_piston",
+                    "moving moved=" + Scene.id(c.moved) + " dir=" + c.dir.get3DDataValue() + " ext=" + (c.extending ? 1 : 0) + " src=" + (c.source ? 1 : 0) + " ticks=" + ticks,
+                    String.join(" ", result)
+                );
+                level.removeBlockEntity(p);
+                Scene.putBack();
+            }
+        }
+    }
+
+    static void askCauldronNoOp() throws Exception {
+        var point = state(Blocks.POINTED_DRIPSTONE).setValue(PointedDripstoneBlock.TIP_DIRECTION, Direction.DOWN);
+        for (BlockState s : List.of(state(Blocks.LAVA_CAULDRON), state(Blocks.POWDER_SNOW_CAULDRON))) {
+            for (Block fluid : List.of(Blocks.WATER, Blocks.LAVA)) {
+                var scene = floor().put(0, 2, 0, point).put(0, 3, 0, state(Blocks.DRIPSTONE_BLOCK)).put(0, 4, 0, state(fluid));
+                scene.put(0, 0, 0, s).lay();
+                Scene.level.random.setSeed(1);
+                s.tick(Scene.level, Scene.MID, Scene.level.random);
+                BlockState after = Scene.level.getBlockState(Scene.MID);
+                Scene.question("block-tick/" + Scene.name(s.getBlock()), "dormant still", "state=" + Scene.id(after));
+                Scene.putBack();
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Vanilla.boot(Files.createTempDirectory(Path.of(System.getProperty("java.io.tmpdir")), "world"));
         Scene.open("dormant-blocks", args[0]);
@@ -241,6 +294,12 @@ class AskDormantBlocks {
 
         // 7. Detector rail analog output with chest / command block minecart.
         askDetectorRail();
+
+        // 8. Moving piston block entity ticks (progress + landing).
+        askMovingPiston();
+
+        // 9. Unchanging cauldron dripstone ticks (lava_cauldron, powder_snow_cauldron).
+        askCauldronNoOp();
 
         Scene.close("dormant-blocks");
         Runtime.getRuntime().halt(0);
