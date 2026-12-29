@@ -47,7 +47,7 @@ final class AskLoot {
             rolled = Vanilla.server.reloadableRegistries().getLootTable(ResourceKey.create(Registries.LOOT_TABLE, id));
             given.clear(); kept.clear(); asked.clear();
             if (table.startsWith("blocks/")) for (Block b : of.getOrDefault(id, List.of())) block(b); else others();
-            // A table that never gives a thing is one no server can get wrong: it is named here and not asked.
+            // Tables without pools are asked by AskCommands.emptyTables with occupied destination slots.
             if (kept.stream().allMatch(k -> k[1].isEmpty())) { never.add(table); continue; }
             for (String[] k : kept) Scene.question("loot-table/" + table, k[0], k[1]);
         }
