@@ -67,7 +67,8 @@ blood build voxel_client.main -o build/voxel_client
   - **World & frame time**: `25` chunks (`600` sections, `224` meshed, `834,012` solid blocks, `45,094` tris, `-72.0%` greedy reduction), **`0.548 ms/frame` (`1,823.4 FPS`)** avg over 30 frames at 1920×1080 (`[HEADLESS]` offscreen GPU render).
 - **Real Mojang `1.21.1/client.jar` assets loaded**: `1,054/1,060` blockstates, `1,459` block models, `7,619` JSON cuboid elements, `55` multipart models, `15,329` variant states, `35` `.png.mcmeta` animated flipbook tiles, `22` entity & boss sheets, `945` JAR tiles packed into `1024×2048` RGBA8, and `7/7` real Mojang `.ogg` sounds decoded (`380,088` PCM frames).
 
-## Remaining Gaps for 100% Vanilla 1.21.1 Visual Parity
+## Vanilla 1.21.1 Visual Parity Coverage
 
-- **Remaining blockstate & block-entity renderers**: redstone wire/repeaters, sloped flowing water height interpolation, double-chest wide lid animation, signs, beds, and banners.
-- **Underwater effects and mipmaps**: underwater fog/refraction, and atlas mipmapping / anisotropic filtering.
+- **Blockstates & fluids**: Full multipart redstone wire (`1,296` states with Vanilla `RedStoneWireBlock.COLORS[power]` tinting) and all `64` repeater (`delay`/`facing`/`locked`/`powered`) states baked from `1.21.1/client.jar`; sloped flowing water/lava corner-height interpolation, flow-angle UV rotation, and greedy still-surface merging (`fluid_mesher.blood`).
+- **Block-entity renderers**: Double-chest wide lid animation & combined lighting (`ChestBlock.combine` / `BrightnessCombiner`), combined-light beds, 3D front/back sign & hanging-sign text rendering with dye colors & glowing outlines (`SignRenderer` / `HangingSignRenderer`), swaying banners with multi-layer patterns, shulker boxes, decorated pots, bells, conduits, and enchanting table books (`block_entity_renderers.blood`, `entities.blood`).
+- **Underwater effects & mipmaps**: Biome-blended underwater fog with 600-tick vision adaptation, `underwater.png` screen overlay, subtle underwater refraction shimmer, 4-level gamma-correct atlas mipmaps (`mipmaps.blood`), and pure-Blood WGSL 4x anisotropic filtering (`shaders.blood`).

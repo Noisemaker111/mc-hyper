@@ -1,0 +1,288 @@
+/// Deterministic unit and headless verification tests for MC Hyper's pure-Blood 3D client
+/// visual parity renderers: redstone wire/repeaters, sloped flowing water interpolation,
+/// double-chest wide lid animation & combined lighting, 3D sign/hanging-sign text,
+/// beds, banners, underwater fog/refraction, and 4x anisotropic atlas mipmapping.
+namespace voxel_client
+
+test "redstone wire multipart states, power tinting, and repeater delay/locked/powered variants" {
+    // Redstone wire base = 2978: east(3) * north(3) * power(16) * south(3) * west(3) = 1296 states.
+    // Power 0..15 tint must match Vanilla RedStoneWireBlock.COLORS[power].
+    let (r0, g0, b0) = redstone_wire_tint(2_978u16)
+    assert r0 == 76u8 && g0 == 0u8 && b0 == 0u8
+    let (r15, g15, b15) = redstone_wire_tint(2_978u16 + 15u16 * 9u16)
+    assert r15 == 255u8 && g15 == 50u8 && b15 == 0u8
+    let prev_r = r0
+    for p in 1u16..16u16 {
+        let (rp, _, _) = redstone_wire_tint(2_978u16 + p * 9u16)
+        assert rp > prev_r
+        prev_r = rp
+    }
+
+    // Distinct multipart shapes: isolated dot (east=none,north=none,power=0,south=none,west=none),
+    // straight N-S wire (east=none,north=side,power=15,south=side,west=none), and uphill wire (north=up).
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            let reg = assets.registry
+    let wire_dot: u16 = 2_978u16 + (2u16 * 432u16) + (2u16 * 144u16) + (0u16 * 9u16) + (2u16 * 3u16) + 2u16
+    let wire_ns_lit: u16 = 2_978u16 + (2u16 * 432u16) + (1u16 * 144u16) + (15u16 * 9u16) + (1u16 * 3u16) + 2u16
+    let wire_up: u16 = 2_978u16 + (1u16 * 432u16) + (0u16 * 144u16) + (15u16 * 9u16) + (2u16 * 3u16) + 2u16
+    let m_dot = reg.model_for_state(wire_dot)
+    let m_ns = reg.model_for_state(wire_ns_lit)
+    let m_up = reg.model_for_state(wire_up)
+    assert m_dot.shape_kind == SHAPE_ELEMENTS && m_dot.elem_count > 0u32
+    assert m_ns.shape_kind == SHAPE_ELEMENTS && m_ns.elem_count > 0u32
+    assert m_up.shape_kind == SHAPE_ELEMENTS && m_up.elem_count > m_dot.elem_count
+
+    // Mesh unpowered vs full-power wire and verify emitted cutout vertices carry distinct redstone tint.
+    let key = SectionKey { cx: 0, sy: 4, cz: 0 }
+    let w0 = VoxelWorld.new()
+    let c0 = Chunk.new_empty()
+    c0.set(4, 3, 4, STATE_STONE)
+    c0.set(4, 4, 4, wire_dot)
+    w0.sections.insert(key, c0)
+    let .Some(j0) = build_section_mesh_job(w0.sections, key, false) else { assert false; return }
+    let mesh0 = mesh_section_job(j0, reg)
+    assert !mesh0.cutout.indices.is_empty()
+
+    let w15 = VoxelWorld.new()
+    let c15 = Chunk.new_empty()
+    c15.set(4, 3, 4, STATE_STONE)
+    c15.set(4, 4, 4, wire_ns_lit)
+    w15.sections.insert(key, c15)
+    let .Some(j15) = build_section_mesh_job(w15.sections, key, false) else { assert false; return }
+    let mesh15 = mesh_section_job(j15, reg)
+    assert !mesh15.cutout.indices.is_empty()
+    let max_r0: u32 = 0u32
+    for vi in 0u64..mesh0.cutout.vertices.len() {
+        let rv = mesh0.cutout.vertices[vi].packed_color & 255u32
+        if rv < 255u32 && rv > max_r0 { max_r0 = rv }
+    }
+    assert max_r0 == 76u32
+
+    // Repeater base = 5881: delay(4) * facing(4) * locked(2) * powered(2) = 64 states.
+    let rep_d1_unlocked_off: u16 = 5_881u16 + 0u16 * 16u16 + 0u16 * 4u16 + 1u16 * 2u16 + 1u16
+    let rep_d4_unlocked_off: u16 = 5_881u16 + 3u16 * 16u16 + 0u16 * 4u16 + 1u16 * 2u16 + 1u16
+    let rep_d1_locked_on: u16 = 5_881u16 + 0u16 * 16u16 + 0u16 * 4u16 + 0u16 * 2u16 + 0u16
+    let rep_d1_east_on: u16 = 5_881u16 + 0u16 * 16u16 + 3u16 * 4u16 + 1u16 * 2u16 + 0u16
+    assert reg.state_to_model[rep_d1_unlocked_off.to_u64()] != reg.state_to_model[rep_d4_unlocked_off.to_u64()]
+    assert reg.state_to_model[rep_d1_unlocked_off.to_u64()] != reg.state_to_model[rep_d1_locked_on.to_u64()]
+    assert reg.state_to_model[rep_d1_unlocked_off.to_u64()] != reg.state_to_model[rep_d1_east_on.to_u64()]
+    for s in 5_881u64..5_945u64 {
+        let rm = reg.model_for_state(s.to_u16())
+        assert rm.shape_kind == SHAPE_ELEMENTS && rm.elem_count > 0u32
+    }
+    let wr = VoxelWorld.new()
+    let cr = Chunk.new_empty()
+    cr.set(4, 3, 4, STATE_STONE)
+    cr.set(4, 4, 4, rep_d1_locked_on)
+    cr.set(6, 3, 4, STATE_STONE)
+    cr.set(6, 4, 4, rep_d4_unlocked_off)
+    wr.sections.insert(key, cr)
+    let .Some(jr) = build_section_mesh_job(wr.sections, key, false) else { assert false; return }
+    let meshr = mesh_section_job(jr, reg)
+    assert meshr.cutout.indices.len() >= 12u64
+        }
+    }
+}
+
+test "sloped flowing water interpolates corner heights, flow angles, and side quads" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+
+    // FlowingFluid.getOwnHeight: source (80) = 8/9, levels 1..7 = (8-L)/9, falling (88..95) = 8/9.
+    assert (fluid_own_height(80u16) - SOURCE_HEIGHT).abs() < 0.0001f32
+    assert (fluid_own_height(81u16) - 7.0f32 / 9.0f32).abs() < 0.0001f32
+    assert (fluid_own_height(84u16) - 4.0f32 / 9.0f32).abs() < 0.0001f32
+    assert (fluid_own_height(87u16) - 1.0f32 / 9.0f32).abs() < 0.0001f32
+    assert (fluid_own_height(88u16) - SOURCE_HEIGHT).abs() < 0.0001f32
+
+    // Build a flowing water stream sloping east (+X): source(80) -> level 1(81) -> level 2(82) -> level 3(83).
+    let key = SectionKey { cx: 0, sy: 4, cz: 0 }
+    let world = VoxelWorld.new()
+    let c = Chunk.new_empty()
+    for x in 3i64..9i64 { c.set(x, 3, 4, STATE_STONE) }
+    c.set(4, 4, 4, 80u16)
+    c.set(5, 4, 4, 81u16)
+    c.set(6, 4, 4, 82u16)
+    c.set(7, 4, 4, 83u16)
+    // Submerged water column under a source at (4, 3, 8) -> (4, 4, 8) must have full height 1.0.
+    c.set(4, 3, 8, 80u16)
+    c.set(4, 4, 8, 80u16)
+    world.sections.insert(key, c)
+    let .Some(job) = build_section_mesh_job(world.sections, key, false) else { assert false; return }
+
+    // Corner interpolation on flowing level 2 at (6, 4, 4): west corners (nw, sw) > east corners (ne, se).
+    let (nw, ne, sw, se) = fluid_corners(job, 82u16, 6, 4, 4)
+    assert nw > ne && sw > se
+    assert ne > 0.0f32 && nw < SOURCE_HEIGHT
+
+    // Flow vector on (6, 4, 4) runs strictly east (+X).
+    let (fx, fz) = fluid_flow(job, 82u16, 6, 4, 4)
+    assert fx > 0.0f32 && fz.abs() < 0.0001f32
+
+    // Water directly under water has all 4 corners = 1.0.
+    let (unw, une, usw, use_) = fluid_corners(job, 80u16, 4, 3, 8)
+    assert unw == 1.0f32 && une == 1.0f32 && usw == 1.0f32 && use_ == 1.0f32
+
+    // Full section mesh emits sloped translucent vertices with varying Y heights.
+    let mesh = mesh_section_job(job, reg)
+    assert !mesh.translucent.indices.is_empty()
+    let min_y = 999.0f32
+    let max_y = -999.0f32
+    for vi in 0u64..mesh.translucent.vertices.len() {
+        let v = mesh.translucent.vertices[vi]
+        if v.x >= 5.9f32 && v.x <= 7.1f32 && v.y > 68.01f32 {
+            if v.y < min_y { min_y = v.y }
+            if v.y > max_y { max_y = v.y }
+        }
+    }
+    assert max_y > min_y + 0.05f32
+}
+
+test "double chest wide lid animation, combined bed light, 3D sign text, and dyed banner patterns" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+
+    // 1. Double-chest partner symmetry & combined wide lid animation.
+    // chest base = 2954: facing=north(0), left(1)=2956 connects clockwise to east(+1) right(2)=2958.
+    let chest_left: u16 = 2_956u16
+    let chest_right: u16 = 2_958u16
+    assert double_chest_partner_offset("chest", 2u16) is .Some((1i32, 0i32, 0i32, 0u16, 2u16))
+    assert double_chest_partner_offset("chest", 4u16) is .Some((-1i32, 0i32, 0i32, 0u16, 1u16))
+    assert double_chest_partner_offset("chest", 0u16) is .None
+
+    let key = SectionKey { cx: 0, sy: 4, cz: 0 }
+    let w_closed = VoxelWorld.new()
+    let c_closed = Chunk.new_empty()
+    c_closed.set(4, 4, 4, chest_left)
+    c_closed.set(5, 4, 4, chest_right)
+    w_closed.sections.insert(key, c_closed)
+    let m_closed = ChunkMesh.empty()
+    let l_closed = ChunkMesh.empty()
+    append_block_entities_mesh(mut m_closed, mut l_closed, w_closed, reg)
+    assert !m_closed.indices.is_empty()
+
+    // Open ONLY the left half via BlockEvent; right half must swing open to the exact same height!
+    let w_open = VoxelWorld.new()
+    let c_open = Chunk.new_empty()
+    c_open.set(4, 4, 4, chest_left)
+    c_open.set(5, 4, 4, chest_right)
+    c_open.set_block_light(4, 4, 4, 14u8)
+    c_open.set_block_light(5, 4, 4, 0u8)
+    w_open.sections.insert(key, c_open)
+    w_open.anim_ticks = 5.0f32
+    let left_pos = mc_pack_block_pos_1211(4, 68, 4)
+    w_open.block_events.insert(left_pos, BlockEventState { param: 1u8, at: 0.0f32, from: 0.0f32 })
+    let m_open = ChunkMesh.empty()
+    let l_open = ChunkMesh.empty()
+    append_block_entities_mesh(mut m_open, mut l_open, w_open, reg)
+
+    // Compare max vertex Y of the right half (x >= 5.0): open lid rises significantly above closed lid (68 + 14/16 = 68.875).
+    let right_max_closed = 0.0f32
+    for vi in 0u64..m_closed.vertices.len() {
+        let v = m_closed.vertices[vi]
+        if v.x >= 5.0f32 && v.y > right_max_closed { right_max_closed = v.y }
+    }
+    let right_max_open = 0.0f32
+    let right_blk_light = 0u32
+    for vi in 0u64..m_open.vertices.len() {
+        let v = m_open.vertices[vi]
+        if v.x >= 5.0f32 {
+            if v.y > right_max_open { right_max_open = v.y }
+            let bl = (v.packed_meta >> 16u32) & 255u32
+            if bl > right_blk_light { right_blk_light = bl }
+        }
+    }
+    assert right_max_open > right_max_closed + 0.3f32
+    // BrightnessCombiner: right half inherits left half's block light 14!
+    assert right_blk_light >= vanilla_light_to_u8(14.0f32).to_u32()
+
+    // 2. Bed partner symmetry & combined lighting (red_bed base=1912: head=1912 north -> foot=1913 at z+1).
+    assert bed_partner_offset("red_bed", 0u16) is .Some((0i32, 0i32, 1i32, 0u16, false))
+    assert bed_partner_offset("red_bed", 1u16) is .Some((0i32, 0i32, -1i32, 0u16, true))
+
+    // 3. Sign & Hanging Sign 3D text rendering + glowing outline + dye colors.
+    assert sign_dye_rgb("yellow") == 0xfed83du32
+    assert sign_dark_rgb(0x000000u32, true) == 0xf0ebccu32
+    assert sign_dark_rgb(0xffffffu32, false) == 0x666666u32
+
+    let w_sign = VoxelWorld.new()
+    let c_sign = Chunk.new_empty()
+    c_sign.set(2, 4, 2, 4_302u16) // oak_sign
+    c_sign.set(4, 4, 2, 4_834u16) // oak_hanging_sign
+    c_sign.set(6, 4, 2, 10_426u16) // white_banner
+    w_sign.sections.insert(key, c_sign)
+    let sign_data = BlockEntityData {
+        sign_front: ["Hello", "World"],
+        sign_back: ["Back"],
+        sign_front_dye: "yellow",
+        sign_back_dye: "black",
+        sign_front_glows: true,
+        sign_back_glows: false,
+    }
+    w_sign.block_entities.insert(mc_pack_block_pos_1211(2, 68, 2), sign_data.clone())
+    w_sign.block_entities.insert(mc_pack_block_pos_1211(4, 68, 2), sign_data)
+    let banner_data = BlockEntityData { patterns: [(0, 14u8), (2, 11u8)] }
+    w_sign.block_entities.insert(mc_pack_block_pos_1211(6, 68, 2), banner_data)
+
+    let m_be = ChunkMesh.empty()
+    let l_be = ChunkMesh.empty()
+    append_block_entities_mesh(mut m_be, mut l_be, w_sign, reg)
+    assert m_be.greedy_quads > 0u64
+    // Translucent layers contain BOTH the 3D sign/hanging-sign glyph quads AND the banner pattern layers!
+    assert l_be.greedy_quads > 40u64
+}
+
+test "underwater fog, refraction shimmer, 4-level atlas mipmaps, and 4x anisotropic WGSL shader" {
+    let cam = Camera.from_angles(math.Vec3.new(0.0f32, 64.0f32, 0.0f32), 0.0f32, 0.0f32, 1_280u32, 720u32)
+
+    // Underwater fog: fog_start = -8.0, 600-tick water vision widens fog_end, swamp is 0.85x closer.
+    let fresh = SkyMoment { dim: DIM_OVERWORLD, biome_kind: BIOME_PLAINS, time_of_day: 6_000i64, rain_level: 0.0f32, thunder_level: 0.0f32, chunks: 12u32, eye_block: STATE_WATER, effects: MobEffectsState.empty(), boss_fog: false, boss_darkens: false, water_ticks: 0i32 }
+    let adapted = fresh
+    adapted.water_ticks = 600i32
+    let swamp = adapted
+    swamp.biome_kind = BIOME_SWAMP
+    let sf_fresh = frame_sky(cam, fresh)
+    let sf_adapted = frame_sky(cam, adapted)
+    let sf_swamp = frame_sky(cam, swamp)
+    assert sf_fresh.fog_start == -8.0f32 && sf_adapted.fog_start == -8.0f32
+    assert sf_adapted.fog_end > sf_fresh.fog_end
+    assert sf_swamp.fog_end < sf_adapted.fog_end
+
+    // Underwater HUD overlay emits quads only when submerged.
+    let dry_hud = HudMesh { vertices: [], indices: [] }
+    let wv = water_view(15u8, 0u8, 0u8, 0.0f32, 0.0f32, 0.0f32)
+    append_underwater_overlay(mut dry_hud, false, wv, 1_280u32, 720u32)
+    assert dry_hud.indices.is_empty()
+    let wet_hud = HudMesh { vertices: [], indices: [] }
+    append_underwater_overlay(mut wet_hud, true, wv, 1_280u32, 720u32)
+    assert !wet_hud.indices.is_empty()
+
+    // Underwater refraction shimmer stays strictly bounded inside tile margins.
+    let (rx0, ry0) = underwater_refraction_offset(1.5f32, 62.0f32, 3.2f32, 0.0f32)
+    let (rx1, ry1) = underwater_refraction_offset(1.5f32, 62.0f32, 3.2f32, 1.0f32)
+    assert rx0.abs() <= 0.0061f32 && ry0.abs() <= 0.0061f32
+    assert (rx0 - rx1).abs() > 0.0001f32 || (ry0 - ry1).abs() > 0.0001f32
+
+    // 4-level atlas mipmaps (8x8, 4x4, 2x2, 1x1) and sharp unmipped marker.
+    let solid_tile: Vec<u8> = Vec.filled<u8>(1_024u64, 255u8)
+    let mipped = mip_slot(solid_tile.view_of(), false)
+    assert mipped.len() == 1_024u64
+    // Level 4 (1x1 at x=14, y=0) must be opaque white.
+    assert mipped[14u64 * 4u64] == 255u8 && mipped[14u64 * 4u64 + 3u64] == 255u8
+    let sharp = mip_slot(solid_tile.view_of(), true)
+    assert sharp[3u64] == 1u8
+
+    // Anisotropic filtering: isotropic footprint uses 1 tap; 4:1 grazing footprint uses 4 taps at lower LOD.
+    let (iso_lod, iso_taps) = anisotropic_lod_and_taps(2.0f32, 0.0f32, 0.0f32, 2.0f32, 4.0f32)
+    assert iso_taps == 1u32 && (iso_lod - 1.0f32).abs() < 0.001f32
+    let (aniso_lod, aniso_taps) = anisotropic_lod_and_taps(8.0f32, 0.0f32, 0.0f32, 2.0f32, 4.0f32)
+    assert aniso_taps == 4u32 && (aniso_lod - 1.0f32).abs() < 0.001f32
+
+    // Verify WGSL voxel shader wires anisotropic multi-tap mip sampling & underwater refraction.
+    let wgsl = wgsl_voxel_shader()
+    assert wgsl.contains("sample_mip_trilinear")
+    assert wgsl.contains("aniso")
+    assert wgsl.contains("u.sun_dir.w < 0.0")
+}

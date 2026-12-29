@@ -132,3 +132,34 @@ priv fn BakedRegistry.retile_model(mut reg: BakedRegistry, m: u64, copies: [u32]
     }
     reg.models[m] = model
 }
+
+/// Computes anisotropic mip LOD and tap count matching `sample_voxel_tile` in `shaders.blood`.
+/// @derived net/minecraft/client/renderer/texture/MipmapGenerator
+pub fn anisotropic_lod_and_taps(dx_x: f32, dx_y: f32, dy_x: f32, dy_y: f32, max_aniso: f32) -> (f32, u32) {
+    let lx = std.f32.sqrt(dx_x * dx_x + dx_y * dx_y)
+    let ly = std.f32.sqrt(dy_x * dy_x + dy_y * dy_y)
+    let p_max = if lx > ly { lx } else { ly }
+    let p_min_raw = if lx < ly { lx } else { ly }
+    let p_min = if p_min_raw > 0.0001f32 { p_min_raw } else { 0.0001f32 }
+    let ratio = p_max / p_min
+    let aniso = if ratio < 1.0f32 { 1.0f32 } else if ratio > max_aniso { max_aniso } else { ratio }
+    let eff = p_max / aniso
+    let lod = if eff <= 1.0f32 { 0.0f32 } else {
+        let l = std.f32.log2(eff)
+        if l > 4.0f32 { 4.0f32 } else { l }
+    }
+    let taps: u32 = if aniso <= 1.25f32 { 1u32 } else {
+        let t = std.f32.ceil(aniso).to_u32()
+        if t > 4u32 { 4u32 } else { t }
+    }
+    (lod, taps)
+}
+
+/// Subtle underwater refraction UV shimmer matching `sample_voxel_tile` in `shaders.blood`.
+pub fn underwater_refraction_offset(wx: f32, wy: f32, wz: f32, time_sec: f32) -> (f32, f32) {
+    let wave_t = time_sec * 2.4f32
+    (
+        std.f32.sin(wy * 3.1f32 + wz * 2.3f32 + wave_t) * 0.006f32,
+        std.f32.cos(wx * 2.7f32 + wy * 3.5f32 - wave_t * 0.85f32) * 0.006f32,
+    )
+}

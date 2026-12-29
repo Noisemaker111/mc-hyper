@@ -398,3 +398,137 @@ pub fn emit_renderer_block(mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: st
     if bname == "chest" || bname == "trapped_chest" || bname == "ender_chest" { return .Some(emit_chest(mut verts, mut inds, bname, off, root, open, sky8, blk8)) }
     .None
 }
+
+/// Exact Vanilla `RedStoneWireBlock.COLORS[power]` tint (`power = ((state - 2978) / 9) % 16`).
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.lambda$static$0
+pub fn redstone_wire_tint(state: u16) -> (u8, u8, u8) {
+    let pwr: f32 = if state >= 2_978u16 && state < 4_274u16 {
+        (((state - 2_978u16) / 9u16) % 16u16).to_f32()
+    } else {
+        0.0f32
+    }
+    let rf = pwr / 15.0f32
+    let rr = rf * 0.6f32 + (if pwr > 0.0f32 { 0.4f32 } else { 0.3f32 })
+    let rg_raw = rf * rf * 0.7f32 - 0.5f32
+    let rb_raw = rf * rf * 0.6f32 - 0.7f32
+    let rg = if rg_raw < 0.0f32 { 0.0f32 } else if rg_raw > 1.0f32 { 1.0f32 } else { rg_raw }
+    let rb = if rb_raw < 0.0f32 { 0.0f32 } else if rb_raw > 1.0f32 { 1.0f32 } else { rb_raw }
+    ((rr * 255.0f32).to_u8(), (rg * 255.0f32).to_u8(), (rb * 255.0f32).to_u8())
+}
+
+/// Connected partner block coordinates for a double chest (`ChestBlock.getConnectedDirection`).
+/// Returns `.Some((px, py, pz, expected_kind))` for `type=left` (1) or `type=right` (2), `.None` for single/ender.
+/// @derived net/minecraft/world/level/block/ChestBlock.getConnectedDirection
+pub fn double_chest_partner_offset(bname: str, off: u16) -> Option<(i32, i32, i32, u16, u16)> {
+    if bname != "chest" && bname != "trapped_chest" { return .None }
+    let facing = (off / 6u16) % 4u16 // 0=north, 1=south, 2=west, 3=east
+    let kind = (off % 6u16) / 2u16   // 0=single, 1=left, 2=right
+    if kind == 0u16 { return .None }
+    let (dx, dz) = if kind == 1u16 {
+        // `facing.getClockWise()`: N->E, S->W, W->N, E->S
+        if facing == 0u16 { (1i32, 0i32) } else if facing == 1u16 { (-1i32, 0i32) } else if facing == 2u16 { (0i32, -1i32) } else { (0i32, 1i32) }
+    } else {
+        // `facing.getCounterClockWise()`: N->W, S->E, W->S, E->N
+        if facing == 0u16 { (-1i32, 0i32) } else if facing == 1u16 { (1i32, 0i32) } else if facing == 2u16 { (0i32, 1i32) } else { (0i32, -1i32) }
+    }
+    .Some((dx, 0i32, dz, facing, 3u16 - kind))
+}
+
+/// Connected partner offset for a two-block bed (`BedBlock.getConnectedDirection`).
+/// @derived net/minecraft/world/level/block/BedBlock.getConnectedDirection
+pub fn bed_partner_offset(bname: str, off: u16) -> Option<(i32, i32, i32, u16, bool)> {
+    if !bname.ends_with("_bed") { return .None }
+    let head = off % 2u16 == 0u16
+    let facing = (off / 4u16) % 4u16 // 0=north, 1=south, 2=west, 3=east
+    let (fx, fz) = if facing == 0u16 { (0i32, -1i32) } else if facing == 1u16 { (0i32, 1i32) } else if facing == 2u16 { (-1i32, 0i32) } else { (1i32, 0i32) }
+    if head { .Some((-fx, 0i32, -fz, facing, false)) } else { .Some((fx, 0i32, fz, facing, true)) }
+}
+
+/// Vanilla `DyeColor.getTextColor()` 24-bit RGB for sign ink.
+/// @derived net/minecraft/world/item/DyeColor.getTextColor
+pub fn sign_dye_rgb(dye: str) -> u32 {
+    if dye == "white" { return 0xffffffu32 }
+    if dye == "orange" { return 0xf9801du32 }
+    if dye == "magenta" { return 0xc74ebdu32 }
+    if dye == "light_blue" { return 0x3ab3dau32 }
+    if dye == "yellow" { return 0xfed83du32 }
+    if dye == "lime" { return 0x80c71fu32 }
+    if dye == "pink" { return 0xf38baau32 }
+    if dye == "gray" { return 0x474f52u32 }
+    if dye == "light_gray" { return 0x9d9d97u32 }
+    if dye == "cyan" { return 0x169c9cu32 }
+    if dye == "purple" { return 0x8932b8u32 }
+    if dye == "blue" { return 0x3c44aau32 }
+    if dye == "brown" { return 0x835432u32 }
+    if dye == "green" { return 0x5e7c16u32 }
+    if dye == "red" { return 0xb02e26u32 }
+    0x000000u32
+}
+
+/// Vanilla `SignRenderer.getDarkColor`: 0.4x darkened ink, or warm cream (`0xF0EBCC`) for glowing black ink.
+/// @derived net/minecraft/client/renderer/blockentity/SignRenderer.getDarkColor
+pub fn sign_dark_rgb(rgb: u32, glows: bool) -> u32 {
+    if rgb == 0u32 && glows { return 0xf0ebccu32 }
+    let r = (((rgb >> 16u32) & 255u32).to_f32() * 0.4f32).to_u32()
+    let g = (((rgb >> 8u32) & 255u32).to_f32() * 0.4f32).to_u32()
+    let b = ((rgb & 255u32).to_f32() * 0.4f32).to_u32()
+    (r << 16u32) | (g << 8u32) | b
+}
+
+priv fn emit_sign_face_text(
+    mut layers: ChunkMesh, plane: Pose4, lines: [str], dye: str, glows: bool, sky8: u8, blk8: u8, reg: BakedRegistry,
+) {
+    let any = false
+    let n = if lines.len() < 4u64 { lines.len() } else { 4u64 }
+    for i in 0u64..n { if !lines[i].is_empty() { any = true; break } }
+    if !any { return }
+    let ink = sign_dye_rgb(dye)
+    let dark = sign_dark_rgb(ink, glows)
+    let (lit_sky, lit_blk) = if glows { (255u8, 255u8) } else { (sky8, blk8) }
+    for li in 0u64..n {
+        let shown = translate_chat_line(lines[li].clone(), reg.lang_en_us)
+        if shown.is_empty() { continue }
+        let x = -mc_text_width(shown.clone(), 1.0f32, reg) * 0.5f32
+        let y = (li.to_i32() - 2i32).to_f32() * 10.0f32
+        if glows {
+            let offs: [(f32, f32); 8] = [
+                (-1.0f32, -1.0f32), (0.0f32, -1.0f32), (1.0f32, -1.0f32),
+                (-1.0f32,  0.0f32),                    (1.0f32,  0.0f32),
+                (-1.0f32,  1.0f32), (0.0f32,  1.0f32), (1.0f32,  1.0f32),
+            ]
+            for oi in 0u64..8u64 {
+                push_text_line_colored(mut layers, plane, shown.clone(), x + offs[oi].0, y + offs[oi].1, 0.0f32, dark, false, 255u32, lit_sky, lit_blk, reg)
+            }
+            push_text_line_colored(mut layers, plane, shown, x, y, 0.02f32, ink, false, 255u32, lit_sky, lit_blk, reg)
+        } else {
+            push_text_line_colored(mut layers, plane, shown, x, y, 0.0f32, dark, false, 255u32, lit_sky, lit_blk, reg)
+        }
+    }
+}
+
+/// Renders front and back 3D sign text onto `layers` using real Mojang font glyphs (`SignRenderer.renderSignText` & `HangingSignRenderer`).
+/// @derived net/minecraft/client/renderer/blockentity/SignRenderer.renderSignText & HangingSignRenderer.getTextOffset
+pub fn emit_sign_text(
+    mut layers: ChunkMesh, bname: str, off: u16, root: Pose4, held: BlockEntityData, sky8: u8, blk8: u8, reg: BakedRegistry,
+) {
+    if !bname.ends_with("_sign") { return }
+    if held.sign_front.len() == 0u64 && held.sign_back.len() == 0u64 { return }
+    let hanging = bname.ends_with("_hanging_sign")
+    let on_wall = bname.ends_with("_wall_sign") || bname.ends_with("_wall_hanging_sign")
+    let yaw = if on_wall { facing_yaw((off / 2u16) % 4u16) } else { ((off / 2u16) % 16u16).to_f32() * 22.5f32 }
+    let base = if hanging {
+        root.mul(Pose4.translation(0.5f32, 0.9375f32, 0.5f32)).mul(Pose4.rot_y(-yaw * DEG)).mul(Pose4.translation(0.0f32, -0.3125f32, 0.0f32))
+    } else {
+        let p = root.mul(Pose4.translation(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.rot_y(-yaw * DEG))
+        if on_wall { p.mul(Pose4.translation(0.0f32, -0.3125f32, -0.4375f32)) } else { p }
+    }
+    let (ty, tz, sc) = if hanging { (-0.3125f32, 0.0625f32, 0.009375f32) } else { (0.33333334f32, 0.046666667f32, 0.010416667f32) }
+    let front_plane = base.mul(Pose4.translation(0.0f32, ty, tz)).mul(Pose4.scaling(sc, -sc, sc))
+    let back_plane = base.mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.translation(0.0f32, ty, tz)).mul(Pose4.scaling(sc, -sc, sc))
+    if held.sign_front.len() > 0u64 {
+        emit_sign_face_text(mut layers, front_plane, held.sign_front.view_of(), held.sign_front_dye.clone(), held.sign_front_glows, sky8, blk8, reg)
+    }
+    if held.sign_back.len() > 0u64 {
+        emit_sign_face_text(mut layers, back_plane, held.sign_back.view_of(), held.sign_back_dye.clone(), held.sign_back_glows, sky8, blk8, reg)
+    }
+}

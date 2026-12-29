@@ -1067,6 +1067,37 @@ priv fn append_one_block_entity(mut mesh: ChunkMesh, mut layers: ChunkMesh, worl
     let (sl, bl) = world.get_light(bx, by, bz)
     let at = mc_pack_block_pos_1211(bx, by, bz)
     let motion = world.block_motion(at)
+    let (bname, _) = vanilla_state_to_name_and_variant(st)
+    let off = block_state_offset(st, bname)
+    // `ChestBlock.combine` (`opennessCombiner` + `BrightnessCombiner`): both halves of a double chest share the
+    // wider lid openness and brighter light so neither lid nor lighting splits down the seam.
+    if double_chest_partner_offset(bname, off) is .Some((dx, dy, dz, want_facing, want_kind)) {
+        let pst = world.get_block(bx + dx, by + dy, bz + dz)
+        let (pbname, _) = vanilla_state_to_name_and_variant(pst)
+        if pbname == bname {
+            let poff = block_state_offset(pst, pbname)
+            if ((poff / 6u16) % 4u16) == want_facing && ((poff % 6u16) / 2u16) == want_kind {
+                let pat = mc_pack_block_pos_1211(bx + dx, by + dy, bz + dz)
+                let popen = world.lid_openness(pat)
+                if popen > motion.open { motion.open = popen }
+                let (psl, pbl) = world.get_light(bx + dx, by + dy, bz + dz)
+                if psl > sl { sl = psl }
+                if pbl > bl { bl = pbl }
+            }
+        }
+    } else if bed_partner_offset(bname, off) is .Some((dx, dy, dz, want_facing, want_head)) {
+        // `BedRenderer`: head and foot halves share the brighter light (`BrightnessCombiner`).
+        let pst = world.get_block(bx + dx, by + dy, bz + dz)
+        let (pbname, _) = vanilla_state_to_name_and_variant(pst)
+        if pbname == bname {
+            let poff = block_state_offset(pst, pbname)
+            if ((poff / 4u16) % 4u16) == want_facing && ((poff % 2u16) == 0u16) == want_head {
+                let (psl, pbl) = world.get_light(bx + dx, by + dy, bz + dz)
+                if psl > sl { sl = psl }
+                if pbl > bl { bl = pbl }
+            }
+        }
+    }
     let held = BlockEntityData {}
     if world.block_entities.lookup(at) is .Some(told) { held = told }
     let root = Pose4.translation(bx.to_f32(), by.to_f32(), bz.to_f32())
@@ -1088,6 +1119,7 @@ priv fn append_one_block_entity(mut mesh: ChunkMesh, mut layers: ChunkMesh, worl
     let l = emit_banner_patterns(mut layers.vertices, mut layers.indices, st, root, phase, held.patterns.view_of(), sky8, blk8)
     layers.raw_exposed_faces += l
     layers.greedy_quads += l
+    emit_sign_text(mut layers, bname, off, root, held, sky8, blk8, reg)
 }
 
 /// Every block entity in the loaded sections, a banner's flag swaying with the game time and its position.

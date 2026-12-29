@@ -87,6 +87,12 @@ vec4 pack_mip(float tx, float ty, vec2 local, int level) {
   vec2 px = vec2(tx * 16.0 + xs[level], (ty + 224.0) * 16.0) + local * float(16 >> level);
   return textureLod(sampler2D(pack_atlas, pack_sampler), px * pack_atlas_info.zw / 16.0, 0.0);
 }
+vec4 pack_mip_trilinear(float tx, float ty, vec2 local, float raw_lod) {
+  float whole = floor(raw_lod);
+  float lod = whole + clamp((raw_lod - whole) * 1.25 - 0.125, 0.0, 1.0);
+  int lo = int(floor(lod));
+  return mix(pack_mip(tx, ty, local, lo), pack_mip(tx, ty, local, min(lo + 1, 4)), fract(lod));
+}
 vec4 pack_block(vec2 uv, vec2 across, vec2 down) {
   bool raw = (pack_flags & 64u) != 0u;
   bool direct = (pack_flags & 32u) != 0u;
@@ -103,14 +109,26 @@ vec4 pack_block(vec2 uv, vec2 across, vec2 down) {
   vec2 whole_uv = raw ? clamp(uv, vec2(0.0), vec2(1.0)) : (vec2(tx, ty) + local) * pack_atlas_info.zw;
   vec4 base = textureGrad(sampler2D(pack_atlas, pack_sampler), whole_uv, across, down);
   vec2 dx = across * texels, dy = down * texels;
-  float lod = clamp(0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1.0)), 0.0, 4.0);
-  if (raw || (pack_flags & 7u) >= 6u || lod <= 0.0) { return base; }
+  float lx = length(dx), ly = length(dy);
+  float p_max = max(lx, ly);
+  float p_min = max(min(lx, ly), 0.0001);
+  float aniso = clamp(p_max / p_min, 1.0, 4.0);
+  float lod = clamp(log2(max(p_max / aniso, 1.0)), 0.0, 4.0);
+  if (raw || (pack_flags & 7u) >= 6u || p_max <= 1.0) { return base; }
   float marked = pack_mip(tx, ty, local, 1).a * 255.0;
   if (marked > 0.5 && marked < 1.5) { return base; }
-  float whole = floor(lod);
-  lod = whole + clamp((lod - whole) * 1.25 - 0.125, 0.0, 1.0);
-  int lo = int(floor(lod));
-  return mix(pack_mip(tx, ty, local, lo), pack_mip(tx, ty, local, min(lo + 1, 4)), fract(lod));
+  if (aniso <= 1.25) { return pack_mip_trilinear(tx, ty, local, lod); }
+  vec2 major = (lx >= ly ? dx : dy) / texels;
+  int taps = int(ceil(aniso));
+  float inv_taps = 1.0 / float(taps);
+  vec4 acc = vec4(0.0);
+  for (int ti = 0; ti < 4; ti++) {
+    if (ti >= taps) { break; }
+    float t = (float(ti) + 0.5) * inv_taps - 0.5;
+    vec2 tap_local = clamp(local + major * t, vec2(0.002), vec2(0.998));
+    acc += pack_mip_trilinear(tx, ty, tap_local, lod);
+  }
+  return acc * inv_taps;
 }
 """)
     s.push(if fragment { """

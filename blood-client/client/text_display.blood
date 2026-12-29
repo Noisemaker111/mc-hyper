@@ -30,12 +30,12 @@ priv fn push_text_rule(mut mesh: ChunkMesh, plane: Pose4, x0: f32, y0: f32, x1: 
         SPRITE_TEXT_BACKDROP_X.to_f32() + 1.0f32, SPRITE_TEXT_BACKDROP_Y.to_f32() + 1.0f32, 2.0f32, 2.0f32, rgb, alpha, sky8, blk8)
 }
 
-/// One line of letters from `(left, top)`, its styles as the `§` codes in it say.
+/// One line of letters from `(left, top)`, its styles as the `§` codes in it say, starting in `base_ink`.
 /// @derived net/minecraft/client/gui/Font$StringRenderOutput.accept
-priv fn push_text_line(mut mesh: ChunkMesh, plane: Pose4, text: str, left: f32, top: f32, z: f32, dim: bool, alpha: u32, sky8: u8, blk8: u8, reg: BakedRegistry) {
+pub fn push_text_line_colored(mut mesh: ChunkMesh, plane: Pose4, text: str, left: f32, top: f32, z: f32, base_ink: u32, dim: bool, alpha: u32, sky8: u8, blk8: u8, reg: BakedRegistry) {
     let line: [u8] = text
     let x = left
-    let ink = 0xffffffu32
+    let ink = base_ink
     let bold = false; let italic = false; let under = false; let struck = false; let font = DEFAULT_FONT
     let k: u64 = 0u64
     while k < line.len() {
@@ -50,7 +50,7 @@ priv fn push_text_line(mut mesh: ChunkMesh, plane: Pose4, text: str, left: f32, 
             }
             let code = line[next]
             if code == 108u8 { bold = true } else if code == 109u8 { struck = true } else if code == 110u8 { under = true }
-            else if code == 111u8 { italic = true } else if code == 114u8 { ink = 0xffffffu32; bold = false; italic = false; under = false; struck = false; font = DEFAULT_FONT }
+            else if code == 111u8 { italic = true } else if code == 114u8 { ink = base_ink; bold = false; italic = false; under = false; struck = false; font = DEFAULT_FONT }
             let (named, past) = letter_at(line, next)
             if font_named(named) is .Some(mark) { font = mark }
             k = past
@@ -74,6 +74,10 @@ priv fn push_text_line(mut mesh: ChunkMesh, plane: Pose4, text: str, left: f32, 
         if under { push_text_rule(mut mesh, plane, x - 1.0f32, top + 8.0f32, x + wide, z + 0.01f32, shade, alpha, sky8, blk8) }
         x += wide
     }
+}
+
+priv fn push_text_line(mut mesh: ChunkMesh, plane: Pose4, text: str, left: f32, top: f32, z: f32, dim: bool, alpha: u32, sky8: u8, blk8: u8, reg: BakedRegistry) {
+    push_text_line_colored(mut mesh, plane, text, left, top, z, 0xffffffu32, dim, alpha, sky8, blk8, reg)
 }
 
 /// Backdrops, shadows and letters of every text display, all into the mesh that lets light through.
