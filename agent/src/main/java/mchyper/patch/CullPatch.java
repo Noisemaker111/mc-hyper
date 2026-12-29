@@ -31,7 +31,7 @@ public final class CullPatch extends FamilyPatch implements Opcodes {
             for (String one : SHAPES.get(name).split(";;")) {
                 String[] p = one.split(" ");
                 if (name.startsWith(W) && mchyper.map.ShapeHash.ofMethod(in, p[0], p[1]) == null) return null; // a server's build: nothing is drawn
-                String why = Hooks.pinned(loader, in, name, p[0], p[1], Arrays.asList(p[2].split("\\|")));
+                String why = Hooks.verified(loader, in, name, p[0], p[1], Arrays.asList(p[2].split("\\|")));
                 if (!why.isEmpty()) throw new Exception(why);
             }
             Culls.PART.proved(name);

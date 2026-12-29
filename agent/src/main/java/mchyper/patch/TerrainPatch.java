@@ -61,14 +61,14 @@ public final class TerrainPatch extends FamilyPatch {
         if (!why.isEmpty()) return new ZipSwap.Result(null, "not the code Blood repeats, terrain stays stock: " + why);
         if (name.equals(CHUNK)) {
             // a height query never comes to this method, so what mods put into it must be known to be nothing to such a query
-            String more = Hooks.pinned(loader, bytes, name, "getInterpolatedState", "()L" + STATE + ";", "4416127597182364");
+            String more = Hooks.verified(loader, bytes, name, "getInterpolatedState", "()L" + STATE + ";", "4416127597182364");
             if (!more.isEmpty()) Terrain.refuseHeights(more);
             Terrain.rule(!"4416127597182364".equals(ShapeHash.ofMethod(bytes, "getInterpolatedState", "()L" + STATE + ";")));
             ZipSwap.Result r = chunk(bytes);
             if (r.bytes == null) Terrain.pin(name.replace('/', '.'), r.detail);
             return r;
         }
-        return name.equals(GENERATOR) ? heights(loader, name, bytes, loop(bytes, Hooks.pinned(loader, bytes, name, "doFill", FILL, "1331cfbdc8edaa77"))) : new ZipSwap.Result(null, "checked: the code Blood repeats; nothing to rewrite here");
+        return name.equals(GENERATOR) ? heights(loader, name, bytes, loop(bytes, Hooks.verified(loader, bytes, name, "doFill", FILL, "1331cfbdc8edaa77"))) : new ZipSwap.Result(null, "checked: the code Blood repeats; nothing to rewrite here");
     }
 
     /** NoiseChunk: its block rule asks the chunk's Terrain first, and the position can be moved without interpolating. */
@@ -161,8 +161,8 @@ public final class TerrainPatch extends FamilyPatch {
         if (loop.bytes == null) return loop;
         String random = "L" + LEVELGEN + "RandomState;", access = "Lnet/minecraft/world/level/LevelHeightAccessor;", optional = "Ljava/util/OptionalInt;", test = "Ljava/util/function/Predicate;",
             base = "(IIL" + LEVELGEN + "Heightmap$Types;" + access + random + ")I", column = "(" + access + random + "IILorg/apache/commons/lang3/mutable/MutableObject;" + test + ")" + optional;
-        String why = Hooks.pinned(loader, bytes, name, "getBaseHeight", base, "4953bdc424d27f2d");
-        if (why.isEmpty()) why = Hooks.pinned(loader, bytes, name, "iterateNoiseColumn", column, "3ac6fed59ad6fbfd");
+        String why = Hooks.verified(loader, bytes, name, "getBaseHeight", base, "4953bdc424d27f2d");
+        if (why.isEmpty()) why = Hooks.verified(loader, bytes, name, "iterateNoiseColumn", column, "3ac6fed59ad6fbfd");
         if (!why.isEmpty()) { Terrain.refuseHeights(why); return loop; }
         ClassNode c = new ClassNode();
         new ClassReader(loop.bytes).accept(c, ClassReader.EXPAND_FRAMES);

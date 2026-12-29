@@ -28,7 +28,7 @@ public final class WirePatch extends FamilyPatch {
     @Override public ZipSwap.Result apply(ClassLoader loader, String name, byte[] in) {
         String simple = name.substring(name.lastIndexOf('/') + 1);
         String[] p = SHAPES.get(name).split(" ");
-        String why = Hooks.pinned(loader, in, name, p[0], p[1], Arrays.asList(p).subList(2, p.length));
+        String why = Hooks.verified(loader, in, name, p[0], p[1], Arrays.asList(p).subList(2, p.length));
         if (!why.isEmpty()) {
             why = simple + ": " + why;
             if (!simple.equals("GenericPacketSplitter")) Wire.refuse(why); // an unproved splitter only keeps its own connections stock
