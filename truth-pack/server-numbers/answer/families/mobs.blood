@@ -1156,7 +1156,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     came.sort()
     if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
     send_world_notes(mut slots, mut host)
-    let heard: str = if ticking || asks == "performRangedAttack" || asks == "customServerAiStep" || asks == "rideTick" || (asks == "hurt" && by == "player_attack") { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
+    let heard: str = if (ticking && !(asks == "tick" && name == "tnt_minecart")) || asks == "performRangedAttack" || asks == "customServerAiStep" || asks == "rideTick" || (asks == "hurt" && by == "player_attack") { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
     if asks == "interact" || asks == "mobInteract" {
         let title: str = observed_window(slots[1].conn)
         if !title.is_empty() {
@@ -1273,7 +1273,7 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
             "shulker_bullet" | "item" | "experience_orb" | "falling_block" | "evoker_fangs" | "tnt" | "area_effect_cloud" | "lightning_bolt" => true,
             _ => false,
         }
-        let is_lifeless_gone: bool = name == "lightning_bolt" || name == "ominous_item_spawner" || name == "falling_block" || name == "shulker_bullet"
+        let is_lifeless_gone: bool = name == "lightning_bolt" || name == "ominous_item_spawner" || name == "falling_block" || name == "shulker_bullet" || name == "experience_orb"
         if is_lifeless_gone && keep_proj_gone {
             out.insert("removed", if discards { "discarded" } else { "killed" })
             if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
@@ -1286,22 +1286,31 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
             out.insert("Rotation.0", asked_number(mv.yaw[mi].to_f64()))
             out.insert("Rotation.1", asked_number(mv.pitch[mi].to_f64()))
             out.insert("y", asked_number(mv.y[mi] - ASKED_Y.to_f64()))
+            if name == "experience_orb" {
+                out.insert("x", asked_number(mv.x[mi] - ASKED_X.to_f64() - 0.5))
+                out.insert("z", asked_number(mv.z[mi] - ASKED_Z.to_f64() - 0.5))
+                out.insert("OnGround", "${mv.on_ground[mi]}")
+            }
             let tags = mob_tags(host, mi)
-            for k in ["Time", "HasBeenShot", "LeftOwner"] {
+            for k in ["Time", "HasBeenShot", "LeftOwner", "Age", "Health"] {
                 if pd_int(tags, k) is .Some(v) { out.insert(k.clone(), "$v") }
             }
             return out
         } else if is_proj && keep_proj_gone {
             out.insert("removed", "discarded")
         } else if is_vehicle && keep_proj_gone {
-            out.insert("removed", "killed")
+            out.insert("removed", if name == "tnt_minecart" && mv.fuse_ticks[mi] == 0u16 { "discarded" } else { "killed" })
             if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
                 if host.mech.mob_exposure[mi].fire_ticks != 0 || host.mech.mob_exposure[mi].doused { out.insert("Fire", "${host.mech.mob_exposure[mi].fire_ticks}") }
                 if host.mech.mob_exposure[mi].flames { out.insert("told.0", "1") }
+                if name == "tnt_minecart" && mv.fuse_ticks[mi] == 0u16 && host.mech.mob_exposure[mi].fire_ticks > 0 {
+                    out.insert("TNTFuse", "0")
+                }
             }
             out.insert("Motion.0", asked_number(mv.vx[mi]))
             out.insert("Motion.1", asked_number(mv.vy[mi]))
             out.insert("Motion.2", asked_number(mv.vz[mi]))
+            out.insert("y", asked_number(mv.y[mi] - ASKED_Y.to_f64()))
             return out
         } else {
             out.insert("removed", if discards { "discarded" } else { "killed" })
