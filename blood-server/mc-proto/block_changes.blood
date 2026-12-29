@@ -28,6 +28,7 @@ fn complete_block_break(
     host.swap_dim(dim)
     let was: u32 = get_block_or_air(host, pos)
     let fits: bool = gm != 0 || can_harvest_block(mut host, was, tool)
+    let kept = harvest_at(mut host, dim, pos, was)
     let _ = before_break(mut host, pos, was, tool, gm == 1, fits)
     host.swap_dim(dim)
     let res = try host.set_block_in_dim(dim, pos, mc_world.AIR_STATE)
@@ -37,7 +38,7 @@ fn complete_block_break(
         broadcast_block_update(mut slots, actor_idx, pos, mc_world.AIR_STATE, sequence, host)
         broadcast_block_broken(mut slots, actor_idx, pos, old_state, host)
         let boxed: Vec<ItemStack> = box_contents(mut host, dim, pos)
-        drop_block_contents(mut slots, mut host, dim, pos)
+        drop_block_contents(mut slots, mut host, dim, pos, old_state)
         settle_change(mut host, dim, pos, old_state, mc_world.AIR_STATE, 3u32)
         // A block wears the tool whether or not it drops for it. A mod's own `mineBlock` says what it costs, where it has one.
         if gm == 0 && host.pack.runs() && tool_facts(tool) is .Some(t) && t.runs {
@@ -48,7 +49,7 @@ fn complete_block_break(
         }
         if gm == 0 && (!enforce_harvest || fits) {
             count_of(mut slots[actor_idx].conn, "mined", mc_world.state_name(old_state), 1)
-            player_harvest(mut slots[actor_idx].conn, mut host, dim, pos, old_state, around, tool, boxed.view_of())
+            player_harvest(mut slots[actor_idx].conn, mut host, dim, pos, old_state, around, tool, boxed.view_of(), kept)
             host.swap_dim(dim)
             after_break(mut host, pos, old_state, tool, true)
             left_behind(mut host, pos, old_state, tool)
@@ -62,10 +63,10 @@ fn complete_block_break(
 /// A double plant already dropped its items before either half came away.
 /// @derived net/minecraft/world/level/block/DoublePlantBlock.playerDestroy
 /// @derived net/minecraft/world/level/block/Block.playerDestroy
-fn player_harvest(mut conn: ConnState, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32, around: (u32, u32), tool: ItemStack, boxed: [ItemStack]) {
+fn player_harvest(mut conn: ConnState, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32, around: (u32, u32), tool: ItemStack, boxed: [ItemStack], kept: Harvest = Harvest {}) {
     add_exhaustion(mut conn, 0.005f32)
     if kind_of(state) == KIND_DOUBLE_PLANT { return }
-    let bare = block_loot(mut host, state, around, tool, 0.0f32, false)
+    let bare = block_loot(mut host, state, around, tool, 0.0f32, false, kept)
     let loot = boxes_filled(mut host.books, bare.view_of(), boxed)
     if !host.rules.is_on("doTileDrops") { return }
     host.swap_dim(dim)
@@ -76,10 +77,10 @@ fn player_harvest(mut conn: ConnState, mut host: WorldHost, dim: u8, pos: mc_wor
 /// Spills a broken block entity's contents (chest, furnace, hopper...) from this dimension's store.
 ///
 /// @derived net/minecraft/world/Containers.dropContentsOnDestroy
-fn drop_block_contents(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) {
+fn drop_block_contents(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) {
     let start = host.drops.items.len()
     host.swap_dim(dim)
-    spill_in_world(mut host, pos)
+    spill_in_world(mut host, pos, state)
     host.swap_dim(dim)
     for i in start..host.drops.items.len() {
         broadcast_item_drop_spawn(mut slots, host.drops.items[i], mut host.mob_pkt_scratch, host.books)
@@ -89,9 +90,15 @@ fn drop_block_contents(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8
 /// Drop each occupied stack in handfuls. Empty slots still draw their random
 /// position, so a gap does not change where later stacks are scattered.
 /// @derived net/minecraft/world/Containers.dropContentsOnDestroy
-fn spill_in_world(mut host: WorldHost, pos: mc_world.BlockPos) {
+fn spill_in_world(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let .Some(i) = host.block_entities.get_index(pos) else { return }
     if host.block_entities.entries[i].removed { return }
+    if host.block_entities.entries[i].kind == .Lectern {
+        let book = host.block_entities.entries[i].slots[0]
+        let _ = host.block_entities.remove_at(pos)
+        if is_on(state, "has_book") { pop_lectern_book(mut host, pos, state, book) }
+        return
+    }
     if host.block_entities.entries[i].kind == .Jukebox {
         let disc = host.block_entities.entries[i].slots[0]
         if host.begun_in < SILENCED_SINCE { stop_disc(mut host, i, pos, get_block_or_air(host, pos)) }

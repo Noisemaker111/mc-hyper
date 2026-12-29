@@ -77,8 +77,6 @@ pub struct UpdateState {
     pub changed: Vec<(u8, mc_world.BlockPos)>
     pub notes: Vec<WorldNote>
     pub packets: Vec<(u8, mc_world.ChunkPos, i32, Vec<u8>)>
-    /// Trial spawners put down since the last tick.
-    pub spawners: Vec<(u8, mc_world.BlockPos)>
     pub events: Vec<BlockEvent>
     pub moving: Vec<MovingPiece>
     /// When each redstone torch last went out.
@@ -112,7 +110,6 @@ pub fn UpdateState.new() -> UpdateState {
         changed: [],
         notes: [],
         packets: [],
-        spawners: [],
         events: [],
         moving: [],
         burnt: [],
@@ -263,7 +260,7 @@ pub fn put_state(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, flags:
     if old == state { return false }
     if state_acts(host.books.pack.facts, old) & 1024u16 != 0u16 && !same_kind(old, state) {
         let start = host.drops.items.len()
-        spill_in_world(mut host, pos)
+        spill_in_world(mut host, pos, old)
         for i in start..host.drops.items.len() {
             let item = host.drops.items[i]
             host.updates.notes.push(WorldNote { kind: NOTE_DROP, dim: item.dimension, x: item.x, y: item.y, z: item.z, a: item.entity_id, b: 0 })
@@ -373,20 +370,21 @@ priv fn falls_whole(state: u32) -> bool {
 /// Breaks a block nobody dug: its particles and sound, its drop, and the water it stood in stays.
 ///
 /// @derived net/minecraft/world/level/Level.destroyBlock
-pub fn break_block(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, drops: bool) {
+pub fn break_block(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, drops: bool, by_entity: bool = false) {
     if !mc_world.is_fire_state(state) { note_level_event(mut host, 2001, pos, host.books.pack.blocks.number_sent(state).to_i32()) }
-    if drops { drop_resources(mut host, pos, state) }
+    if drops { drop_resources(mut host, pos, state, by_entity) }
     let _ = put_state(mut host, pos, if mc_world.stands_in_water(state) { mc_world.WATER_STATE } else { mc_world.AIR_STATE }, 3u32)
 }
 
 /// @derived net/minecraft/world/level/block/Block.dropResources
-pub fn drop_resources(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+pub fn drop_resources(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, by_entity: bool = false) {
     let around = over_and_under(host, host.tick_sched.dim, pos)
     let dim: u8 = host.tick_sched.dim
     host.swap_dim(dim)
     let boxed: Vec<ItemStack> = box_contents(mut host, dim, pos)
     host.swap_dim(dim)
-    let bare = block_loot(mut host, state, around, ItemStack.empty(), 0.0f32, true)
+    let kept = harvest_at(mut host, dim, pos, state)
+    let bare = block_loot(mut host, state, around, ItemStack.empty(), 0.0f32, !by_entity, kept)
     let loot = boxes_filled(mut host.books, bare.view_of(), boxed.view_of())
     if !host.rules.is_on("doTileDrops") { return }
     for st in loot.view_of() {

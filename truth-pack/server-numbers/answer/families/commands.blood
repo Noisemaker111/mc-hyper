@@ -55,6 +55,7 @@ priv fn asked_command_packet(id: i32) -> str {
     if id == S2C_DAMAGE_EVENT { return "damage_event" }
     if id == S2C_CONTAINER_SET_SLOT { return "container_set_slot" }
     if id == S2C_SET_CAMERA { return "set_camera" }
+    if id == S2C_TRANSFER { return "transfer" }
     ""
 }
 
@@ -184,6 +185,18 @@ priv fn asked_command_world(host: WorldHost, slots: Vec<SessionSlot> = []) -> Ma
     }
     waiting.sort()
     world.insert("world.waiting", std.text.join(waiting, ","))
+    let allowed: Vec<str> = []
+    for id in host.sign.doors.whitelist.view_of() { allowed.push(host.sign.doors.names.lookup(id) ?? "") }
+    let banned: Vec<str> = []
+    for b in host.sign.doors.bans.view_of() { banned.push(b.name.clone()) }
+    let addresses: Vec<str> = []
+    for b in host.sign.doors.ip_bans.view_of() { addresses.push(b.who.clone()) }
+    let ops: Vec<str> = []
+    for o in host.operators.view_of() { ops.push(o.name.clone()) }
+    world.insert("world.lists", "allowed:${std.text.join(allowed, "/")},${yes_no(host.sign.doors.whitelist_on)},banned:${std.text.join(banned, "/")},addresses:${std.text.join(addresses, "/")},ops:${std.text.join(ops, "/")}")
+    world.insert("world.idle", "${host.idle_minutes}")
+    world.insert("world.saving", yes_no(host.autosave_off == 0u8))
+    world.insert("world.running", yes_no(!host.stop_requested))
     world
 }
 
@@ -339,6 +352,8 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     // This player has never received a join teleport.
     slots[1].conn.teleport_id = 0
     slots[1].conn.username = "hero"
+    // Watch.player constructs login.profile_id as Java UUID.nameUUIDFromBytes("hero").
+    slots[1].conn.login.profile_id = "f04af61b-3f33-3afa-8cee-c786a42cd365"
     // AskMobs.make gives the player UUID(7, seed ^ EntityType.getKey(PLAYER).hashCode()).
     let player = std.bytes.Bytes.with_capacity(16u64)
     write_i64_be(mut player, 7i64)
@@ -354,6 +369,12 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     host.functions = Functions {}
     host.scores = ScoreBoard {}
     host.bars = anvil.NbtCompound.new()
+    host.sign.doors = Doors {}
+    host.operators = []
+    host.idle_minutes = 0
+    host.autosave_off = 0u8
+    host.save_players_requested = false
+    host.stop_requested = false
     host.forced = ForcedChunks {}
     host.border = WorldBorder {}
     host.spawn_x = 0.5
@@ -374,6 +395,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
         for i in 0u64..host.rules.names.len() { if host.rules.names[i] == key { host.rules.values[i] = value.clone() } }
     }
     let cfg = ServerConfig.default()
+    cfg.max_players = 1
     for setup in asked_word(words, "first").split(";") {
         // The in-memory world already has active ground around the player.
         if setup.is_empty() || setup == "~loaded" { continue }
@@ -391,10 +413,8 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
                     tie.push("UUID", anvil.NbtTag.IntArray { items: move uid })
                     set_mob_tag(mut host, mi, "leash", anvil.NbtTag.Compound { compound: move tie })
                 } else {
-                    let id_b = mv_b.id[mi]
-                    let has_mind = false
-                    for m in host.mech.minds.view_of() { if m.id == id_b { has_mind = true; break } }
-                    if !has_mind { host.mech.minds.push(new_mind(id_b, mv_b.kind[mi], mv_b.yaw[mi], mv_b.x[mi], mv_b.z[mi])) }
+                    while host.mech.minds.len() < host.mobs.len() { host.mech.minds.push(Mind {}) }
+                    host.mech.minds[mi] = new_mind(mv_b.id[mi], mv_b.kind[mi], mv_b.yaw[mi], mv_b.x[mi], mv_b.z[mi])
                     set_mob_target(mut host, mi, slots[1].conn.entity_id)
                 }
                 break
@@ -415,6 +435,8 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
         // and still runs the question, just as for a missing entity.
         if said.starts_with("$REFUSED_MARK${WORDED_MARK}commands.bossbar.unknown$WORDED_MARK") { continue }
         if said.starts_with("$REFUSED_MARK${WORDED_MARK}arguments.function.unknown$WORDED_MARK") { continue }
+        if said.starts_with("$REFUSED_MARK${WORDED_MARK}commands.save.alreadyOn") { continue }
+        if said.starts_with("$REFUSED_MARK${WORDED_MARK}arguments.objective.notFound") { continue }
         if is_refused(said) && said != refused("argument.entity.notfound.entity", []) { a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
     }
     // AskMobs.dice resets the player and level again after setup.
