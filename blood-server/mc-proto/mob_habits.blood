@@ -165,8 +165,9 @@ fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     if name == "trader_llama" { trader_llama_wait(mut slots, mut host, mi); return }
     if name == "allay" && mv.lived[mi] % 10u32 == 0u32 { mob_heals(mut host, mi, 1.0f32); return }
     if name == "wither" && mv.lived[mi] % 20u32 == 0u32 { mob_heals(mut host, mi, 1.0f32); return }
-    if mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
     if name == "witch" { witch_drinks(mut slots, mut host, mi); return }
+    if name == "tadpole" { set_mob_tag(mut host, mi, "Age", anvil.NbtTag.Int { v: tag_said(host, mi, "Age").to_i32() + 1 }) }
+    if mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
     if name == "bat" { mob_custom_server_ai_step(mut slots, mut host, mi); return }
     if name == "villager" { villager_gossip_clock(mut host, mi); return }
     if name == "bee" && !has_tag(host, mi, "HasNectar") { mob_custom_server_ai_step(mut slots, mut host, mi); return }
@@ -175,7 +176,6 @@ fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
         floating.vy[mi] *= 0.6
     }
     if !is_fish(name) { return }
-    if name == "tadpole" { set_mob_tag(mut host, mi, "Age", anvil.NbtTag.Int { v: tag_said(host, mi, "Age").to_i32() + 1 }) }
     fish_flop(mut slots, mut host, mi, name)
 }
 
@@ -185,6 +185,13 @@ fn fish_flop(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: st
     flop(mut host, mi, 0.05f32, 0.4000000059604645, false)
     let voice: str = if name == "pufferfish" { "puffer_fish" } else { name }
     mob_says(mut slots, mut host, mi, "entity.${voice}.flop")
+}
+
+priv fn wrap_deg(d: f32) -> f32 {
+    let a: f32 = d % 360.0f32
+    if a >= 180.0f32 { a -= 360.0f32 }
+    if a < -180.0f32 { a += 360.0f32 }
+    a
 }
 
 /// @derived net/minecraft/world/entity/monster/Blaze.customServerAiStep
@@ -210,6 +217,175 @@ fn species_controls(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: 
     }
     if name == "strider" {
         m.walk.speed_factor = if m.cold { 1.0 - 0.3400000035762787 } else { 1.0 }
+    }
+    if name == "rabbit" && mv.on_ground[mi] != 0u8 && mv.vy[mi] <= 0.0 {
+        m.walk.speed_factor = 0.0
+    }
+    if name == "ghast" {
+        let (gx, gy, gz): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+        if m.target == 0 {
+            let g = host.mobs.mobs.view_of_mut()
+            if g.vx[mi] != 0.0 || g.vz[mi] != 0.0 {
+                g.yaw[mi] = -(game_atan2(g.vx[mi], g.vz[mi]).to_f32() * 57.295776f32)
+            }
+        }
+        let d0: f64 = m.stroll_to[0] - gx
+        let d1: f64 = m.stroll_to[1] - gy
+        let d2: f64 = m.stroll_to[2] - gz
+        let dist2: f64 = d0 * d0 + d1 * d1 + d2 * d2
+        if m.stroll_to[0] == 0.0 && m.stroll_to[1] == 0.0 && m.stroll_to[2] == 0.0 || dist2 < 1.0 || dist2 > 3600.0 {
+            let dice = mob_dice(host, mi)
+            let wx: f64 = gx + ((next_float(mut dice) * 2.0f32 - 1.0f32) * 16.0f32).to_f64()
+            let wy: f64 = gy + ((next_float(mut dice) * 2.0f32 - 1.0f32) * 16.0f32).to_f64()
+            let wz: f64 = gz + ((next_float(mut dice) * 2.0f32 - 1.0f32) * 16.0f32).to_f64()
+            keep_dice(mut host, mi, dice)
+            m.stroll_to = [wx, wy, wz]
+        }
+        let was_wait: i32 = m.height_wait
+        m.height_wait -= 1
+        if was_wait <= 0 {
+            let dice = mob_dice(host, mi)
+            m.height_wait += java_next_int(mut dice, 5) + 2
+            keep_dice(mut host, mi, dice)
+            let dx: f64 = m.stroll_to[0] - gx
+            let dy: f64 = m.stroll_to[1] - gy
+            let dz: f64 = m.stroll_to[2] - gz
+            let len: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            if len > 1.0e-4 {
+                let ux: f64 = dx / len
+                let uy: f64 = dy / len
+                let uz: f64 = dz / len
+                let steps: i32 = std.f64.ceil(len).to_i32()
+                let clear: bool = true
+                let half: f64 = mob_width(kind) / 2.0
+                let tall: f64 = mob_height(kind)
+                for s in 1i32..steps {
+                    let b: Box = box_at(gx + ux * s.to_f64(), gy + uy * s.to_f64(), gz + uz * s.to_f64(), half, tall)
+                    if !solids_in(host, DIM_OVERWORLD, b).is_empty() { clear = false; break }
+                }
+                if clear {
+                    let g = host.mobs.mobs.view_of_mut()
+                    g.vx[mi] += ux * 0.1
+                    g.vy[mi] += uy * 0.1
+                    g.vz[mi] += uz * 0.1
+                } else {
+                    m.stroll_to = [0.0, 0.0, 0.0]
+                }
+            }
+        }
+        return
+    }
+    if name == "phantom" {
+        let (px, py, pz, pyaw): (f64, f64, f64, f32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.yaw[mi])
+        let tags = mob_tags(host, mi)
+        let ax: i32 = (pd_int(tags, "AX") ?? 0i64).to_i32()
+        let ay: i32 = (pd_int(tags, "AY") ?? 0i64).to_i32()
+        let az: i32 = (pd_int(tags, "AZ") ?? 0i64).to_i32()
+        let started: bool = m.grazing != 0
+        if !started {
+            let dice = mob_dice(host, mi)
+            let dist: f32 = 5.0f32 + next_float(mut dice) * 10.0f32
+            let height: f32 = -4.0f32 + next_float(mut dice) * 9.0f32
+            let cw: i32 = if java_next_int(mut dice, 2) != 0 { 1 } else { -1 }
+            keep_dice(mut host, mi, dice)
+            if ax == 0 && ay == 0 && az == 0 {
+                let bp = feet_of(host, mi)
+                ax = bp.x; ay = bp.y; az = bp.z
+                set_mob_tag(mut host, mi, "AX", anvil.NbtTag.Int { v: ax })
+                set_mob_tag(mut host, mi, "AY", anvil.NbtTag.Int { v: ay })
+                set_mob_tag(mut host, mi, "AZ", anvil.NbtTag.Int { v: az })
+            }
+            let ang: f32 = cw.to_f32() * 15.0f32 * 0.017453292f32
+            m.steady = ang
+            m.allowed_height = dist.to_f64()
+            m.walk.speed_factor = height.to_f64()
+            m.grazing = cw
+            m.height_wait = 100 // phantom speed * 1000 (0.1f -> 100)
+            m.stroll_to = [
+                ax.to_f64() + (dist * game_cos(ang)).to_f64(),
+                ay.to_f64() + (-4.0f32 + height).to_f64(),
+                az.to_f64() + (dist * game_sin(ang)).to_f64(),
+            ]
+        }
+        // PhantomCircleAroundAnchorGoal.tick
+        let dice = mob_dice(host, mi)
+        let dist: f32 = m.allowed_height.to_f32()
+        let height: f32 = m.walk.speed_factor.to_f32()
+        let cw: f32 = m.grazing.to_f32()
+        let reselect: bool = false
+        if java_next_int(mut dice, 175) == 0 { height = -4.0f32 + next_float(mut dice) * 9.0f32 }
+        if java_next_int(mut dice, 125) == 0 {
+            dist += 1.0f32
+            if dist > 15.0f32 { dist = 5.0f32; cw = -cw; m.grazing = -m.grazing }
+        }
+        if java_next_int(mut dice, 225) == 0 { m.steady = next_float(mut dice) * 6.2831855f32; reselect = true }
+        keep_dice(mut host, mi, dice)
+        let tdx: f64 = m.stroll_to[0] - px
+        let tdy: f64 = m.stroll_to[1] - py
+        let tdz: f64 = m.stroll_to[2] - pz
+        if tdx * tdx + tdy * tdy + tdz * tdz < 4.0 { reselect = true }
+        let bp = feet_of(host, mi)
+        if m.stroll_to[1] < py && !mc_world.is_air_state(get_block_or_air(host, mc_world.BlockPos { x: bp.x, y: bp.y - 1, z: bp.z })) {
+            height = std.f32.max(1.0f32, height)
+            reselect = true
+        }
+        if m.stroll_to[1] > py && !mc_world.is_air_state(get_block_or_air(host, mc_world.BlockPos { x: bp.x, y: bp.y + 1, z: bp.z })) {
+            height = std.f32.min(-1.0f32, height)
+            reselect = true
+        }
+        m.allowed_height = dist.to_f64()
+        m.walk.speed_factor = height.to_f64()
+        if reselect {
+            m.steady += cw * 15.0f32 * 0.017453292f32
+            let ang: f32 = m.steady
+            m.stroll_to = [
+                ax.to_f64() + (dist * game_cos(ang)).to_f64(),
+                ay.to_f64() + (-4.0f32 + height).to_f64(),
+                az.to_f64() + (dist * game_sin(ang)).to_f64(),
+            ]
+        }
+        // PhantomMoveControl.tick
+        let dx: f64 = m.stroll_to[0] - px
+        let dy: f64 = m.stroll_to[1] - py
+        let dz: f64 = m.stroll_to[2] - pz
+        let horiz: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        if std.f64.abs(horiz) > 9.999999747378752e-6 {
+            let scale: f64 = 1.0 - std.f64.abs(dy * 0.699999988079071) / horiz
+            dx *= scale
+            dz *= scale
+            horiz = std.f64.sqrt(dx * dx + dz * dz)
+            let total: f64 = std.f64.sqrt(dx * dx + dz * dz + dy * dy)
+            let old_yaw: f32 = pyaw
+            let want_ang: f32 = game_atan2(dz, dx).to_f32() * 57.295776f32
+            let cur_w: f32 = wrap_deg(pyaw + 90.0f32)
+            let want_w: f32 = wrap_deg(want_ang)
+            let diff: f32 = wrap_deg(want_w - cur_w)
+            let step: f32 = if diff > 4.0f32 { 4.0f32 } else if diff < -4.0f32 { -4.0f32 } else { diff }
+            let new_yaw: f32 = cur_w + step - 90.0f32
+            let speed: f32 = m.height_wait.to_f32() / 1000.0f32
+            if std.f32.abs(wrap_deg(old_yaw - new_yaw)) < 3.0f32 {
+                let inc: f32 = 0.005f32 * (1.8f32 / speed)
+                speed = std.f32.min(1.8f32, speed + inc)
+            } else {
+                speed = if speed < 0.2f32 { std.f32.min(0.2f32, speed + 0.025f32) } else { std.f32.max(0.2f32, speed - 0.025f32) }
+            }
+            m.height_wait = (speed * 1000.0f32 + 0.5f32).to_i32()
+            let new_pitch: f32 = -(game_atan2(-dy, horiz) * 57.2957763671875).to_f32()
+            let rad_yaw: f32 = (new_yaw + 90.0f32) * 0.017453292f32
+            let rad_pitch: f32 = new_pitch * 0.017453292f32
+            let tvx: f64 = (speed * game_cos(rad_yaw)).to_f64() * std.f64.abs(dx / total)
+            let tvz: f64 = (speed * game_sin(rad_yaw)).to_f64() * std.f64.abs(dz / total)
+            let tvy: f64 = (speed * game_sin(rad_pitch)).to_f64() * std.f64.abs(dy / total)
+            m.max_pitch = 0.0f32
+            m.swimming_pitch = new_pitch
+            let p = host.mobs.mobs.view_of_mut()
+            p.yaw[mi] = new_yaw
+            p.pitch[mi] = new_pitch
+            p.vx[mi] += (tvx - p.vx[mi]) * 0.2
+            p.vy[mi] += (tvy - p.vy[mi]) * 0.2
+            p.vz[mi] += (tvz - p.vz[mi]) * 0.2
+        }
+        return
     }
     if name == "blaze" {
         m.height_wait -= 1

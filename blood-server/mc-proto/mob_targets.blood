@@ -107,7 +107,7 @@ pub fn aim_of(kind: str, priority: i32, class: str, told: str) -> Option<Aim> {
     } else if class == "TraderLlama$$TraderLlamaDefendWanderingTraderGoal" {
         return .Some(Aim { sort: AIM_OWNER_HURT_BY, priority, variant })
     } else if class == "Phantom$$PhantomAttackPlayerTargetGoal" {
-        return .Some(Aim { sort: AIM_NEAREST, priority, variant, whom: WHOM_PLAYER, interval: 10 })
+        return .Some(Aim { sort: AIM_NEAREST, priority, variant, whom: WHOM_PLAYER, unseen: 10 })
     } else if class.ends_with("HurtByTargetGoal") || class.ends_with("HurtByOtherGoal") { AIM_HURT_BY } else { AIM_NEAREST }
     if words.len() < 5u64 { return .None }
     let aim = Aim { sort, priority, variant, must_see: words[0u64] == "1", unseen_memory: aim_number(words[2u64]) }
@@ -296,6 +296,10 @@ priv fn aim_begins(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut 
         if aim_is(aim, "Vindicator$$VindicatorJohnnyAttackGoal") && !has_tag(host, mi, "Johnny") { return false }
         if aim_is(aim, "NearestHealableRaiderTargetGoal") && raid_of(host, mi).is_none() { return false }
         if aim_is(aim, "EnderMan$$EndermanLookForPlayerGoal") { return false }
+        if aim_is(aim, "Phantom$$PhantomAttackPlayerTargetGoal") {
+            if aim.unseen > 0 { aim.unseen -= 1; return false }
+            aim.unseen = 30
+        }
         if aim.interval > 0 && java_next_int(mut dice, aim.interval) != 0 { return false }
         aim.found = nearest_prey(slots, mut host, aim, mi, eyes)
         if aim.found != 0 && aim_is(aim, "PolarBear$$PolarBearAttackPlayersGoal") {

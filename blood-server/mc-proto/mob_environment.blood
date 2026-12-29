@@ -140,7 +140,26 @@ pub fn mob_throw(host: WorldHost, mi: u64) -> u64 {
 /// @derived net/minecraft/world/entity/Mob.isSunBurnTick
 priv fn catches_sun(mut host: WorldHost, mi: u64, eid: i32, kind: u8, x: f64, y: f64, z: f64) -> bool {
     if !sun_burns(kind, host.begun_in) || host.rains() { return false }
-    let light: f32 = overworld_sky_light_for_time(host.day_time).to_i32().to_f32() / 15.0f32
+    let eyes: f64 = mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind))
+    let (bx, by, bz): (i32, i32, i32) = (floor_f64_i32(x), floor_f64_i32(y + eyes), floor_f64_i32(z))
+    let top: i32 = host.surface_y_at(bx, bz)
+    let wet_above: i32 = 0
+    let y_scan: i32 = by + 1
+    while y_scan <= top {
+        let st: u32 = get_block_or_air(host, mc_world.BlockPos { x: bx, y: y_scan, z: bz })
+        if !mc_world.is_air_state(st) {
+            if state_around(host.books.pack.facts, st) & FACT_WATER != 0u16 {
+                wet_above += 1
+            } else if !mc_world.is_fluid_state(st) {
+                return false
+            }
+        }
+        y_scan += 1
+    }
+    let sky: i32 = overworld_sky_light_for_time(host.day_time).to_i32()
+    let eff_sky: i32 = std.num.max(0, sky - wet_above)
+    if eff_sky <= 12 { return false }
+    let light: f32 = eff_sky.to_f32() / 15.0f32
     let bright: f32 = light / (4.0f32 - 3.0f32 * light)
     if bright <= 0.5f32 { return false }
     // The mob's own dice, thrown only when it is bright enough to matter.
@@ -148,7 +167,6 @@ priv fn catches_sun(mut host: WorldHost, mi: u64, eid: i32, kind: u8, x: f64, y:
     let roll: f32 = next_float(mut dice)
     keep_dice(mut host, mi, dice)
     if roll * 30.0f32 >= (bright - 0.4f32) * 2.0f32 { return false }
-    if floor_f64_i32(y) < host.surface_y_at(floor_f64_i32(x), floor_f64_i32(z)) { return false }
     let .Some(kept) = host.preserved_entity_nbt.get_view(eid) else { return true }
     let root = anvil.decode_nbt(kept.view_of()) catch { _ => return true }
     let on = read_stacks(root.value, "ArmorItems", mut host.books)
