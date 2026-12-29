@@ -133,10 +133,10 @@ jobs:
     if: ${{ !cancelled() && needs.build.result == 'success' && fromJSON(needs.build.outputs.matrix)[1] }} # one runner has said it all
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
@@ -150,4 +150,18 @@ jobs:
         run: |
           if [ -n "${{ inputs.pairs }}" ]; then { echo '```'; bun agent/speed.ts sum speed; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"; exit; fi
           [ "$(wc -w <<< "$NAMES")" = 5 ] || echo "A quick check of $NAMES, not the score." | tee -a "$GITHUB_STEP_SUMMARY"
-          bun agent/session.ts score $NAMES --json | tee -a "$GITHUB_STEP_SUMMARY"
+          bun agent/session.ts score $NAMES --json | tee "$RUNNER_TEMP/score.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Publish trunk's score
+        if: ${{ github.ref_name == 'hyper-v1' && !inputs.pairs && !inputs.sessions }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          commit=$(git rev-parse HEAD)
+          jq --arg commit "$commit" --arg at "$(date -u +%FT%TZ)" '. + {commit: $commit, at: $at}' "$RUNNER_TEMP/score.json" > "$RUNNER_TEMP/out/score.json"
+          jq -c '{schemaVersion: 1, label: "drop-in", message: (if .gate.pass then "\(.matched) of \(.total)" + (if .speed.server.wholeProcess.ratio then " · \(((.speed.server.wholeProcess.ratio * 100) | round) / 100)x whole process" else "" end) else "FAIL (outcome differs)" end), color: (if (.gate.pass | not) then "red" elif .matched < .total then "orange" elif (.speed.server.wholeProcess.ratio // 0) >= 1.5 then "brightgreen" elif (.speed.server.wholeProcess.ratio // 0) >= 1.05 then "blue" else "yellow" end)}' "$RUNNER_TEMP/out/score.json" > "$RUNNER_TEMP/out/badge.json"
+          said=$(jq -r .message "$RUNNER_TEMP/out/badge.json")
+          cd "$RUNNER_TEMP/out"
+          export GIT_DIR="$GITHUB_WORKSPACE/.git"
+          tree=$(for f in badge.json score.json; do printf '100644 blob %s\t%s\n' "$(git hash-object -w "$f")" "$f"; done | git mktree)
+          git fetch -q origin dropin-score && parent=$(git rev-parse FETCH_HEAD) || parent=
+          new=$(git -c user.name=dropin-score -c user.email=dropin-score@users.noreply.github.com commit-tree "$tree" ${parent:+-p "$parent"} -m "Drop-in score: $said at ${commit:0:9}")
+          git push -q origin "$new:refs/heads/dropin-score"
