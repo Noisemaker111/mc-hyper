@@ -62,7 +62,7 @@ fn Asking.answer_mob(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionS
         let w: str = a.word()
         if !w.is_empty() { words.push(w) }
     }
-    if (asks == "interact" || asks == "mobInteract") && asked_word(words, "among") != "" {
+    if (asks == "interact" || asks == "mobInteract" || asks == "interactAt") && asked_word(words, "among") != "" {
         let does: Vec<str> = []
         for held in asked_word(words, "among").split(",") {
             let with: Vec<str> = ["seed=1", "held=${if held == "nothing" { "" } else { held }}"]
@@ -401,6 +401,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             slots[1].conn.is_dead = false
             slots[1].conn.hurt_cooldown = 0
             slots[1].conn.spawn_guard = 0
+            slots[1].conn.exhaustion = 0.0f32
             slots[1].conn.absorption = (std.num.parse_f64(asked_word(words, "absorption")) catch { _ => 0.0 }).to_f32()
             slots[1].conn.armor = [ItemStack.empty(), ItemStack.empty(), ItemStack.empty(), ItemStack.empty()]
             if asked_word(words, "armour") == "1" {
@@ -429,6 +430,40 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             if slots[1].conn.health != before_hp {
                 seen.insert("Health", asked_number(slots[1].conn.health.to_f64()))
                 seen.insert("told.9", asked_number(slots[1].conn.health.to_f64()))
+            }
+            if slots[1].conn.exhaustion > 0.0f32 {
+                seen.insert("foodExhaustionLevel", asked_number(slots[1].conn.exhaustion.to_f64()))
+            }
+            for ai in 0u64..4u64 {
+                let dmg: i32 = slots[1].conn.armor[3u64 - ai].data.damage
+                if dmg > 0 { seen.insert("Inventory.$ai.components.damage", "$dmg") }
+            }
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
+        if asks == "push" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            let by: str = asked_word(words, "by")
+            a.asked_ground(mut host, asked_word(words, "in"))
+            asked_scene(mut host, mut slots, seed)
+            slots[1].conn.game_mode = 0
+            slots[1].conn.x = ASKED_X.to_f64() + 0.5
+            slots[1].conn.y = ASKED_Y.to_f64()
+            slots[1].conn.z = ASKED_Z.to_f64() + 0.5
+            slots[1].conn.speed = [0.0, 0.0, 0.0]
+            if by.is_empty() {
+                slots[1].conn.speed[0] += 0.5
+                slots[1].conn.speed[1] += 0.25
+                slots[1].conn.speed[2] += -0.5
+            } else {
+                host.mobs.next_entity_id = 1001
+                let other: i32 = asked_helper(mut host, by, 0.3, 0.1)
+                if other != 0 { push_player_by_mob(mut slots, 1u64, host, other) }
+            }
+            let seen: Map<str, str> = Map.new<str, str>()
+            for si in 0u64..3u64 {
+                if slots[1].conn.speed[si] != 0.0 { seen.insert("Motion.$si", asked_number(slots[1].conn.speed[si])) }
             }
             asked_clear(mut host, mut slots)
             asked_say(seen, mut out)
@@ -653,7 +688,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     let child_offspring: Option<u64> = .None
     let born: Vec<str> = []
     let answer: str = match asks {
-        "interact" | "mobInteract" => {
+        "interact" | "mobInteract" | "interactAt" => {
             let uuid: Vec<u8> = []
             for v in [0i32, 7, -1, -913320239] { for shift in [24i32, 16, 8, 0] { uuid.push((v >> shift & 255).to_u32().to_u8()) } }
             slots[1].conn.uuid = move uuid
@@ -666,7 +701,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             slots[1].conn.held_slot = 0i16
             let had: Set<i32> = Set.new()
             for i in 0u64..host.mobs.len() { if host.mobs.mobs.view_of().alive[i] != mc_tick.MOB_GONE { had.insert(host.mobs.mobs.view_of().id[i]) } }
-            let done: str = if asks == "interact" { click_mob(mut slots, 1u64, mi, false, mut host) } else { mob_own_click(mut slots, 1u64, mi, mut host) }
+            let done: str = if asks == "interact" { click_mob(mut slots, 1u64, mi, false, mut host) } else if asks == "interactAt" { armor_stand_interact_at(mut slots, 1u64, mut host, mi) } else { mob_own_click(mut slots, 1u64, mi, mut host) }
             for i in 0u64..host.mobs.len() {
                 let mv_new = host.mobs.mobs.view_of()
                 if mv_new.alive[i] != mc_tick.MOB_GONE && !had.contains(mv_new.id[i]) { born.push("${mc_tick.mob_kind_name(mv_new.kind[i])}@0,0,0~0,0,0") }
