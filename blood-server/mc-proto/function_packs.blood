@@ -1,0 +1,84 @@
+/// The function resources of enabled packs, in the world's saved priority order.
+namespace mc_proto
+
+/// @derived net/minecraft/tags/TagLoader.load
+priv fn read_function_group(mut f: Functions, id: str, bytes: [u8]) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let values = root.field("values")?
+    let ids: Vec<str> = if root.bool_or("replace", false)? { [] } else { f.tags.lookup(id) ?? [] }
+    loop {
+        let .Some(entry) = values.next_elem()? else { break }
+        let name = if entry.kind()? is .Str { entry.as_str()? } else { entry.str_or("id", "")? }
+        if name.is_empty() { return false }
+        let member = function_id(name)
+        if !ids.contains(member) { ids.push(member) }
+    }
+    f.tags.insert(id.clone(), move ids)
+    true
+}
+
+/// @derived net/minecraft/server/ServerFunctionLibrary.reload
+priv fn function_resource(mut f: Functions, path: str, bytes: [u8]) -> bool {
+    if !path.starts_with("data/") { return true }
+    let raw = path[5u64..path.len()].clone()
+    let .Ok(cut) = try raw.find("/") else { return true }
+    let space = raw[0u64..cut].clone()
+    let file = raw[cut + 1u64..raw.len()].clone()
+    if file.starts_with("function/") && file.ends_with(".mcfunction") && file.len() > 20u64 {
+        let id = "$space:${file[9u64..file.len() - 11u64]}"
+        let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return false }
+        let lines = text.split("\n")
+        return f.define(id, lines.view_of())
+    }
+    if file.starts_with("tags/function/") && file.ends_with(".json") && file.len() > 19u64 {
+        let id = "#$space:${file[14u64..file.len() - 5u64]}"
+        return read_function_group(mut f, id, bytes) catch { _ => false }
+    }
+    true
+}
+
+priv fn function_folder(mut f: Functions, root: str, path: str, depth: u64, mut log: Vec<str>) needs { std.sys.Fs } {
+    if depth > 64u64 { log.push("Function folder too deep: $path"); return }
+    let .Ok(entries) = try std.sys.Fs.list(std.path.join(root, path)) else { return }
+    for e in entries.view_of() {
+        let file = "$path/${e.name}"
+        if e.kind == .Dir {
+            function_folder(mut f, root, file, depth + 1u64, mut log)
+        } else if file.ends_with(".mcfunction") || file.ends_with(".json") {
+            let bytes = std.sys.Fs.read(std.path.join(root, file)) catch { _ => { log.push("Cannot read $file"); continue } }
+            if !function_resource(mut f, file, bytes.view_of()) { log.push("Invalid function resource $file") }
+        }
+    }
+}
+
+priv fn function_pack(mut f: Functions, root: str, mut log: Vec<str>) needs { std.sys.Fs } {
+    if root.ends_with(".zip") {
+        let jar: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_game(root)
+        let .Some(pack) = jar else { log.push("Cannot read data pack $root"); return }
+        for path in pack.names.view_of() {
+            if !path.starts_with("data/") || !(path.ends_with(".mcfunction") || path.contains("/tags/function/") && path.ends_with(".json")) { continue }
+            let .Ok(raw) = try pack.read_entry(path) else { log.push("Cannot read $path in $root"); continue }
+            if !function_resource(mut f, path, raw.view_of()) { log.push("Invalid function resource $path in $root") }
+        }
+        return
+    }
+    let .Ok(spaces) = try std.sys.Fs.list(std.path.join(root, "data")) else { log.push("Cannot read data pack $root"); return }
+    for space in spaces.view_of() {
+        if space.kind != .Dir { continue }
+        function_folder(mut f, root, "data/${space.name}/function", 0u64, mut log)
+        function_folder(mut f, root, "data/${space.name}/tags/function", 0u64, mut log)
+    }
+}
+
+fn load_functions(mut host: WorldHost, data: anvil.NbtCompound) needs { std.sys.Fs } {
+    let packs = compound_at(data, "DataPacks")
+    let folder = std.path.join(host.world_dir, "datapacks")
+    for entry in list_of(packs, "Enabled").view_of() {
+        let .String { v } = entry else { continue }
+        if !v.starts_with("file/") { continue }
+        let name = v[5u64..v.len()].clone()
+        if name.is_empty() || name == ".." || name == "." || name.contains("/") || name.contains("\\") || name.contains(":") { continue }
+        function_pack(mut host.functions, std.path.join(folder, name), mut host.plugin_log)
+    }
+    host.functions.after_load = true
+}

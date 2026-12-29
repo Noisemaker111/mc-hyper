@@ -575,6 +575,10 @@ pub fn run_command(
     if tokens.len() == 0u64 {
         return ("", false)
     }
+    // A function runs at the server's function permission level, including redirects.
+    if host.functions.depth > 0u64 && (command_path_level(tokens.view_of()) ?? 4u8) > 2u8 { return (unknown_command(clean), false) }
+    if tokens[0] == "function" { return function_command(asker, tokens.view_of(), cfg, mut slots, mut host) }
+    if tokens[0] == "return" { return return_command(asker, tokens.view_of(), cfg, mut slots, mut host) }
     if tokens[0] == "execute" || tokens[0] == "data" { pack_ready_tiles(mut host) }
     if tokens[0] == "execute" { return execute_command(asker, tokens.view_of(), cfg, mut slots, mut host) }
     if tokens[0] == "tp" || tokens[0] == "teleport" { return tp_command(asker, tokens.view_of(), mut slots, mut host) }
@@ -625,6 +629,8 @@ pub fn run_command(
         }
     } else if (head == "plugins" || head == "pl") && !host.plugins.plugins.is_empty() {
         reply = host.plugins.format_list()
+    } else if head == "schedule" {
+        reply = schedule_function(tokens.view_of(), mut host)
     } else if head == "attribute" {
         reply = attribute_command(asker, tokens.view_of(), mut slots, mut host)
     } else if head == "random" {

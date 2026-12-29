@@ -239,7 +239,6 @@ priv fn look(asker: Asker, words: [str], distance: i32, slots: Vec<SessionSlot>,
             let yes = match command_predicate(asker, words[1], slots, mut host) { .Ok(pass) => pass, .Err(why) => return .Err(why) }
             .Ok(Found { many: .None, yes, used: 2u64 })
         },
-        "function" => .Err(cannot("This server cannot `/execute if ${words[0]}` yet")),
         _ => .Err(refused("command.unknown.argument", [])),
     }
 }
@@ -343,6 +342,17 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 at += 2u64
             },
             "if" | "unless" => {
+                if rest[0] == "function" && rest.len() >= 2u64 {
+                    for one in now.view_of() {
+                        let .Some(passed) = function_test(one, rest[1], cfg, mut slots, mut host) else { continue }
+                        if passed == (word == "if") { next.push(one.clone()) }
+                    }
+                    host.command_value = .None
+                    forked = true
+                    at += 3u64
+                    now = move next
+                    continue
+                }
                 if rest[0] == "block" && rest.len() >= 5u64 && rest[4].starts_with("#") {
                     let spec = rest[4]
                     if block_filter(host, spec) is .Err(why) {

@@ -12,6 +12,8 @@ priv const WORDED_DEEPER: str = "\u{3}"
 /// A line the server does not know as a command.
 priv const UNKNOWN_MARK: str = "\u{4}"
 priv const NEXT_MARK: str = "\u{5}"
+/// An explicit return fail signals failure to the caller and sends no message.
+const FAILED_RETURN: str = "\u{f}"
 priv const REFUSED_MARK: str = "\u{6}"
 priv const KEYED_MARK: str = "\u{7}"
 /// An argument that is no message but a value on its own: a number after `n`, else text.
@@ -54,7 +56,7 @@ pub fn refused(key: str, args: [str]) -> str { "$REFUSED_MARK${worded(key, args)
 pub fn cannot(why: str) -> str { "$REFUSED_MARK$why" }
 
 /// @derived net/minecraft/commands/CommandSourceStack.sendFailure
-pub fn is_refused(said: str) -> bool { said.starts_with(REFUSED_MARK) || said.starts_with(UNKNOWN_MARK) }
+pub fn is_refused(said: str) -> bool { said == FAILED_RETURN || said.starts_with(REFUSED_MARK) || said.starts_with(UNKNOWN_MARK) }
 
 /// @derived net/minecraft/commands/Commands.finishParsing
 pub fn is_unknown(said: str) -> bool { said.starts_with(UNKNOWN_MARK) }
@@ -179,7 +181,7 @@ pub fn said_nbt(said: str) -> Vec<u8> {
 /// @derived net/minecraft/server/level/ServerPlayer.sendSystemMessage
 pub fn tell_answer(mut conn: ConnState, said: str) {
     for one in said.split(NEXT_MARK) {
-        if one.is_empty() { continue }
+        if one.is_empty() || one == FAILED_RETURN { continue }
         if one.starts_with(UNKNOWN_MARK) {
             let parts = one.split(UNKNOWN_MARK)
             if parts.len() == 4u64 {
@@ -196,6 +198,7 @@ pub fn tell_answer(mut conn: ConnState, said: str) {
 ///
 /// @derived net/minecraft/server/rcon/RconConsoleSource.sendSystemMessage
 pub fn reply_in_english(said: str) -> str {
+    if said == FAILED_RETURN { return "" }
     let out: str = ""
     for one in said.split(NEXT_MARK) { out.push(english(one)) }
     out
