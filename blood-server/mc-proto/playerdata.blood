@@ -263,6 +263,7 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
     let data = root.value
     if mc_world.compound_int_or(data, "DataVersion", 0) != DROP_IN_DATA_VERSION { books.held_back = "players' things" }
     conn.bukkit_values = bukkit_values_of(data)
+    if data.get_view("RootVehicle") is .Some(t) { conn.saved_vehicle = .Some(t.to_owned()) }
     conn.command_tags = read_command_tags(data)
     load_player_attributes(mut conn, data)
     conn.warnings = WardenWarnings.read(data)
@@ -633,7 +634,7 @@ pub fn player_tags(conn: ConnState, move data: anvil.NbtCompound, mut books: Boo
 /// Does nothing unless the player was loaded from a writable drop-in folder.
 ///
 /// @derived net/minecraft/world/level/storage/PlayerDataStorage.save
-pub fn save_playerdata(conn: ConnState, dir: str, mut books: BookStore) -> bool needs { std.sys.Fs } {
+pub fn save_playerdata(conn: ConnState, dir: str, mut books: BookStore, vehicle: Option<anvil.NbtTag> = .None) -> bool needs { std.sys.Fs } {
     if dir.is_empty() || conn.loaded_slots.len() != PLAYERDATA_SLOTS {
         return false
     }
@@ -650,6 +651,8 @@ pub fn save_playerdata(conn: ConnState, dir: str, mut books: BookStore) -> bool 
     }
 
     root.value = player_tags(conn, move root.value, mut books)
+    if vehicle is .Some(tag) { root.value.set("RootVehicle", tag.clone()) }
+    else if conn.saved_vehicle.is_none() && root.value.find_index("RootVehicle") is .Some(at) { let _ = try root.value.entries.remove(at) }
 
     let raw = anvil.encode_nbt(root)
     let packed = std.compress.gzip.compress(raw.view_of())

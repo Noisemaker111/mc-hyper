@@ -94,6 +94,7 @@ priv fn drop_the_dead(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let rule: bool = host.rules.is_on("keepInventory")
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || !slots[si].conn.is_dead { continue }
+        player_death_loot(mut slots, mut host, si)
         if !(slots[si].conn.death_keeps ?? rule) {
             let stacks = take_carried(mut slots[si].conn)
             if !stacks.is_empty() { drop_at_death(mut slots, mut host, si, stacks.view_of()) }
@@ -357,4 +358,16 @@ priv fn merge_drop(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64) -> 
         if goes < me { me -= 1u64 }
     }
     me
+}
+
+/// The player's own death table is independent of the items carried in their inventory.
+/// @derived net/minecraft/world/entity/LivingEntity.dropFromLootTable
+fn player_death_loot(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64) {
+    if !slots[si].conn.death_loot_due { return }
+    slots[si].conn.death_loot_due = false
+    if !host.rules.is_on("doMobLoot") || slots[si].conn.game_mode == 3 || host.loot.files.is_empty() { return }
+    let ctx = LootContext { rng: host.dice }
+    let table = table_of_any(host.loot, "entities/player")
+    let stacks = host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx)
+    if !stacks.is_empty() { drop_at_death(mut slots, mut host, si, stacks.view_of()) }
 }

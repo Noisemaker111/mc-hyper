@@ -1,0 +1,79 @@
+namespace mc_proto
+
+test "a passenger tree follows a teleport and survives a save without duplicating a rider" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.entity_id = 70001
+        slots[0].conn.username = "hero"
+        slots[0].conn.x = 1.5
+        slots[0].conn.y = 200.0
+        slots[0].conn.z = 1.5
+        let cfg = ServerConfig.default()
+        for line in [
+            "summon pig ~ ~ ~ {Tags:[\"ride\"],UUID:[I;7,7,7,2],NoAI:1b}",
+            "summon zombie ~ ~ ~3 {Tags:[\"guest\"],UUID:[I;7,7,7,3],NoAI:1b}",
+            "ride @e[tag=guest,limit=1] mount @e[tag=ride,limit=1]",
+            "ride @s mount @e[tag=guest,limit=1]",
+            "execute as @e[tag=guest,limit=1] on vehicle run teleport @s 4.5 200 5.5"
+        ] {
+            let (said, _) = execute_admin_command(.Some(0u64), line, cfg, mut slots, mut host)
+            assert !is_refused(said) && host.command_value == .Some(1)
+        }
+        let (bad, _) = execute_admin_command(.Some(0u64), "ride @e[tag=ride,limit=1] mount @e[tag=guest,limit=1]", cfg, mut slots, mut host)
+        assert bad == refused("commands.ride.mount.failure.loop", [])
+        assert host.mech.riders.len() == 1u64
+        let (guest, ride) = host.mech.riders[0]
+        assert slots[0].conn.seated_on == guest
+        let mi = host.mobs.find_index_by_id(guest) ?? 0u64
+        assert host.mobs.mobs.view_of().x[mi] == 4.5
+        assert (host.mobs.mobs.view_of().y[mi] - 200.16875).abs() < 0.000001
+        slots[0].conn.saved_vehicle = root_vehicle(slots[0].conn, host)
+        slots[0].conn.seated_on = 0
+        rejoin_vehicle(mut slots[0].conn, mut host)
+        assert slots[0].conn.seated_on == guest && host.mech.riders.len() == 1u64
+        assert root_of(host, guest) == ride
+        slots[0].conn.saved_vehicle = root_vehicle(slots[0].conn, host)
+        slots[0].conn.seated_on = 0
+        host.release()
+        let next = WorldHost.generate(0, 1u64)
+        next.mobs.next_entity_id = 9000
+        rejoin_vehicle(mut slots[0].conn, mut next)
+        assert next.mech.riders.len() == 1u64
+        assert next.mech.riders[0] == (9001, 9000)
+        assert slots[0].conn.seated_on == 9001
+        next.release()
+    }
+}
+
+test "spectator camera follows the living target and damage reaches its watchers" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot(), empty_session_slot()]
+        for i in 0u64..2u64 {
+            slots[i].active = true
+            slots[i].conn.phase = ConnPhase.Play
+            slots[i].conn.entity_id = 123 + i.to_i32()
+            slots[i].conn.game_mode = 3
+            slots[i].conn.known_mobs = [if i == 0u64 { 1u64 } else { 0u64 }]
+        }
+        let cfg = ServerConfig.default()
+        let id = host.mobs.spawn(mc_tick.MOB_KIND_PIG, 0.5, 200.0, 0.5)
+        let (seen, _) = execute_admin_command(.Some(0u64), "spectate @e[type=pig,limit=1]", cfg, mut slots, mut host)
+        assert !is_refused(seen) && slots[0].conn.camera_eid == id
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.x[0] = 3.5
+        assert follow_camera(mut slots, 0u64, host) && slots[0].conn.x == 3.5
+        slots[0].conn.sneaking = true
+        assert !follow_camera(mut slots, 0u64, host) && slots[0].conn.camera_eid == 0
+        slots[0].conn.tx.clear()
+        let (hurt, _) = execute_admin_command(.Some(0u64), "damage @e[type=pig,limit=1] 3 magic at ~ ~ ~", cfg, mut slots, mut host)
+        assert !is_refused(hurt)
+        assert host.mobs.mobs.view_of().health[0] == 7.0f32
+        assert slots[0].conn.tx.len() > slots[1].conn.tx.len()
+        assert encode_damage_event(id, DAMAGE_TYPE_MAGIC, 0, 0, .Some((1.0, 2.0, 3.0))).len() == encode_damage_event(id, DAMAGE_TYPE_MAGIC, 0, 0).len() + 24u64
+        host.release()
+    }
+}

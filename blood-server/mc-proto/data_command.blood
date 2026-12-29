@@ -389,7 +389,11 @@ fn entity_save_order(move data: anvil.NbtCompound) -> anvil.NbtCompound {
 ///
 /// @derived net/minecraft/world/entity/Entity.saveWithoutId
 priv fn entity_data(p: Picked, slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<anvil.NbtCompound> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
-    if p.player_slot() is .Some(i) { return .Some(player_command_data(slots[i].conn, mut host.books)) }
+    if p.player_slot() is .Some(i) {
+        let data = player_command_data(slots[i].conn, mut host.books)
+        if root_vehicle(slots[i].conn, host) is .Some(vehicle) { data.set("RootVehicle", move vehicle) }
+        return .Some(move data)
+    }
     for r in entity_records(host, p.dim, entity_chunk(p.x, p.z)) {
         if r.entity_num == p.id && mc_world.save_entity_tag(r) is .Compound { compound: c } {
             return .Some(command_record(c, p.among is .Mobs, p.kind, mut host.books))

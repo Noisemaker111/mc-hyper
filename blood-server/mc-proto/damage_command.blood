@@ -32,13 +32,15 @@ fn damage_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host:
     if t.len() > 4u64 && !(t.len() == 8u64 && t[4] == "at" || t[4] == "by" && (t.len() == 6u64 || t.len() == 8u64 && t[6] == "from")) { return unknown_command(line) }
     host.command_value = .Some(0)
     let victim = match one_entity(asker, t[1], slots, host) { .Ok(p) => p, .Err(why) => return why }
+    let origin: Option<(f64, f64, f64)> = .None
     let cause = 0
     let direct = 0
     let killer: Option<u64> = .None
     let dx = 0.0
     let dz = 0.0
     if t.len() > 4u64 && t[4] == "at" {
-        let .Some((x, _, z)) = place_argument(t[5u64..8u64], asker) else { host.command_value = .None; return unknown_command(line) }
+        let .Some((x, y, z)) = place_argument(t[5u64..8u64], asker) else { host.command_value = .None; return unknown_command(line) }
+        origin = .Some((x,y,z))
         dx = x - victim.x
         dz = z - victim.z
     } else if t.len() > 4u64 {
@@ -58,12 +60,13 @@ fn damage_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host:
         let previous = slots[si].conn.health
         let wait = slots[si].conn.hurt_cooldown
         let pending = slots[si].conn.held_damage.len()
-        let died = apply_damage_to_player(mut slots, si, damage.to_f32(), source, cause, "died")
+        let died = apply_damage_to_player(mut slots, si, damage.to_f32(), source, cause, "died", .Some(direct), origin)
+        if died { player_death_loot(mut slots, mut host, si) }
         applied = died || slots[si].conn.health < previous || slots[si].conn.hurt_cooldown > wait || slots[si].conn.held_damage.len() > pending
         if knock && wait == 0u8 && slots[si].conn.hurt_cooldown > 0u8 { shove(mut slots[si].conn, HIT_LIFT, dx, dz) }
     } else if victim.among is .Mobs && host.mobs.find_index_by_id(victim.id) is .Some(mi) {
         let (kx, kz): (f64, f64) = if knock && (dx != 0.0 || dz != 0.0) { knock_from(mut host.chance, dx, dz) } else { (0.0, 0.0) }
-        let hit = MobHit { target_eid: victim.id, dmg: damage.to_f32(), source, cause_eid: cause, direct_eid: direct, kb_x: kx, kb_y: if knock { HIT_LIFT } else { 0.0 }, kb_z: kz }
+        let hit = MobHit { target_eid: victim.id, dmg: damage.to_f32(), source, cause_eid: cause, direct_eid: direct, origin, kb_x: kx, kb_y: if knock { HIT_LIFT } else { 0.0 }, kb_z: kz }
         if host.mob_hits_heard {
             host.held_mob_hits.push(hit)
             applied = true

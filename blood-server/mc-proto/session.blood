@@ -145,6 +145,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
 
     // 7. The chunks in view wait their turn at the end of each tick.
     host.load_unsent_corners(conn.dimension, join_cx, join_cz)
+    rejoin_vehicle(mut conn, mut host)
     let coords = collect_tracked_chunk_coords(join_cx, join_cz, host.chunk_radius)
     conn.sent_chunks.clear()
     conn.pending_chunk_queue.clear()
@@ -1167,6 +1168,10 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
     }
 
     // 4. Reconcile each viewer's `known_mobs` bitset via O(1) word XOR diffing
+    let seated: Set<i32> = Set.new()
+    for si in play_indices.view_of() {
+        if slots[si].conn.seated_on != 0 { let _ = seated.insert(slots[si].conn.seated_on) }
+    }
     let arena_view = host.mob_move_frames.view_of()
     let mv = host.mobs.mobs.view_of()
     for vi in 0u64..n_play {
@@ -1176,6 +1181,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
             slots[viewer_slot].conn.known_mobs.push(0u64)
         }
         host.mob_rem_ids.clear()
+        let mounts: Vec<i32> = []
 
         for w in 0u64..words {
             let new_w: u64 = host.mob_visibility_bits[vi * words + w]
@@ -1208,6 +1214,12 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                 let meta = mob_pairing_packet(host, mi)
                 if !meta.is_empty() { send_packet(mut slots[viewer_slot].conn, S2C_SET_ENTITY_DATA, meta.view_of()) }
                 show_look(mut slots[viewer_slot].conn, host, mi)
+                if !host.mech.riders.is_empty() {
+                    for (rider, mount) in host.mech.riders.view_of() {
+                        if (rider == mv.id[mi] || mount == mv.id[mi]) && !mounts.contains(mount) { mounts.push(mount) }
+                    }
+                }
+                if seated.contains(mv.id[mi]) && !mounts.contains(mv.id[mi]) { mounts.push(mv.id[mi]) }
                 let nature = mob_nature_packet(host, mi)
                 if !nature.is_empty() { send_packet(mut slots[viewer_slot].conn, S2C_SET_ENTITY_DATA, nature.view_of()) }
                 // Someone new to an old mob has its place already; a new mob's first look is for everyone.
@@ -1251,6 +1263,12 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
             slots[viewer_slot].conn.known_mobs[w] = new_w
         }
 
+        // Pair after both entities have been added, whichever pool slot came first.
+        for id in mounts.view_of() {
+            let list = passengers(slots, host, id)
+            let packet = passenger_packet(id, list.view_of())
+            send_packet(mut slots[viewer_slot].conn, S2C_SET_PASSENGERS, packet.view_of())
+        }
         if host.mob_rem_ids.len() > 0u64 {
             encode_remove_entities_into(mut host.mob_pkt_scratch, host.mob_rem_ids.view_of())
             send_packet(mut slots[viewer_slot].conn, S2C_REMOVE_ENTITIES, host.mob_pkt_scratch.view_of())
