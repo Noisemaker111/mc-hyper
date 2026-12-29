@@ -56,13 +56,17 @@ pub enum BlockEntityKind {
     Beehive,
     Structure,
     Vault,
+    Jukebox,
+    Brushable,
+    Jigsaw,
+    CommandBlock,
 }
 
 /// Whether a block holds stacks others may put in or take out.
 pub fn BlockEntityKind.holds_stacks(kind: BlockEntityKind) -> bool {
     match kind {
         .Bed | .EndPortal | .EnderChest | .SculkSensor | .CalibratedSensor | .Shrieker => false,
-        .Sign | .Comparator | .DaylightDetector | .Campfire | .Beacon | .Conduit | .Spawner | .Beehive | .Structure | .Vault => false,
+        .Sign | .Comparator | .DaylightDetector | .Campfire | .Beacon | .Conduit | .Spawner | .Beehive | .Structure | .Vault | .Brushable | .CommandBlock | .Jigsaw => false,
         _ => true,
     }
 }
@@ -99,6 +103,10 @@ pub fn block_entity_kind_id_str(kind: BlockEntityKind) -> str {
         .Spawner => "minecraft:mob_spawner",
         .Beehive => "minecraft:beehive",
         .Structure => "minecraft:structure_block",
+        .Jukebox => "minecraft:jukebox",
+        .Jigsaw => "minecraft:jigsaw",
+        .Brushable => "minecraft:brushable_block",
+        .CommandBlock => "minecraft:command_block",
         .Vault => "minecraft:vault",
     }
 }
@@ -127,6 +135,10 @@ pub fn block_entity_kind_from_id_str(id: str) -> Option<BlockEntityKind> {
         "minecraft:mob_spawner" => .Some(.Spawner),
         "minecraft:beehive" => .Some(.Beehive),
         "minecraft:structure_block" => .Some(.Structure),
+        "minecraft:jukebox" => .Some(.Jukebox),
+        "minecraft:jigsaw" => .Some(.Jigsaw),
+        "minecraft:brushable_block" => .Some(.Brushable),
+        "minecraft:command_block" => .Some(.CommandBlock),
         "minecraft:vault" => .Some(.Vault),
         "minecraft:furnace" => .Some(.Furnace),
         "minecraft:blast_furnace" => .Some(.BlastFurnace),
@@ -180,6 +192,28 @@ pub fn furnace_fuel_burn_ticks(fuel_item_id: i32) -> i16 {
     fuel_ticks(fuel_item_id)
 }
 
+/// @derived net/minecraft/world/level/block/entity/BlastFurnaceBlockEntity.getBurnDuration
+/// @derived net/minecraft/world/level/block/entity/SmokerBlockEntity.getBurnDuration
+priv fn fuel_for(kind: BlockEntityKind, item: i32) -> i16 {
+    let ticks = furnace_fuel_burn_ticks(item)
+    if kind == .BlastFurnace || kind == .Smoker { ticks / 2i16 } else { ticks }
+}
+
+/// Changing the input starts a new recipe. Loading a furnace instead restores the saved
+/// progress and total exactly, including a missing total, which reads as zero.
+///
+/// @derived net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.setItem
+fn LiveBlockEntity.set_slot(mut be: LiveBlockEntity, n: u64, stack: ItemStack, recipes: RecipeBook) {
+    if n == 0u64 && (be.kind == .Furnace || be.kind == .BlastFurnace || be.kind == .Smoker) {
+        let old = be.slots[n]
+        if old.is_empty() != stack.is_empty() || !stack.is_empty() && !same_item(stack, old) {
+            be.cook_time = 0i16
+            be.cook_time_total = if recipes.cooked_in(stack.item_id, be.kind) is .Some(recipe) { recipe.ticks.to_i64().to_i16() } else { 200i16 }
+        }
+    }
+    be.slots[n] = stack
+}
+
 pub struct LiveBlockEntity {
     pub pos: mc_world.BlockPos
     pub kind: BlockEntityKind
@@ -187,6 +221,7 @@ pub struct LiveBlockEntity {
     pub burn_time: i16
     pub burn_duration: i16
     pub cook_time: i16
+    pub brewing_item: i32 = 0
     pub cook_time_total: i16
     /// What a furnace has cooked since it was last emptied, by recipe, and how often.
     pub cooked: Vec<(str, i32)> = []
@@ -230,8 +265,8 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         .Crafter => DISPENSER_SLOT_COUNT,
         .Bookshelf => 6u64,
         .Bed | .EndPortal | .EnderChest | .SculkSensor | .CalibratedSensor | .Shrieker => 0u64,
-        .Lectern | .DecoratedPot => 1u64,
-        .Comparator | .DaylightDetector | .Campfire | .Beacon | .Conduit | .Spawner | .Beehive | .Structure | .Vault => 0u64,
+        .Lectern | .DecoratedPot | .Jukebox => 1u64,
+        .Comparator | .DaylightDetector | .Campfire | .Beacon | .Conduit | .Spawner | .Beehive | .Structure | .Vault | .Brushable | .CommandBlock | .Jigsaw => 0u64,
     }
     let slots = Vec.with_capacity<ItemStack>(n_slots)
     for _ in 0u64..n_slots {
@@ -358,12 +393,21 @@ pub fn BlockEntityStore.hydrate_from_disk(
                 } else { be.slots[sidx] = ItemStack.empty() }
             }
         }
+        if kind == .Brushable || kind == .Jukebox {
+            for e in dbe.kept.view_of() {
+                if kind == .Brushable && e.name == "hit_direction" && e.tag is .Int { v } && v >= 0 && v < 6 { be.busy.brushed_from = v }
+                if kind == .Jukebox && e.name == "ticks_since_song_started" && e.tag is .Long { v } && disc_number(be.slots[0]) is .Some(disc) && v < DISC_VALUES[disc].1 + 20i64 {
+                    be.named.set(e.name.clone(), e.tag.clone())
+                }
+            }
+        }
         if kind == .Crafter { read_crafter(mut be, dbe.kept.view_of()) }
         be.hanging_sign = dbe.id == "minecraft:hanging_sign"
         be.burn_time = dbe.burn_time
-        let fuel_dur: i16 = if be.slots.len() > 1u64 && !be.slots[1].is_empty() { furnace_fuel_burn_ticks(be.slots[1].item_id) } else { 0i16 }
+        let fuel_dur: i16 = if be.slots.len() > 1u64 && !be.slots[1].is_empty() { fuel_for(kind, be.slots[1].item_id) } else { 0i16 }
         be.burn_duration = if fuel_dur > 0i16 { fuel_dur } else if dbe.burn_time > 0i16 { dbe.burn_time } else { 0i16 }
         be.cook_time = dbe.cook_time
+        if kind == .BrewingStand && be.cook_time > 0i16 { be.brewing_item = be.slots[3].item_id }
         if kind == .Lectern {
             be.slots[0] = lectern_book(mut books, be.slots[0])
             let last = page_count(books, be.slots[0]) - 1
@@ -578,14 +622,12 @@ pub fn sync_furnace_data(mut conn: ConnState, window_id: u8, be: LiveBlockEntity
 ///
 /// @derived net/minecraft/server/level/ServerLevel.tickBlockEntities
 pub fn step_furnace_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
-    let active: u64 = step_furnaces_in(mut slots, mut host, DIM_OVERWORLD)
-    // The other dimensions keep their own block entities: each takes the overworld's place in turn.
-    std.mem.swap(mut host.block_entities, mut host.nether.block_entities)
-    active += step_furnaces_in(mut slots, mut host, DIM_NETHER)
-    std.mem.swap(mut host.block_entities, mut host.nether.block_entities)
-    std.mem.swap(mut host.block_entities, mut host.the_end.block_entities)
-    active += step_furnaces_in(mut slots, mut host, DIM_END)
-    std.mem.swap(mut host.block_entities, mut host.the_end.block_entities)
+    let active = 0u64
+    for dim in DIM_OVERWORLD..=DIM_END {
+        host.swap_dim(dim)
+        active += step_furnaces_in(mut slots, mut host, dim)
+        host.swap_dim(dim)
+    }
     active
 }
 
@@ -606,7 +648,7 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
         }
         let kind = host.block_entities.entries[i].kind
         if kind == .BrewingStand {
-            let (b_changed, b_items_changed, spilled) = step_brewing(mut host.block_entities.entries[i])
+            let (b_changed, b_items_changed, spilled, finished) = step_brewing(mut host.block_entities.entries[i])
             if spilled > 0 {
                 let at = host.block_entities.entries[i].pos
                 let drop = host.drops.spawn(mut host.dice, mut host.mobs.next_entity_id, spilled, 1, at.x.to_f64() + 0.5, at.y.to_f64() + 1.0, at.z.to_f64() + 0.5)
@@ -615,9 +657,20 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
             if host.block_entities.entries[i].cook_time > 0i16 { active_count += 1u64 }
 
             let bpos = host.block_entities.entries[i].pos
-            if b_items_changed {
+            if finished {
+                note_level_event(mut host, 1035, bpos, 0)
+            }
+            let stand = get_block_or_air(host, bpos)
+            if block_entity_kind_for_state(stand) is .Some(.BrewingStand) {
+                let next = stand
+                for bottle in 0u64..3u64 {
+                    next = with_flag(next, "has_bottle_${bottle}", !host.block_entities.entries[i].slots[bottle].is_empty())
+                }
+                if next != stand { let _ = put_state(mut host, bpos, next, SET_CLIENTS) }
+            }
+            if b_items_changed || b_changed {
                 host.block_entities.entries[i].dirty_save = true
-                host.mark_chunk_dirty_save_in_dim(dim, bpos.chunk_pos())
+                host.mark_chunk_dirty_save(bpos.chunk_pos())
             }
             if b_changed || b_items_changed {
                 for si in 0u64..slots.len() {
@@ -657,10 +710,6 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
         let recipe: Option<CookRecipe> = if in_st.is_empty() { .None } else { host.books.recipes.cooked_in(in_st.item_id, kind) }
         // Stock takes 200 ticks for what it has no recipe for, whatever the furnace.
         let takes: i16 = if recipe is .Some(r) { r.ticks.to_i64().to_i16() } else { 200i16 }
-        if !in_st.is_empty() && host.block_entities.entries[i].cook_time_total == 0i16 {
-            host.block_entities.entries[i].cook_time_total = takes
-            state_changed = true
-        }
         let can_smelt: bool = match recipe {
             .Some(r) => out_st.is_empty() || same_item(out_st, r.made) && out_st.count + r.made.count <= r.made.limit(),
             .None => false,
@@ -669,7 +718,7 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
         // Ignite fuel when burn_time == 0 and valid smeltable input is waiting
         if host.block_entities.entries[i].burn_time == 0i16 && can_smelt {
             let fuel_st = host.block_entities.entries[i].slots[1]
-            let fuel_ticks: i16 = if fuel_st.is_empty() { 0i16 } else { furnace_fuel_burn_ticks(fuel_st.item_id) }
+            let fuel_ticks: i16 = if fuel_st.is_empty() { 0i16 } else { fuel_for(kind, fuel_st.item_id) }
             if fuel_ticks > 0i16 {
                 host.block_entities.entries[i].burn_time = fuel_ticks
                 host.block_entities.entries[i].burn_duration = fuel_ticks
@@ -688,19 +737,20 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
 
         // Advance smelting progress when lit + smeltable
         if host.block_entities.entries[i].burn_time > 0i16 && can_smelt {
-            if host.block_entities.entries[i].cook_time_total <= 0i16 {
-                host.block_entities.entries[i].cook_time_total = takes
-            }
             active_count += 1u64
             host.block_entities.entries[i].cook_time += 1i16
             state_changed = true
             let total: i16 = host.block_entities.entries[i].cook_time_total
-            if host.block_entities.entries[i].cook_time >= total {
+            if host.block_entities.entries[i].cook_time == total {
+                host.block_entities.entries[i].cook_time_total = takes
                 host.block_entities.entries[i].cook_time = 0i16
                 if recipe is .Some(r) {
                     let name: str = host.books.recipes.names[r.name].clone()
                     let known: Option<u64> = for k in 0u64..host.block_entities.entries[i].cooked.len() { if host.block_entities.entries[i].cooked[k].0 == name { break .Some(k) } } else { .None }
                     if known is .Some(k) { host.block_entities.entries[i].cooked[k].1 += 1 } else { host.block_entities.entries[i].cooked.push((move name, 1)) }
+                    if host.block_entities.entries[i].slots[1].item_id == ITEM_BUCKET && item_name_1211(in_st.item_id) == "wet_sponge" {
+                        host.block_entities.entries[i].slots[1] = ItemStack { item_id: ITEM_WATER_BUCKET, count: 1 }
+                    }
                     host.block_entities.entries[i].slots[0].count -= 1
                     if host.block_entities.entries[i].slots[0].count <= 0 {
                         host.block_entities.entries[i].slots[0] = ItemStack.empty()
@@ -714,30 +764,24 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
                 }
             }
         } else if host.block_entities.entries[i].cook_time > 0i16 {
-            host.block_entities.entries[i].cook_time = 0i16
+            let cooling = host.block_entities.entries[i].burn_time <= 0i16 && (in_st.is_empty() || host.block_entities.entries[i].slots[1].is_empty())
+            let left = std.num.min(host.block_entities.entries[i].cook_time - 2i16, host.block_entities.entries[i].cook_time_total)
+            host.block_entities.entries[i].cook_time = if cooling && left > 0i16 { left } else { 0i16 }
             state_changed = true
         }
 
         let now_lit: bool = host.block_entities.entries[i].burn_time > 0i16
         let bpos = host.block_entities.entries[i].pos
-        if items_changed || (now_lit != was_lit) {
+        if items_changed || state_changed || (now_lit != was_lit) {
             host.block_entities.entries[i].dirty_save = true
-            host.mark_chunk_dirty_save_in_dim(dim, bpos.chunk_pos())
+            host.mark_chunk_dirty_save(bpos.chunk_pos())
         }
 
         // Sync furnace block `lit` state to world & nearby players when transitioning
         if now_lit != was_lit {
-            if (try host.get_block_in_dim(dim, bpos)) is .Ok(cur_st) && mc_world.is_any_furnace_state(cur_st) {
-                let next_st: u32 = mc_world.furnace_with_lit(cur_st, now_lit)
-                if next_st != cur_st {
-                    if (try host.set_block_in_dim(dim, bpos, next_st)) is .Ok(_) {
-                        let upd = encode_block_update(bpos, next_st, host.books.pack.blocks)
-                        for si in 0u64..slots.len() {
-                            if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != dim { continue }
-                            send_packet(mut slots[si].conn, S2C_BLOCK_UPDATE, upd.view_of())
-                        }
-                    }
-                }
+            let cur_st = get_block_or_air(host, bpos)
+            if mc_world.is_any_furnace_state(cur_st) {
+                let _ = put_state(mut host, bpos, mc_world.furnace_with_lit(cur_st, now_lit), 3u32)
             }
         }
 

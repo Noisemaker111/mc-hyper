@@ -1,0 +1,90 @@
+/// A carved pumpkin can finish a snow column or an iron cross in any orientation.
+///
+/// @derived net/minecraft/world/level/block/CarvedPumpkinBlock
+namespace mc_proto
+
+/// Right across the pattern is forward crossed with up. Its rows run down from the head.
+///
+/// @derived net/minecraft/world/level/block/state/pattern/BlockPattern.translateAndRotate
+priv fn pattern_right(forward: u64, up: u64) -> mc_world.BlockPos {
+    let zero = mc_world.BlockPos { x: 0, y: 0, z: 0 }
+    let f = step(zero, forward)
+    let u = step(zero, up)
+    mc_world.BlockPos { x: f.y * u.z - f.z * u.y, y: f.z * u.x - f.x * u.z, z: f.x * u.y - f.y * u.x }
+}
+
+/// The first column starts in the three-block cube extending east, up and south from the pumpkin.
+/// The four corners of the iron pattern must all be air, even when the cross lies on its side.
+///
+/// @derived net/minecraft/world/level/block/state/pattern/BlockPattern.find
+/// @derived net/minecraft/world/level/block/CarvedPumpkinBlock.getOrCreateIronGolemFull
+/// @derived net/minecraft/world/level/block/CarvedPumpkinBlock.getOrCreateSnowGolemFull
+priv fn golem_blocks(host: WorldHost, pos: mc_world.BlockPos, iron: bool) -> Vec<mc_world.BlockPos> {
+    let material = block_named(if iron { "iron_block" } else { "snow_block" })
+    for z in 0i32..3i32 {
+        for y in 0i32..3i32 {
+            for x in 0i32..3i32 {
+                let first = off(pos, x, y, z)
+                let corner = get_block_or_air(host, first)
+                if iron != mc_world.is_air_state(corner) { continue }
+                for forward in DOWN..=EAST {
+                    for up in DOWN..=EAST {
+                        if same_axis(forward, up) { continue }
+                        let right = pattern_right(forward, up)
+                        let head = if iron { off(first, right.x, right.y, right.z) } else { first }
+                        let name = short_name(get_block_or_air(host, head))
+                        if name != "carved_pumpkin" && name != "jack_o_lantern" { continue }
+                        let middle = step(head, opposite(up))
+                        let foot = step(middle, opposite(up))
+                        if get_block_or_air(host, middle) != material || get_block_or_air(host, foot) != material { continue }
+                        if !iron { return [head, middle, foot] }
+                        let last = off(head, right.x, right.y, right.z)
+                        let left_arm = step(first, opposite(up))
+                        let right_arm = step(last, opposite(up))
+                        if get_block_or_air(host, left_arm) != material || get_block_or_air(host, right_arm) != material { continue }
+                        let left_base = step(left_arm, opposite(up))
+                        let right_base = step(right_arm, opposite(up))
+                        if !mc_world.is_air_state(get_block_or_air(host, last)) || !mc_world.is_air_state(get_block_or_air(host, left_base)) || !mc_world.is_air_state(get_block_or_air(host, right_base)) { continue }
+                        return [first, left_arm, left_base, head, middle, foot, last, right_arm, right_base]
+                    }
+                }
+            }
+        }
+    }
+    []
+}
+
+/// Clear the pattern a column at a time and notify neighbours only after the golem exists.
+///
+/// @derived net/minecraft/world/level/block/CarvedPumpkinBlock.trySpawnGolem
+/// @derived net/minecraft/world/level/block/CarvedPumpkinBlock.spawnGolemInWorld
+priv fn form_golem(mut host: WorldHost, pos: mc_world.BlockPos) {
+    if host.tick_sched.dim != DIM_OVERWORLD { return }
+    for iron in [false, true] {
+        let cells = golem_blocks(host, pos, iron)
+        if cells.is_empty() { continue }
+        let .Some(kind) = mc_tick.parse_mob_kind(if iron { "iron_golem" } else { "snow_golem" }) else { return }
+        let foot = cells[if iron { 5u64 } else { 2u64 }]
+        for at in cells.view_of() {
+            let old = get_block_or_air(host, at)
+            let _ = put_state(mut host, at, mc_world.AIR_STATE, SET_CLIENTS)
+            note_level_event(mut host, 2001, at, host.books.pack.blocks.number_sent(old).to_i32())
+        }
+        let id = host.put_mob(kind, foot.x.to_f64() + 0.5, foot.y.to_f64() + 0.05, foot.z.to_f64() + 0.5, 0)
+        if host.mobs.find_index_by_id(id) is .Some(mi) {
+            if iron { set_mob_tag(mut host, mi, "PlayerCreated", anvil.NbtTag.Byte { v: 1i8 }) }
+            let seen = see_mob(mut host, mi)
+            for b in host.mech.people.view_of() {
+                let .Some(si) = b.player else { continue }
+                if b.dim != host.tick_sched.dim { continue }
+                let reach = 5.0 + (mob_width(kind) + b.wide) / 2.0
+                if std.f64.abs(b.x - foot.x.to_f64() - 0.5) >= reach || std.f64.abs(b.z - foot.z.to_f64() - 0.5) >= reach { continue }
+                if b.y >= foot.y.to_f64() + 5.05 + mob_height(kind) || b.y + b.high <= foot.y.to_f64() - 4.95 { continue }
+                host.witnessed.push((si, Feat { trigger: "summoned_entity", who: [("entity", [seen.clone()])] }))
+            }
+        }
+        host.entities_dirty = true
+        for at in cells.view_of() { update_neighbors_at(mut host, at, mc_world.AIR_STATE, NO_SIDE) }
+        return
+    }
+}

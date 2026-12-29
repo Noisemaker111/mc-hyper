@@ -8,7 +8,9 @@ namespace mc_proto
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.onPlace
 priv fn on_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, old: u32, moved: bool) {
     let kind: u16 = update_kind(state)
-    if composter_level(state) == 7 { tick_later(mut host, pos, state, 20i64, 0i8) }
+    if kind == ACTS_CARVED_PUMPKIN && !same_kind(state, old) { return form_golem(mut host, pos) }
+    if kind == ACTS_TURTLE_EGG && eggs_on_sand(host, pos) { note_level_event(mut host, 2012, pos, 15) }
+    if kind == ACTS_COMPOSTER && composter_level(state) == 7 { tick_later(mut host, pos, state, 20i64, 0i8) }
     if is_any_rail(state) {
         if !same_kind(state, old) { rail_placed(mut host, pos, state) }
         let now: u32 = get_block_or_air(host, pos)
@@ -235,8 +237,6 @@ priv fn block_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
         lectern_tick(mut host, pos, state)
     } else if kind == ACTS_FALLING {
         start_fall(mut host, pos, state)
-    } else if composter_level(state) == 7 {
-        ready_composter(mut host, pos, state)
     } else if kind == ACTS_LEAVES {
         measure_leaves(mut host, pos, state)
     } else if kind == ACTS_MAGMA || kind == ACTS_SOUL_SAND {
@@ -514,9 +514,9 @@ priv fn fullness(host: WorldHost, pos: mc_world.BlockPos) -> (f64, u64) {
 ///
 /// @derived net/minecraft/world/level/block/entity/LecternBlockEntity.getRedstoneSignal
 priv fn lectern_signal(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
-    let .Some(at) = host.block_entities.get_index(pos) else { return 0 }
+    let .Some(at) = host.block_entities.get_index(pos) else { return 14 }
     let book: ItemStack = host.block_entities.entries[at].slots[0]
-    if book.is_empty() { return 0 }
+    if book.is_empty() { return 14 }
     let pages: i32 = page_count(host.books, book)
     let read: f32 = if pages > 1 { host.block_entities.entries[at].page.to_f32() / (pages.to_f32() - 1.0f32) } else { 1.0f32 }
     std.f64.floor((read * 14.0f32).to_f64()).to_i32() + 1
@@ -539,7 +539,12 @@ priv fn crafter_signal(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getAnalogOutputSignal
 priv fn analog_signal(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> i32 {
-    if update_kind(state) == ACTS_LECTERN { return lectern_signal(host, pos) }
+    if update_kind(state) == ACTS_LECTERN { return if is_on(state, "has_book") { lectern_signal(host, pos) } else { 0 } }
+    if update_kind(state) == ACTS_COMMAND { return command_success(host, pos) }
+    if update_kind(state) == ACTS_JUKEBOX {
+        let .Some(i) = host.block_entities.get_index(pos) else { return 0 }
+        return if disc_number(host.block_entities.entries[i].slots[0]) is .Some(disc) { DISC_VALUES[disc].0 } else { 0 }
+    }
     if update_kind(state) == ACTS_SCULK || update_kind(state) == ACTS_CALIBRATED {
         if shape_prop(state, "sculk_sensor_phase") != "active" { return 0 }
         let .Some(i) = host.block_entities.get_index(pos) else { return 0 }

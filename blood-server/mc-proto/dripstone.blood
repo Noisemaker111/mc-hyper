@@ -32,7 +32,60 @@ priv fn tip_of(host: WorldHost, pos: mc_world.BlockPos, state: u32, far: i32) ->
 /// Whether a drop falls through a block.
 ///
 /// @derived net/minecraft/world/level/block/PointedDripstoneBlock.canDripThrough
-priv fn drips_through(state: u32) -> bool { mc_world.is_air_state(state) || fluid_of(state).kind == 0u8 && !mc_world.blocks_motion(state) }
+priv fn drips_through(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
+    if mc_world.is_air_state(state) { return true }
+    if fact(host, state, FACT_FULL) || fluid_of(state).kind != 0u8 { return false }
+    // A quarter of a block in the centre must be clear. Signs let a drip through, fences do not.
+    let path = shifted(Box { lo: [0.375, 0.0, 0.375], hi: [0.625, 1.0, 0.625] }, [pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64()])
+    let boxes: Vec<Box> = []
+    push_boxes(mut boxes, host.books.pack.facts, state, pos, false)
+    for b in boxes.view_of() { if overlaps(b, path) { return false } }
+    true
+}
+
+/// By the time a drop is due, the tip, the gap or its supply may have changed.
+///
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.findStalactiteTipAboveCauldron
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.getFluidAboveStalactite
+priv fn dripping_into(host: WorldHost, pos: mc_world.BlockPos) -> u8 {
+    let at = pos
+    for _ in 0u64..10u64 {
+        at = step(at, UP)
+        let state = get_block_or_air(host, at)
+        if free_tip(state, DOWN) && !is_on(state, "waterlogged") {
+            for _ in 0u64..10u64 {
+                at = step(at, UP)
+                let next = get_block_or_air(host, at)
+                if points(next, DOWN) { continue }
+                if short_name(next) == "pointed_dripstone" { return 0u8 }
+                let above = get_block_or_air(host, step(at, UP))
+                if short_name(above) == "mud" && host.tick_sched.dim != DIM_NETHER { return FLUID_WATER }
+                let source = fluid_of(above)
+                return if source.source { source.kind } else { 0u8 }
+            }
+            return 0u8
+        }
+        if !drips_through(host, at, state) { return 0u8 }
+    }
+    0u8
+}
+
+/// @derived net/minecraft/world/level/block/AbstractCauldronBlock.tick
+/// @derived net/minecraft/world/level/block/LayeredCauldronBlock.receiveStalactiteDrip
+/// @derived net/minecraft/world/level/block/CauldronBlock.receiveStalactiteDrip
+priv fn fill_from_tip(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let empty = short_name(state) == "cauldron"
+    if !empty && short_name(state) != "water_cauldron" { return }
+    let fluid = dripping_into(host, pos)
+    let next: u32 = state
+    if fluid == FLUID_WATER {
+        if empty { next = block_named("water_cauldron") }
+        else if number_prop(state, "level") < 3 { next = shape_with(state, "level", "${number_prop(state, "level") + 1}") }
+    } else if empty && fluid == FLUID_LAVA { next = block_named("lava_cauldron") }
+    if state == next { return }
+    let _ = put_state(mut host, pos, next, 3u32)
+    note_level_event(mut host, if fluid == FLUID_WATER { 1047 } else { 1046 }, pos, 0)
+}
 
 /// @derived net/minecraft/world/level/block/PointedDripstoneBlock.randomTick
 priv fn drip(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
@@ -67,7 +120,7 @@ priv fn drip_fluid(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, roll
             tick_later(mut host, at, there, (50 + fell).to_i64(), 0i8)
             return
         }
-        if !drips_through(there) { return }
+        if !drips_through(host, at, there) { return }
     }
 }
 
@@ -99,7 +152,7 @@ priv fn grow_stalagmite(mut host: WorldHost, tip: mc_world.BlockPos) {
         let below: mc_world.BlockPos = step(at, DOWN)
         let floor: u32 = get_block_or_air(host, below)
         if (sturdy(host, floor, UP) || points(floor, UP)) && fluid_of(floor).kind != FLUID_WATER { return grow_tip_of_stone(mut host, below, UP) }
-        if !drips_through(there) { return }
+        if !drips_through(host, at, there) { return }
     }
 }
 

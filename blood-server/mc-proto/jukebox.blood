@@ -1,0 +1,76 @@
+/// A jukebox holds a single item. Its neighbour signal lasts until the song ends,
+/// while its comparator output lasts until the disc comes out.
+///
+/// @derived net/minecraft/world/level/block/entity/JukeboxBlockEntity
+namespace mc_proto
+
+priv const DISC_ELAPSED: str = "ticks_since_song_started"
+
+/// @derived net/minecraft/world/item/JukeboxSong.fromStack
+fn disc_number(stack: ItemStack) -> Option<u64> {
+    if stack.is_empty() { return .None }
+    let key = item_default(stack.item_id, "jukebox_playable.song")
+    if key.is_empty() { return .None }
+    for i in 0u64..DISC_KEYS.len() { if DISC_KEYS[i] == key { return .Some(i) } }
+    .None
+}
+
+/// @derived net/minecraft/world/item/JukeboxSongPlayer.stop
+priv fn stop_disc(mut host: WorldHost, i: u64, pos: mc_world.BlockPos, state: u32) {
+    let .Some(n) = host.block_entities.entries[i].named.find_index(DISC_ELAPSED) else { return }
+    let _ = try host.block_entities.entries[i].named.entries.remove(n)
+    note_level_event(mut host, 1011, pos, 0)
+    update_neighbors_at(mut host, pos, state, NO_SIDE)
+}
+
+/// @derived net/minecraft/world/level/block/entity/JukeboxBlockEntity.setTheItem
+fn disc_changed(mut host: WorldHost, i: u64) {
+    let pos = host.block_entities.entries[i].pos
+    let state = get_block_or_air(host, pos)
+    let item = host.block_entities.entries[i].slots[0]
+    let next = with_flag(state, "has_record", !item.is_empty())
+    let _ = put_state(mut host, pos, next, SET_CLIENTS)
+    if disc_number(item) is .Some(disc) {
+        host.block_entities.entries[i].named.set(DISC_ELAPSED.clone(), anvil.NbtTag.Long { v: 0i64 })
+        note_level_event(mut host, 1010, pos, disc.to_i64().to_i32())
+        update_neighbors_at(mut host, pos, next, NO_SIDE)
+    } else { stop_disc(mut host, i, pos, next) }
+    update_readers(mut host, pos, next)
+    host.block_entities.entries[i].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+}
+
+/// @derived net/minecraft/world/item/JukeboxSongPlayer.tick
+/// @derived net/minecraft/world/item/JukeboxSong.hasFinished
+priv fn tick_disc(mut host: WorldHost, i: u64, pos: mc_world.BlockPos, state: u32) -> bool {
+    if !is_on(state, "has_record") { return false }
+    let .Some(ticks) = pd_int(host.block_entities.entries[i].named, DISC_ELAPSED) else { return false }
+    let .Some(disc) = disc_number(host.block_entities.entries[i].slots[0]) else { return false }
+    if ticks >= DISC_VALUES[disc].1 + 20i64 { stop_disc(mut host, i, pos, state) }
+    else { host.block_entities.entries[i].named.set(DISC_ELAPSED.clone(), anvil.NbtTag.Long { v: ticks + 1i64 }) }
+    true
+}
+
+/// @derived net/minecraft/world/level/block/entity/JukeboxBlockEntity.popOutTheItem
+priv fn eject_disc(mut host: WorldHost, pos: mc_world.BlockPos) {
+    let .Some(i) = host.block_entities.get_index(pos) else { return }
+    let item = host.block_entities.entries[i].slots[0]
+    if item.is_empty() { return }
+    host.block_entities.entries[i].slots[0] = ItemStack.empty()
+    disc_changed(mut host, i)
+    drop_disc(mut host, pos, item, true)
+}
+
+/// The click sends the drop now. When the whole block goes, its caller sends all drops together.
+priv fn drop_disc(mut host: WorldHost, pos: mc_world.BlockPos, item: ItemStack, tell: bool) {
+    if item.is_empty() { return }
+    let offset = [0.0f64; 3]
+    for n in 0u64..3u64 { offset[n] = ((next_float(mut host.dice) - 0.5f32) * 0.7f32).to_f64() }
+    let x = pos.x.to_f64() + 0.5 + offset[0]
+    let y = pos.y.to_f64() + 1.01 + offset[1]
+    let z = pos.z.to_f64() + 0.5 + offset[2]
+    if tell { note_drop(mut host, item, x, y, z); return }
+    host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, item, x, y, z)
+    let _ = host.drops.last_in(host.tick_sched.dim)
+    host.entities_dirty = true
+}
