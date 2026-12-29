@@ -961,17 +961,23 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         "PrepareRamNearestTarget" => {
             if m.brain.known.contains("ram_cooldown_ticks") { return false }
             let has_prey = false
+            let in_range = false
             for s in slots {
                 if s.active && s.conn.phase == ConnPhase.Play && s.conn.game_mode != 3 && s.conn.game_mode != 1 && !s.conn.is_dead {
                     let d2 = far_apart(brain_feet(host, mi), [s.conn.x, s.conn.y, s.conn.z])
-                    if d2 >= 16.0 && d2 <= 49.0 { has_prey = true; break }
+                    if d2 <= 49.0 {
+                        has_prey = true
+                        if d2 >= 16.0 { in_range = true }
+                        break
+                    }
                 }
             }
             if !has_prey {
                 remember_number(mut host, mi, mut m.brain, "ram_cooldown_ticks", 600i64, 0i64)
-            } else {
+            } else if in_range {
                 n.delay = 22
-                m.brain.pose_change = "prepare_ram"
+            } else {
+                n.delay = 200
             }
         },
         "CelebrateVillagersSurvivedRaid" => {
@@ -1203,6 +1209,7 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         "PrepareRamNearestTarget" => {
             if m.brain.known.contains("ram_cooldown_ticks") { return false }
             n.delay -= 1
+            if n.delay == 0 { m.brain.pose_change = "prepare_ram" }
             return n.delay > 0
         },
         "Roar" => {
@@ -1266,7 +1273,7 @@ priv fn end_behavior(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior)
             remember_number(mut host, mi, mut m.brain, "long_jump_cooling_down", cd, 0i64)
         },
         "PrepareRamNearestTarget" => {
-            remember_number(mut host, mi, mut m.brain, "ram_cooldown_ticks", 600i64, 0i64)
+            if n.delay > 0 { remember_number(mut host, mi, mut m.brain, "ram_cooldown_ticks", 600i64, 0i64) }
         },
         "SlideToTargetSink" => if m.brain.known.contains("attack_target") { remember_number(mut host, mi, mut m.brain, "breeze_shoot", 1i64, 60i64) },
         "SleepInBed" => {
