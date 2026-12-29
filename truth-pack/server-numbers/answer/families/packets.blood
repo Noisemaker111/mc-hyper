@@ -540,6 +540,62 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
             packet_wire_out(S2C_TICKING_STEP, payload.view_of(), mut out)
             true
         },
+        "play/to-client/move_entity_pos" => {
+            let id = packet_parse_i32(words, "id")
+            let dx = packet_parse_f64(words, "dx") / 4096.0
+            let dy = packet_parse_f64(words, "dy") / 4096.0
+            let dz = packet_parse_f64(words, "dz") / 4096.0
+            let grounded = asked_word(words, "ground") == "true"
+            let t = Tracked.of(id, Moving { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, grounded }, 1)
+            let sent: Vec<(i32, Vec<u8>)> = []
+            track(mut t, Moving { x: dx, y: dy, z: dz, vx: 0.0, vy: 0.0, vz: 0.0, grounded }, false, mut sent)
+            for (pid, body) in sent.view_of() {
+                if pid == S2C_MOVE_ENTITY_POS {
+                    packet_wire_out(pid, body.view_of(), mut out)
+                    return true
+                }
+            }
+            false
+        },
+        "play/to-client/move_entity_rot" => {
+            let id = packet_parse_i32(words, "id")
+            let yaw = (packet_parse_f64(words, "yaw") * 360.0 / 256.0).to_f32()
+            let pitch = (packet_parse_f64(words, "pitch") * 360.0 / 256.0).to_f32()
+            let grounded = asked_word(words, "ground") == "true"
+            let t = Tracked.of(id, Moving { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, grounded }, 1)
+            t.ticks = 1
+            let sent: Vec<(i32, Vec<u8>)> = []
+            track(mut t, Moving { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, yaw, pitch, grounded }, false, mut sent)
+            for (pid, body) in sent.view_of() {
+                if pid == S2C_MOVE_ENTITY_ROT {
+                    packet_wire_out(pid, body.view_of(), mut out)
+                    return true
+                }
+            }
+            false
+        },
+        "play/to-client/player_combat_kill" => {
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            slots[1u64].conn.tx.clear()
+            slots[1u64].conn.entity_id = packet_parse_i32(words, "id")
+            slots[1u64].conn.death_said = .Some(asked_word(words, "text"))
+            slots[1u64].conn.dies_untold = false
+            tell_death(mut slots, 1u64, 0, 0, "")
+            packet_find_frame(slots[1u64].conn.tx.view_of(), S2C_PLAYER_COMBAT_KILL, mut out)
+        },
+        "play/to-client/set_carried_item" => {
+            let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            conn.held_slot = packet_parse_i32(words, "slot").to_i16()
+            emit_play_join_burst(mut conn, ServerConfig.default(), mut host)
+            packet_find_frame(conn.tx.view_of(), S2C_SET_HELD_ITEM, mut out)
+        },
+        "play/to-client/set_equipment" => {
+            let st: Vec<ItemStack> = [ItemStack { item_id: 838, count: 1 }]
+            let sl: Vec<u8> = [0u8]
+            let payload = encode_equipment_pairs(42, sl.view_of(), st.view_of(), host.books)
+            packet_wire_out(S2C_SET_EQUIPMENT, payload.view_of(), mut out)
+            true
+        },
         _ => false,
     }
 }
@@ -595,6 +651,16 @@ priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut hos
         "configuration/to-server/select_known_packs" => {
             let .Ok(has_core) = try client_selected_vanilla_core_pack(payload) else { return false }
             out.push_str("core=${if has_core { "true" } else { "false" }}")
+            true
+        },
+        "configuration/to-server/cookie_response" => {
+            let cfg = ServerConfig.default()
+            let shared = build_shared_payloads()
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.ConfigWaitKnownPacks
+            let .Ok(_) = try handle_config(mut c, packet_id, payload, cfg, shared, mut host, mut actions) else { return false }
+            if !c.should_close { return false }
+            out.push_str("ok=true")
             true
         },
         "configuration/to-server/finish_configuration" => {
