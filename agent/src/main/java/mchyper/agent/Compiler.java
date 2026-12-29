@@ -1,5 +1,5 @@
-// Keeps HotSpot's optimising compiler (C2) focused on genuine hot inner loops with a tight graph budget,
-// while keeping C2 off loaders, Mixin, codecs, DFU, replaced vanilla methods, Hyper* JNI glue, and cold mod/worldgen code.
+// Keeps HotSpot's optimising compiler (C2) focused on genuine hot gameplay & bridge inner loops with a tight graph budget,
+// while keeping C2 off loaders, Mixin, codecs, DFU, replaced vanilla methods, shadow/setup checks, and cold mod init code.
 // HotSpot's C1 native compiler still compiles everything else in a fraction of the CPU.
 package mchyper.agent;
 
@@ -11,7 +11,7 @@ import javax.management.ObjectName;
 final class Compiler {
     private Compiler() {}
 
-    /** Replaced vanilla methods/classes that only run on 1-in-64 shadow checks or cold fallbacks: never waste C2 on them. */
+    /** Replaced vanilla methods/classes and cold shadow/setup methods: never waste C2 on them. */
     private static final String[] REPLACED = {
         "net/minecraft/world/level/levelgen/DensityFunctions*.*",
         "net/minecraft/world/level/levelgen/NoiseChunk*.*",
@@ -30,10 +30,33 @@ final class Compiler {
         "net/minecraft/world/level/lighting/SkyLightEngine.propagateIncrease",
         "net/minecraft/world/level/pathfinder/PathFinder.findPath",
         "net/minecraft/world/level/chunk/PalettedContainer.pack",
-        "net/minecraft/world/level/material/FlowingFluid.getSpread"
+        "net/minecraft/world/level/material/FlowingFluid.getSpread",
+        "mchyper/bridge/Terrain.probe",
+        "mchyper/bridge/Terrain.compile",
+        "mchyper/bridge/Terrain.check",
+        "mchyper/bridge/Terrain$World.*",
+        "mchyper/bridge/Light$Ops.*",
+        "mchyper/bridge/Light.field",
+        "mchyper/bridge/Light.method",
+        "mchyper/bridge/Light.start",
+        "mchyper/bridge/BiomeSampler.compile",
+        "mchyper/bridge/BiomeSampler.check",
+        "mchyper/bridge/ClimateTree.flatten",
+        "mchyper/bridge/ClimateTree.walk",
+        "mchyper/bridge/Shadow.report",
+        "mchyper/bridge/Shadow.mismatch",
+        "*Hyper*.sampled",
+        "*Hyper*.verify",
+        "*Hyper*.check",
+        "*Hyper*.same",
+        "*Hyper*.differs",
+        "*HyperSurface$Builder.*",
+        "*HyperSurface$World.*",
+        "*HyperTick.build",
+        "*HyperTick.list"
     };
 
-    /** Hot core runtime packages that genuinely benefit from C2 (with a tight node budget; heavy SIMD runs in Blood). */
+    /** Hot core runtime & bridge packages that genuinely benefit from C2 (tight node budget; heavy SIMD runs in Blood). */
     private static final String[] HOT_C2 = {
         "java/lang/*.*",
         "java/util/*.*",
@@ -43,20 +66,44 @@ final class Compiler {
         "net/minecraft/core/BlockPos*.*",
         "net/minecraft/util/Mth.*",
         "net/minecraft/util/SimpleBitStorage.*",
+        "net/minecraft/resources/ResourceLocation*.*",
+        "net/minecraft/nbt/*.*",
+        "net/minecraft/network/FriendlyByteBuf.*",
+        "net/minecraft/network/VarInt.*",
+        "net/minecraft/network/HyperWire.*",
         "net/minecraft/world/phys/*.*",
         "net/minecraft/world/entity/*.*",
         "net/minecraft/world/level/Level.*",
         "net/minecraft/world/level/chunk/*.*",
         "net/minecraft/world/level/block/*.*",
+        "net/minecraft/world/level/levelgen/HyperFill.*",
+        "net/minecraft/world/level/levelgen/HyperSurface.*",
         "net/minecraft/server/level/ServerLevel.*",
         "net/minecraft/server/level/ServerChunkCache.*",
         "net/minecraft/server/level/ChunkMap.*",
+        "net/minecraft/server/level/HyperTick.*",
+        "net/minecraft/class_1297.*",
+        "net/minecraft/class_1937.*",
+        "net/minecraft/class_2338*.*",
+        "net/minecraft/class_238.*",
+        "net/minecraft/class_2818.*",
+        "net/minecraft/class_2826.*",
+        "net/minecraft/class_2841.*",
+        "net/minecraft/class_3218.*",
+        "net/minecraft/class_3532.*",
         "mchyper/bridge/Shadow.sample",
-        "mchyper/bridge/Terrain.next",
+        "mchyper/bridge/Terrain.*",
         "mchyper/bridge/ClimateTree.find",
         "mchyper/bridge/BiomeSampler.sample",
+        "mchyper/bridge/Moves.*",
+        "mchyper/bridge/Collide.*",
+        "mchyper/bridge/Nears.*",
+        "mchyper/bridge/Ticks.*",
+        "mchyper/bridge/Light.*",
         "mchyper/bridge/NbtOut.*",
-        "mchyper/bridge/NbtIn.*"
+        "mchyper/bridge/NbtIn.*",
+        "mchyper/bridge/HyperDeflater.*",
+        "mchyper/bridge/HyperInflater.*"
     };
 
     /** On a thread of its own: Java's management classes take a moment to load, and nothing waits for this. */
@@ -82,12 +129,12 @@ final class Compiler {
             Writer w = new OutputStreamWriter(new FileOutputStream(f), "UTF-8");
             try {
                 // First-match wins in HotSpot:
-                // 1. Replaced vanilla methods (shadow-only): C2 excluded.
-                // 2. Genuine hot core runtime packages: C2 enabled with tight node budget (8000) & no SuperWord vectorization.
-                // 3. Everything else (loaders, Mixin, DFU, codecs, registries, cold mod/worldgen/Hyper glue): C1 native only.
+                // 1. Replaced vanilla & shadow/setup methods: C2 excluded.
+                // 2. Genuine hot core gameplay & bridge packages: C2 enabled with tight node budget (15000) & no SuperWord vectorization.
+                // 3. Everything else (loaders, Mixin, DFU, codecs, registries, cold mod init/glue): C1 native only.
                 w.write("["
                     + "{match: [" + list(REPLACED) + "], c2: {Exclude: true}}, "
-                    + "{match: [" + list(HOT_C2) + "], c2: {MaxNodeLimit: 8000, Vectorize: false}}, "
+                    + "{match: [" + list(HOT_C2) + "], c2: {MaxNodeLimit: 15000, Vectorize: false}}, "
                     + "{match: [\"*.*\"], c2: {Exclude: true}}"
                     + "]\n");
             } finally { w.close(); }
