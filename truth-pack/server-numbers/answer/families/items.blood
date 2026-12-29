@@ -142,6 +142,37 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     host.drops = ItemDropPool.new()
     let st = ItemStack { item_id: id, count: 1 }
     let seen: Map<str, str> = Map.new<str, str>()
+    if asks == "item-asProjectile" {
+        let dir = match asked_word(words, "way") {
+            "up" => [0i32, 1i32, 0i32], "south" => [0i32, 0i32, 1i32],
+            _ => { out.push_byte(63u8); return },
+        }
+        let x = ASKED_X.to_f64() + 0.5
+        let y = ASKED_Y.to_f64()
+        let z = ASKED_Z.to_f64() + 0.5
+        let .Some(shot) = as_projectile(st, DIM_OVERWORLD, [x, y + 1.0, z], dir, mut host.dice) else { out.push_byte(63u8); return }
+        let saved = projectile_record(shot, host.books, [])
+        let .Compound { compound } = mc_world.save_entity_tag(saved) else { out.push_byte(63u8); return }
+        let state: Map<str, str> = Map.new<str, str>()
+        for e in compound.entries.view_of() {
+            if e.name != "id" && e.name != "UUID" && e.name != "Pos" && e.name != "Rotation" { asked_flat_one(e.name.clone(), e.tag, mut state) }
+        }
+        state.insert("x", asked_number(shot.x - x))
+        state.insert("y", asked_number(shot.y - y))
+        state.insert("z", asked_number(shot.z - z))
+        if shown_projectile(shot) is .Some(item) { state.insert("told.8", asked_stack(item, host.books.extras)) }
+        let keys: Vec<str> = []
+        for k in state.keys_view() { keys.push(k.clone()) }
+        keys.sort()
+        let values: Vec<str> = []
+        for k in keys.view_of() { values.push("$k=${state.lookup(k) ?? ""}") }
+        let kind = shot_name(shot)
+        seen.insert("answer", "$kind:${std.text.join(values, ",")}")
+        seen.insert("came", "$kind@${asked_number(shot.x - x)},${asked_number(shot.y - y)},${asked_number(shot.z - z)}")
+        seen.insert("flies", "${asked_number(shot.vx)},${asked_number(shot.vy)},${asked_number(shot.vz)}")
+        asked_say(seen, mut out)
+        return
+    }
     if asks == "item-getUseDuration" {
         let quick: i32 = (std.num.parse_i64(asked_word(words, "quick_charge")) catch { _ => 0i64 }).to_i32()
         seen.insert("answer", "${held_ticks(id, quick)}")
@@ -247,7 +278,7 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
 }
 
 fn Asking.route_items(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
-    if thing.starts_with("item-releaseUsing/") || thing.starts_with("item-interactLivingEntity/") || thing.starts_with("item/") || thing.starts_with("item-use/") || thing.starts_with("item-getUseDuration/") || thing.starts_with("item-finishUsingItem/") || thing.starts_with("item-canAttackBlock/") || thing.starts_with("item-hurtEnemy/") || thing.starts_with("item-postHurtEnemy/") || thing.starts_with("item-onDestroyed/") || thing.starts_with("item-updateCustomBlockEntityTag/") {
+    if thing.starts_with("item-asProjectile/") || thing.starts_with("item-releaseUsing/") || thing.starts_with("item-interactLivingEntity/") || thing.starts_with("item/") || thing.starts_with("item-use/") || thing.starts_with("item-getUseDuration/") || thing.starts_with("item-finishUsingItem/") || thing.starts_with("item-canAttackBlock/") || thing.starts_with("item-hurtEnemy/") || thing.starts_with("item-postHurtEnemy/") || thing.starts_with("item-onDestroyed/") || thing.starts_with("item-updateCustomBlockEntityTag/") {
         a.answer_item(mut host, mut slots, mut out, thing)
         return true
     }
