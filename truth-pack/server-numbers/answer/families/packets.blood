@@ -321,6 +321,30 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
             packet_wire_out(S2C_BLOCK_UPDATE, payload.view_of(), mut out)
             true
         },
+        "play/to-client/animate" => {
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            slots[1u64].conn.entity_id = 42
+            slots[1u64].conn.tx.clear()
+            send_animate_self_and_watchers(mut slots, 1u64, 1u8)
+            packet_first_frame(slots[1u64].conn.tx.view_of(), mut out)
+        },
+        "play/to-client/container_close" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.open_container_kind = CONTAINER_PACK
+            c.open_window_id = packet_parse_i32(words, "window").to_u8()
+            let _ = next_window(mut c)
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/container_set_content" => {
+            let payload = encode_container_set_content(1u8, 1, [], ItemStack.empty(), host.books)
+            packet_wire_out(S2C_CONTAINER_SET_CONTENT, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/update_attributes" => {
+            let payload = attributes_packet(1, [])
+            packet_wire_out(S2C_UPDATE_ATTRIBUTES, payload.view_of(), mut out)
+            true
+        },
         "play/to-client/boss_event" => {
             let payload = encode_boss_event_remove(packet_uuid_a().view_of())
             packet_wire_out(S2C_BOSS_EVENT, payload.view_of(), mut out)
