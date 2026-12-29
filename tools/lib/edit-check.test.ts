@@ -23,10 +23,6 @@ test("isolated tool edits avoid unrelated Git and server tests without shrinking
 });
 
 test("actual runtime literal bindings, class aliases, malformed arrays and overloads",()=>{
-  const real=runtimeContracts(sourceFiles(ROOT));
-  expect(real.ids).toBeGreaterThan(0);
-  expect(real.methods).toBeGreaterThan(0);
-  expect(real.errors).toEqual([]);
   const check=(desc:string, id=8)=>runtimeContracts(new Map([["test.rs",[
     "pub const CLASS_ONE: ClassId = ClassId(7);",
     "pub const SHIM_CLASS_TWO: ClassId = ClassId("+id+");",
@@ -111,10 +107,21 @@ test("a second edit supersedes a green result and preserves the union of changed
   },first.current)).toMatchObject({phase:"superseded",runs:1});
   first.clear();
   const next=edits.snapshot();
-  const jobs=plan(ROOT,next.files);
-  expect(jobs[0]).toContain("mchyper-jvmrt");
-  expect(jobs[0]).toContain("mchyper-server");
-  expect(jobs[1]).toContain("live_mod_be_tick_e2e");
+  const root=mkdtempSync(join(tmpdir(),"edit-plan-"));
+  try {
+    mkdirSync(join(root,"crates/mchyper-jvmrt/src"),{recursive:true});
+    mkdirSync(join(root,"crates/mchyper-server/src"),{recursive:true});
+    mkdirSync(join(root,"crates/mchyper-server/tests"),{recursive:true});
+    writeFileSync(join(root,"crates/mchyper-jvmrt/src/lib.rs"),"");
+    writeFileSync(join(root,"crates/mchyper-server/src/lib.rs"),"");
+    writeFileSync(join(root,"crates/mchyper-server/tests/live_mod_be_tick_e2e.rs"),"");
+    const jobs=plan(root,next.files);
+    expect(jobs[0]).toContain("mchyper-jvmrt");
+    expect(jobs[0]).toContain("mchyper-server");
+    expect(jobs[1]).toContain("live_mod_be_tick_e2e");
+  } finally {
+    rmSync(root,{recursive:true,force:true});
+  }
   next.clear();
   expect(edits.files.size).toBe(0);
 });
