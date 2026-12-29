@@ -20,6 +20,8 @@ Set `resource-pack` to the URL that clients should fetch. The server sends the c
 
 ### Signing in
 
+For clients on other versions, the server translates queued replies before reading their packet numbers, even when a tick flushes output between two parts of a reply.
+
 Login follows stock's: a key request, an AES-128/CFB8 connection, `hasJoined` on `sessionserver.mojang.com`, the profile and skin it names, compression, then the whitelist, player and address bans and the player limit, each refusing in stock's words. `prevent-proxy-connections`, `accepts-transfers` and `enable-status` are read; the server reads `whitelist.json`, `banned-players.json`, `banned-ips.json` and `ops.json` at startup. Without a server folder, `--online-mode true` turns it on; `--session-host` asks another service. Releases 1.8 to 26.4.1 sign in through Refract, except a 1.19 to 1.19.2 client that signs its reply.
 
 **Never tried with a real account.** It is checked against Mojang's own network classes and a made-up session service (`sign-in/`), and HTTPS to Mojang is Blood's TLS 1.3, which its authors call early and unaudited.
