@@ -169,9 +169,15 @@ pub fn LootData.read_jar(mut data: LootData, path: str) -> u64 needs { std.sys.F
 
 /// @derived net/minecraft/world/RandomSequence.createSequence
 @overflow(wrap)
-priv fn LootData.new_sequence(data: LootData, id: str) -> worldgen.Xoroshiro128PlusPlus {
-    let (lo, hi): (u64, u64) = if data.by_name { worldgen.md5_seed_from_hash_of(id) } else { (0u64, 0u64) }
-    let base: u64 = (if data.by_world { data.world_seed } else { 0u64 }) ^ data.salt.to_i64().to_u64() ^ worldgen.SILVER_RATIO_64
+fn LootData.new_sequence(data: LootData, id: str) -> worldgen.Xoroshiro128PlusPlus {
+    data.sequence_with(id, data.salt, data.by_world, data.by_name)
+}
+
+/// @derived net/minecraft/world/RandomSequences.createSequence
+@overflow(wrap)
+fn LootData.sequence_with(data: LootData, id: str, salt: i32, by_world: bool, by_name: bool) -> worldgen.Xoroshiro128PlusPlus {
+    let (lo, hi): (u64, u64) = if by_name { worldgen.md5_seed_from_hash_of(id) } else { (0u64, 0u64) }
+    let base: u64 = (if by_world { data.world_seed } else { 0u64 }) ^ salt.to_i64().to_u64() ^ worldgen.SILVER_RATIO_64
     worldgen.Xoroshiro128PlusPlus.from_pair(worldgen.mix_stafford_13(base ^ lo), worldgen.mix_stafford_13((base + worldgen.GOLDEN_RATIO_64) ^ hi))
 }
 
@@ -195,7 +201,8 @@ pub fn LootData.load_sequences(mut data: LootData, world_dir: str) needs { std.s
 ///
 /// @derived net/minecraft/world/RandomSequences.save
 pub fn LootData.save_sequences(data: LootData, world_dir: str) -> bool needs { std.sys.Fs } {
-    if world_dir.is_empty() || data.sequences.is_empty() { return true }
+    // An empty map after a reset must replace the old file, including the new seed defaults.
+    if world_dir.is_empty() { return true }
     let all = anvil.NbtCompound.new()
     for id in data.sequences.keys_view() {
         let .Some(at) = data.sequences.lookup(id) else { continue }

@@ -27,11 +27,6 @@ priv const ATTR_FOLLOW_RANGE: i32 = 12
 priv const ATTR_JUMP_STRENGTH: i32 = 14
 priv const ATTR_REINFORCEMENTS: i32 = 26
 
-/// The attributes by number.
-///
-/// @derived net/minecraft/world/entity/ai/attributes/Attributes
-priv const ATTRIBUTE_NAMES: str = "generic.armor generic.armor_toughness generic.attack_damage generic.attack_knockback generic.attack_speed player.block_break_speed player.block_interaction_range generic.burning_time generic.explosion_knockback_resistance player.entity_interaction_range generic.fall_damage_multiplier generic.flying_speed generic.follow_range generic.gravity generic.jump_strength generic.knockback_resistance generic.luck generic.max_absorption generic.max_health player.mining_efficiency generic.movement_efficiency generic.movement_speed generic.oxygen_bonus generic.safe_fall_distance generic.scale player.sneaking_speed zombie.spawn_reinforcements generic.step_height player.submerged_mining_speed player.sweeping_damage_ratio generic.water_movement_efficiency"
-
 /// One change to one attribute: added to the base (0), adding a share of that sum (1), or multiplying the total (2).
 ///
 /// @derived net/minecraft/world/entity/ai/attributes/AttributeModifier
@@ -117,7 +112,7 @@ pub fn attribute_value(changes: Vec<AttributeChange>, attribute: i32, base: f64)
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.handleEquipmentChanges
 pub fn player_changes(conn: ConnState) -> Vec<AttributeChange> {
-    let out: Vec<AttributeChange> = []
+    let out = conn.permanent_changes.clone()
     gear_changes(mut out, conn)
     for c in conn.enchanted.view_of() { out.push(c.clone()) }
     for h in conn.holding.view_of() { for c in h.changes.view_of() { out.push(c.clone()) } }
@@ -187,8 +182,9 @@ pub fn step_player_attributes(mut slots: Vec<SessionSlot>, si: u64) {
         let touched: bool = for c in changes.view_of() { if c.attribute == id { break true } } else { false }
         // These four exist from the start, the others once something has changed them.
         let from_start: bool = id == ATTR_BLOCK_REACH || id == ATTR_ENTITY_REACH || id == ATTR_MOVEMENT_SPEED || id == ATTR_OXYGEN_BONUS
-        if !from_start && !touched && slots[si].conn.shown_attributes[i].is_empty() { continue }
-        let now: Vec<u8> = attribute_bytes(changes, id, PLAYER_BASES_1211[i])
+        let base = player_base(slots[si].conn, id, PLAYER_BASES_1211[i])
+        if !from_start && !touched && base == PLAYER_BASES_1211[i] && slots[si].conn.shown_attributes[i].is_empty() { continue }
+        let now: Vec<u8> = attribute_bytes(changes, id, base)
         if now == slots[si].conn.shown_attributes[i] { continue }
         told.push(now.clone())
         slots[si].conn.shown_attributes[i] = move now
@@ -276,4 +272,40 @@ pub fn mob_attributes_packet(host: WorldHost, mi: u64) -> Vec<u8> {
     if mob_is_wet(host, mi) { rows.push(attribute_bytes(changes, ATTR_OXYGEN_BONUS, 0.0)) }
     for row in more.view_of() { rows.push(row.clone()) }
     attributes_packet(eid, rows)
+}
+
+/// The saved list can include pack attributes the server has never seen.
+/// Keep it intact and only cache values understood by the current registry.
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeMap.load
+fn load_player_attributes(mut conn: ConnState, tags: anvil.NbtCompound) {
+    conn.own_attributes = anvil.NbtCompound.new()
+    conn.own_bases.clear()
+    conn.permanent_changes.clear()
+    let .Some(.List { list }) = tags.get_view("attributes") else { return }
+    conn.own_attributes.push("attributes", anvil.NbtTag.List { list: list.clone() })
+    for (attr, normal) in PLAYER_DEFAULTS {
+        if own_attribute(tags, attr, mut conn.permanent_changes) is .Some(base) && base != normal {
+            conn.own_bases.push((attr, base))
+        }
+    }
+}
+
+fn player_base(conn: ConnState, attribute: i32, normal: f64) -> f64 {
+    for (id, value) in conn.own_bases.view_of() { if id == attribute { return value } }
+    normal
+}
+
+/// @derived net/minecraft/world/entity/ai/attributes/RangedAttribute.sanitizeValue
+fn bounded_attribute(id: i32, value: f64) -> f64 {
+    let (low, high) = ATTRIBUTE_LIMITS[id.to_u64()]
+    if value != value { low } else { std.num.clamp(value, low, high) }
+}
+
+fn player_value(conn: ConnState, attribute: i32, normal: f64) -> f64 {
+    bounded_attribute(attribute, attribute_value(player_changes(conn), attribute, player_base(conn, attribute, normal)))
+}
+
+fn player_max_health(conn: ConnState) -> f32 {
+    if conn.own_bases.is_empty() && conn.permanent_changes.is_empty() && conn.effects.is_empty() && conn.enchanted.is_empty() && conn.holding.is_empty() { return 20.0f32 }
+    player_value(conn, ATTR_MAX_HEALTH, 20.0).to_f32()
 }

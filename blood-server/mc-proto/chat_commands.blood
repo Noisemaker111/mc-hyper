@@ -149,7 +149,7 @@ pub fn coordinate(token: str, base: f64, middle: bool) -> Option<f64> {
 /// reply, since everybody hears it.
 ///
 /// @derived net/minecraft/commands/Commands.performCommand
-pub fn chat_command(source: Asker, line: str, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<str> needs { std.sys.Clock } {
+pub fn chat_command(source: Asker, line: str, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let actor = source.who
     let head: str = tokens[0]
     if head == "say" || head == "me" {
@@ -165,17 +165,13 @@ pub fn chat_command(source: Asker, line: str, tokens: [str], mut slots: Vec<Sess
     if head == "msg" || head == "tell" || head == "w" { return .Some(whisper(source, line, tokens, mut slots, mut host)) }
     if head == "tellraw" {
         if tokens.len() < 3u64 { return .Some("Usage: /tellraw <targets> <message>") }
-        let targets = match players_named(slots, tokens[1], actor, host) {
-            .Ok(found) => found.clone(),
-            .Err(why) => return .Some(why.clone()),
+        let targets = match command_players(source, tokens[1], false, line, slots, mut host) {
+            .Ok(found) => found, .Err(why) => return .Some(why),
         }
-        let words: str = after_words(line, 2u64)
-        let .Some(packet) = component_wire(words) else { return .Some("Invalid chat component: $words") }
-        packet.push(0u8) // in the chat, not above the hotbar
-        for who in targets.view_of() { send_packet(mut slots[who].conn, S2C_SYSTEM_CHAT, packet.view_of()) }
+        if show_text(source, targets.view_of(), line, after_words(line, 2u64), S2C_SYSTEM_CHAT, mut slots, mut host) is .Some(why) { return .Some(why) }
         return .Some("")
     }
-    if head == "title" { return .Some(title_command(actor, line, tokens, mut slots, host)) }
+    if head == "title" { return .Some(title_command(source, line, tokens, mut slots, mut host)) }
     if head == "playsound" || head == "stopsound" {
         let which = if head == "playsound" { 3u64 } else { 1u64 }
         if which < tokens.len() && selects_nonplayers(tokens[which]) { return .Some(argument_failure("", line, "argument.player.entities", [])) }
@@ -227,22 +223,21 @@ priv fn whisper(source: Asker, line: str, tokens: [str], mut slots: Vec<SessionS
 /// `/title <targets> title|subtitle|actionbar|times|clear|reset`.
 ///
 /// @derived net/minecraft/server/commands/TitleCommand.register
-priv fn title_command(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str {
+priv fn title_command(source: Asker, line: str, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let usage: str = "Usage: /title <targets> <title|subtitle|actionbar <text>|times <in> <stay> <out>|clear|reset>"
     if tokens.len() < 3u64 { return usage }
-    let targets = match players_named(slots, tokens[1], actor, host) {
-        .Ok(found) => found.clone(),
-        .Err(why) => return why.clone(),
+    let targets = match command_players(source, tokens[1], false, line, slots, mut host) {
+        .Ok(found) => found, .Err(why) => return why,
     }
     let kind: str = tokens[2]
     let packet: Vec<u8> = []
-    let (id, one, many): (i32, str, str) = match kind {
-        "title" => (S2C_SET_TITLE, "Showing new title for %", "Showing new title for % players"),
-        "subtitle" => (S2C_SET_SUBTITLE, "Showing new subtitle for %", "Showing new subtitle for % players"),
-        "actionbar" => (S2C_SET_ACTION_BAR, "Showing new actionbar title for %", "Showing new actionbar title for % players"),
-        "times" => (S2C_SET_TITLE_TIMES, "Changed title display times for %", "Changed title display times for % players"),
-        "clear" => (S2C_CLEAR_TITLES, "Cleared titles for %", "Cleared titles for % players"),
-        "reset" => (S2C_CLEAR_TITLES, "Reset title options for %", "Reset title options for % players"),
+    let (id, key): (i32, str) = match kind {
+        "title" => (S2C_SET_TITLE, "show.title"),
+        "subtitle" => (S2C_SET_SUBTITLE, "show.subtitle"),
+        "actionbar" => (S2C_SET_ACTION_BAR, "show.actionbar"),
+        "times" => (S2C_SET_TITLE_TIMES, "times"),
+        "clear" => (S2C_CLEAR_TITLES, "cleared"),
+        "reset" => (S2C_CLEAR_TITLES, "reset"),
         _ => return usage,
     }
     if id == S2C_CLEAR_TITLES {
@@ -256,12 +251,11 @@ priv fn title_command(actor: Option<u64>, line: str, tokens: [str], mut slots: V
         }
         packet = std.bytes.Bytes.into_vec(move out)
     } else {
-        let words: str = after_words(line, 3u64)
-        let .Some(text) = component_wire(words) else { return "Invalid chat component: $words" }
-        packet = text.clone()
+        if show_text(source, targets.view_of(), line, after_words(line, 3u64), id, mut slots, mut host) is .Some(why) { return why }
     }
-    for who in targets.view_of() { send_packet(mut slots[who].conn, id, packet.view_of()) }
-    told_of(slots, targets.view_of(), one, many)
+    if !packet.is_empty() { for who in targets.view_of() { send_packet(mut slots[who].conn, id, packet.view_of()) } }
+    host.command_value = .Some(targets.len().to_i32())
+    told_each(slots, targets.view_of(), "commands.title.$key", ["%"])
 }
 
 /// @derived net/minecraft/sounds/SoundSource.getName
