@@ -80,6 +80,7 @@ priv const RABBIT_GARDEN: u8 = 99u8
 priv const STRIDER_LAVA: u8 = 100u8
 priv const PUFFER_PUFF: u8 = 101u8
 priv const FOX_PERCH: u8 = 102u8
+priv const VEX_RANDOM: u8 = 103u8
 
 priv fn approach_goal(class: str) -> u8 {
     match class {
@@ -162,6 +163,7 @@ priv fn approach_goal(class: str) -> u8 {
         "Strider$$StriderGoToLavaGoal" => STRIDER_LAVA,
         "Pufferfish$$PufferfishPuffGoal" => PUFFER_PUFF,
         "Fox$$PerchAndSearchGoal" => FOX_PERCH,
+        "Vex$$VexRandomMoveGoal" => VEX_RANDOM,
         _ => raider_goal(class),
     }
 }
@@ -643,7 +645,7 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     }
     if g.sort == FOX_PERCH {
         let mv = host.mobs.mobs.view_of()
-        if mv.hurt_by[mi] != 0 || mv.on_ground[mi] == 0u8 || m.target != 0 || has_tag(host, mi, "Sleeping") { return false }
+        if mv.hurt_by[mi] != 0 || m.target != 0 || has_tag(host, mi, "Sleeping") { return false }
         if !g.running {
             if next_float(mut dice) >= 0.02f32 { return false }
             flag(mut host, mi, "Sitting", true)
@@ -652,6 +654,13 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             g.left = 20 + java_next_int(mut dice, 40)
         }
         return g.left > 0
+    }
+    if g.sort == VEX_RANDOM {
+        if g.running { return false }
+        if m.grazing != 0 { return false }
+        if java_next_int(mut dice, 4) != 0 { return false }
+        m.grazing = 2
+        return true
     }
     if g.sort == CLIMB_SNOW { return climbs_snow(host, mi) }
     if g.sort == BUCK {
@@ -893,6 +902,9 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
     }
     if g.sort == FOX_PERCH {
         g.left -= 1
+        return
+    }
+    if g.sort == VEX_RANDOM {
         return
     }
     if g.sort == ENDERMAN_FREEZE {
