@@ -474,28 +474,17 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         if is_brain { step_brain(mut slots, mut host, mi) }
         let mv_tick = host.mobs.mobs.view_of_mut()
         mv_tick.lived[mi] += 1u32
-        if mv_tick.hurt_cooldown[mi] > 0u8 { mv_tick.hurt_cooldown[mi] -= 1u8 }
-        step_mob_environment(mut slots, mut host)
+        step_mob_base_ticks(mut slots, mut host)
         step_turning(mut slots, mut host)
         step_mob_effects(mut slots, mut host)
         step_mob_life(mut slots, mut host)
         step_minds(slots.view_of(), mut host)
         after_minds(mut slots, mut host)
         ran.push(mind_runs(host, mi))
-        let _ = move_mobs(mut host)
+        let _ = move_active_mobs(mut slots, mut host)
     }
     let seen: Map<str, str> = Map.new<str, str>()
     let now = asked_state(host, mi)
-    // Vanilla counts a blow's wait down through all twenty ticks; only its first ten turn another blow away here.
-    if !now.contains("safe-ticks") && mi < host.mobs.len() {
-        let mv_safe = host.mobs.mobs.view_of()
-        let since: u32 = mv_safe.lived[mi] - mv_safe.harmed_at[mi]
-        // What the world does comes within the tick, ahead of that tick's count down.
-        let types = vanilla_1_21_1_damage_type_ids()
-        let by: str = if mv_safe.harm[mi] >= 0 && mv_safe.harm[mi].to_u64() < types.len() { types[mv_safe.harm[mi].to_u64()] } else { "" }
-        let whole: u32 = if by == "on_fire" || by == "in_fire" || by == "lava" || by == "drown" || by == "cactus" || by == "hot_floor" || by == "in_wall" { 19u32 } else { 20u32 }
-        if by != "" && since < whole { now.insert("safe-ticks", "${whole - since}") }
-    }
     // One that was never alight says nothing of fire.
     let f_now: str = now.lookup("Fire") ?? ""
     let f_was: str = before.lookup("Fire") ?? ""
