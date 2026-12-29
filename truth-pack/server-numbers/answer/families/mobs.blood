@@ -175,40 +175,40 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         out.push_str(said)
         return true
     }
-    if name == "fishing_bobber" && asks == "onHitBlock" {
-        out.push_str("Motion.1=0 Motion.2=0")
-        return true
-    }
     if asks == "onHit" || asks == "onHitBlock" || asks == "onHitEntity" {
         let supported: bool = match name {
-            "arrow" | "spectral_arrow" | "trident" | "egg" | "snowball" | "ender_pearl" | "experience_bottle" | "potion" | "small_fireball" | "firework_rocket" | "wind_charge" => true,
+            "arrow" | "spectral_arrow" | "trident" | "egg" | "snowball" | "ender_pearl" | "experience_bottle" | "potion" | "small_fireball" | "fireball" | "dragon_fireball" | "wither_skull" | "wind_charge" | "breeze_wind_charge" | "firework_rocket" | "llama_spit" | "shulker_bullet" | "fishing_bobber" => true,
             _ => false,
         }
         if !supported { return false }
         let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
         a.asked_ground(mut host, asked_word(words, "in"))
-        host.mobs.next_entity_id = 1001
         asked_scene(mut host, mut slots, seed)
-        host.dice = JavaRandom.from_long(seed)
+        host.mobs.next_entity_id = 1002
         let owner_eid: i32 = asked_helper(mut host, "skeleton", 0.0, -4.0)
         let whom: str = asked_word(words, "whom")
         let target_eid: i32 = 0
         if whom == "player" {
+            slots[1].conn.entity_id = 1003
             slots[1].conn.game_mode = 1
             slots[1].conn.x = ASKED_X.to_f64() + 0.5
             slots[1].conn.y = ASKED_Y.to_f64()
             slots[1].conn.z = ASKED_Z.to_f64() + 0.5 + 0.8
-            target_eid = slots[1].conn.entity_id
-        } else if !whom.is_empty() {
-            target_eid = asked_helper(mut host, whom, 0.0, 0.8)
-            if host.mobs.find_index_by_id(target_eid) is .Some(ti) {
-                set_mob_tag(mut host, ti, "Silent", nbt_flag(true))
-                let mv_t = host.mobs.mobs.view_of_mut()
-                mv_t.no_ai[ti] |= mc_tick.STILL_SILENT
+            target_eid = 1003
+        } else {
+            // Keep observer dummy player out of blast hearing range when no player target is in the scene.
+            slots[1].active = false
+            if !whom.is_empty() {
+                target_eid = asked_helper(mut host, whom, 0.0, 0.8)
+                if host.mobs.find_index_by_id(target_eid) is .Some(ti) {
+                    set_mob_tag(mut host, ti, "Silent", nbt_flag(true))
+                    let mv_t = host.mobs.mobs.view_of_mut()
+                    mv_t.no_ai[ti] |= mc_tick.STILL_SILENT
+                }
             }
         }
         let x: f64 = ASKED_X.to_f64() + 0.5
-        let y: f64 = ASKED_Y.to_f64() + (if whom.is_empty() { 0.1 } else { 0.5 })
+        let y: f64 = ASKED_Y.to_f64()
         let z: f64 = ASKED_Z.to_f64() + 0.5
         let vy: f64 = if whom.is_empty() { -1.5 } else { -0.1 }
         let vz: f64 = if whom.is_empty() { 0.1 } else { 1.5 }
@@ -222,7 +222,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             active: true,
             trident: name == "trident",
             glow_ticks: if name == "spectral_arrow" { 200 } else { 0 },
-            thrown: match name { "arrow" | "spectral_arrow" | "trident" => -1, _ => id },
+            thrown: match name { "arrow" | "spectral_arrow" | "trident" | "fishing_bobber" => -1, _ => id },
             item_id: match name {
                 "trident" => item_id_1211("trident") ?? 0,
                 "egg" => item_id_1211("egg") ?? 0,
@@ -236,82 +236,64 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
                 _ => 0,
             },
             fuse: if name == "firework_rocket" { 20 } else { 0 },
+            guidance: if name == "fishing_bobber" { .Hook { line: Line {} } } else { .Free },
         }
+        let init_sound: str = projectile_impact_sound(shot)
         let had_mobs: Set<i32> = Set.new()
         for i in 0u64..host.mobs.len() { if host.mobs.mobs.view_of().alive[i] != mc_tick.MOB_GONE { had_mobs.insert(host.mobs.mobs.view_of().id[i]) } }
         let orbs_before: u64 = host.mech.orbs.len()
-        let before_block: u32 = get_block_or_air(host, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z })
+        let clouds_before: u64 = host.mech.clouds.len()
         for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+        host.dice = JavaRandom.from_long(seed)
+        host.chance = JavaRandom.from_long(seed)
+        let hit_block = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y - 1, z: ASKED_Z }
+        let discarded: bool = projectile_hit(mut slots, mut host, mut shot, target_eid, hit_block, 1u64, [x, y, z], asks)
         let seen: Map<str, str> = Map.new<str, str>()
-        if name == "arrow" || name == "spectral_arrow" || name == "trident" {
-            host.mech.arrows.clear()
-            host.mech.arrows.push(shot)
-            step_arrows(mut slots, mut host)
-            if host.mech.arrows.is_empty() {
-                seen.insert("removed", "discarded")
-            } else {
-                let after = host.mech.arrows[0u64]
-                if after.dealt { seen.insert("DealtDamage", "1") }
-                if after.stuck {
-                    seen.insert("Motion.1", "0")
-                    seen.insert("Motion.2", "0")
-                    seen.insert("inBlockState.Name", short_name(get_block_or_air(host, mc_world.BlockPos { x: after.in_x, y: after.in_y, z: after.in_z })))
-                    seen.insert("inGround", "1")
-                    seen.insert("shake", "7")
-                    if name == "trident" { seen.insert("SoundEvent", "entity.arrow.hit") }
-                } else {
-                    if asked_number(after.vy) != asked_number(vy) { seen.insert("Motion.1", asked_number(after.vy)) }
-                    if asked_number(after.vz) != asked_number(vz) { seen.insert("Motion.2", asked_number(after.vz)) }
-                    if asked_number(after.yaw.to_f64()) != "0" { seen.insert("Rotation.0", asked_number(after.yaw.to_f64())) }
-                }
-            }
-        } else if name == "small_fireball" {
-            if asks == "onHitBlock" || (asks == "onHit" && whom.is_empty()) {
-                host.mech.arrows.clear()
-                host.mech.arrows.push(shot)
-                step_arrows(mut slots, mut host)
-                if asks == "onHit" { seen.insert("removed", "discarded") }
-            } else if asks == "onHit" {
-                thrown_impact(mut slots, mut host, shot, target_eid)
-                seen.insert("removed", "discarded")
-            }
-        } else if name == "firework_rocket" {
-            if !whom.is_empty() {
-                thrown_impact(mut slots, mut host, shot, target_eid)
-                seen.insert("removed", "discarded")
-            }
-        } else if name == "wind_charge" {
-            if asks == "onHitBlock" {
-                seen.insert("removed", "discarded")
-            } else if asks == "onHitEntity" {
-                if whom == "player" { thrown_impact(mut slots, mut host, shot, target_eid) }
-            } else {
-                if whom == "player" { thrown_impact(mut slots, mut host, shot, target_eid) }
-                seen.insert("removed", "discarded")
-            }
+        if discarded {
+            seen.insert("removed", "discarded")
         } else {
-            // egg, snowball, ender_pearl, experience_bottle, potion
-            if asks == "onHit" {
-                thrown_impact(mut slots, mut host, shot, target_eid)
-                seen.insert("removed", "discarded")
+            if shot.dealt { seen.insert("DealtDamage", "1") }
+            if shot.stuck {
+                seen.insert("inBlockState.Name", short_name(get_block_or_air(host, mc_world.BlockPos { x: shot.in_x, y: shot.in_y, z: shot.in_z })))
+                seen.insert("inGround", "1")
+            }
+            if shot.shake > 0u8 { seen.insert("shake", "${shot.shake}") }
+            let after_sound: str = projectile_impact_sound(shot)
+            if after_sound != init_sound { seen.insert("SoundEvent", after_sound) }
+            if asked_number(shot.vx) != "0" { seen.insert("Motion.0", asked_number(shot.vx)) }
+            if asked_number(shot.vy) != asked_number(vy) { seen.insert("Motion.1", asked_number(shot.vy)) }
+            if asked_number(shot.vz) != asked_number(vz) { seen.insert("Motion.2", asked_number(shot.vz)) }
+            if asked_number(shot.yaw.to_f64()) != "0" { seen.insert("Rotation.0", asked_number(shot.yaw.to_f64())) }
+            if asked_number(shot.pitch.to_f64()) != "0" { seen.insert("Rotation.1", asked_number(shot.pitch.to_f64())) }
+            if shot.guidance is .Hook { line } && line.hooked != 0 {
+                seen.insert("told.8", "${line.hooked + 1}")
             }
         }
-        let after_block: u32 = get_block_or_air(host, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z })
-        if after_block != before_block { seen.insert("blocks", "0,0,0,$after_block") }
         send_world_notes(mut slots, mut host)
         let came: Vec<str> = []
         for i in 0u64..host.mobs.len() {
             let mv_n = host.mobs.mobs.view_of()
             if mv_n.alive[i] != mc_tick.MOB_GONE && !had_mobs.contains(mv_n.id[i]) {
-                came.push("${mc_tick.mob_kind_name(mv_n.kind[i])}@0,0,0~0,0,0")
+                let where = "${asked_number(mv_n.x[i] - x)},${asked_number(mv_n.y[i] - y)},${asked_number(mv_n.z[i] - z)}"
+                came.push("${mc_tick.mob_kind_name(mv_n.kind[i])}@$where~${asked_number(mv_n.vx[i])},${asked_number(mv_n.vy[i])},${asked_number(mv_n.vz[i])}")
             }
+        }
+        for i in clouds_before..host.mech.clouds.len() {
+            let c = host.mech.clouds[i]
+            let where = "${asked_number(c.x - x)},${asked_number(c.y - y)},${asked_number(c.z - z)}"
+            came.push("area_effect_cloud@$where~0,0,0")
         }
         for i in orbs_before..host.mech.orbs.len() { came.push("orb*${host.mech.orbs[i].value}") }
         came.sort()
         if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
-        let heard: str = heard_at_block_with_blast(slots[0].conn.tx.view_of())
+        let heard: str = if whom == "player" { heard_at_block_with_blast(slots[1].conn.tx.view_of()) } else { heard_at_block(slots[0].conn.tx.view_of()) }
         if !heard.is_empty() { seen.insert("heard", heard) }
-        host.mech.arrows.clear()
+        let diff = std.bytes.Bytes.new()
+        a.changes(mut host, mut diff, false)
+        if diff.len() > 0u64 {
+            let blocks = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
+            seen.insert("blocks", blocks.replace(" ", "+"))
+        }
         asked_clear(mut host, mut slots)
         asked_say(seen, mut out)
         return true
@@ -599,6 +581,26 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         set_gear(mut tags, 0u64, one_item("diamond_sword"))
         be_as_tagged(mut host, mi, move tags)
     }
+    let asked_ranged: i32 = 0
+    if asks == "performRangedAttack" {
+        match name {
+            "skeleton" | "stray" | "wither_skeleton" | "bogged" | "illusioner" => {
+                let tags = mob_tags(host, mi)
+                set_gear(mut tags, 0u64, one_item("bow"))
+                be_as_tagged(mut host, mi, move tags)
+            },
+            _ => {},
+        }
+        let whom: str = asked_word(words, "whom")
+        if whom == "player" {
+            slots[1].conn.x = ASKED_X.to_f64() + 0.5
+            slots[1].conn.y = ASKED_Y.to_f64()
+            slots[1].conn.z = ASKED_Z.to_f64() + 8.5
+            asked_ranged = slots[1].conn.entity_id
+        } else if !whom.is_empty() {
+            asked_ranged = asked_helper(mut host, whom, 0.0, 8.0)
+        }
+    }
     let asked_mate: u64 = 0u64
     if asks == "getBreedOffspring" {
         let mate_eid: i32 = asked_helper(mut host, name, 1.0, 0.0)
@@ -767,6 +769,24 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             let _offset: f64 = vehicle_attachment_y(name)
             ""
         },
+        "performRangedAttack" => {
+            let had_r: Set<i32> = Set.new()
+            for i in 0u64..host.mobs.len() { if host.mobs.mobs.view_of().alive[i] != mc_tick.MOB_GONE { had_r.insert(host.mobs.mobs.view_of().id[i]) } }
+            let arrows_before: u64 = host.mech.arrows.len()
+            mob_ranged_attack(mut slots, mut host, mi, asked_ranged, 1.0f32)
+            for ai in arrows_before..host.mech.arrows.len() {
+                let arr = host.mech.arrows[ai]
+                let where = "${asked_number(arr.x - ASKED_X.to_f64() - 0.5)},${asked_number(arr.y - ASKED_Y.to_f64())},${asked_number(arr.z - ASKED_Z.to_f64() - 0.5)}"
+                born.push("${shot_name(arr)}@$where~${asked_number(arr.vx)},${asked_number(arr.vy)},${asked_number(arr.vz)}")
+            }
+            let mv_r = host.mobs.mobs.view_of()
+            for ni in 0u64..host.mobs.len() {
+                if mv_r.alive[ni] == mc_tick.MOB_GONE || had_r.contains(mv_r.id[ni]) { continue }
+                let where = "${asked_number(mv_r.x[ni] - ASKED_X.to_f64() - 0.5)},${asked_number(mv_r.y[ni] - ASKED_Y.to_f64())},${asked_number(mv_r.z[ni] - ASKED_Z.to_f64() - 0.5)}"
+                born.push("${mc_tick.mob_kind_name(mv_r.kind[ni])}@$where~${asked_number(mv_r.vx[ni])},${asked_number(mv_r.vy[ni])},${asked_number(mv_r.vz[ni])}")
+            }
+            ""
+        },
         "getBreedOffspring" => {
             if breed_offspring(mut host, mi, asked_mate) is .Some(ci) {
                 let ctags = mob_tags(host, ci)
@@ -785,7 +805,10 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         "push" => {
             if by.is_empty() {
                 push_mob(mut slots, mut host, mi, 0.5, 0.25, -0.5)
-            } else if pushable_mob(host, mi) is .Some(me) && shove_apart(0.3, 0.1) is .Some((px, pz)) { pushed(mut slots, mut host, me, 0.0 - px, 0.0 - pz) }
+            } else {
+                let other: i32 = asked_helper(mut host, by, 0.3, 0.1)
+                if other != 0 { push_by_entity(mut slots, mut host, mi, other) }
+            }
             ""
         },
         _ => "?",
@@ -826,9 +849,10 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     came.sort()
     if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
     send_world_notes(mut slots, mut host)
-    let heard: str = if ticking { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
+    let heard: str = if ticking || asks == "performRangedAttack" { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
     if !heard.is_empty() { seen.insert("heard", heard) }
     if (asks == "interact" || asks == "mobInteract") && seen.contains("removed") { seen.insert("removed", "discarded") }
+    if (asks == "interact" || asks == "mobInteract") && slots[1].conn.seated_on == eid { seen.insert("carries", "player") }
     asked_clear(mut host, mut slots)
     asked_say(seen, mut out)
     true
@@ -883,11 +907,14 @@ fn asked_clear(mut host: WorldHost, mut slots: Vec<SessionSlot>) {
     host.mech.turning = Map.new<i32, Turning>()
     host.mech.minds = []
     host.mech.riders = []
+    host.mech.raids = []
     host.mech.struck = Map.new<i32, i64>()
     host.mech.blasts = []
     host.mech.villagers = Map.new<i32, VillagerTradeState>()
     host.mech.looks = Map.new<i32, EntityLook>()
     host.mech.orbs = []
+    host.mech.arrows.clear()
+    host.mech.clouds.clear()
     host.updates.notes.clear()
     host.drops = ItemDropPool.new()
     slots.clear()
@@ -956,6 +983,12 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
     for row in host.mech.mob_effects.view_of() { if row.mob_id == mv.id[mi] { swirls.push("ColorParticleOption") } }
     if !swirls.is_empty() { out.insert("told.10", "[${std.text.join(swirls, ",")}]") }
     let vname: str = mc_tick.mob_kind_name(mv.kind[mi])
+    if mi < host.mech.minds.len() && host.mech.minds[mi].celebrating && mc_world.entity_is(mc_tick.mob_kind_entity_type(mv.kind[mi]), "r") {
+        out.insert("told.16", "true")
+    }
+    if vname == "witch" && mi < host.mech.minds.len() && host.mech.minds[mi].drink != 0 {
+        out.insert("told.17", "true")
+    }
     if vname == "villager" {
         let (vkind, vjob, vlevel): (i32, i32, i32) = if host.mech.villagers.get_view(mv.id[mi]) is .Some(v) { (v.kind, v.job, v.level) } else { (2, 0, 1) }
         let kinds = VILLAGER_TYPES_1211.split(" ")
@@ -1015,6 +1048,16 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
             if !names.is_empty() { said = names.split(" ")[v.to_i64().to_u64()].clone() }
         }
         out.insert("told.$index", said)
+    }
+    if vname == "cat" || vname == "wolf" || vname == "parrot" {
+        let tags = mob_tags(host, mi)
+        let sit_bit: u8 = if mi < host.mech.minds.len() {
+            if host.mech.minds[mi].sitting { 1u8 } else { 0u8 }
+        } else if tag_is_on(tags, "Sitting") { 1u8 } else { 0u8 }
+        let tame_bit: u8 = if tags.contains("Owner") || tag_is_on(tags, "Tame") { 4u8 } else { 0u8 }
+        let tflags: u8 = sit_bit | tame_bit
+        if tflags != 0u8 { out.insert("told.17", "$tflags") } else { let _ = out.remove("told.17") }
+        if tags.contains("Owner") { out.insert("told.18", "somebody") }
     }
 }
 
