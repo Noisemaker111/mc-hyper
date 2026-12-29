@@ -21,17 +21,7 @@ fn profile_parse_error(t: [str], at: u64) -> Option<str> {
 
 /// @derived net/minecraft/network/protocol/common/ClientboundDisconnectPacket
 fn disconnect_play(mut c: ConnState, key: str, text: str) {
-    if c.should_close { return }
-    if text.is_empty() {
-        send_packet(mut c, S2C_DISCONNECT, said_nbt(worded(key, [])).view_of())
-    } else {
-        let out = std.bytes.Bytes.new()
-        out.push_byte(8u8)
-        out.push_u16_be(text.len().to_u16())
-        out.push_str(text)
-        send_packet(mut c, S2C_DISCONNECT, out.view_of())
-    }
-    c.should_close = true
+    common_disconnect(mut c, key, text)
 }
 
 /// @derived net/minecraft/server/MinecraftServer.kickUnlistedPlayers
@@ -98,9 +88,7 @@ fn move_connections(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut hos
     let selected: Vec<u64> = if t.len() == 4u64 {
         match command_players(asker, t[3], false, line, slots, mut host) { .Ok(ids) => ids, .Err(why) => return why }
     } else if asker.who is .Some(who) { [who] } else { host.command_value = .Some(0); return refused("permissions.requires.player", []) }
-    let out = std.bytes.Bytes.new()
-    write_string(mut out, t[1])
-    write_varint(mut out, port)
+    let out = transfer_payload(t[1], port)
     for i in selected.view_of() { send_packet(mut slots[i].conn, S2C_TRANSFER, out.view_of()) }
     host.command_value = .Some(selected.len().to_i32())
     told_each(slots, selected.view_of(), "commands.transfer.success", ["%", t[1].clone(), "$port"])

@@ -26,70 +26,25 @@ priv fn handle_config(
     mut host: WorldHost,
     mut actions: Vec<ClientAction>,
 ) needs { std.sys.Fs } fails { WireError } {
-    if conn.phase == ConnPhase.ConfigWaitKnownPacks {
-        if packet_id == 0x07 {
-            let has_core: bool = client_selected_vanilla_core_pack(payload)?
-            conn.client_has_core_pack = has_core
-            if has_core {
-                for i in 0u64..shared.registries_known_pack.len() {
-                    send_packet(mut conn, 0x07, shared.registries_known_pack[i].view_of())
-                }
-            } else {
-                for i in 0u64..shared.registries.len() {
-                    send_packet(mut conn, 0x07, shared.registries[i].view_of())
-                }
+    if handle_common(mut conn, packet_id, payload, host.local_only)? { return }
+    if conn.phase == .ConfigWaitKnownPacks && !conn.common.awaiting_pack && packet_id == 7 {
+        let has_core: bool = client_selected_vanilla_core_pack(payload)?
+        conn.client_has_core_pack = has_core
+        if has_core {
+            for i in 0u64..shared.registries_known_pack.len() {
+                send_packet(mut conn, 0x07, shared.registries_known_pack[i].view_of())
             }
-            send_packet(mut conn, 0x0d, shared.update_tags.view_of())
-            let empty: [u8] = []
-            send_packet(mut conn, 0x03, empty)
-            conn.phase = ConnPhase.ConfigWaitFinishAck
-        } else if packet_id == 0x02 {
-            let (ch, rest) = read_string(payload, 0u64)?
-            if ch == "minecraft:register" || ch == "neoforge:register" {
-                let reply = std.bytes.Bytes.with_capacity(payload.len())
-                write_string(mut reply, ch)
-                reply.push_bytes(payload[rest..payload.len()])
-                send_packet(mut conn, 0x01, reply.view_of())
-            }
-        } else if packet_id == 0x00 {
-            conn.locale = read_string(payload, 0u64)?.0
-        } else if packet_id == 0x01 {
-            refuse_cookie(mut conn)
-        }
-        // Benign Configuration C2S packets (0x04 KeepAlive, 0x05 Pong,
-        // 0x06 ResourcePackResponse) are accepted cleanly.
-    } else if conn.phase == ConnPhase.ConfigWaitFinishAck {
-        if packet_id == 0x03 {
-            conn.phase = ConnPhase.Play
-            emit_play_join_burst(mut conn, cfg, mut host)
-            actions.push(ClientAction.EnteredPlay)
-        } else if packet_id == 0x01 {
-            refuse_cookie(mut conn)
-        } else if packet_id == 0x02 {
-            let (ch, rest) = read_string(payload, 0u64)?
-            if ch == "minecraft:register" || ch == "neoforge:register" {
-                let reply = std.bytes.Bytes.with_capacity(payload.len())
-                write_string(mut reply, ch)
-                reply.push_bytes(payload[rest..payload.len()])
-                send_packet(mut conn, 0x01, reply.view_of())
+        } else {
+            for i in 0u64..shared.registries.len() {
+                send_packet(mut conn, 0x07, shared.registries[i].view_of())
             }
         }
+        send_packet(mut conn, 0x0d, shared.update_tags.view_of())
+        if cfg.resource_pack is .Some(info) { offer_pack(mut conn, info) }
+        else { finish_configuration(mut conn) }
+    } else if conn.phase == .ConfigWaitFinishAck && packet_id == 3 {
+        conn.phase = .Play
+        emit_play_join_burst(mut conn, cfg, mut host)
+        actions.push(ClientAction.EnteredPlay)
     }
-}
-
-/// No cookie was asked for, so a client that answers with one is turned away.
-///
-/// @derived net/minecraft/server/network/ServerCommonPacketListenerImpl.handleCookieResponse
-priv fn refuse_cookie(mut conn: ConnState) {
-    let key: str = "multiplayer.disconnect.unexpected_query_response"
-    let tag = std.bytes.Bytes.with_capacity(64u64)
-    tag.push_byte(10u8)
-    tag.push_byte(8u8)
-    tag.push_u16_be(9u16)
-    tag.push_str("translate")
-    tag.push_u16_be(key.len().to_u16())
-    tag.push_str(key)
-    tag.push_byte(0u8)
-    send_packet(mut conn, 0x02, tag.view_of())
-    conn.should_close = true
 }

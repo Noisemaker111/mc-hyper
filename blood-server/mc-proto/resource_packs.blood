@@ -1,0 +1,80 @@
+/// The dedicated server's optional resource pack runs between registry
+/// synchronization and the request to enter play.
+namespace mc_proto
+
+pub struct ServerPack {
+    pub id: Vec<u8>
+    pub url: str
+    pub hash: str
+    pub required: bool
+    pub prompt: str
+}
+
+/// @derived net/minecraft/server/dedicated/DedicatedServerProperties.getServerPackInfo
+fn configured_pack(props: Map<str, str>) -> Option<ServerPack> {
+    let url = prop(props, "resource-pack", "")
+    if url.is_empty() { return .None }
+    let key = ascii_lower(prop(props, "resource-pack-id", ""))
+    let id: Vec<u8> = []
+    if key.is_empty() { id = name_uuid(url) }
+    else {
+        let raw = key.replace("-", "")
+        if raw.len() != 32u64 { return .None }
+        for at in 0u64..raw.len() { if hex_val(raw.byte(at)).is_none() { return .None } }
+        id = hex_bytes(raw)
+        if key != dashed_uuid(id.view_of()) { return .None }
+    }
+    let hash = prop(props, "resource-pack-sha1", prop(props, "resource-pack-hash", ""))
+    if hash.len() > 40u64 { return .None }
+    let prompt = prop(props, "resource-pack-prompt", "")
+    let required = ascii_lower(prop(props, "require-resource-pack", "false")) == "true"
+    .Some(ServerPack { id, url, hash, required, prompt })
+}
+
+/// @derived net/minecraft/network/protocol/common/ClientboundResourcePackPushPacket
+fn pack_offer(info: ServerPack) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(info.id.view_of())
+    write_string(mut out, info.url)
+    write_string(mut out, info.hash)
+    write_bool(mut out, info.required)
+    let prompt = component_tag(info.prompt)
+    write_bool(mut out, prompt.is_some())
+    if prompt is .Some(tag) { write_wire_tag(mut out, tag.clone()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/server/network/config/ServerResourcePackConfigurationTask.start
+fn offer_pack(mut conn: ConnState, info: ServerPack) {
+    let play = conn.phase == .Play
+    conn.common.awaiting_pack = !play
+    conn.common.pack_required = info.required
+    conn.common.pack_id = dashed_uuid(info.id.view_of())
+    conn.common.pack_result = -1
+    send_packet(mut conn, if play { 70 } else { 9 }, pack_offer(info).view_of())
+}
+
+fn finish_configuration(mut conn: ConnState) {
+    conn.common.awaiting_pack = false
+    send_packet(mut conn, 3, [])
+    conn.phase = .ConfigWaitFinishAck
+}
+
+/// @derived net/minecraft/server/network/ServerConfigurationPacketListenerImpl.handleResourcePackResponse
+/// @derived net/minecraft/server/network/ServerCommonPacketListenerImpl.handleResourcePackResponse
+/// @derived net/minecraft/network/protocol/common/ServerboundResourcePackPacket$Action.isTerminal
+fn pack_response(mut conn: ConnState, body: [u8]) fails { WireError } {
+    if body.len() < 17u64 { fail WireError.Truncated }
+    let (action, end) = read_varint(body, 16u64)?
+    if end != body.len() || action < 0 || action > 7 { fail WireError.InvalidData }
+    let uuid = dashed_uuid(body[0u64..16u64])
+    if !conn.common.pack_id.is_empty() && conn.common.pack_id != uuid { return }
+    conn.common.pack_id = move uuid
+    conn.common.pack_result = action
+    if action == 1 && conn.common.pack_required {
+        common_disconnect(mut conn, "multiplayer.requiredTexturePrompt.disconnect", "")
+        return
+    }
+    // Accepted and downloaded both precede the outcome of applying the pack.
+    if conn.common.awaiting_pack && action != 3 && action != 4 { finish_configuration(mut conn) }
+}

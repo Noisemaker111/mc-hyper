@@ -207,9 +207,12 @@ fn login_fault(mut conn: ConnState, what: str) {
 /// @derived net/minecraft/server/network/ServerHandshakePacketListenerImpl.handleIntention
 fn handle_intention(mut conn: ConnState, payload: [u8], cfg: ServerConfig) fails { WireError } {
     let (proto, p1) = read_varint(payload, 0u64)?
-    let (_addr, p2) = read_string(payload, p1)?
-    let (_port, p3) = read_u16_be(payload, p2)?
+    let (addr, p2) = read_string(payload, p1)?
+    let (port, p3) = read_u16_be(payload, p2)?
     let (intent, _p4) = read_varint(payload, p3)?
+    if _p4 != payload.len() { fail WireError.InvalidLength }
+    conn.requested_host = move addr
+    conn.requested_port = port
     conn.protocol_version = proto
     if intent == 1 {
         conn.phase = ConnPhase.Status
@@ -267,14 +270,9 @@ fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerC
     } else if packet_id == 0x03 {
         // LoginAcknowledged -> enter Configuration and send SelectKnownPacks (0x0E)
         conn.phase = ConnPhase.ConfigWaitKnownPacks
-        let brand = std.bytes.Bytes.with_capacity(32u64)
-        write_string(mut brand, "minecraft:brand")
-        write_string(mut brand, "vanilla")
-        send_packet(mut conn, 0x01, brand.view_of())
-        let features = std.bytes.Bytes.with_capacity(24u64)
-        write_varint(mut features, 1)
-        write_string(mut features, "minecraft:vanilla")
-        send_packet(mut conn, 0x0c, features.view_of())
+        send_packet(mut conn, 1, brand_payload("vanilla").view_of())
+        send_server_links(mut conn, cfg.bug_report_link)
+        send_packet(mut conn, 12, enabled_features(["minecraft:vanilla"]).view_of())
         send_packet(mut conn, 0x0e, shared.select_known_packs.view_of())
     } else {
         fail WireError.InvalidData

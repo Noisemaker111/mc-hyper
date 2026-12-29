@@ -178,9 +178,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     enter_end_fight(mut conn, mut host)
 
     // 12. PlayKeepAliveS2C (0x26)
-    let ka = std.bytes.Bytes.with_capacity(8u64)
-    write_i64_be(mut ka, PLAY_KEEP_ALIVE_ID_BASE)
-    send_packet(mut conn, S2C_KEEP_ALIVE, ka.view_of())
+    if conn.common.challenge.is_none() { challenge_player(mut conn, PLAY_KEEP_ALIVE_ID_BASE) }
 }
 
 /// Streams newly entered chunks (`SetChunkCacheCenter` + `ChunkBatchStart` + `ChunkData` +
@@ -276,6 +274,8 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     let windowed: bool = packet_id == C2S_CONTAINER_BUTTON_CLICK || packet_id == C2S_CONTAINER_CLICK || packet_id == C2S_CONTAINER_CLOSE
     if host.pack.runs() && (packet_id == C2S_CUSTOM_PAYLOAD || windowed && conn.open_container_kind == CONTAINER_PACK) {
         actions.push(ClientAction.PackPacket { packet_id, payload: payload.to_vec() })
+    } else if handle_common(mut conn, packet_id, payload, host.local_only)? {
+        return
     } else if packet_id == C2S_CONFIRM_TELEPORT {
         let (tid, _end) = read_varint(payload, 0u64)?
         conn.confirmed_teleport = tid
@@ -323,9 +323,6 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
             }
         }
         actions.push(ClientAction.UseHeldItem { offhand })
-    } else if packet_id == C2S_KEEP_ALIVE {
-        let (_ka_id, _end) = read_i64_be(payload, 0u64)?
-        conn.keep_alives_acked += 1u64
     } else if packet_id == C2S_CONTAINER_BUTTON_CLICK {
         let (wid, p1) = read_u8(payload, 0u64)?
         let (bid, _end) = read_u8(payload, p1)?
@@ -1399,12 +1396,7 @@ pub fn step_server_tick(
     if host.ticking { pack_tick(mut slots, mut host) } else { send_world_notes(mut slots, mut host) }
     if host.ticking { tick_kept_blocks(mut slots, mut host) }
 
-    if send_keepalive {
-        let ka_id: i64 = PLAY_KEEP_ALIVE_ID_BASE + host.metrics.total_ticks.to_i64() + 1i64
-        let ka = std.bytes.Bytes.with_capacity(8u64)
-        write_i64_be(mut ka, ka_id)
-        broadcast_to_all_play(mut slots, S2C_KEEP_ALIVE, ka.view_of())
-    }
+    step_keepalive(mut slots, interval_ns, PLAY_KEEP_ALIVE_ID_BASE + host.metrics.total_ticks.to_i64() + 1i64, send_keepalive)
 
     step_chunk_batches(mut slots, mut host)
 
