@@ -1,0 +1,349 @@
+/// 3D camera using `pkg/math` (`perspective_rh_zo` for WebGPU [0,1] depth, `look_to_rh`),
+/// plus a deterministic WASD + vertical + mouse-look yaw/pitch input state machine.
+namespace voxel_client
+
+/// Input state for one camera simulation step.
+@derive(Copy, Eq)
+pub struct CameraInput {
+    pub forward: bool
+    pub backward: bool
+    pub left: bool
+    pub right: bool
+    pub up: bool
+    pub down: bool
+    pub mouse_dx: f32
+    pub mouse_dy: f32
+    pub dt_sec: f32
+}
+
+pub fn CameraInput.idle(dt_sec: f32) -> CameraInput {
+    CameraInput {
+        forward: false,
+        backward: false,
+        left: false,
+        right: false,
+        up: false,
+        down: false,
+        mouse_dx: 0.0,
+        mouse_dy: 0.0,
+        dt_sec,
+    }
+}
+
+/// First-person / free-fly 3D voxel camera.
+/// The angles are held in degrees, as the game holds them, so what is sent is what the game would send, bit for bit.
+/// Yaw 0 looks along `+Z`, and pitch is held within a quarter turn of level.
+@derive(Copy, Eq)
+pub struct Camera {
+    pub position: math.Vec3
+    pub yaw_deg: f32
+    pub pitch_deg: f32
+    pub fov_y_rad: f32
+    pub aspect: f32
+    pub z_near: f32
+    pub z_far: f32
+    pub move_speed: f32
+    pub mouse_sensitivity: f32
+    /// The hand's own view, which neither the options nor speed widen.
+    pub hand_fov_rad: f32 = 1.2217305f32
+    /// How far through its stride the view is, and how strongly it swings.
+    pub stride: f32 = 0.0f32
+    pub swing: f32 = 0.0f32
+    /// The tilt of a blow or of death (`blow_matrix`), and a swimming view (`swim_matrix`), which leaves the hand alone.
+    pub blow: Option<math.Mat4> = .None
+    pub swim: Option<math.Mat4> = .None
+}
+
+pub fn Camera.from_angles(
+    position: math.Vec3,
+    yaw_rad: f32,
+    pitch_rad: f32,
+    width: u32,
+    height: u32,
+) -> Camera {
+    let aspect = width.to_f32() / height.to_f32()
+    Camera {
+        position,
+        yaw_deg: yaw_rad * 57.2957795f32,
+        pitch_deg: clamp_pitch(pitch_rad * 57.2957795f32),
+        fov_y_rad: 1.2217305f32, // Exact Vanilla Minecraft default FOV = 70 degrees!
+        aspect,
+        z_near: 0.05f32, // Exact Mojang GameRenderer.PROJECTION_Z_NEAR = 0.05F
+        z_far: 256.0f32,
+        move_speed: 8.5f32,
+        mouse_sensitivity: 0.5f32,
+    }
+}
+
+/// Constructs a camera positioned at `eye` oriented toward `target`.
+/// @derived net/minecraft/client/Camera.setRotation
+pub fn Camera.look_at(eye: math.Vec3, target: math.Vec3, width: u32, height: u32) -> Camera {
+    let dir = target.sub(eye).normalize_or_zero()
+    // Mojang Camera.getLookVector(): (-sin(yaw)*cos(pitch), -sin(pitch), cos(yaw)*cos(pitch))
+    let pitch = -std.f32.asin(clamp_f32(dir.y, -0.999, 0.999))
+    let yaw = std.f32.atan2(-dir.x, dir.z)
+    Camera.from_angles(eye, yaw, pitch, width, height)
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn clamp_pitch(p: f32) -> f32 {
+    clamp_f32(p, -90.0, 90.0)
+}
+
+pub fn Camera.forward(cam: Camera) -> math.Vec3 {
+    let cp = std.f32.cos(cam.pitch_rad())
+    let sp = std.f32.sin(cam.pitch_rad())
+    let sy = std.f32.sin(cam.yaw_rad())
+    let cy = std.f32.cos(cam.yaw_rad())
+    math.Vec3.new(-sy * cp, -sp, cy * cp).normalize_or_zero()
+}
+
+pub fn Camera.flat_forward(cam: Camera) -> math.Vec3 {
+    let sy = std.f32.sin(cam.yaw_rad())
+    let cy = std.f32.cos(cam.yaw_rad())
+    math.Vec3.new(-sy, 0.0, cy).normalize_or_zero()
+}
+
+pub fn Camera.right(cam: Camera) -> math.Vec3 {
+    cam.flat_forward().cross(math.Vec3.Y).normalize_or_zero()
+}
+
+/// Exact Vanilla 1.21.1 `Camera.getUpVector` orthonormal to `right` and `forward`.
+/// @derived net/minecraft/client/Camera.getUpVector
+pub fn Camera.up(cam: Camera) -> math.Vec3 {
+    cam.right().cross(cam.forward()).normalize_or_zero()
+}
+
+/// Computes Vanilla 1.21.1 `GameRenderer.getProjectionMatrix` OpenGL perspective projection diagonal
+/// `(m00, m11, m22, m33)` for `(fov_deg, aspect, z_near, z_far)`.
+/// @derived net/minecraft/client/renderer/GameRenderer.getProjectionMatrix
+pub fn compute_vanilla_proj_mat_diag(fov_deg: f32, aspect: f32, z_near: f32, z_far: f32) -> (f32, f32, f32, f32) {
+    let half_rad = (fov_deg * 0.5f32) * (3.14159265f32 / 180.0f32)
+    let f = 1.0f32 / std.f32.tan(half_rad)
+    let m00 = f / aspect
+    let m11 = f
+    let m22 = -(z_far + z_near) / (z_far - z_near)
+    (m00, m11, m22, 0.0f32)
+}
+
+/// The view turned by what the mouse moved, `mouse_sensitivity` being the option of that name.
+/// @derived net/minecraft/client/MouseHandler.turnPlayer & net/minecraft/world/entity/Entity.turn
+pub fn Camera.turn(mut cam: Camera, dx: f32, dy: f32) {
+    let s = cam.mouse_sensitivity.to_f64() * 0.6 + 0.2
+    let by = s * s * s * 8.0
+    cam.yaw_deg = cam.yaw_deg + (dx.to_f64() * by).to_f32() * 0.15f32
+    cam.pitch_deg = clamp_pitch(cam.pitch_deg + (dy.to_f64() * by).to_f32() * 0.15f32)
+}
+
+pub fn Camera.yaw_rad(cam: Camera) -> f32 { cam.yaw_deg * 0.017453292f32 }
+
+pub fn Camera.pitch_rad(cam: Camera) -> f32 { cam.pitch_deg * 0.017453292f32 }
+
+/// Applies mouse-look deltas and WASD + vertical movement over `input.dt_sec`.
+pub fn Camera.step(mut cam: Camera, input: CameraInput) {
+    cam.turn(input.mouse_dx, input.mouse_dy)
+
+    let fwd = cam.flat_forward()
+    let right = cam.right()
+    let move_vec = math.Vec3.ZERO
+
+    if input.forward { move_vec = move_vec.add(fwd) }
+    if input.backward { move_vec = move_vec.sub(fwd) }
+    if input.right { move_vec = move_vec.add(right) }
+    if input.left { move_vec = move_vec.sub(right) }
+    if input.up { move_vec = move_vec.add(math.Vec3.Y) }
+    if input.down { move_vec = move_vec.sub(math.Vec3.Y) }
+
+    let norm = move_vec.normalize_or_zero()
+    let dist = cam.move_speed * input.dt_sec
+    cam.position = cam.position.add(norm.scale(dist))
+}
+
+pub fn Camera.set_viewport(mut cam: Camera, width: u32, height: u32) {
+    if width > 0u32 && height > 0u32 {
+        cam.aspect = width.to_f32() / height.to_f32()
+    }
+}
+
+/// Converts Mojang-native camera yaw (`0 = +Z`, `+ = clockwise`) to Minecraft protocol yaw degrees.
+pub fn Camera.to_mc_yaw_deg(cam: Camera) -> f32 {
+    cam.yaw_deg
+}
+
+/// Converts Mojang-native camera pitch (`- = up`, `+ = down`) to Minecraft protocol pitch degrees.
+pub fn Camera.to_mc_pitch_deg(cam: Camera) -> f32 {
+    cam.pitch_deg
+}
+
+/// How the eyes sway with each step and tilt from a blow, the hand along with them.
+/// @derived net/minecraft/client/renderer/GameRenderer.bobView
+pub fn Camera.sway(cam: Camera) -> math.Mat4 {
+    let tilt = cam.blow ?? math.Mat4.IDENTITY
+    if cam.swing == 0.0f32 { return tilt }
+    let pi: f32 = 3.1415927f32
+    let degrees: f32 = 0.017453292f32
+    let side = std.f32.sin(cam.stride * pi) * cam.swing
+    tilt.mul(math.Mat4.from_translation(math.Vec3.new(side * 0.5f32, -(std.f32.cos(cam.stride * pi) * cam.swing).abs(), 0.0f32)))
+        .mul(math.Mat4.from_rotation_z(side * 3.0f32 * degrees))
+        .mul(math.Mat4.from_rotation_x((std.f32.cos(cam.stride * pi - 0.2f32) * cam.swing).abs() * 5.0f32 * degrees))
+}
+
+/// All that is done to the world before the eyes, or `.None` when they are still.
+pub fn Camera.unsteady(cam: Camera) -> Option<math.Mat4> {
+    if cam.swim is .Some(swims) { return .Some(cam.sway().mul(swims)) }
+    if cam.swing == 0.0f32 && cam.blow is .None { return .None }
+    .Some(cam.sway())
+}
+
+/// The world as those eyes see it.
+/// @derived net/minecraft/client/renderer/GameRenderer.renderLevel
+pub fn Camera.view_matrix(cam: Camera) -> math.Mat4 {
+    let steady = math.Mat4.look_to_rh(cam.position, cam.forward(), math.Vec3.Y)
+    match cam.unsteady() { .Some(m) => m.mul(steady), .None => steady }
+}
+
+/// Which way in the world the screen's right, its top and its depth lie: what the sky is drawn by.
+pub fn Camera.screen_axes(cam: Camera) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let (right, up, fwd) = (cam.right(), cam.up(), cam.forward())
+    let .Some(m) = cam.unsteady() else { return (right, up, fwd) }
+    let .Some(back) = math.Mat3.from_mat4(m).try_inverse() else { return (right, up, fwd) }
+    let still = math.Mat3.from_cols(right, up, fwd.scale(-1.0f32))
+    (still.mul_vec3(back.x_axis), still.mul_vec3(back.y_axis), still.mul_vec3(back.z_axis).scale(-1.0f32))
+}
+
+pub fn Camera.proj_matrix(cam: Camera) -> math.Mat4 {
+    math.Mat4.perspective_rh_zo(cam.fov_y_rad, cam.aspect, cam.z_near, cam.z_far)
+}
+
+pub fn Camera.view_proj_matrix(cam: Camera) -> math.Mat4 {
+    cam.proj_matrix().mul(cam.view_matrix())
+}
+
+/// Normalized 3D clipping plane `a*x + b*y + c*z + d >= 0` (points inside frustum).
+@derive(Copy, Eq)
+pub struct FrustumPlane {
+    pub a: f32
+    pub b: f32
+    pub c: f32
+    pub d: f32
+}
+
+/// 6-plane WebGPU `[0, 1]` clip-depth view frustum extracted with zero heap allocations.
+@derive(Eq)
+pub struct Frustum {
+    pub left: FrustumPlane
+    pub right: FrustumPlane
+    pub bottom: FrustumPlane
+    pub top: FrustumPlane
+    pub near: FrustumPlane
+    pub far: FrustumPlane
+}
+
+priv fn make_normalized_plane(a: f32, b: f32, c: f32, d: f32) -> FrustumPlane {
+    let len = std.f32.sqrt(a * a + b * b + c * c)
+    if len <= 1e-8f32 {
+        return FrustumPlane { a: 0.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32 }
+    }
+    let inv = 1.0f32 / len
+    FrustumPlane { a: a * inv, b: b * inv, c: c * inv, d: d * inv }
+}
+
+/// Extracts the 6 normalized view-frustum planes from a column-major WebGPU `[0, 1]`
+/// view-projection matrix (Gribb-Hartmann method, stack-only, zero heap allocations).
+pub fn Frustum.from_view_proj(vp: math.Mat4) -> Frustum {
+    // Column-major `Mat4`: row r = (x_axis[r], y_axis[r], z_axis[r], w_axis[r]).
+    let r0x = vp.x_axis.x
+    let r0y = vp.y_axis.x
+    let r0z = vp.z_axis.x
+    let r0w = vp.w_axis.x
+
+    let r1x = vp.x_axis.y
+    let r1y = vp.y_axis.y
+    let r1z = vp.z_axis.y
+    let r1w = vp.w_axis.y
+
+    let r2x = vp.x_axis.z
+    let r2y = vp.y_axis.z
+    let r2z = vp.z_axis.z
+    let r2w = vp.w_axis.z
+
+    let r3x = vp.x_axis.w
+    let r3y = vp.y_axis.w
+    let r3z = vp.z_axis.w
+    let r3w = vp.w_axis.w
+
+    Frustum {
+        left:   make_normalized_plane(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w),
+        right:  make_normalized_plane(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w),
+        bottom: make_normalized_plane(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w),
+        top:    make_normalized_plane(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w),
+        near:   make_normalized_plane(r2x,       r2y,       r2z,       r2w),
+        far:    make_normalized_plane(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w),
+    }
+}
+
+pub fn Camera.frustum(cam: Camera) -> Frustum {
+    Frustum.from_view_proj(cam.view_proj_matrix())
+}
+
+@inline
+priv fn plane_intersects_aabb(
+    p: FrustumPlane,
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+) -> bool {
+    let px = if p.a >= 0.0f32 { max_x } else { min_x }
+    let py = if p.b >= 0.0f32 { max_y } else { min_y }
+    let pz = if p.c >= 0.0f32 { max_z } else { min_z }
+    (p.a * px + p.b * py + p.c * pz + p.d) >= 0.0f32
+}
+
+/// Returns `true` if the axis-aligned bounding box intersects or lies inside all 6 frustum planes.
+pub fn Frustum.intersects_aabb(
+    f: Frustum,
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+) -> bool {
+    if !plane_intersects_aabb(f.left, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if !plane_intersects_aabb(f.right, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if !plane_intersects_aabb(f.bottom, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if !plane_intersects_aabb(f.top, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if !plane_intersects_aabb(f.near, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if !plane_intersects_aabb(f.far, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    true
+}
+
+priv fn push_mat4_le(mut b: std.bytes.Bytes, m: math.Mat4) {
+    b.push_u32_le(m.x_axis.x.to_bits())
+    b.push_u32_le(m.x_axis.y.to_bits())
+    b.push_u32_le(m.x_axis.z.to_bits())
+    b.push_u32_le(m.x_axis.w.to_bits())
+    b.push_u32_le(m.y_axis.x.to_bits())
+    b.push_u32_le(m.y_axis.y.to_bits())
+    b.push_u32_le(m.y_axis.z.to_bits())
+    b.push_u32_le(m.y_axis.w.to_bits())
+    b.push_u32_le(m.z_axis.x.to_bits())
+    b.push_u32_le(m.z_axis.y.to_bits())
+    b.push_u32_le(m.z_axis.z.to_bits())
+    b.push_u32_le(m.z_axis.w.to_bits())
+    b.push_u32_le(m.w_axis.x.to_bits())
+    b.push_u32_le(m.w_axis.y.to_bits())
+    b.push_u32_le(m.w_axis.z.to_bits())
+    b.push_u32_le(m.w_axis.w.to_bits())
+}
+
+/// Dynamic point light emitted by a held Torch, Lantern, or luminous block in the active hotbar slot.
+@derive(Copy, Eq)
+pub struct HeldLightParams {
+    pub pos: math.Vec3
+    pub intensity: f32
+}
+
+pub fn HeldLightParams.none() -> HeldLightParams {
+    HeldLightParams { pos: math.Vec3.ZERO, intensity: 0.0f32 }
+}

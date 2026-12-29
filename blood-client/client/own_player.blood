@@ -1,0 +1,416 @@
+//! Your own player in the running game: moved twenty times a second by `movement.blood`, seen smoothly between.
+namespace voxel_client
+
+/// @derived net/minecraft/client/player/LocalPlayer & net/minecraft/client/Camera
+pub struct OwnPlayer {
+    pub mover: Mover
+    pub room: MoveRoom
+    /// Where the last tick began, for the frames between two.
+    pub was: [f64; 3]
+    /// The view's height eases half way to the eyes' each tick.
+    pub eyes_were: f32
+    pub eyes: f32
+    pub walked_was: f32
+    pub bob_was: f32
+    pub mount: OwnMount
+    /// How far the last tick's boat turned the view, and how much of that the view has still to follow.
+    pub turned: f32
+    pub owed: f32
+}
+
+pub fn OwnPlayer.new(at: [f64; 3]) -> OwnPlayer {
+    let mover = Mover.new(at)
+    let eyes = mover.eye_height()
+    OwnPlayer { mover: move mover, room: MoveRoom.load(), was: at, eyes_were: eyes, eyes, walked_was: 0.0f32, bob_was: 0.0f32, mount: OwnMount.none(), turned: 0.0f32, owed: 0.0f32 }
+}
+
+impl MovePlace for VoxelWorld {
+    fn state_at(world: VoxelWorld, x: i32, y: i32, z: i32) -> u16 { world.get_block(x, y, z) }
+    fn loaded(world: VoxelWorld, x: i32, z: i32) -> bool {
+        world.column_ys.get_view(ChunkColKey { cx: floor_div_16(x), cz: floor_div_16(z) }).is_some()
+    }
+}
+
+/// Starts over somewhere, as after a death.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleRespawn
+pub fn OwnPlayer.start_over(mut p: OwnPlayer, at: [f64; 3]) {
+    let id = p.mover.id
+    p.mover = Mover.new(at)
+    p.mover.id = id
+    p.was = at
+    p.eyes = p.mover.eye_height()
+    p.eyes_were = p.eyes
+    p.walked_was = 0.0f32
+    p.bob_was = 0.0f32
+    p.mount = OwnMount.none()
+    p.turned = 0.0f32
+    p.owed = 0.0f32
+}
+
+pub fn OwnPlayer.feet(p: OwnPlayer) -> math.Vec3 { math.Vec3.new(p.mover.at[0u64].to_f32(), p.mover.at[1u64].to_f32(), p.mover.at[2u64].to_f32()) }
+
+/// The eyes `part` of the way from the last tick to the next.
+/// @derived net/minecraft/client/Camera.setup
+/// @derived net/minecraft/client/Camera.tick
+pub fn OwnPlayer.eye_at(p: OwnPlayer, part: f32) -> math.Vec3 {
+    let t = part.to_f64()
+    let at: [f64; 3] = [0.0; 3]
+    for a in 0u64..3u64 { at[a] = p.was[a] + (p.mover.at[a] - p.was[a]) * t }
+    math.Vec3.new(at[0u64].to_f32(), (at[1u64] + (p.eyes_were + (p.eyes - p.eyes_were) * part).to_f64()).to_f32(), at[2u64].to_f32())
+}
+
+/// How far through its stride the view is, and how strongly it swings.
+/// @derived net/minecraft/client/renderer/GameRenderer.bobView
+pub fn OwnPlayer.stride(p: OwnPlayer, part: f32) -> (f32, f32) {
+    (-(p.mover.walked + (p.mover.walked - p.walked_was) * part), p.bob_was + (p.mover.bob - p.bob_was) * part)
+}
+
+/// What every tick starts with, on foot or not.
+pub fn OwnPlayer.begin(mut p: OwnPlayer, world: VoxelWorld) {
+    p.walked_was = p.mover.walked
+    p.bob_was = p.mover.bob
+    p.was = p.mover.at
+    p.room.floor = dim_min_section_y(world.dimension) * 16
+    p.room.ceiling = p.room.floor + (if world.dimension == DIM_OVERWORLD { 384 } else { 256 })
+    p.room.set_moving(blocks_moving_by(world, p.mover.at))
+}
+
+/// The blocks on their way that somebody at `at` could meet in a tick.
+priv fn blocks_moving_by(world: VoxelWorld, at: [f64; 3]) -> Vec<MovingAt> {
+    let out: Vec<MovingAt> = []
+    let keys = world.moving_blocks.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(block) = world.moving_blocks.lookup(keys[i]) else { continue }
+        let (x, y, z) = mc_unpack_block_pos_1211(keys[i])
+        if std.f64.abs(x.to_f64() - at[0u64]) > 16.0 || std.f64.abs(y.to_f64() - at[1u64]) > 16.0 || std.f64.abs(z.to_f64() - at[2u64]) > 16.0 { continue }
+        out.push(MovingAt { cell: [x, y, z], block })
+    }
+    out
+}
+
+/// Every block a piston moves goes on by a tick, and pushes, throws or carries this player and what it steers.
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.tick
+priv fn OwnPlayer.meet_pistons(mut p: OwnPlayer, mut world: VoxelWorld) {
+    let cells = world.moving_cells()
+    if cells.len() == 0u64 { return }
+    p.mover.pushed = [0.0; 3]
+    p.mount.steed.mover.pushed = [0.0; 3]
+    let steers = p.mount.id != 0 && world.steers && !p.mount.steed.gone
+    for i in 0u64..cells.len() {
+        let .Some(block) = world.moving_blocks.lookup(cells[i]) else { continue }
+        let (x, y, z) = mc_unpack_block_pos_1211(cells[i])
+        let at = MovingAt { cell: [x, y, z], block }
+        if block.progress < 1.0f32 {
+            for carries in [false, true] {
+                set_walls(mut p.room, world, stand_about(world, p.mover.id, p.mover.at), false)
+                if carries { block_carries(at, mut p.mover, world, mut p.room) } else { block_shoves(at, mut p.mover, world, mut p.room) }
+                if !steers { continue }
+                p.mount.steed.seat_now(p.mover)
+                set_walls(mut p.room, world, stand_about(world, p.mover.id, p.mount.steed.mover.at), p.mount.steed.mover.body <= STEED_CART)
+                if carries { block_carries(at, mut p.mount.steed.mover, world, mut p.room) } else { block_shoves(at, mut p.mount.steed.mover, world, mut p.room) }
+            }
+        }
+        world.move_on(cells[i])
+        p.room.set_moving(blocks_moving_by(world, p.mover.at))
+    }
+    if steers { p.hear_mount(); p.mount.tell(mut world) }
+}
+
+/// A tick of moving on foot, for a world this player is in: past boats, and shoved by whoever is too near.
+pub fn OwnPlayer.tick(mut p: OwnPlayer, world: VoxelWorld, keys: MoveKeys) {
+    p.begin(world)
+    let others = stand_about(world, p.mover.id, p.mover.at)
+    set_walls(mut p.room, world, others, false)
+    tick_mover(mut p.mover, world, p.room, keys)
+    jostle(mut p.mover, world, p.room, others)
+    p.turned = 0.0f32
+    p.settle()
+}
+
+/// @derived net/minecraft/client/Camera.tick
+pub fn OwnPlayer.settle(mut p: OwnPlayer) {
+    p.eyes_were = p.eyes
+    p.eyes = p.eyes + (p.mover.eye_height() - p.eyes) * 0.5f32
+}
+
+/// Put somewhere by the server; along an axis it was only shifted by, the frames between two ticks shift with it. `obey` stops it along the others.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleMovePlayer
+pub fn OwnPlayer.put(mut p: OwnPlayer, x: f64, y: f64, z: f64, kept: u8) {
+    let to: [f64; 3] = [x, y, z]
+    for a in 0u64..3u64 { p.was[a] = if kept & (1u8 << a.to_u8()) == 0u8 { to[a] } else { p.was[a] + (to[a] - p.mover.at[a]) } }
+    p.mover.at = to
+}
+
+/// What the server said since the last tick that changes how this player moves.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleSetEntityMotion
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleExplosion
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handlePlayerAbilities
+pub fn OwnPlayer.obey(mut p: OwnPlayer, mut conn: McClientConn) {
+    p.mover.id = conn.entity_id
+    let pushes = std.mem.take(mut conn.combat.pushes)
+    for i in 0u64..pushes.len() {
+        match pushes[i] {
+            .Sets(v) => { p.mover.v = v }
+            .Adds(by) => { for a in 0u64..3u64 { p.mover.v[a] += by[a] } }
+            .Stops { kept } => { for a in 0u64..3u64 { if kept & (1u8 << a.to_u8()) == 0u8 { p.mover.v[a] = 0.0 } } }
+        }
+    }
+    if conn.combat.abilities_synced {
+        p.mover.flying = (conn.combat.abilities_flags & 2u8) != 0u8
+        conn.combat.abilities_synced = false
+    }
+    if conn.self_flags is .Some(flags) {
+        p.mover.told_flags(flags)
+        conn.self_flags = .None
+    }
+    if conn.combat.sprint_share is .Some(on) {
+        p.mover.sped = on
+        conn.combat.sprint_share = .None
+    }
+    if conn.air_told { p.mover.air = conn.air; conn.air_told = false } else { conn.air = p.mover.air }
+}
+
+/// How this player moves just now, by what the server says of it.
+/// @derived net/minecraft/world/effect/MobEffectUtil.hasWaterBreathing
+/// @derived net/minecraft/world/item/ElytraItem.isFlyEnabled
+/// @derived net/minecraft/world/entity/Entity.isInRain
+/// @derived net/minecraft/world/level/Level.isRainingAt
+pub fn own_traits(conn: McClientConn, world: VoxelWorld, table: BiomeColorTable, at: [f64; 3], tall: f64, auto_jump: bool) -> MoveTraits {
+    let a = conn.combat.own_attributes
+    let fx = conn.mob_effects
+    let worn = conn.container.worn(6u64)
+    let flags = conn.combat.abilities_flags
+    let (x, z) = (floor_int(at[0u64]), floor_int(at[2u64]))
+    let rained_on = conn.rain_level > 0.2f32 && (rains_at(world, table, x, floor_int(at[1u64]), z) || rains_at(world, table, x, floor_int(at[1u64] + tall), z))
+    MoveTraits {
+        speed: a[21u64], sneaking_speed: a[25u64], step_height: a[27u64], gravity: a[13u64], jump_strength: a[14u64],
+        movement_efficiency: a[20u64], water_efficiency: a[30u64], scale: a[24u64],
+        burning_time: a[7u64], fall_damage: a[10u64], oxygen_bonus: a[22u64], safe_fall: a[23u64],
+        wing_speed: conn.combat.fly_speed, may_fly: (flags & 4u8) != 0u8, invulnerable: (flags & 1u8) != 0u8,
+        always_flies: mode_always_flies(conn.game_mode), ghost: conn.game_mode == MODE_SPECTATOR,
+        elytra: worn.item_id == ITEM_ID_ELYTRA && worn.damage < (if worn.max_damage > 0 { worn.max_damage } else { 432 }) - 1,
+        leather_boots: conn.container.worn(8u64).item_id == ITEM_ID_LEATHER_BOOTS,
+        fed: conn.food > 6, using_item: conn.self_using_item,
+        jump_boost: fx.level(7), levitation: fx.level(24), slow_falling: fx.has(27), dolphins_grace: fx.has(29), weaving: fx.has(36), blind: fx.has(14),
+        breathes_water: fx.has(12) || fx.has(28),
+        queasy: fx.has(EFFECT_NAUSEA) && (fx.duration[8u64] < 0 || fx.duration[8u64] > 60),
+        auto_jump, ultrawarm: world.dimension == DIM_NETHER, burning: conn.self_burns, rained_on,
+    }
+}
+
+/// Plays, draws, does and sends what the last tick gave off. False once the server cannot be told.
+pub fn OwnPlayer.give_off(mut p: OwnPlayer, mut world: VoxelWorld, reg: BakedRegistry, mut particles: ParticleEngine, mut conn: McClientConn, mut loops: EntitySounds, mut cues: Vec<SoundCue>) -> bool
+    needs { std.sys.Net }
+{
+    let there = true
+    let gave = std.mem.take(mut p.mover.gave)
+    for i in 0u64..gave.len() {
+        match gave[i] {
+            .Sound { name, source, at, volume, pitch } => { cues.push(SoundCue { name: name.clone(), source, x: at[0u64], y: at[1u64], z: at[2u64], volume, pitch }) }
+            .Starts { name, volume, pitch } => { loops.starts(name, volume, pitch, mut cues) }
+            .Particle { name, state, at, v } => {
+                let o = if name == "dust" { ParticleOptions.colored(1.0f32, 0.0f32, 0.0f32) } else { ParticleOptions.of_state(state) }
+                particles.spawn(world, reg, reg.particle_art.facts.type_id(name), o, at[0u64], at[1u64], at[2u64], v[0u64], v[1u64], v[2u64], false)
+            }
+            .Block { at, state } => { let _ = world.set_block(at[0u64], at[1u64], at[2u64], state) }
+            .Packet { bytes } => { if there { there = conn.send_own(bytes) } }
+        }
+    }
+    there
+}
+
+/// One tick of this player in a game: told by the server, moved by the keys or by what it rides, and heard of by everyone.
+/// @derived net/minecraft/client/player/LocalPlayer.tick
+pub fn tick_own(
+    mut p: OwnPlayer, mut world: VoxelWorld, reg: BakedRegistry, mut particles: ParticleEngine, mut conn: McClientConn, mut loops: EntitySounds, mut cues: Vec<SoundCue>,
+    st: WindowPollState, mut cam: Camera, hand: u32, busy: bool, auto_jump: bool,
+) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play || world.loaded_chunks.len() == 0u64 { return true }
+    p.follow_turn(mut cam, 1.0f32)
+    let on = conn.combat.riding_vehicle_eid
+    if on == 0 { p.get_off(mut world) } else if world.entities.lookup(on) is .Some(e) {
+        // Whoever gets into a boat looks the way it lies.
+        if p.mount.id != on && is_boat(steed_kind(e)) { cam.yaw_deg = e.yaw_deg }
+        world.mounted = on
+    } else {
+        conn.combat.riding_vehicle_eid = 0
+        p.get_off(mut world)
+    }
+    if world.put_to_bed is .Some(at) { p.mover.at = at; world.put_to_bed = .None }
+    // `LivingEntity.tick`: asleep, the head lies level.
+    if world.self_sleeping { cam.pitch_deg = 0.0f32 }
+    p.mover.yaw = cam.to_mc_yaw_deg()
+    p.mover.pitch = cam.to_mc_pitch_deg()
+    let tall = p.mover.box_now().hi[1u64] - p.mover.at[1u64]
+    p.mover.traits = own_traits(conn, world, reg.biomes, p.mover.at, tall, auto_jump)
+    p.room.set_border(conn.combat.border_sides())
+    let helpless = world.self_sleeping || conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32)
+    // A screen over the game lets go of every key; the player goes on falling.
+    let keys = if busy || helpless { MoveKeys {} } else { MoveKeys { up: st.forward, down: st.backward, left: st.left, right: st.right, jump: st.up, sneak: st.down, sprint: st.sprint } }
+    if world.mounted != 0 {
+        p.ride(mut world, keys, [conn.container.hotbar_item(hand).item_id, conn.container.off_hand_item().item_id], p.mover.traits.rained_on)
+    } else { p.tick(world, keys) }
+    p.meet_pistons(mut world)
+    p.owed = p.turned
+    let there = p.give_off(mut world, reg, mut particles, mut conn, mut loops, mut cues)
+    conn.player_x = p.mover.at[0u64]
+    conn.player_y = p.mover.at[1u64]
+    conn.player_z = p.mover.at[2u64]
+    conn.player_yaw = p.mover.yaw
+    conn.player_pitch = p.mover.pitch
+    there
+}
+
+/// The view comes round with a boat between two ticks, `part` of the way through.
+/// @derived net/minecraft/client/player/LocalPlayer.getViewYRot
+pub fn OwnPlayer.follow_turn(mut p: OwnPlayer, mut cam: Camera, part: f32) {
+    let left = p.turned * (1.0f32 - part)
+    cam.yaw_deg = cam.yaw_deg + (p.owed - left)
+    p.owed = left
+}
+
+/// After the mouse moved: nobody in a boat looks further back than it lets them.
+/// @derived net/minecraft/world/entity/vehicle/Boat.onPassengerTurned
+pub fn OwnPlayer.hold_view(mut p: OwnPlayer, mut cam: Camera) {
+    if p.mount.id == 0 { return }
+    p.mover.yaw = cam.to_mc_yaw_deg() + p.owed
+    let yaw = p.mover.yaw
+    p.mount.steed.face_ahead(mut p.mover)
+    cam.yaw_deg = cam.yaw_deg + (p.mover.yaw - yaw)
+}
+
+/// `item_names.blood` counts from the same registry.
+/// @derived net/minecraft/world/item/Items.ELYTRA
+priv const ITEM_ID_ELYTRA: i32 = 773
+priv const ITEM_ID_LEATHER_BOOTS: i32 = 859
+
+test "a player lands, walks into a wall and tells the server only what changed" {
+    let world = VoxelWorld.new()
+    for x in -2i32..6 { for z in -2i32..6 { let _ = world.set_block(x, 63, z, STATE_STONE) } }
+    for y in 64i32..67 { let _ = world.set_block(3, y, 1, STATE_COBBLESTONE) }
+    let p = OwnPlayer.new([-1.5, 66.0, 1.5])
+    for _ in 0..20 { p.tick(world, MoveKeys {}) }
+    assert p.mover.on_ground && p.mover.at[1u64] == 64.0
+    // Yaw -90 looks along x.
+    p.mover.yaw = -90.0f32
+    p.mover.gave.clear()
+    for _ in 0..30 { p.tick(world, MoveKeys { up: true }) }
+    assert std.f64.abs(p.mover.at[0u64] - (3.0 - (0.3f32).to_f64())) < 0.000001
+    let (sent, steps) = (0u64, 0u64)
+    for i in 0u64..p.mover.gave.len() { match p.mover.gave[i] {
+        .Packet { bytes } => { sent += 1u64; assert i > 0u64 || bytes[0u64] == 27u8 }
+        .Sound { name, .. } => { steps += 1u64; assert name == "block.stone.step" }
+        _ => {}
+    } }
+    assert sent > 0u64 && sent < 30u64 && steps == 2u64
+    // Half way between two ticks the eyes are half way between their places.
+    p.put(1.0, 64.0, 1.5, 0u8)
+    p.tick(world, MoveKeys { up: true })
+    assert std.f32.abs(p.eye_at(0.5f32).x - (1.0 + (p.mover.at[0u64] - 1.0) * 0.5).to_f32()) < 0.0001f32
+}
+
+priv fn sent_to(x: f64, flags: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    mc_write_f64_be(mut b, x); mc_write_f64_be(mut b, if flags == 0u8 { 64.0 } else { 0.0 }); mc_write_f64_be(mut b, if flags == 0u8 { 0.5 } else { 0.0 })
+    mc_write_f32_be(mut b, 0.0f32); mc_write_f32_be(mut b, 0.0f32); b.push_byte(flags); mc_write_varint(mut b, 5)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "what the server says of this player is what it moves by" {
+    provide { std.sys.Host } {
+        let conn = McClientConn.offline()
+        let world = VoxelWorld.new()
+        let reg = make_minimal_physics_registry()
+        for x in -8i32..8 { for z in -8i32..8 { let _ = world.set_block(x, 63, z, STATE_STONE) } }
+        conn.phase = ClientPhase.Play
+        conn.entity_id = 1
+        let own = OwnPlayer.new([0.0, 90.0, 0.0])
+        let particles = ParticleEngine.new(1u64)
+        let loops = EntitySounds {}
+        let cues: Vec<SoundCue> = []
+        conn.apply_play_packet(mut world, S2C_SYNC_PLAYER_POS, sent_to(0.5, 0u8).view_of())
+        own.put(conn.player_x, conn.player_y, conn.player_z, conn.move_kept)
+        let st = WindowPollState {}
+        let cam = Camera.from_angles(own.eye_at(1.0f32), 0.0f32, 0.0f32, 16u32, 9u32)
+        for _ in 0..3 {
+            own.obey(mut conn)
+            let _ = tick_own(mut own, mut world, reg, mut particles, mut conn, mut loops, mut cues, st, mut cam, 0u32, false, false)
+        }
+        assert own.mover.on_ground && own.mover.at[1u64] == 64.0 && own.mover.at[0u64] == 0.5
+
+        // Knocked back at half a block a tick, then thrown by a blast on top of it.
+        let hit = std.bytes.Bytes.with_capacity(8u64)
+        mc_write_varint(mut hit, 1); hit.push_byte(15u8); hit.push_byte(160u8); for _ in 0..4 { hit.push_byte(0u8) } // 4,000 eight thousandths
+        conn.apply_play_packet(mut world, S2C_SET_ENTITY_MOTION, hit.view_of())
+        conn.combat.pushes.push(.Adds([0.0, 0.25, 0.0]))
+        own.obey(mut conn)
+        assert own.mover.v[0u64] == 0.5 && own.mover.v[1u64] == 0.25
+        // The other way round, as after an explosion, the speed sent is the whole of it.
+        conn.combat.pushes.push(.Adds([3.0, 3.0, 0.0]))
+        conn.apply_play_packet(mut world, S2C_SET_ENTITY_MOTION, hit.view_of())
+        own.obey(mut conn)
+        assert own.mover.v[0u64] == 0.5 && own.mover.v[1u64] == 0.0
+
+        // Shifted by two blocks: what it was doing goes on.
+        conn.apply_play_packet(mut world, S2C_SYNC_PLAYER_POS, sent_to(2.0, 31u8).view_of())
+        own.put(conn.player_x, conn.player_y, conn.player_z, conn.move_kept)
+        assert own.mover.at[0u64] == 2.5 && own.mover.at[1u64] == 64.0 && own.mover.v[0u64] == 0.5
+
+        // The speed it is sent has sprinting's share in it, which is counted once.
+        let speed = std.bytes.Bytes.with_capacity(64u64)
+        mc_write_varint(mut speed, 1); mc_write_varint(mut speed, 1); mc_write_varint(mut speed, 21); mc_write_f64_be(mut speed, 0.1); mc_write_varint(mut speed, 1)
+        mc_write_string(mut speed, "minecraft:sprinting"); mc_write_f64_be(mut speed, 0.3); speed.push_byte(2u8)
+        conn.apply_play_packet(mut world, S2C_UPDATE_ATTRIBUTES, speed.view_of())
+        own.obey(mut conn)
+        assert own.mover.sped && conn.combat.own_attributes[21u64] == 0.1
+        conn.close()
+    }
+}
+
+test "a piston pushes the player who stands before it, slime throws, and a boat goes along" {
+    provide { std.sys.Host } {
+        for afloat in [false, true] {
+            let conn = McClientConn.offline()
+            let world = VoxelWorld.new()
+            let reg = make_minimal_physics_registry()
+            // Slime takes stone along, but not bedrock.
+            for x in -4i32..24 { for z in -4i32..8 { let _ = world.set_block(x, 63, z, 79u16) } }
+            conn.phase = ClientPhase.Play
+            conn.entity_id = 1
+            let own = OwnPlayer.new([1.5, 64.0, 1.5])
+            if afloat {
+                world.upsert_entity(RemoteEntity { entity_id: 5, entity_type: ENTITY_TYPE_BOAT, x: 1.7, y: 64.0, z: 1.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+                let on = std.bytes.Bytes.with_capacity(3u64)
+                for v in [5i32, 1, 1] { mc_write_varint(mut on, v) }
+                conn.apply_play_packet(mut world, S2C_SET_PASSENGERS, on.view_of())
+            }
+            let particles = ParticleEngine.new(1u64)
+            let loops = EntitySounds {}
+            let cues: Vec<SoundCue> = []
+            let cam = Camera.from_angles(own.eye_at(1.0f32), 0.0f32, 0.0f32, 16u32, 9u32)
+            own.obey(mut conn)
+            for _ in 0..3 { let _ = tick_own(mut own, mut world, reg, mut particles, mut conn, mut loops, mut cues, WindowPollState {}, mut cam, 0u32, false, false) }
+            let began = own.mover.at[0u64]
+            let _ = world.set_block(0, 64, 1, piston_state(false, 5u64, false))
+            assert world.piston_fires((0, 64, 1), 0u8, 5u8)
+            for _ in 0..2 { let _ = tick_own(mut own, mut world, reg, mut particles, mut conn, mut loops, mut cues, WindowPollState {}, mut cam, 0u32, false, false) }
+            // The head's face has come to x = 2.
+            let half = if afloat { (1.375f32 / 2.0f32).to_f64() } else { (0.3f32).to_f64() }
+            assert own.mover.at[0u64] > began
+            let pushed = if afloat { own.mount.steed.mover.at[0u64] } else { own.mover.at[0u64] }
+            assert pushed - half >= 2.0 && pushed - half < 2.2
+            if !afloat {
+                let _ = world.set_block(0, 64, 1, STATE_AIR)
+                for _ in 0..8 { let _ = tick_own(mut own, mut world, reg, mut particles, mut conn, mut loops, mut cues, WindowPollState {}, mut cam, 0u32, false, false) }
+                assert world.moving_blocks.len() == 0u64
+                let _ = world.set_block(1, 64, 1, piston_state(false, 5u64, false))
+                let _ = world.set_block(2, 64, 1, STATE_SLIME_BLOCK)
+                own.put(3.4, 64.0, 1.5, 0u8)
+                assert world.piston_fires((1, 64, 1), 0u8, 5u8)
+                for _ in 0..12 { let _ = tick_own(mut own, mut world, reg, mut particles, mut conn, mut loops, mut cues, WindowPollState {}, mut cam, 0u32, false, false) }
+                assert own.mover.at[0u64] > 5.5
+            }
+            conn.close()
+        }
+    }
+}

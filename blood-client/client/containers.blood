@@ -1,0 +1,1990 @@
+/// Real Mojang Minecraft 1.21.1 Container GUI screens (`inventory.png`, `crafting_table.png`,
+/// `generic_54.png`) driven by live Protocol 767 `OpenScreen (0x33)`, `ContainerSetContent (0x13)`,
+/// `ContainerSetSlot (0x15)`, and `ContainerClose (0x12)` packets.
+namespace voxel_client
+
+pub const CONTAINER_NONE: u8 = 0u8
+pub const CONTAINER_PLAYER_INV: u8 = 1u8
+pub const CONTAINER_CRAFTING_TABLE: u8 = 2u8
+pub const CONTAINER_CHEST_27: u8 = 3u8
+pub const CONTAINER_CHEST_54: u8 = 4u8
+pub const CONTAINER_FURNACE: u8 = 5u8
+pub const CONTAINER_ENCHANTING: u8 = 6u8
+pub const CONTAINER_DYNAMIC: u8 = 7u8
+
+// Exact Protocol 767 `net/minecraft/world/inventory/MenuType` registry IDs (verified via javap -c).
+pub const WINDOW_TYPE_GENERIC_9X1: i32 = 0
+pub const WINDOW_TYPE_BEACON: i32 = 9
+pub const WINDOW_TYPE_MERCHANT: i32 = 19
+pub const WINDOW_TYPE_GENERIC_9X3: i32 = 2
+pub const WINDOW_TYPE_GENERIC_9X6: i32 = 5
+pub const WINDOW_TYPE_GENERIC_3X3: i32 = 6
+pub const WINDOW_TYPE_CRAFTER_3X3: i32 = 7
+pub const WINDOW_TYPE_ANVIL: i32 = 8
+pub const WINDOW_TYPE_BLAST_FURNACE: i32 = 10
+pub const WINDOW_TYPE_BREWING_STAND: i32 = 11
+pub const WINDOW_TYPE_CRAFTING_TABLE: i32 = 12
+pub const WINDOW_TYPE_ENCHANTMENT: i32 = 13
+pub const WINDOW_TYPE_FURNACE: i32 = 14
+pub const WINDOW_TYPE_GRINDSTONE: i32 = 15
+pub const WINDOW_TYPE_HOPPER: i32 = 16
+pub const WINDOW_TYPE_LOOM: i32 = 18
+pub const WINDOW_TYPE_SHULKER_BOX: i32 = 20
+pub const WINDOW_TYPE_SMITHING: i32 = 21
+pub const WINDOW_TYPE_SMOKER: i32 = 22
+pub const WINDOW_TYPE_CARTOGRAPHY_TABLE: i32 = 23
+pub const WINDOW_TYPE_STONECUTTER: i32 = 24
+
+pub const PLAYER_INV_MENU_SLOTS: u64 = 46u64
+
+/// One live item stack inside a container slot (official Vanilla 1.21.1 `minecraft:item` protocol ID + count).
+@derive(Copy, Eq, Show)
+pub struct ContainerSlotItem {
+    /// One-based reference to the connection's component bytes. Zero is an unmodified stack.
+    pub patch: u64 = 0u64
+    /// Explicit stack size overrides the item registry's default.
+    pub max_stack: i32 = 0
+    pub item_id: i32
+    pub count: i32
+    pub enchanted: bool = false
+    /// `potion_contents` potion: its registry ID plus one, zero for none.
+    pub potion: i32 = 0
+    /// A crossbow's `charged_projectiles`: 0 none, 1 arrows, 2 a firework rocket.
+    pub charged: u8 = 0u8
+    /// `dyed_color`'s RGB, or -1 for one that was never dyed.
+    pub dye: i32 = -1
+    /// Its armour trim: the material's wire number and one, and the pattern's over it; zero for none.
+    pub trim: u16 = 0u16
+    /// The RGB its contents give it (a potion's effects, a firework star's burst, a map's `map_color`), or -1 for its item's own.
+    pub tint: i32 = -1
+    /// How worn it is, and the most it bears where the stack says so itself.
+    pub damage: i32 = 0
+    pub max_damage: i32 = 0
+    /// A light block's `block_state` level, or -1.
+    pub level: i32 = -1
+    /// Whether a bundle holds anything.
+    pub filled: bool = false
+    /// `enchantment_glint_override`: 1 shimmers, 0 never does, -1 leaves it to the item and its enchantments.
+    pub glint: i8 = -1i8
+    /// A name the stack carries of its own, `given_len` bytes of it: `custom_name`, drawn in italics, or
+    /// else `item_name`. Held here so it goes wherever the stack does.
+    pub given: [u8; 200] = [0u8; 200]
+    pub given_len: u8 = 0u8
+    pub given_italic: bool = false
+    /// The `rarity` component, or -1 for the item's own.
+    pub rarity: i8 = -1i8
+    /// A filled map's `map_id`, or -1.
+    pub map: i32 = -1
+    /// A compass's `lodestone_tracker`: `LODE_NONE`, `LODE_LOST` for one without a lodestone, or `LODE_IN` plus the
+    /// dimension its lodestone stands in, and where.
+    pub lode: u8 = LODE_NONE
+    pub lode_x: i32 = 0
+    pub lode_y: i32 = 0
+    pub lode_z: i32 = 0
+    /// How a compass, clock or rod is turned as it is drawn (`Needles.turn`); always 0 on a stack that is kept.
+    pub turn: f32 = 0.0f32
+}
+
+pub const LODE_NONE: u8 = 0u8
+pub const LODE_LOST: u8 = 1u8
+pub const LODE_IN: u8 = 2u8
+
+pub fn ContainerSlotItem.empty() -> ContainerSlotItem {
+    ContainerSlotItem { item_id: 0, count: 0, enchanted: false }
+}
+
+pub fn ContainerSlotItem.is_empty(s: ContainerSlotItem) -> bool {
+    s.item_id <= 0 || s.count <= 0
+}
+
+/// One live trade offer parsed from Protocol 767 `MerchantOffers (0x2D)`.
+/// @derived net/minecraft/world/item/trading/MerchantOffer
+@derive(Copy, Eq)
+pub struct MerchantOfferEntry {
+    pub cost_a_id: i32
+    pub cost_a_count: i32
+    pub result_id: i32
+    pub result_count: i32
+    /// The second thing asked, or an id of zero.
+    pub cost_b_id: i32 = 0
+    pub cost_b_count: i32 = 0
+    /// What the price would be without the villager's likes and demand, where that differs.
+    pub base_count: i32 = 0
+    pub out_of_stock: bool = false
+}
+
+/// The first price as it now is: demand adds its share, the villager's regard adds or takes off, and it stays between
+/// one and a stack.
+/// @derived net/minecraft/world/item/trading/MerchantOffer.getModifiedCostCount
+pub fn merchant_price(base: i32, demand: i32, mult: f32, special: i32) -> i32 {
+    let extra = std.f32.floor((base * demand).to_f32() * mult).to_i32()
+    let price = base + (if extra > 0 { extra } else { 0 }) + special
+    if price < 1 { 1 } else if price > 64 { 64 } else { price }
+}
+
+/// Decodes Protocol 767 `MerchantOffers (0x2D)` trade rows `(offers, villager_level, villager_xp)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundMerchantOffersPacket
+pub fn decode_merchant_offers_1211(raw: [u8]) -> (Vec<MerchantOfferEntry>, i32, i32) {
+    let out: Vec<MerchantOfferEntry> = []
+    let .Ok((_wid, p1)) = try mc_read_varint(raw, 0u64) else { return (out, 1, 0) }
+    let .Ok((cnt, cur)) = try mc_read_varint(raw, p1) else { return (out, 1, 0) }
+    if cnt <= 0 || cnt > 20 { return (out, 1, 0) }
+    for _ in 0..cnt {
+        // ItemCost A: item_id (varint), count (varint), component_count (varint)
+        let .Ok((aid, a1)) = try mc_read_varint(raw, cur) else { return (out, 1, 0) }
+        let .Ok((acnt, a2)) = try mc_read_varint(raw, a1) else { return (out, 1, 0) }
+        let .Ok((acomp, a3)) = try mc_read_varint(raw, a2) else { return (out, 1, 0) }
+        if acomp != 0 { return (out, 1, 0) }
+        // result: ItemStack (count varint, item_id varint, add_c varint, rem_c varint)
+        let .Ok((rcnt, r1)) = try mc_read_varint(raw, a3) else { return (out, 1, 0) }
+        let rid = 0
+        let rcur = r1
+        if rcnt > 0 {
+            let .Ok((r_id, r2)) = try mc_read_varint(raw, r1) else { return (out, 1, 0) }
+            let .Ok((r_add, r3)) = try mc_read_varint(raw, r2) else { return (out, 1, 0) }
+            let .Ok((r_rem, r4)) = try mc_read_varint(raw, r3) else { return (out, 1, 0) }
+            if r_add != 0 || r_rem != 0 { return (out, 1, 0) }
+            rid = r_id; rcur = r4
+        }
+        // opt ItemCost B
+        if rcur >= raw.len() { return (out, 1, 0) }
+        let has_b = raw[rcur] != 0u8
+        rcur += 1u64
+        let (b_id, b_count): (i32, i32) = (0, 0)
+        if has_b {
+            let .Ok((bid, b1)) = try mc_read_varint(raw, rcur) else { return (out, 1, 0) }
+            let .Ok((bcnt, b2)) = try mc_read_varint(raw, b1) else { return (out, 1, 0) }
+            b_id = bid
+            b_count = bcnt
+            let .Ok((bcomp, b3)) = try mc_read_varint(raw, b2) else { return (out, 1, 0) }
+            if bcomp != 0 { return (out, 1, 0) }
+            rcur = b3
+        }
+        // out_of_stock(1) + uses(4) + max_uses(4) + xp(4) + special_price(4) + price_mult(4) + demand(4) = 25 bytes
+        if rcur + 25u64 > raw.len() { return (out, 1, 0) }
+        cur = rcur + 25u64
+        let .Ok((special, _)) = try mc_read_i32_be(raw, rcur + 13u64) else { return (out, 1, 0) }
+        let .Ok((mult, _)) = try mc_read_i32_be(raw, rcur + 17u64) else { return (out, 1, 0) }
+        let .Ok((demand, _)) = try mc_read_i32_be(raw, rcur + 21u64) else { return (out, 1, 0) }
+        let price = merchant_price(acnt, demand, f32.from_bits(mult.to_u32()), special)
+        out.push(MerchantOfferEntry { cost_a_id: aid, cost_a_count: price, result_id: rid, result_count: rcnt, cost_b_id: b_id, cost_b_count: b_count, base_count: acnt, out_of_stock: raw[rcur] != 0u8 })
+    }
+    let lvl = 1
+    let xp = 0
+    if (try mc_read_varint(raw, cur)) is .Ok((vl, v1)) {
+        lvl = vl
+        if (try mc_read_varint(raw, v1)) is .Ok((vx, _v2)) { xp = vx }
+    }
+    (out, lvl, xp)
+}
+
+/// Live client container & inventory state synced with server `ContainerSetContent`,
+/// `ContainerSetSlot`, and `ContainerSetData` (`0x14`) packets.
+pub struct ContainerScreenState {
+    pub menu_type: i32 = mc_rules.PLAYER_MENU
+    pub drag_slots: Vec<u64> = []
+    pub kind: u8
+    pub window_id: u8
+    pub state_id: i32
+    pub title: str
+    pub player_slots: Vec<ContainerSlotItem>
+    pub open_slots: Vec<ContainerSlotItem>
+    pub carried: ContainerSlotItem
+    pub hovered_slot: i32
+    pub hovered_enchant_row: i32 = -1
+    /// The local skin has 3px arms (the inventory doll's model).
+    pub player_slim: bool = false
+    pub has_server_inventory: bool
+    pub content_packets_received: u64
+    pub slot_packets_received: u64
+    pub data_packets_received: u64 = 0u64
+    /// `AnvilMenu.getCost`: levels the work on the anvil takes, zero for none.
+    pub anvil_cost: i16 = 0i16
+    pub furnace_burn_time: i16 = 0i16
+    /// The beacon's pyramid, and the powers picked: an effect's id plus one, zero for none.
+    pub beacon_levels: i16 = 0i16
+    pub beacon_primary: i16 = 0i16
+    pub beacon_secondary: i16 = 0i16
+    pub furnace_burn_duration: i16 = 0i16
+    pub furnace_cook_time: i16 = 0i16
+    pub furnace_cook_total: i16 = 200i16
+    pub enchant_cost_0: i16 = 0i16
+    pub enchant_cost_1: i16 = 0i16
+    pub enchant_cost_2: i16 = 0i16
+    pub enchant_seed: i16 = 0i16
+    /// The names of the enchantments the server has, by wire number.
+    pub enchantment_keys: Vec<str> = []
+    pub enchant_id_0: i16 = -1i16
+    pub enchant_id_1: i16 = -1i16
+    pub enchant_id_2: i16 = -1i16
+    pub enchant_lvl_0: i16 = 0i16
+    pub enchant_lvl_1: i16 = 0i16
+    pub enchant_lvl_2: i16 = 0i16
+    pub dynamic_tex_path: str = ""
+    /// The mob whose inventory is open, for a mount's window.
+    pub mount_type: i32 = 0
+    pub mount_eid: i32 = 0
+    /// The mount as its window shows it, built again each frame as it turns to the mouse.
+    pub mount_model: Vec<Vertex> = []
+    pub mount_tilt: f32 = 0.0f32
+    pub dynamic_panel_h: u32 = 166u32
+    pub dynamic_wtype: i32 = -1
+    pub merchant_offer_count: u8 = 0u8
+    pub merchant_level: i32 = 1
+    pub merchant_xp: i32 = 0
+    pub merchant_offers: Vec<MerchantOfferEntry> = []
+    pub brewing_time: i16 = 0i16
+    pub brewing_fuel: i16 = 0i16
+    /// The pages of the books in the player's own slots, by slot.
+    pub books: Vec<(i32, Vec<str>)> = []
+    /// The book on the open lectern, and the page the server has it at.
+    pub lectern_pages: Vec<str> = []
+    pub lectern_page: i32 = 0
+    /// Which of a crafter's nine grid slots are switched off, a bit each, and whether it has a redstone signal.
+    pub crafter_disabled: u32 = 0u32
+    pub crafter_powered: bool = false
+    /// The recipe book beside this screen.
+    pub recipes: RecipeBookView = RecipeBookView {}
+    /// The creative inventory's tab, scroll and search.
+    pub creative: CreativeView = CreativeView {}
+}
+
+pub fn ContainerScreenState.new() -> ContainerScreenState {
+    ContainerScreenState {
+        kind: CONTAINER_NONE,
+        window_id: 0u8,
+        state_id: 0,
+        title: "Crafting",
+        player_slots: Vec.filled<ContainerSlotItem>(PLAYER_INV_MENU_SLOTS, ContainerSlotItem.empty()),
+        open_slots: [],
+        carried: ContainerSlotItem.empty(),
+        hovered_slot: -1,
+        hovered_enchant_row: -1,
+        has_server_inventory: false,
+        content_packets_received: 0u64,
+        slot_packets_received: 0u64,
+        data_packets_received: 0u64,
+        furnace_burn_time: 0i16,
+        anvil_cost: 0i16,
+        beacon_levels: 0i16, beacon_primary: 0i16, beacon_secondary: 0i16,
+        furnace_burn_duration: 0i16,
+        furnace_cook_time: 0i16,
+        furnace_cook_total: 200i16,
+        enchant_cost_0: 0i16,
+        enchant_cost_1: 0i16,
+        enchant_cost_2: 0i16,
+        enchant_seed: 0i16,
+        enchantment_keys: [],
+        enchant_id_0: -1i16,
+        enchant_id_1: -1i16,
+        enchant_id_2: -1i16,
+        enchant_lvl_0: 0i16,
+        enchant_lvl_1: 0i16,
+        enchant_lvl_2: 0i16,
+    }
+}
+
+pub fn ContainerScreenState.clone_snapshot(st: ContainerScreenState) -> ContainerScreenState {
+    let ps: Vec<ContainerSlotItem> = Vec.with_capacity(st.player_slots.len())
+    for i in 0u64..st.player_slots.len() { ps.push(st.player_slots[i]) }
+    let os: Vec<ContainerSlotItem> = Vec.with_capacity(st.open_slots.len())
+    for i in 0u64..st.open_slots.len() { os.push(st.open_slots[i]) }
+    let mo: Vec<MerchantOfferEntry> = Vec.with_capacity(st.merchant_offers.len())
+    for i in 0u64..st.merchant_offers.len() { mo.push(st.merchant_offers[i]) }
+    ContainerScreenState {
+        kind: st.kind,
+        player_slim: st.player_slim,
+        window_id: st.window_id,
+        menu_type: st.menu_type,
+        drag_slots: st.drag_slots.clone(),
+        state_id: st.state_id,
+        title: st.title.clone(),
+        player_slots: ps,
+        open_slots: os,
+        carried: st.carried,
+        hovered_slot: st.hovered_slot,
+        hovered_enchant_row: st.hovered_enchant_row,
+        has_server_inventory: st.has_server_inventory,
+        content_packets_received: st.content_packets_received,
+        slot_packets_received: st.slot_packets_received,
+        data_packets_received: st.data_packets_received,
+        furnace_burn_time: st.furnace_burn_time,
+        anvil_cost: st.anvil_cost,
+        beacon_levels: st.beacon_levels, beacon_primary: st.beacon_primary, beacon_secondary: st.beacon_secondary,
+        furnace_burn_duration: st.furnace_burn_duration,
+        furnace_cook_time: st.furnace_cook_time,
+        furnace_cook_total: st.furnace_cook_total,
+        recipes: RecipeBookView.copy_of(st.recipes),
+        creative: CreativeView.copy_of(st.creative),
+        enchant_cost_0: st.enchant_cost_0,
+        enchant_cost_1: st.enchant_cost_1,
+        enchant_cost_2: st.enchant_cost_2,
+        enchant_seed: st.enchant_seed,
+        enchantment_keys: st.enchantment_keys.clone(),
+        enchant_id_0: st.enchant_id_0,
+        enchant_id_1: st.enchant_id_1,
+        enchant_id_2: st.enchant_id_2,
+        enchant_lvl_0: st.enchant_lvl_0,
+        enchant_lvl_1: st.enchant_lvl_1,
+        enchant_lvl_2: st.enchant_lvl_2,
+        dynamic_tex_path: st.dynamic_tex_path.clone(),
+        mount_type: st.mount_type,
+        mount_eid: st.mount_eid,
+        mount_model: st.mount_model.clone(),
+        mount_tilt: st.mount_tilt,
+        dynamic_panel_h: st.dynamic_panel_h,
+        dynamic_wtype: st.dynamic_wtype,
+        merchant_offer_count: st.merchant_offer_count,
+        merchant_level: st.merchant_level,
+        merchant_xp: st.merchant_xp,
+        merchant_offers: mo,
+        brewing_time: st.brewing_time,
+        brewing_fuel: st.brewing_fuel,
+        crafter_disabled: st.crafter_disabled, crafter_powered: st.crafter_powered,
+        lectern_pages: st.lectern_pages.clone(), lectern_page: st.lectern_page,
+    }
+}
+
+/// The pages of the book in the player's `slot`, or none.
+pub fn ContainerScreenState.book_at(st: ContainerScreenState, slot: i32) -> Vec<str> {
+    for i in 0u64..st.books.len() {
+        if st.books[i].0 == slot { return st.books[i].1.clone() }
+    }
+    []
+}
+
+/// Notes what `ContainerSetContent` says is written in its books.
+pub fn ContainerScreenState.apply_content_books(mut st: ContainerScreenState, window_id: u8, raw: [u8]) {
+    if window_id == 0u8 {
+        st.books = read_set_content_books(raw)
+    } else if st.title == "__lectern__" && window_id == st.window_id {
+        let found = read_set_content_books(raw)
+        st.lectern_pages = if found.len() > 0u64 && found[0u64].0 == 0 { found[0u64].1.clone() } else { [] }
+    }
+}
+
+/// The same for the one stack of a `ContainerSetSlot`.
+pub fn ContainerScreenState.apply_slot_book(mut st: ContainerScreenState, window_id: u8, slot_idx: i16, raw: [u8]) {
+    let idx = slot_idx.to_i64().to_i32()
+    if st.title == "__lectern__" && window_id == st.window_id && idx == 0 {
+        st.lectern_pages = read_set_slot_pages(raw)
+        return
+    }
+    // Window -2 counts the player's own inventory: hotbar, the rest, boots to helmet, off hand.
+    let at = if window_id == 0u8 { idx } else if window_id != 0xfeu8 { -1 } else if idx < 9 { 36 + idx } else if idx < 36 { idx } else if idx == 40 { 45 } else { -1 }
+    if at < 0 { return }
+    let kept: Vec<(i32, Vec<str>)> = []
+    for i in 0u64..st.books.len() { if st.books[i].0 != at { kept.push((st.books[i].0, st.books[i].1.clone())) } }
+    let pages = read_set_slot_pages(raw)
+    if pages.len() > 0u64 { kept.push((at, pages)) }
+    st.books = kept
+}
+
+pub fn ContainerScreenState.is_open(st: ContainerScreenState) -> bool {
+    st.kind != CONTAINER_NONE
+}
+
+pub fn ContainerScreenState.open_player_inventory(mut st: ContainerScreenState) {
+    st.kind = CONTAINER_PLAYER_INV
+    st.menu_type = mc_rules.PLAYER_MENU
+    st.drag_slots.clear()
+    st.window_id = 0u8
+    st.title = "Crafting"
+    st.hovered_slot = -1
+}
+
+/// Synthetic window type for a 0-row `ContainerScreen` (`ChestMenu` with `rows = 0`, `imageHeight = 114`).
+pub const WINDOW_TYPE_GENERIC_9X0: i32 = -2
+
+pub fn ContainerScreenState.open_server_window(
+    mut st: ContainerScreenState,
+    window_id: u8,
+    window_type: i32,
+    title: str,
+) {
+    st.lectern_pages = []
+    st.lectern_page = 0
+    st.menu_type = window_type
+    st.drag_slots.clear()
+    st.window_id = window_id
+    st.hovered_slot = -1
+    st.hovered_enchant_row = -1
+    st.furnace_burn_time = 0i16
+    st.anvil_cost = 0i16
+    st.beacon_levels = 0i16
+    st.beacon_primary = 0i16
+    st.beacon_secondary = 0i16
+    st.furnace_burn_duration = 0i16
+    st.furnace_cook_time = 0i16
+    st.furnace_cook_total = 200i16
+    st.brewing_time = 0i16
+    st.brewing_fuel = 0i16
+    st.crafter_disabled = 0u32
+    st.crafter_powered = false
+    st.enchant_cost_0 = 0i16
+    st.enchant_cost_1 = 0i16
+    st.enchant_cost_2 = 0i16
+    st.enchant_id_0 = -1i16
+    st.enchant_id_1 = -1i16
+    st.enchant_id_2 = -1i16
+    st.enchant_lvl_0 = 0i16
+    st.enchant_lvl_1 = 0i16
+    st.enchant_lvl_2 = 0i16
+    if window_type == WINDOW_TYPE_CRAFTING_TABLE {
+        st.kind = CONTAINER_CRAFTING_TABLE
+        st.title = if title.is_empty() { "Crafting" } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(46u64, ContainerSlotItem.empty())
+        // Mirror player main inv (9..35 -> 10..36) and hotbar (36..44 -> 37..45) immediately until server sends full content
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[10u64 + i] = st.player_slots[9u64 + i]
+            }
+        }
+    } else if window_type == WINDOW_TYPE_FURNACE
+        || window_type == WINDOW_TYPE_BLAST_FURNACE
+        || window_type == WINDOW_TYPE_SMOKER
+    {
+        st.kind = CONTAINER_FURNACE
+        let def_title = if window_type == WINDOW_TYPE_BLAST_FURNACE {
+            "Blast Furnace"
+        } else if window_type == WINDOW_TYPE_SMOKER {
+            "Smoker"
+        } else {
+            "Furnace"
+        }
+        st.title = if title.is_empty() { def_title } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(39u64, ContainerSlotItem.empty())
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[3u64 + i] = st.player_slots[9u64 + i]
+            }
+        }
+    } else if window_type == WINDOW_TYPE_ENCHANTMENT {
+        st.kind = CONTAINER_ENCHANTING
+        st.title = if title.is_empty() { "Enchant" } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(38u64, ContainerSlotItem.empty())
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[2u64 + i] = st.player_slots[9u64 + i]
+            }
+        }
+    } else if window_type == WINDOW_TYPE_GENERIC_9X6 {
+        st.kind = CONTAINER_CHEST_54
+        st.title = if title.is_empty() { "Large Chest" } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(90u64, ContainerSlotItem.empty())
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[54u64 + i] = st.player_slots[9u64 + i]
+            }
+        }
+    } else if window_type == WINDOW_TYPE_BREWING_STAND
+        || window_type == WINDOW_TYPE_LOOM
+        || window_type == WINDOW_TYPE_ANVIL
+        || window_type == WINDOW_TYPE_GRINDSTONE
+        || window_type == WINDOW_TYPE_SMITHING
+        || window_type == WINDOW_TYPE_STONECUTTER
+        || window_type == WINDOW_TYPE_CARTOGRAPHY_TABLE
+        || window_type == WINDOW_TYPE_HOPPER
+        || window_type == WINDOW_TYPE_GENERIC_3X3
+        || window_type == WINDOW_TYPE_CRAFTER_3X3
+        || window_type == WINDOW_TYPE_SHULKER_BOX
+    {
+        st.kind = CONTAINER_DYNAMIC
+        st.dynamic_wtype = window_type
+        let (tex_p, def_t, n_top, ph) = match window_type {
+            WINDOW_TYPE_BREWING_STAND => ("assets/minecraft/textures/gui/container/brewing_stand.png", "Brewing Stand", 5u64, 166u32),
+            WINDOW_TYPE_LOOM => ("assets/minecraft/textures/gui/container/loom.png", "Loom", 4u64, 166u32),
+            WINDOW_TYPE_ANVIL => ("assets/minecraft/textures/gui/container/anvil.png", "Repair & Name", 3u64, 166u32),
+            WINDOW_TYPE_GRINDSTONE => ("assets/minecraft/textures/gui/container/grindstone.png", "Repair & Disenchant", 3u64, 166u32),
+            WINDOW_TYPE_SMITHING => ("assets/minecraft/textures/gui/container/smithing.png", "Upgrade Gear", 4u64, 166u32),
+            WINDOW_TYPE_STONECUTTER => ("assets/minecraft/textures/gui/container/stonecutter.png", "Stonecutter", 2u64, 166u32),
+            WINDOW_TYPE_CARTOGRAPHY_TABLE => ("assets/minecraft/textures/gui/container/cartography_table.png", "Cartography Table", 3u64, 166u32),
+            WINDOW_TYPE_HOPPER => ("assets/minecraft/textures/gui/container/hopper.png", "Item Hopper", 5u64, 133u32),
+            WINDOW_TYPE_GENERIC_3X3 => ("assets/minecraft/textures/gui/container/dispenser.png", "Dispenser", 9u64, 166u32),
+            WINDOW_TYPE_SHULKER_BOX => ("assets/minecraft/textures/gui/container/shulker_box.png", "Shulker Box", 27u64, 167u32),
+            _ => ("assets/minecraft/textures/gui/container/crafter.png", "Crafter", 9u64, 166u32),
+        }
+        st.dynamic_tex_path = tex_p.clone()
+        st.dynamic_panel_h = ph
+        st.title = if title.is_empty() { def_t.clone() } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(n_top + 36u64, ContainerSlotItem.empty())
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[n_top + i] = st.player_slots[9u64 + i]
+            }
+        }
+        // `CrafterMenu` adds its result after the player's slots.
+        if window_type == WINDOW_TYPE_CRAFTER_3X3 { st.open_slots.push(ContainerSlotItem.empty()) }
+    } else if horse_columns(window_type).is_some() {
+        st.kind = CONTAINER_DYNAMIC
+        st.dynamic_wtype = window_type
+        st.dynamic_tex_path = ""
+        st.title = title.clone()
+    } else if chest_rows(window_type) > 0u32 || window_type == WINDOW_TYPE_GENERIC_9X0 || window_type == WINDOW_TYPE_BEACON || window_type == WINDOW_TYPE_MERCHANT {
+        st.kind = CONTAINER_DYNAMIC
+        st.dynamic_wtype = window_type
+        st.dynamic_tex_path = ""
+        let rows = chest_rows(window_type)
+        let (n_top, ph) = if window_type == WINDOW_TYPE_BEACON { (1u64, 219u32) }
+            else if window_type == WINDOW_TYPE_MERCHANT { (3u64, 166u32) }
+            else { ((rows * 9u32).to_u64(), 114u32 + rows * 18u32) }
+        st.dynamic_panel_h = ph
+        st.title = if title.is_empty() { "Chest" } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(n_top + 36u64, ContainerSlotItem.empty())
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[n_top + i] = st.player_slots[9u64 + i]
+            }
+        }
+    } else {
+        st.kind = CONTAINER_CHEST_27
+        st.dynamic_tex_path = ""
+        st.dynamic_wtype = -1
+        st.title = if title.is_empty() { "Chest" } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(63u64, ContainerSlotItem.empty())
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[27u64 + i] = st.player_slots[9u64 + i]
+            }
+        }
+    }
+}
+
+/// A mount's window has no menu type of its own: below -10, one for each number of chest columns.
+/// @derived net/minecraft/world/inventory/HorseInventoryMenu
+pub fn horse_window_type(columns: u32) -> i32 { -10 - columns.to_i32() }
+
+fn horse_columns(window_type: i32) -> Option<u32> {
+    if window_type > -10 { return .None }
+    .Some((-10 - window_type).to_u32())
+}
+
+/// The saddle, the body armour, the chest's three rows, then your own slots.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleHorseScreenOpen
+pub fn ContainerScreenState.open_horse_window(mut st: ContainerScreenState, window_id: u8, columns: u32, mob: i32, eid: i32, title: str) {
+    st.open_server_window(window_id, horse_window_type(0u32), title)
+    st.dynamic_wtype = horse_window_type(columns)
+    st.mount_type = mob
+    st.mount_eid = eid
+    st.mount_model = []
+    st.dynamic_panel_h = 166u32
+    let own = 2u64 + columns.to_u64() * 3u64
+    st.open_slots = Vec.filled<ContainerSlotItem>(own + 36u64, ContainerSlotItem.empty())
+    for i in 0u64..36u64 {
+        if 9u64 + i < st.player_slots.len() { st.open_slots[own + i] = st.player_slots[9u64 + i] }
+    }
+}
+
+/// The mount in its window, facing the mouse (in GUI pixels) as your own figure does in the inventory.
+/// @derived net/minecraft/client/gui/screens/inventory/InventoryScreen.renderEntityInInventoryFollowsMouse
+pub fn refresh_mount(mut st: ContainerScreenState, world: VoxelWorld, reg: BakedRegistry, mouse_x: i32, mouse_y: i32, gui_w: i32, gui_h: i32) {
+    if st.kind != CONTAINER_DYNAMIC || horse_columns(st.dynamic_wtype).is_none() { return }
+    let look_x = std.f32.atan((((gui_w - 176) / 2 + 52) - mouse_x).to_f32() / 40.0f32)
+    let look_y = std.f32.atan((((gui_h - 166) / 2 + 44) - mouse_y).to_f32() / 40.0f32)
+    let mount = match world.entities.lookup(st.mount_eid) {
+        .Some(seen) => seen,
+        .None => RemoteEntity { entity_id: st.mount_eid, entity_type: st.mount_type, x: 0.0, y: 0.0, z: 0.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8 },
+    }
+    mount.x = 0.0
+    mount.y = 0.0
+    mount.z = 0.0
+    mount.walk_phase = 0.0f32
+    mount.yaw_deg = 180.0f32 + look_x * 20.0f32
+    mount.head_yaw_deg = 180.0f32 + look_x * 40.0f32
+    mount.pitch_deg = -look_y * 20.0f32
+    let model: Vec<Vertex> = []
+    let inds: Vec<u32> = []
+    let _ = emit_entity_body(mut model, mut inds, world, mount, reg, 0.0f32)
+    st.mount_model = model
+    st.mount_tilt = look_y * 20.0f32 * 0.0174532925f32
+}
+
+/// The rows of a generic chest window that has no kind of its own (9x1, 9x2, 9x4, 9x5); 0 for any other window.
+/// @derived net/minecraft/world/inventory/MenuType
+fn chest_rows(window_type: i32) -> u32 {
+    match window_type { 0 => 1u32, 1 => 2u32, 3 => 4u32, 4 => 5u32, _ => 0u32 }
+}
+
+/// `imageWidth` of a `CONTAINER_DYNAMIC` window.
+/// @derived net/minecraft/client/gui/screens/inventory/BeaconScreen & MerchantScreen
+fn dynamic_panel_w(window_type: i32) -> f32 {
+    if window_type == WINDOW_TYPE_BEACON { 230.0f32 } else if window_type == WINDOW_TYPE_MERCHANT { 276.0f32 } else { 176.0f32 }
+}
+
+pub fn ContainerScreenState.close(mut st: ContainerScreenState) {
+    st.kind = CONTAINER_NONE
+    st.menu_type = mc_rules.PLAYER_MENU
+    st.drag_slots.clear()
+    st.window_id = 0u8
+    st.hovered_slot = -1
+    st.hovered_enchant_row = -1
+    st.carried = ContainerSlotItem.empty()
+}
+
+/// Applies one Protocol 767 `ContainerSetData (0x14)` property update to an active Furnace
+/// (`prop 0..=3`: burn_time, burn_duration, cook_time, cook_total) or Enchanting Table
+/// (`prop 0..=2`: level costs, `3`: seed, `4..=6`: enchantment IDs, `7..=9`: enchantment levels).
+pub fn ContainerScreenState.apply_set_data(
+    mut st: ContainerScreenState,
+    window_id: u8,
+    prop: i16,
+    val: i16,
+) {
+    if window_id != st.window_id || st.kind == CONTAINER_NONE {
+        return
+    }
+    st.data_packets_received += 1u64
+    if st.title == "__lectern__" {
+        if prop == 0i16 { st.lectern_page = val.to_i32() }
+        return
+    }
+    if st.kind == CONTAINER_DYNAMIC && st.dynamic_wtype == WINDOW_TYPE_ANVIL {
+        if prop == 0i16 { st.anvil_cost = val }
+        return
+    }
+    if st.title == "__beacon__" {
+        if prop == 0i16 { st.beacon_levels = val } else if prop == 1i16 { st.beacon_primary = val } else if prop == 2i16 { st.beacon_secondary = val }
+        return
+    }
+    if st.kind == CONTAINER_FURNACE {
+        match prop {
+            0i16 => st.furnace_burn_time = val,
+            1i16 => st.furnace_burn_duration = val,
+            2i16 => st.furnace_cook_time = val,
+            3i16 => st.furnace_cook_total = if val > 0i16 { val } else { 200i16 },
+            _ => {},
+        }
+        return
+    }
+    if st.kind == CONTAINER_ENCHANTING {
+        match prop {
+            0i16 => st.enchant_cost_0 = val,
+            1i16 => st.enchant_cost_1 = val,
+            2i16 => st.enchant_cost_2 = val,
+            3i16 => st.enchant_seed = val,
+            4i16 => st.enchant_id_0 = val,
+            5i16 => st.enchant_id_1 = val,
+            6i16 => st.enchant_id_2 = val,
+            7i16 => st.enchant_lvl_0 = val,
+            8i16 => st.enchant_lvl_1 = val,
+            9i16 => st.enchant_lvl_2 = val,
+            _ => {},
+        }
+        return
+    }
+    if st.kind == CONTAINER_DYNAMIC && st.dynamic_wtype == WINDOW_TYPE_BREWING_STAND {
+        match prop {
+            0i16 => st.brewing_time = val,
+            1i16 => st.brewing_fuel = val,
+            _ => {},
+        }
+    }
+    // `CrafterMenu`'s data: one flag for each grid slot, then whether it is triggered.
+    if st.kind == CONTAINER_DYNAMIC && st.dynamic_wtype == WINDOW_TYPE_CRAFTER_3X3 && prop >= 0i16 && prop <= 9i16 {
+        if prop == 9i16 { st.crafter_powered = val == 1i16 } else {
+            let bit = 1u32 << prop.to_i64().to_u64().to_u32()
+            st.crafter_disabled = if val == 1i16 { st.crafter_disabled | bit } else { st.crafter_disabled & (511u32 - bit) }
+        }
+    }
+}
+
+pub fn ContainerScreenState.apply_set_content(
+    mut st: ContainerScreenState,
+    window_id: u8,
+    state_id: i32,
+    slots: [ContainerSlotItem],
+    carried: ContainerSlotItem,
+) {
+    st.state_id = state_id
+    st.carried = carried
+    st.content_packets_received += 1u64
+    if window_id == 0u8 {
+        if st.player_slots.len() < PLAYER_INV_MENU_SLOTS {
+            st.player_slots = Vec.filled<ContainerSlotItem>(PLAYER_INV_MENU_SLOTS, ContainerSlotItem.empty())
+        }
+        let n = if slots.len() < st.player_slots.len() { slots.len() } else { st.player_slots.len() }
+        let any_non_empty = false
+        for i in 0u64..n {
+            st.player_slots[i] = slots[i]
+            if !slots[i].is_empty() { any_non_empty = true }
+        }
+        if any_non_empty {
+            st.has_server_inventory = true
+        }
+        return
+    }
+    if window_id == st.window_id || st.kind != CONTAINER_NONE {
+        st.open_slots = Vec.with_capacity(slots.len())
+        for i in 0u64..slots.len() {
+            st.open_slots.push(slots[i])
+        }
+        if st.kind == CONTAINER_NONE {
+            if slots.len() == 38u64 {
+                st.kind = CONTAINER_ENCHANTING
+            } else if slots.len() == 39u64 {
+                st.kind = CONTAINER_FURNACE
+            } else if slots.len() == 46u64 {
+                st.kind = CONTAINER_CRAFTING_TABLE
+            } else if slots.len() >= 90u64 {
+                st.kind = CONTAINER_CHEST_54
+            } else if slots.len() >= 63u64 {
+                st.kind = CONTAINER_CHEST_27
+            }
+            st.window_id = window_id
+        }
+        st.mirror_inventory()
+    }
+}
+
+/// A window's main inventory and hotbar are views of the same player slots. The crafter
+/// puts its preview after them, the lectern has neither.
+fn ContainerScreenState.mirror_inventory(mut st: ContainerScreenState) {
+    let n = st.open_slots.len()
+    if n < 36u64 || st.player_slots.len() < PLAYER_INV_MENU_SLOTS { return }
+    let first = if st.menu_type == mc_rules.CRAFTER_MENU { 9u64 } else { n - 36u64 }
+    if first + 36u64 > n { return }
+    for i in 0u64..36u64 { st.player_slots[9u64 + i] = st.open_slots[first + i] }
+}
+
+pub fn ContainerScreenState.apply_set_slot(
+    mut st: ContainerScreenState,
+    window_id: u8,
+    state_id: i32,
+    slot_idx: i16,
+    item: ContainerSlotItem,
+) {
+    st.state_id = state_id
+    st.slot_packets_received += 1u64
+    if window_id == 0xffu8 || slot_idx < 0i16 {
+        st.carried = item
+        return
+    }
+    let idx = slot_idx.to_i64().to_u64()
+    // Window -2 names a slot of the player's own `Inventory`: the hotbar, the rest, boots to helmet, the off hand.
+    // @derived net/minecraft/client/multiplayer/ClientPacketListener.handleContainerSetSlot
+    if window_id == 0xfeu8 {
+        let at: u64 = if idx < 9u64 { 36u64 + idx } else if idx < 36u64 { idx } else if idx < 40u64 { 8u64 - (idx - 36u64) } else { 45u64 }
+        if st.player_slots.len() < PLAYER_INV_MENU_SLOTS {
+            st.player_slots = Vec.filled<ContainerSlotItem>(PLAYER_INV_MENU_SLOTS, ContainerSlotItem.empty())
+        }
+        if idx <= 40u64 {
+            st.player_slots[at] = item
+            if !item.is_empty() { st.has_server_inventory = true }
+        }
+        return
+    }
+    if window_id == 0u8 {
+        if idx < st.player_slots.len() {
+            st.player_slots[idx] = item
+            if !item.is_empty() { st.has_server_inventory = true }
+        }
+        return
+    }
+    if window_id == st.window_id {
+        while st.open_slots.len() <= idx && st.open_slots.len() < 128u64 {
+            st.open_slots.push(ContainerSlotItem.empty())
+        }
+        if idx < st.open_slots.len() {
+            st.open_slots[idx] = item
+            st.mirror_inventory()
+        }
+    }
+}
+
+/// Returns the player's hotbar stack (`slot_0_to_8` maps to `player_slots[36 + slot]`).
+pub fn ContainerScreenState.hotbar_item(st: ContainerScreenState, slot_0_to_8: u32) -> ContainerSlotItem {
+    let idx = 36u64 + (slot_0_to_8 % HOTBAR_SLOTS).to_u64()
+    if idx < st.player_slots.len() {
+        return st.player_slots[idx]
+    }
+    ContainerSlotItem.empty()
+}
+
+/// The stack worn at a slot of the inventory menu: 5 head, 6 chest, 7 legs, 8 feet.
+pub fn ContainerScreenState.worn(st: ContainerScreenState, slot: u64) -> ContainerSlotItem {
+    if st.player_slots.len() > slot { st.player_slots[slot] } else { ContainerSlotItem.empty() }
+}
+
+/// The stack in the off hand: the inventory menu's last slot.
+pub fn ContainerScreenState.off_hand_item(st: ContainerScreenState) -> ContainerSlotItem {
+    if st.player_slots.len() > 45u64 { st.player_slots[45u64] } else { ContainerSlotItem.empty() }
+}
+
+/// Returns `true` if `state_id` is an interactive Vanilla container/station block
+/// (`crafting_table`, `chest`, `trapped_chest`, `ender_chest`, `furnace`, `blast_furnace`, `smoker`, `enchanting_table`).
+pub fn is_interactive_container_block(state_id: u16) -> bool {
+    if state_id == 4_277u16 { return true } // crafting_table
+    if state_id == 7_389u16 { return true } // enchanting_table
+    if state_id >= 2_954u16 && state_id <= 2_977u16 { return true } // chest
+    if state_id >= 4_294u16 && state_id <= 4_301u16 { return true } // furnace
+    if state_id >= 9_119u16 && state_id <= 9_142u16 { return true } // trapped_chest
+    if state_id >= 7_514u16 && state_id <= 7_529u16 { return true } // ender_chest
+    if state_id >= 18_420u16 && state_id <= 18_435u16 { return true } // smoker & blast_furnace
+    false
+}
+
+/// Items whose texture has a `TILE_ITEM_*` name because the held-item code picks a pose or frame by it
+/// (`crossbow` draws its charged `crossbow_arrow`). Every other item comes from its model.
+pub fn item_named_tile(item_id: i32) -> u32 {
+    match item_id {
+        835 => TILE_ITEM_IRON_PICKAXE,
+        840 => TILE_ITEM_DIAMOND_PICKAXE,
+        833 => TILE_ITEM_IRON_SWORD,
+        838 => TILE_ITEM_DIAMOND_SWORD,
+        828 => TILE_ITEM_GOLDEN_SWORD,
+        831 => TILE_ITEM_GOLDEN_AXE,
+        836 => TILE_ITEM_IRON_AXE,
+        834 => TILE_ITEM_IRON_SHOVEL,
+        801 => TILE_ITEM_BOW,
+        1_192 => TILE_ITEM_CROSSBOW,
+        931 => TILE_ITEM_FISHING_ROD,
+        1_163 => TILE_ITEM_TOTEM_OF_UNDYING,
+        1_188 => TILE_ITEM_TRIDENT,
+        802 => TILE_ITEM_ARROW,
+        800 => TILE_ITEM_APPLE,
+        884 => TILE_ITEM_GOLDEN_APPLE,
+        855 => TILE_ITEM_BREAD,
+        989 => TILE_ITEM_COOKED_BEEF,
+        848 => TILE_ITEM_STICK,
+        803 => TILE_ITEM_COAL,
+        811 => TILE_ITEM_IRON_INGOT,
+        815 => TILE_ITEM_GOLD_INGOT,
+        805 => TILE_ITEM_DIAMOND,
+        806 => TILE_ITEM_EMERALD,
+        807 => TILE_ITEM_LAPIS_LAZULI,
+        810 => TILE_ITEM_RAW_IRON,
+        864 => TILE_ITEM_IRON_HELMET,
+        865 => TILE_ITEM_IRON_CHESTPLATE,
+        866 => TILE_ITEM_IRON_LEGGINGS,
+        867 => TILE_ITEM_IRON_BOOTS,
+        925 => TILE_ITEM_BOOK,
+        1114 => TILE_ITEM_ENCHANTED_BOOK,
+        993 => TILE_ITEM_ENDER_PEARL,
+        994 => TILE_ITEM_BLAZE_ROD,
+        291 => TILE_ITEM_TORCH,
+        1214 => TILE_ITEM_LANTERN,
+        657 => TILE_ITEM_REDSTONE,
+        1002 => TILE_ITEM_BLAZE_POWDER,
+        997 => TILE_ITEM_NETHER_WART,
+        998 => TILE_ITEM_POTION,
+        999 => TILE_ITEM_GLASS_BOTTLE,
+        1006 => TILE_ITEM_ENDER_EYE,
+        816 => TILE_ITEM_NETHERITE_INGOT,
+        843 => TILE_ITEM_NETHERITE_SWORD,
+        845 => TILE_ITEM_NETHERITE_PICKAXE,
+        773 => TILE_ITEM_ELYTRA,
+        933 => TILE_ITEM_SPYGLASS,
+        852 => TILE_ITEM_GUNPOWDER,
+        934 => TILE_ITEM_GLOWSTONE_DUST,
+        962 => TILE_ITEM_SUGAR,
+        1000 => TILE_ITEM_SPIDER_EYE,
+        1003 => TILE_ITEM_MAGMA_CREAM,
+        995 => TILE_ITEM_GHAST_TEAR,
+        1102 => TILE_ITEM_GOLDEN_CARROT,
+        928 => TILE_ITEM_COMPASS,
+        924 => TILE_ITEM_PAPER,
+        _ => 0u32,
+    }
+}
+
+/// Returns the `(panel_w, panel_h)` in 1x Mojang GUI pixels for `kind`.
+pub fn container_panel_size(kind: u8) -> (f32, f32) {
+    if kind == CONTAINER_CHEST_54 { return (176.0f32, 222.0f32) }
+    if kind == CONTAINER_CHEST_27 { return (176.0f32, 168.0f32) }
+    (176.0f32, 166.0f32)
+}
+
+/// `generic.armor` points of the worn stacks in inventory slots 5..8 (helmet to boots, ids 856..879).
+/// @derived net/minecraft/world/item/ArmorMaterials
+pub fn worn_armor_points(slots: [ContainerSlotItem]) -> i32 {
+    let points = 0
+    for i in 5u64..9u64 {
+        if i >= slots.len() || slots[i].is_empty() { continue }
+        points += match slots[i].item_id {
+            856 => 1, 857 => 3, 858 => 2, 859 => 1,
+            860 => 2, 861 => 5, 862 => 4, 863 => 1,
+            864 => 2, 865 => 6, 866 => 5, 867 => 2,
+            868 | 876 => 3, 869 | 877 => 8, 870 | 878 => 6, 871 | 879 => 3,
+            872 => 2, 873 => 5, 874 => 3, 875 => 1,
+            794 => 2,
+            _ => 0,
+        }
+    }
+    points
+}
+
+/// Returns the 1x Mojang GUI top-left pixel `(slot_x, slot_y)` inside the container panel
+/// for slot index `slot_idx` of `kind`, or `.None` if out of range.
+pub fn container_slot_gui_pos(kind: u8, slot_idx: u64) -> Option<(f32, f32)> {
+    if kind == CONTAINER_PLAYER_INV {
+        if slot_idx == 0u64 { return .Some((154.0f32, 28.0f32)) } // 2x2 craft output
+        if slot_idx >= 1u64 && slot_idx <= 4u64 {
+            let k = slot_idx - 1u64
+            return .Some((98.0f32 + (k % 2u64).to_f32() * 18.0f32, 18.0f32 + (k / 2u64).to_f32() * 18.0f32))
+        }
+        if slot_idx >= 5u64 && slot_idx <= 8u64 {
+            return .Some((8.0f32, 8.0f32 + (slot_idx - 5u64).to_f32() * 18.0f32)) // armor
+        }
+        if slot_idx >= 9u64 && slot_idx <= 35u64 {
+            let k = slot_idx - 9u64
+            return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, 84.0f32 + (k / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx >= 36u64 && slot_idx <= 44u64 {
+            return .Some((8.0f32 + (slot_idx - 36u64).to_f32() * 18.0f32, 142.0f32))
+        }
+        if slot_idx == 45u64 { return .Some((77.0f32, 62.0f32)) } // offhand
+        return .None
+    }
+    if kind == CONTAINER_CRAFTING_TABLE {
+        if slot_idx == 0u64 { return .Some((124.0f32, 35.0f32)) } // 3x3 craft output
+        if slot_idx >= 1u64 && slot_idx <= 9u64 {
+            let k = slot_idx - 1u64
+            return .Some((30.0f32 + (k % 3u64).to_f32() * 18.0f32, 17.0f32 + (k / 3u64).to_f32() * 18.0f32))
+        }
+        if slot_idx >= 10u64 && slot_idx <= 36u64 {
+            let k = slot_idx - 10u64
+            return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, 84.0f32 + (k / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx >= 37u64 && slot_idx <= 45u64 {
+            return .Some((8.0f32 + (slot_idx - 37u64).to_f32() * 18.0f32, 142.0f32))
+        }
+        return .None
+    }
+    if kind == CONTAINER_CHEST_27 {
+        // `ChestMenu.<init>` (bc 43..231): `i = (3 - 4) * 18 = -18`, inv `103 + i = 85`, hotbar `161 + i = 143`.
+        if slot_idx < 27u64 {
+            return .Some((8.0f32 + (slot_idx % 9u64).to_f32() * 18.0f32, 18.0f32 + (slot_idx / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx < 54u64 {
+            let k = slot_idx - 27u64
+            return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, 85.0f32 + (k / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx < 63u64 {
+            return .Some((8.0f32 + (slot_idx - 54u64).to_f32() * 18.0f32, 143.0f32))
+        }
+        return .None
+    }
+    if kind == CONTAINER_CHEST_54 {
+        // `ChestMenu.<init>` (bc 43..231): `i = (6 - 4) * 18 = +36`, inv `103 + i = 139`, hotbar `161 + i = 197`.
+        if slot_idx < 54u64 {
+            return .Some((8.0f32 + (slot_idx % 9u64).to_f32() * 18.0f32, 18.0f32 + (slot_idx / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx < 81u64 {
+            let k = slot_idx - 54u64
+            return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, 139.0f32 + (k / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx < 90u64 {
+            return .Some((8.0f32 + (slot_idx - 81u64).to_f32() * 18.0f32, 197.0f32))
+        }
+        return .None
+    }
+    if kind == CONTAINER_FURNACE {
+        if slot_idx == 0u64 { return .Some((56.0f32, 17.0f32)) } // smelting input
+        if slot_idx == 1u64 { return .Some((56.0f32, 53.0f32)) } // fuel
+        if slot_idx == 2u64 { return .Some((116.0f32, 35.0f32)) } // smelted output
+        if slot_idx >= 3u64 && slot_idx <= 29u64 {
+            let k = slot_idx - 3u64
+            return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, 84.0f32 + (k / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx >= 30u64 && slot_idx <= 38u64 {
+            return .Some((8.0f32 + (slot_idx - 30u64).to_f32() * 18.0f32, 142.0f32))
+        }
+        return .None
+    }
+    if kind == CONTAINER_ENCHANTING {
+        if slot_idx == 0u64 { return .Some((15.0f32, 47.0f32)) } // item to enchant
+        if slot_idx == 1u64 { return .Some((35.0f32, 47.0f32)) } // lapis lazuli
+        if slot_idx >= 2u64 && slot_idx <= 28u64 {
+            let k = slot_idx - 2u64
+            return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, 84.0f32 + (k / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx >= 29u64 && slot_idx <= 37u64 {
+            return .Some((8.0f32 + (slot_idx - 29u64).to_f32() * 18.0f32, 142.0f32))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Exact Vanilla 1.21.1 slot pixel offsets for all 10 `CONTAINER_DYNAMIC` menu types.
+/// @derived net/minecraft/world/inventory/BrewingStandMenu & LoomMenu & AnvilMenu & GrindstoneMenu & SmithingMenu & StonecutterMenu & CartographyTableMenu & HopperMenu & DispenserMenu & CrafterMenu
+pub fn dynamic_container_slot_gui_pos(wtype: i32, panel_h: u32, slot_idx: u64) -> Option<(f32, f32)> {
+    let rows = chest_rows(wtype)
+    let n_top: u64 = match wtype {
+        WINDOW_TYPE_BEACON => 1u64,
+        WINDOW_TYPE_MERCHANT => 3u64,
+        WINDOW_TYPE_BREWING_STAND => 5u64,
+        WINDOW_TYPE_LOOM => 4u64,
+        WINDOW_TYPE_ANVIL => 3u64,
+        WINDOW_TYPE_GRINDSTONE => 3u64,
+        WINDOW_TYPE_SMITHING => 4u64,
+        WINDOW_TYPE_STONECUTTER => 2u64,
+        WINDOW_TYPE_CARTOGRAPHY_TABLE => 3u64,
+        WINDOW_TYPE_HOPPER => 5u64,
+        WINDOW_TYPE_GENERIC_3X3 => 9u64,
+        WINDOW_TYPE_CRAFTER_3X3 => 9u64,
+        WINDOW_TYPE_SHULKER_BOX => 27u64,
+        _ => if horse_columns(wtype) is .Some(columns) { 2u64 + columns.to_u64() * 3u64 } else { (rows * 9u32).to_u64() },
+    }
+    if slot_idx < n_top && horse_columns(wtype) is .Some(columns) {
+        if slot_idx < 2u64 { return .Some((8.0f32, 18.0f32 + slot_idx.to_f32() * 18.0f32)) }
+        let k = slot_idx - 2u64
+        let wide = columns.to_u64()
+        return .Some((80.0f32 + (k % wide).to_f32() * 18.0f32, 18.0f32 + (k / wide).to_f32() * 18.0f32))
+    }
+    if wtype == WINDOW_TYPE_BEACON || wtype == WINDOW_TYPE_MERCHANT {
+        // `BeaconMenu` & `MerchantMenu`: the inventory's left edge and top, and the hotbar's top.
+        let (x, y, hot) = if wtype == WINDOW_TYPE_BEACON { (36.0f32, 137.0f32, 195.0f32) } else { (108.0f32, 84.0f32, 142.0f32) }
+        if slot_idx < n_top {
+            if wtype == WINDOW_TYPE_BEACON { return .Some((136.0f32, 110.0f32)) }
+            return .Some((if slot_idx == 0u64 { 136.0f32 } else if slot_idx == 1u64 { 162.0f32 } else { 220.0f32 }, 37.0f32))
+        }
+        let k = slot_idx - n_top
+        if k >= 36u64 { return .None }
+        return .Some((x + (k % 9u64).to_f32() * 18.0f32, if k < 27u64 { y + (k / 9u64).to_f32() * 18.0f32 } else { hot }))
+    }
+    if rows > 0u32 {
+        if slot_idx < n_top {
+            return .Some((8.0f32 + (slot_idx % 9u64).to_f32() * 18.0f32, 18.0f32 + (slot_idx / 9u64).to_f32() * 18.0f32))
+        }
+        let k = slot_idx - n_top
+        if k >= 36u64 { return .None }
+        let top = (31u32 + rows * 18u32).to_f32()
+        return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, if k < 27u64 { top + (k / 9u64).to_f32() * 18.0f32 } else { top + 58.0f32 }))
+    }
+    if slot_idx < n_top {
+        if wtype == WINDOW_TYPE_SHULKER_BOX {
+            return .Some((8.0f32 + (slot_idx % 9u64).to_f32() * 18.0f32, 18.0f32 + (slot_idx / 9u64).to_f32() * 18.0f32))
+        }
+        if wtype == WINDOW_TYPE_BREWING_STAND {
+            return match slot_idx {
+                0u64 => .Some((56.0f32, 51.0f32)),
+                1u64 => .Some((79.0f32, 58.0f32)),
+                2u64 => .Some((102.0f32, 51.0f32)),
+                3u64 => .Some((79.0f32, 17.0f32)),
+                _ => .Some((17.0f32, 17.0f32)),
+            }
+        }
+        if wtype == WINDOW_TYPE_LOOM {
+            return match slot_idx {
+                0u64 => .Some((13.0f32, 26.0f32)),
+                1u64 => .Some((33.0f32, 26.0f32)),
+                2u64 => .Some((23.0f32, 45.0f32)),
+                _ => .Some((143.0f32, 57.0f32)),
+            }
+        }
+        if wtype == WINDOW_TYPE_ANVIL {
+            return match slot_idx {
+                0u64 => .Some((27.0f32, 47.0f32)),
+                1u64 => .Some((76.0f32, 47.0f32)),
+                _ => .Some((134.0f32, 47.0f32)),
+            }
+        }
+        if wtype == WINDOW_TYPE_GRINDSTONE {
+            return match slot_idx {
+                0u64 => .Some((49.0f32, 19.0f32)),
+                1u64 => .Some((49.0f32, 40.0f32)),
+                _ => .Some((129.0f32, 34.0f32)),
+            }
+        }
+        if wtype == WINDOW_TYPE_SMITHING {
+            return match slot_idx {
+                0u64 => .Some((8.0f32, 48.0f32)),
+                1u64 => .Some((26.0f32, 48.0f32)),
+                2u64 => .Some((44.0f32, 48.0f32)),
+                _ => .Some((98.0f32, 48.0f32)),
+            }
+        }
+        if wtype == WINDOW_TYPE_STONECUTTER {
+            return if slot_idx == 0u64 { .Some((20.0f32, 33.0f32)) } else { .Some((143.0f32, 33.0f32)) }
+        }
+        if wtype == WINDOW_TYPE_CARTOGRAPHY_TABLE {
+            return match slot_idx {
+                0u64 => .Some((15.0f32, 15.0f32)),
+                1u64 => .Some((15.0f32, 52.0f32)),
+                _ => .Some((145.0f32, 39.0f32)),
+            }
+        }
+        if wtype == WINDOW_TYPE_HOPPER {
+            return .Some((44.0f32 + slot_idx.to_f32() * 18.0f32, 20.0f32))
+        }
+        if wtype == WINDOW_TYPE_GENERIC_3X3 {
+            return .Some((62.0f32 + (slot_idx % 3u64).to_f32() * 18.0f32, 17.0f32 + (slot_idx / 3u64).to_f32() * 18.0f32))
+        }
+        if wtype == WINDOW_TYPE_CRAFTER_3X3 {
+            return .Some((26.0f32 + (slot_idx % 3u64).to_f32() * 18.0f32, 17.0f32 + (slot_idx / 3u64).to_f32() * 18.0f32))
+        }
+    }
+    let inv_y = if wtype == WINDOW_TYPE_SHULKER_BOX { 84.0f32 } else { (panel_h.to_i32() - 82).to_f32() }
+    let hot_y = if wtype == WINDOW_TYPE_SHULKER_BOX { 142.0f32 } else { (panel_h.to_i32() - 24).to_f32() }
+    let rel = slot_idx - n_top
+    if rel < 27u64 {
+        return .Some((8.0f32 + (rel % 9u64).to_f32() * 18.0f32, inv_y + (rel / 9u64).to_f32() * 18.0f32))
+    }
+    if rel < 36u64 {
+        return .Some((8.0f32 + (rel - 27u64).to_f32() * 18.0f32, hot_y))
+    }
+    if wtype == WINDOW_TYPE_CRAFTER_3X3 && rel == 36u64 { return .Some((134.0f32, 35.0f32)) }
+    .None
+}
+
+/// Hit-tests screen pixel `(mx, my)` against the active container's slot grid, returning slot index or `-1`.
+/// @derived net/minecraft/client/gui/screens/inventory/AbstractContainerScreen.isHovering(IIIIDD)Z
+pub fn container_hit_test_slot(
+    st: ContainerScreenState,
+    sw: f32,
+    sh: f32,
+    gui_scale: f32,
+    mx: f32,
+    my: f32,
+) -> i32 {
+    if !st.is_open() { return -1 }
+    let (pw0, ph0) = container_panel_size(st.kind)
+    let pw = if st.kind == CONTAINER_DYNAMIC { dynamic_panel_w(st.dynamic_wtype) } else { pw0 }
+    let ph = if st.kind == CONTAINER_DYNAMIC { st.dynamic_panel_h.to_f32() } else { ph0 }
+    let px = panel_left(st, (sw / gui_scale).to_i32(), pw.to_i32()).to_f32() * gui_scale
+    let py = ((sh / gui_scale - ph) * 0.5f32).to_i32().to_f32() * gui_scale
+    let gx = (mx - px) / gui_scale
+    let gy = (my - py) / gui_scale
+    let max_slots: u64 = if st.kind == CONTAINER_DYNAMIC {
+        st.open_slots.len()
+    } else if st.kind == CONTAINER_CHEST_54 {
+        90u64
+    } else if st.kind == CONTAINER_CHEST_27 {
+        63u64
+    } else if st.kind == CONTAINER_FURNACE {
+        39u64
+    } else if st.kind == CONTAINER_ENCHANTING {
+        38u64
+    } else {
+        46u64
+    }
+    for si in 0u64..max_slots {
+        let pos = if st.kind == CONTAINER_DYNAMIC {
+            dynamic_container_slot_gui_pos(st.dynamic_wtype, st.dynamic_panel_h, si)
+        } else {
+            container_slot_gui_pos(st.kind, si)
+        }
+        if pos is .Some((sx, sy)) {
+            if gx >= sx - 1.0f32 && gx < sx + 17.0f32 && gy >= sy - 1.0f32 && gy < sy + 17.0f32 {
+                return si.to_i32()
+            }
+        }
+    }
+    -1
+}
+
+/// Hit-tests screen pixel `(mx, my)` against the 3 selectable Enchanting Table rows (`0`, `1`, `2`),
+/// returning `-1` if outside or not an Enchanting Table screen.
+pub fn container_hit_test_enchant_row(
+    st: ContainerScreenState,
+    sw: f32,
+    sh: f32,
+    gui_scale: f32,
+    mx: f32,
+    my: f32,
+) -> i32 {
+    if st.kind != CONTAINER_ENCHANTING { return -1 }
+    let (pw, ph) = container_panel_size(st.kind)
+    let px = (sw - pw * gui_scale) * 0.5f32
+    let py = (sh - ph * gui_scale) * 0.5f32
+    let gx = (mx - px) / gui_scale
+    let gy = (my - py) / gui_scale
+    if gx < 60.0f32 || gx >= 168.0f32 { return -1 }
+    for row in 0i32..3i32 {
+        let ry = 14.0f32 + row.to_f32() * 19.0f32
+        if gy >= ry && gy < ry + 19.0f32 {
+            return row
+        }
+    }
+    -1
+}
+
+/// The white shade over an item that cools down: as much of the slot, from the bottom, as of the time is left.
+/// @derived net/minecraft/client/gui/GuiGraphics.renderItemDecorations & net/minecraft/world/item/ItemCooldowns.getCooldownPercent
+pub fn push_slot_cooldown(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    gui_scale: f32,
+    slot_cx: f32,
+    slot_cy: f32,
+    item_id: i32,
+    cooldowns: [ItemCooldown],
+) {
+    for i in 0u64..cooldowns.len() {
+        if cooldowns[i].item_id != item_id { continue }
+        let (left, total) = (cooldowns[i].left, cooldowns[i].total)
+        // `Mth.floor(16 * (1 - share))` rows stay clear and `Mth.ceil(16 * share)` are shaded.
+        let tall = (16 * left + total - 1) / total
+        let top = slot_cy + (8 - tall).to_f32() * gui_scale
+        push_solid_rect(mut verts, mut inds, sw, sh, slot_cx - 8.0f32 * gui_scale, top, 16.0f32 * gui_scale, tall.to_f32() * gui_scale, 1.0f32, 1.0f32, 1.0f32, 127.0f32 / 255.0f32)
+    }
+}
+
+/// A stack as a slot shows it: the item and its count, and the bar of one that is worn.
+/// @derived net/minecraft/client/gui/GuiGraphics.renderItem & renderItemDecorations
+pub fn push_slot_stack(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    gui_scale: f32,
+    slot_cx: f32,
+    slot_cy: f32,
+    item: ContainerSlotItem,
+    reg: BakedRegistry,
+) {
+    push_slot_item_with_count(mut verts, mut inds, sw, sh, gui_scale, slot_cx, slot_cy, item, reg)
+    if item.is_empty() { return }
+    // `GuiGraphics.renderItemDecorations`: a black 13x2 strip, what is left over it from green to red.
+    if reg.wear(item) is .Some((damage, most)) {
+        let left = slot_cx - 6.0f32 * gui_scale
+        let top = slot_cy + 5.0f32 * gui_scale
+        let wide = (13.0f32 - damage.to_f32() * 13.0f32 / most.to_f32() + 0.5f32).to_i32()
+        let third = (most - damage).to_f32() / most.to_f32()
+        // `Mth.hsvToRgb(third / 3, 1, 1)`: red rises to yellow, then green falls from it.
+        let red = if third <= 0.5f32 { 1.0f32 } else { 2.0f32 - 2.0f32 * third }
+        let green = if third >= 0.5f32 { 1.0f32 } else { 2.0f32 * third }
+        push_solid_rect(mut verts, mut inds, sw, sh, left, top, 13.0f32 * gui_scale, 2.0f32 * gui_scale, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        push_solid_rect(mut verts, mut inds, sw, sh, left, top, wide.to_f32() * gui_scale, gui_scale, red, green, 0.0f32, 1.0f32)
+    }
+}
+
+/// Renders one `ContainerSlotItem` (real Mojang 16x16 item sprite OR 3-face isometric Mojang block)
+/// plus its crisp bottom-right stack count badge (`2..64`) in real Mojang `ascii.png` font.
+pub fn push_slot_item_with_count(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    gui_scale: f32,
+    slot_cx: f32,
+    slot_cy: f32,
+    item: ContainerSlotItem,
+    reg: BakedRegistry,
+) {
+    if item.is_empty() { return }
+    let icon_from = verts.len()
+    if !push_item_icon(mut verts, mut inds, sw, sh, slot_cx, slot_cy, gui_scale, item.item_id, reg) {
+        push_flat_item(mut verts, mut inds, sw, sh, slot_cx, slot_cy, gui_scale, item, reg)
+    }
+    if reg.has_foil(item) { push_glint_over(mut verts, mut inds, icon_from) }
+    if item.count > 1 {
+        let cnt_txt = "${item.count}"
+        let cw = mc_text_width(cnt_txt, gui_scale, reg)
+        // Exact Vanilla `GuiGraphics.renderItemDecorations`: `x + 17 - width`, `y + 9` relative to slot top-left `(cx-8, cy-8)`.
+        let tx = slot_cx + 9.0f32 * gui_scale - cw
+        let ty = slot_cy + 1.0f32 * gui_scale
+        push_mc_text(mut verts, mut inds, sw, sh, tx, ty, gui_scale, cnt_txt, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+    }
+}
+
+/// Draws the quads from `first` on again, four less across: the HUD shader paints those as the same texels with the
+/// glint added, which its one blend cannot do as a second layer.
+priv fn push_glint_over(mut verts: Vec<HudVertex>, mut inds: Vec<u32>, first: u64) {
+    let end = verts.len()
+    let q = first
+    while q + 3u64 < end {
+        let base = verts.len().to_u32()
+        for k in q..q + 4u64 {
+            let v = verts[k]
+            v.u -= 4.0f32
+            v.a = 0.0f32
+            verts.push(v)
+        }
+        inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+        inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+        q += 4u64
+    }
+}
+
+/// Projects a model (feet at the origin) into a GUI box the way `renderEntityInInventory` does: turned half
+/// round, tilted by `tilt`, `scale` GUI pixels per block, lit by the inventory's own two lights.
+/// `tilt_first` applies the tilt before the half turn (player) rather than after it (armor stand).
+/// @derived net/minecraft/client/gui/screens/inventory/InventoryScreen.renderEntityInInventory & com/mojang/blaze3d/platform/Lighting.setupForEntityInInventory
+priv fn push_gui_model(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    model: [Vertex],
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    lift: f32,
+    tilt: f32,
+    tilt_first: bool,
+) {
+    let ct = std.f32.cos(tilt)
+    let st = std.f32.sin(tilt)
+    let pts: Vec<math.Vec3> = Vec.with_capacity(model.len())
+    for i in 0u64..model.len() {
+        let v = model[i]
+        let p = if tilt_first {
+            let y = v.y * ct - v.z * st
+            math.Vec3.new(-v.x, -y, v.y * st + v.z * ct)
+        } else {
+            math.Vec3.new(-v.x, -v.y * ct - v.z * st, -v.y * st + v.z * ct)
+        }
+        pts.push(math.Vec3.new(p.x, p.y + lift, p.z))
+    }
+    // Painter's order, farthest first: the camera looks toward increasing model z.
+    let order: Vec<u64> = []
+    let depth: Vec<f32> = []
+    for q in 0u64..(model.len() / 4u64) {
+        let b = q * 4u64
+        let z = (pts[b].z + pts[b + 2u64].z) * 0.5f32
+        order.push(q)
+        depth.push(z)
+        let at = order.len() - 1u64
+        while at > 0u64 && depth[at - 1u64] < z {
+            depth[at] = depth[at - 1u64]
+            order[at] = order[at - 1u64]
+            at -= 1u64
+        }
+        depth[at] = z
+        order[at] = q
+    }
+    for n in 0u64..order.len() {
+        let b = order[n] * 4u64
+        let a = pts[b]
+        let e1x = pts[b + 1u64].x - a.x; let e1y = pts[b + 1u64].y - a.y; let e1z = pts[b + 1u64].z - a.z
+        let e2x = pts[b + 2u64].x - a.x; let e2y = pts[b + 2u64].y - a.y; let e2z = pts[b + 2u64].z - a.z
+        let norm = math.Vec3.new(e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x).normalize_or_zero()
+        if norm.z >= 0.0f32 { continue }
+        // `INVENTORY_DIFFUSE_LIGHT_0 = (0.2, -1, 1)`, `_1 = (-0.2, -1, 0)`, in pose space (z flipped).
+        let d0 = (norm.x * 0.2f32 - norm.y - norm.z) / 1.4282857f32
+        let d1 = (-norm.x * 0.2f32 - norm.y) / 1.0198039f32
+        let lit = (if d0 > 0.0f32 { d0 } else { 0.0f32 }) + (if d1 > 0.0f32 { d1 } else { 0.0f32 })
+        let shade = 0.4f32 + 0.6f32 * (if lit < 1.0f32 { lit } else { 1.0f32 })
+        let base = verts.len().to_u32()
+        for k in 0u64..4u64 {
+            let col = model[b + k].packed_color
+            let r = shade * (col & 255u32).to_f32() / 255.0f32
+            let g = shade * ((col >> 8u32) & 255u32).to_f32() / 255.0f32
+            let bl = shade * ((col >> 16u32) & 255u32).to_f32() / 255.0f32
+            verts.push(HudVertex {
+                x: px_to_ndc_x(cx + scale * pts[b + k].x, sw), y: px_to_ndc_y(cy + scale * pts[b + k].y, sh),
+                u: model[b + k].u, v: model[b + k].v, r, g, b: bl, a: 1.0f32,
+            })
+        }
+        inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+        inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+    }
+}
+
+/// The inventory's player doll. It looks at the cursor, which vanilla centres when the screen opens.
+/// @derived net/minecraft/client/gui/screens/inventory/InventoryScreen.renderBg
+priv fn push_inventory_player_preview(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    panel_x: f32,
+    panel_y: f32,
+    s: f32,
+    st: ContainerScreenState,
+) {
+    let cx = panel_x + 50.5f32 * s
+    let cy = panel_y + 43.0f32 * s
+    let look_x = std.f32.atan((cx - sw * 0.5f32) / s / 40.0f32)
+    let look_y = std.f32.atan((cy - sh * 0.5f32) / s / 40.0f32)
+    let d2r: f32 = 0.0174532925f32
+    let model: Vec<Vertex> = Vec.with_capacity(288u64)
+    let model_inds: Vec<u32> = Vec.with_capacity(432u64)
+    emit_gui_player_model(mut model, mut model_inds, 180.0f32 + look_x * 20.0f32, look_x * 20.0f32 * d2r, -look_y * 20.0f32 * d2r, st.player_slim)
+    push_gui_model(mut verts, mut inds, sw, sh, model.view_of(), cx, cy, 30.0f32 * s, 0.9625f32, look_y * 20.0f32 * d2r, true)
+}
+
+/// The linear part of `renderBook`'s pose: `scale(-40, 40, 40)`, `XP(25)`, `YP(yaw)`, `XP(180)`.
+priv fn book_pose_linear(p: (f32, f32, f32), yaw: f32) -> (f32, f32, f32) {
+    let d2r: f32 = 0.0174532925f32
+    let q = rot_x3(rot_y3(rot_x3(p, 180.0f32 * d2r), yaw * d2r), 25.0f32 * d2r)
+    (-40.0f32 * q.0, 40.0f32 * q.1, 40.0f32 * q.2)
+}
+
+/// `EnchantmentScreen.renderBook`: the 3D `BookModel`, lit by `Lighting.setupForEntityInInventory`
+/// and drawn back to front. The book opens only while an enchantment is on offer.
+/// @derived net/minecraft/client/gui/screens/inventory/EnchantmentScreen.renderBook
+priv fn push_enchanting_book(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    panel_x: f32,
+    panel_y: f32,
+    s: f32,
+    open: f32,
+) {
+    let faces = book_faces(0.1f32, 0.9f32, open)
+    let yaw = -(1.0f32 - open) * 90.0f32 - 90.0f32
+    // The `translate` between `XP(25)` and `YP` only slides a closed book.
+    let d2r: f32 = 0.0174532925f32
+    let slide = rot_x3(((1.0f32 - open) * 0.2f32, (1.0f32 - open) * 0.1f32, (1.0f32 - open) * 0.25f32), 25.0f32 * d2r)
+    let ox = 33.0f32 - 40.0f32 * slide.0
+    let oy = 31.0f32 + 40.0f32 * slide.1
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+
+    let quads: Vec<HudVertex> = []
+    let depths: Vec<f32> = []
+    for fi in 0u64..faces.len() {
+        let face = faces[fi]
+        let n = book_pose_linear(face.normal, yaw)
+        if n.2 <= 0.0f32 { continue }
+        let inv = 1.0f32 / std.f32.sqrt(n.0 * n.0 + n.1 * n.1 + n.2 * n.2)
+        // Lights `(0.2, -1, 1)` and `(-0.2, -1, 0)`, normalized.
+        let d0 = (0.2f32 * n.0 - n.1 + n.2) * inv * 0.70014f32
+        let d1 = (-0.2f32 * n.0 - n.1) * inv * 0.98058f32
+        let lit = (if d0 > 0.0f32 { d0 } else { 0.0f32 } + if d1 > 0.0f32 { d1 } else { 0.0f32 }) * 0.6f32 + 0.4f32
+        let l = if lit > 1.0f32 { 1.0f32 } else { lit }
+        let depth: f32 = 0.0f32
+        for k in 0u64..4u64 {
+            let p = book_pose_linear(face.corners[k], yaw)
+            depth += p.2
+            quads.push(HudVertex {
+                x: px_to_ndc_x(panel_x + (ox + p.0) * s, sw),
+                y: px_to_ndc_y(panel_y + (oy + p.1) * s, sh),
+                u: (SPRITE_ENCHANT_BOOK_X.to_f32() + face.uvs[k].0) / aw,
+                v: (SPRITE_ENCHANT_BOOK_Y.to_f32() + face.uvs[k].1) / ah,
+                r: l, g: l, b: l, a: 1.0f32,
+            })
+        }
+        depths.push(depth)
+    }
+    let drawn: Vec<bool> = []
+    for _ in 0u64..depths.len() { drawn.push(false) }
+    for _ in 0u64..depths.len() {
+        let next = depths.len()
+        for q in 0u64..depths.len() {
+            if !drawn[q] && (next == depths.len() || depths[q] < depths[next]) { next = q }
+        }
+        drawn[next] = true
+        let base: u32 = verts.len().to_u32()
+        for k in 0u64..4u64 { verts.push(quads[next * 4u64 + k]) }
+        inds.push(base)
+        inds.push(base + 1u32)
+        inds.push(base + 2u32)
+        inds.push(base)
+        inds.push(base + 2u32)
+        inds.push(base + 3u32)
+    }
+}
+
+/// The smithing table's armor stand: arms shown, no base plate, turned to 210 degrees and tipped 25.
+/// @derived net/minecraft/client/gui/screens/inventory/SmithingScreen.renderBg
+priv fn push_smithing_armor_stand_preview(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    panel_x: f32,
+    panel_y: f32,
+    s: f32,
+) {
+    let stand = RemoteEntity {
+        entity_id: 0, entity_type: ENTITY_TYPE_ARMOR_STAND, x: 0.0, y: 0.0, z: 0.0,
+        yaw_deg: 210.0f32, pitch_deg: 25.0f32, head_yaw_deg: 210.0f32, walk_phase: 0.0f32,
+        item_state: 0u16, villager_prof: 0x0cu8,
+    }
+    let model: Vec<Vertex> = Vec.with_capacity(216u64)
+    let model_inds: Vec<u32> = Vec.with_capacity(324u64)
+    let _ = emit_small_model(mut model, mut model_inds, stand, 0.0f32, false, 255u8, 255u8)
+    push_gui_model(mut verts, mut inds, sw, sh, model.view_of(), panel_x + 141.0f32 * s, panel_y + 75.0f32 * s, 25.0f32 * s, 0.0f32, 0.43633232f32, false)
+}
+
+/// Appends the authentic Mojang 1.21.1 container GUI overlay (`inventory.png`, `crafting_table.png`,
+/// `generic_54.png`, `furnace.png`, or `enchanting_table.png`) + live progress/enchantment rows
+/// + live slot items + stack counts onto the 2D HUD mesh!
+pub fn append_container_overlay_mesh(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    gui_scale: f32,
+    st: ContainerScreenState,
+    player_xp_level: i32,
+    is_creative: bool,
+    reg: BakedRegistry,
+    cooldowns: Vec<ItemCooldown> = [],
+    ticks: u64 = 0u64,
+) {
+    if !st.is_open() { return }
+
+    // 1. Authentic Minecraft dimmed translucent backdrop behind the open container over the 3D scene
+    push_transparent_background(mut verts, mut inds)
+    if st.kind == CONTAINER_CREATIVE { push_creative_screen(mut verts, mut inds, sw, sh, gui_scale, st, reg); return }
+
+    let loc_title = translate_chat_line(st.title.clone(), reg.lang_en_us)
+    let (pw0, ph0) = container_panel_size(st.kind)
+    let pw = if st.kind == CONTAINER_DYNAMIC { dynamic_panel_w(st.dynamic_wtype) } else { pw0 }
+    let ph = if st.kind == CONTAINER_DYNAMIC { st.dynamic_panel_h.to_f32() } else { ph0 }
+    let panel_w = pw * gui_scale
+    let panel_h = ph * gui_scale
+    let panel_x = panel_left(st, (sw / gui_scale).to_i32(), pw.to_i32()).to_f32() * gui_scale
+    let panel_y = ((sh / gui_scale - ph) * 0.5f32).to_i32().to_f32() * gui_scale
+
+    // 2. Official Mojang container background PNG straight from `1.21.1/client.jar`
+    // Vanilla GUI titles use `0x404040` (0.251) with NO drop shadow!
+    if st.kind == CONTAINER_PLAYER_INV {
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, panel_h,
+            SPRITE_GUI_INV_X, SPRITE_GUI_INV_Y, SPRITE_GUI_INV_W, SPRITE_GUI_INV_H,
+            1.0f32,
+        )
+        push_inventory_player_preview(mut verts, mut inds, sw, sh, panel_x, panel_y, gui_scale, st)
+        // Exact Vanilla `InventoryScreen.<init>` (`fpt.class:29`) + `AbstractContainerScreen` (`fot.class:72`): `titleLabelX=97, titleLabelY=6`.
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 97.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale, "Crafting", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        // Empty armor & offhand slot silhouettes (`InventoryMenu`).
+        let armor_slot_icons: [(u64, f32, f32, u32); 5] = [
+            (5u64, 8.0f32, 8.0f32, OVERLAY_EMPTY_HELMET_X),
+            (6u64, 8.0f32, 26.0f32, OVERLAY_EMPTY_CHESTPLATE_X),
+            (7u64, 8.0f32, 44.0f32, OVERLAY_EMPTY_LEGGINGS_X),
+            (8u64, 8.0f32, 62.0f32, OVERLAY_EMPTY_BOOTS_X),
+            (45u64, 77.0f32, 62.0f32, OVERLAY_EMPTY_SHIELD_X),
+        ]
+        for ai in 0u64..5u64 {
+            let (sidx, sx_g, sy_g, tx) = armor_slot_icons[ai]
+            if st.player_slots.len() <= sidx || st.player_slots[sidx].is_empty() {
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + sx_g * gui_scale, panel_y + sy_g * gui_scale, 16.0f32 * gui_scale, 16.0f32 * gui_scale, tx, OVERLAY_EMPTY_SLOTS_Y, OVERLAY_EMPTY_SLOT_SIZE, OVERLAY_EMPTY_SLOT_SIZE, 1.0f32)
+            }
+        }
+        // `InventoryScreen.init` (bc 140..173): `ImageButton(leftPos + 104, height / 2 - 22, 20, 18, RECIPE_BUTTON_SPRITES)`.
+        push_recipe_button(mut verts, mut inds, sw, sh, gui_scale, panel_x + 104.0f32 * gui_scale, panel_y + 61.0f32 * gui_scale, st)
+    } else if st.kind == CONTAINER_CRAFTING_TABLE {
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, panel_h,
+            SPRITE_GUI_CRAFT_X, SPRITE_GUI_CRAFT_Y, SPRITE_GUI_CRAFT_W, SPRITE_GUI_CRAFT_H,
+            1.0f32,
+        )
+        let title_str = if loc_title.is_empty() { "Crafting" } else { loc_title.clone() }
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 29.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale, title_str, 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 72.0f32 * gui_scale, gui_scale, "Inventory", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        // `CraftingScreen.init`: `ImageButton(leftPos + 5, height / 2 - 49, 20, 18, RECIPE_BUTTON_SPRITES)`.
+        push_recipe_button(mut verts, mut inds, sw, sh, gui_scale, panel_x + 5.0f32 * gui_scale, panel_y + 34.0f32 * gui_scale, st)
+    } else if st.kind == CONTAINER_CHEST_27 {
+        // Exact Vanilla 9x3 chest split from `generic_54.png`: top `71px` (rows 0..2) + bottom `96px` (`y=126..222`)
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, 71.0f32 * gui_scale,
+            SPRITE_GUI_CHEST_X, SPRITE_GUI_CHEST_Y, SPRITE_GUI_CHEST_W, 71u32,
+            1.0f32,
+        )
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y + 71.0f32 * gui_scale, panel_w, 96.0f32 * gui_scale,
+            SPRITE_GUI_CHEST_X, SPRITE_GUI_CHEST_Y + 126u32, SPRITE_GUI_CHEST_W, 96u32,
+            1.0f32,
+        )
+        let title_str = if loc_title.is_empty() { "Chest" } else { loc_title.clone() }
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale, title_str, 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        // `ContainerScreen.<init>` (bc 24..46): `imageHeight = 114 + 3 * 18 = 168`, `inventoryLabelY = 168 - 94 = 74`.
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 74.0f32 * gui_scale, gui_scale, "Inventory", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+    } else if st.kind == CONTAINER_CHEST_54 {
+        // Exact `ContainerScreen.renderBg`: `rows * 18 + 17 = 125` top slice + `96` bottom slice from `y = 126` (`221px` total).
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, 125.0f32 * gui_scale,
+            SPRITE_GUI_CHEST_X, SPRITE_GUI_CHEST_Y, SPRITE_GUI_CHEST_W, 125u32,
+            1.0f32,
+        )
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y + 125.0f32 * gui_scale, panel_w, 96.0f32 * gui_scale,
+            SPRITE_GUI_CHEST_X, SPRITE_GUI_CHEST_Y + 126u32, SPRITE_GUI_CHEST_W, 96u32,
+            1.0f32,
+        )
+        let title_str = if loc_title.is_empty() { "Large Chest" } else { loc_title.clone() }
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale, title_str, 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 128.0f32 * gui_scale, gui_scale, "Inventory", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+    } else if st.kind == CONTAINER_FURNACE {
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, panel_h,
+            SPRITE_GUI_FURNACE_X, SPRITE_GUI_FURNACE_Y, SPRITE_GUI_FURNACE_W, SPRITE_GUI_FURNACE_H,
+            1.0f32,
+        )
+        let title_str = if loc_title.is_empty() { "Furnace" } else { loc_title.clone() }
+        let tw = mc_text_width(title_str, gui_scale, reg)
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + (((panel_w - tw) / gui_scale + 0.5f32).to_i32() / 2).to_f32() * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale, title_str, 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 72.0f32 * gui_scale, gui_scale, "Inventory", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        // `AbstractFurnaceScreen.init`: `ImageButton(leftPos + 20, height / 2 - 49, 20, 18, RECIPE_BUTTON_SPRITES)`.
+        push_recipe_button(mut verts, mut inds, sw, sh, gui_scale, panel_x + 20.0f32 * gui_scale, panel_y + 34.0f32 * gui_scale, st)
+
+        // Real Mojang `lit_progress.png` (14x14) animated fuel flame at `(56, 36)` filled bottom-up
+        if st.furnace_burn_time > 0i16 {
+            let dur = if st.furnace_burn_duration > 0i16 { st.furnace_burn_duration } else { 200i16 }
+            let frac = st.furnace_burn_time.to_f32() / dur.to_f32()
+            let fc = if frac < 0.0f32 { 0.0f32 } else if frac > 1.0f32 { 1.0f32 } else { frac }
+            // `Mth.ceil(getLitProgress() * 13) + 1` rows of the flame.
+            let ch = std.f32.ceil(fc * 13.0f32).to_u32() + 1u32
+            let off_y = SPRITE_FURNACE_LIT_H - ch
+            push_sprite_rect(
+                mut verts, mut inds, sw, sh,
+                panel_x + 56.0f32 * gui_scale,
+                panel_y + (36.0f32 + off_y.to_f32()) * gui_scale,
+                SPRITE_FURNACE_LIT_W.to_f32() * gui_scale,
+                ch.to_f32() * gui_scale,
+                SPRITE_FURNACE_LIT_X, SPRITE_FURNACE_LIT_Y + off_y, SPRITE_FURNACE_LIT_W, ch,
+                1.0f32,
+            )
+        }
+        // Real Mojang `burn_progress.png` (24x16) animated smelting arrow at `(79, 34)` filled left-to-right
+        if st.furnace_cook_time > 0i16 {
+            let tot = if st.furnace_cook_total > 0i16 { st.furnace_cook_total } else { 200i16 }
+            let frac = st.furnace_cook_time.to_f32() / tot.to_f32()
+            let fc = if frac < 0.0f32 { 0.0f32 } else if frac > 1.0f32 { 1.0f32 } else { frac }
+            let arr_w = ((fc * SPRITE_FURNACE_BURN_W.to_f32()) + 0.5f32).to_u32()
+            let cw = if arr_w > SPRITE_FURNACE_BURN_W { SPRITE_FURNACE_BURN_W } else { arr_w }
+            if cw > 0u32 {
+                push_sprite_rect(
+                    mut verts, mut inds, sw, sh,
+                    panel_x + 79.0f32 * gui_scale,
+                    panel_y + 34.0f32 * gui_scale,
+                    cw.to_f32() * gui_scale,
+                    SPRITE_FURNACE_BURN_H.to_f32() * gui_scale,
+                    SPRITE_FURNACE_BURN_X, SPRITE_FURNACE_BURN_Y, cw, SPRITE_FURNACE_BURN_H,
+                    1.0f32,
+                )
+            }
+        }
+    } else if st.kind == CONTAINER_ENCHANTING {
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, panel_h,
+            SPRITE_GUI_ENCHANT_X, SPRITE_GUI_ENCHANT_Y, SPRITE_GUI_ENCHANT_W, SPRITE_GUI_ENCHANT_H,
+            1.0f32,
+        )
+        let offered = st.enchant_cost_0 != 0i16 || st.enchant_cost_1 != 0i16 || st.enchant_cost_2 != 0i16
+        push_enchanting_book(mut verts, mut inds, sw, sh, panel_x, panel_y, gui_scale, if offered { 1.0f32 } else { 0.0f32 })
+        if st.open_slots.len() <= 1u64 || st.open_slots[1u64].is_empty() {
+            push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 35.0f32 * gui_scale, panel_y + 47.0f32 * gui_scale, 16.0f32 * gui_scale, 16.0f32 * gui_scale, OVERLAY_EMPTY_LAPIS_X, OVERLAY_EMPTY_SLOTS_Y, OVERLAY_EMPTY_SLOT_SIZE, OVERLAY_EMPTY_SLOT_SIZE, 1.0f32)
+        }
+        let title_str = if loc_title.is_empty() { "Enchant" } else { loc_title.clone() }
+        // `AbstractContainerScreen.<init>`: `titleLabelX = 8, titleLabelY = 6` (not overridden by `EnchantmentScreen`).
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale, title_str, 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 72.0f32 * gui_scale, gui_scale, "Inventory", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+
+        let lapis_count: i32 = if st.open_slots.len() > 1u64 && st.open_slots[1u64].item_id == 807 {
+            st.open_slots[1u64].count
+        } else {
+            0
+        }
+        let costs: [i16; 3] = [st.enchant_cost_0, st.enchant_cost_1, st.enchant_cost_2]
+        let eids: [i16; 3] = [st.enchant_id_0, st.enchant_id_1, st.enchant_id_2]
+        let elvls: [i16; 3] = [st.enchant_lvl_0, st.enchant_lvl_1, st.enchant_lvl_2]
+        let orb_xs: [u32; 3] = [SPRITE_ENCH_LVL1_X, SPRITE_ENCH_LVL2_X, SPRITE_ENCH_LVL3_X]
+
+        // The table's seed rolls the same words each time the screen is drawn.
+        let seed = st.enchant_seed.to_i32()
+        let bits: u64 = if seed < 0 { u64.MAX - (0 - (seed + 1)).to_u64() } else { seed.to_u64() }
+        let dice = JavaRandom.seeded(bits)
+        for ri in 0u64..3u64 {
+            let cost = costs[ri]
+            let eid = eids[ri]
+            let elvl = elvls[ri]
+            let rx = panel_x + 60.0f32 * gui_scale
+            let ry = panel_y + (14.0f32 + ri.to_f32() * 19.0f32) * gui_scale
+            let rw = SPRITE_ENCH_SLOT_W.to_f32() * gui_scale
+            let rh = SPRITE_ENCH_SLOT_H.to_f32() * gui_scale
+
+            if cost <= 0i16 {
+                push_sprite_rect(
+                    mut verts, mut inds, sw, sh,
+                    rx, ry, rw, rh,
+                    SPRITE_ENCH_SLOT_DIS_X, SPRITE_ENCH_SLOT_DIS_Y, SPRITE_ENCH_SLOT_W, SPRITE_ENCH_SLOT_H,
+                    1.0f32,
+                )
+                continue
+            }
+            let req_lapis = (ri + 1u64).to_i32()
+            let can_afford = is_creative || (player_xp_level >= cost.to_i32() && lapis_count >= req_lapis)
+            let is_hov = st.hovered_enchant_row == ri.to_i32()
+            let (bg_x, bg_y) = if !can_afford {
+                (SPRITE_ENCH_SLOT_DIS_X, SPRITE_ENCH_SLOT_DIS_Y)
+            } else if is_hov {
+                (SPRITE_ENCH_SLOT_HI_X, SPRITE_ENCH_SLOT_HI_Y)
+            } else {
+                (SPRITE_ENCH_SLOT_X, SPRITE_ENCH_SLOT_Y)
+            }
+            push_sprite_rect(
+                mut verts, mut inds, sw, sh,
+                rx, ry, rw, rh,
+                bg_x, bg_y, SPRITE_ENCH_SLOT_W, SPRITE_ENCH_SLOT_H,
+                1.0f32,
+            )
+            let orb_y = if can_afford { SPRITE_ENCH_LVL_Y } else { SPRITE_ENCH_LVL_DIS_Y }
+            push_sprite_rect(
+                mut verts, mut inds, sw, sh,
+                rx + 1.0f32 * gui_scale,
+                ry + 1.0f32 * gui_scale,
+                SPRITE_ENCH_LVL_W.to_f32() * gui_scale,
+                SPRITE_ENCH_LVL_H.to_f32() * gui_scale,
+                orb_xs[ri], orb_y, SPRITE_ENCH_LVL_W, SPRITE_ENCH_LVL_H,
+                1.0f32,
+            )
+
+            let cost_txt = "${cost}"
+            let room = 86 - ui_text_width(cost_txt.clone(), reg)
+            let name = enchantment_name(mut dice, room, reg.galactic_advances.view_of())
+            // `0x685E4A`, pale yellow under the mouse, half as bright where it cannot be had.
+            let (cr, cg, cb) = if !can_afford { (52.0f32 / 255.0f32, 47.0f32 / 255.0f32, 37.0f32 / 255.0f32) }
+                else if is_hov { (1.0f32, 1.0f32, 128.0f32 / 255.0f32) }
+                else { (104.0f32 / 255.0f32, 94.0f32 / 255.0f32, 74.0f32 / 255.0f32) }
+            push_galactic(mut verts, mut inds, sw, sh, rx + 20.0f32 * gui_scale, ry + 2.0f32 * gui_scale, gui_scale, name, cr, cg, cb, reg.galactic_advances.view_of())
+            let cw = mc_text_width(cost_txt, gui_scale, reg)
+            let (lr, lg, lb) = if can_afford {
+                (0.502f32, 1.00f32, 0.125f32)
+            } else {
+                (0.251f32, 0.498f32, 0.063f32)
+            }
+            push_mc_text(
+                mut verts, mut inds, sw, sh,
+                rx + rw - cw - 2.0f32 * gui_scale,
+                ry + 9.0f32 * gui_scale,
+                gui_scale,
+                cost_txt,
+                lr, lg, lb, 1.0f32,
+                true,
+                reg,
+            )
+        }
+    } else if st.kind == CONTAINER_DYNAMIC && (st.dynamic_wtype == WINDOW_TYPE_BEACON || st.dynamic_wtype == WINDOW_TYPE_MERCHANT) {
+        // Its own screen draws the panel, then the slots over it.
+        return
+    } else if st.kind == CONTAINER_DYNAMIC && (chest_rows(st.dynamic_wtype) > 0u32 || st.dynamic_wtype == WINDOW_TYPE_GENERIC_9X0) {
+        // `ContainerScreen.renderBg`: the rows from the top of `generic_54.png`, the inventory from 126 down it.
+        let top = chest_rows(st.dynamic_wtype) * 18u32 + 17u32
+        push_sprite_rect(mut verts, mut inds, sw, sh, panel_x, panel_y, panel_w, top.to_f32() * gui_scale, SPRITE_GUI_CHEST_X, SPRITE_GUI_CHEST_Y, SPRITE_GUI_CHEST_W, top, 1.0f32)
+        push_sprite_rect(mut verts, mut inds, sw, sh, panel_x, panel_y + top.to_f32() * gui_scale, panel_w, 96.0f32 * gui_scale, SPRITE_GUI_CHEST_X, SPRITE_GUI_CHEST_Y + 126u32, SPRITE_GUI_CHEST_W, 96u32, 1.0f32)
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale, loc_title.clone(), 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + (st.dynamic_panel_h.to_i32() - 94).to_f32() * gui_scale, gui_scale, "Inventory", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+    } else if st.kind == CONTAINER_DYNAMIC && horse_columns(st.dynamic_wtype).is_some() {
+        // `HorseInventoryScreen.renderBg`: what the mob can carry is drawn over the empty window.
+        let columns = horse_columns(st.dynamic_wtype).unwrap_or(0u32)
+        let llama = st.mount_type == ENTITY_TYPE_LLAMA || st.mount_type == ENTITY_TYPE_TRADER_LLAMA
+        let parts: [(bool, u32, f32, f32, u32); 4] = [
+            (true, ART_HORSE_WINDOW, 0.0f32, 0.0f32, 176u32),
+            (columns > 0u32, ART_HORSE_CHEST, 79.0f32, 17.0f32, columns * 18u32),
+            (!llama, ART_HORSE_SADDLE, 7.0f32, 17.0f32, 18u32),
+            (llama || st.mount_type == ENTITY_TYPE_HORSE, if llama { ART_LLAMA_ARMOR } else { ART_HORSE_ARMOR }, 7.0f32, 35.0f32, 18u32),
+        ]
+        for i in 0u64..4u64 {
+            let (shown, art, x, y, wide) = parts[i]
+            if !shown { continue }
+            let (_, u, v, _, high) = realms_art(art)
+            push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + x * gui_scale, panel_y + y * gui_scale, wide.to_f32() * gui_scale, high.to_f32() * gui_scale, u, v, wide, high, 1.0f32)
+        }
+        // Half the mob's height and a quarter block under it sit at the middle of the black box.
+        let tall = if st.mount_type == ENTITY_TYPE_CAMEL { 2.375f32 } else if llama { 1.87f32 } else if st.mount_type == ENTITY_TYPE_DONKEY { 1.5f32 } else { 1.6f32 }
+        push_gui_model(mut verts, mut inds, sw, sh, st.mount_model.view_of(), panel_x + 52.0f32 * gui_scale, panel_y + 44.0f32 * gui_scale, 17.0f32 * gui_scale, tall * 0.5f32 + 0.25f32, st.mount_tilt, true)
+        let said = if st.title.starts_with("entity.minecraft.") { ui_lang(reg, st.title) } else { loc_title.clone() }
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale, said, 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 72.0f32 * gui_scale, gui_scale, "Inventory", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+    } else if st.kind == CONTAINER_DYNAMIC {
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, panel_h,
+            SPRITE_GUI_DYNAMIC_X, SPRITE_GUI_DYNAMIC_Y, 176u32, st.dynamic_panel_h,
+            1.0f32,
+        )
+        let title_str = loc_title.clone()
+        let title_x = if st.dynamic_wtype == WINDOW_TYPE_BREWING_STAND
+            || st.dynamic_wtype == WINDOW_TYPE_GENERIC_3X3
+            || st.dynamic_wtype == WINDOW_TYPE_CRAFTER_3X3
+        {
+            let tw = mc_text_width(title_str.clone(), gui_scale, reg)
+            panel_x + (((panel_w - tw) / gui_scale + 0.5f32).to_i32() / 2).to_f32() * gui_scale
+        } else if st.dynamic_wtype == WINDOW_TYPE_ANVIL {
+            panel_x + 60.0f32 * gui_scale
+        } else if st.dynamic_wtype == WINDOW_TYPE_SMITHING {
+            panel_x + 44.0f32 * gui_scale
+        } else {
+            panel_x + 8.0f32 * gui_scale
+        }
+        let title_y = if st.dynamic_wtype == WINDOW_TYPE_LOOM || st.dynamic_wtype == WINDOW_TYPE_CARTOGRAPHY_TABLE {
+            panel_y + 4.0f32 * gui_scale
+        } else if st.dynamic_wtype == WINDOW_TYPE_STONECUTTER {
+            // `StonecutterScreen.<init>` (bc 17..24): `this.titleLabelY -= 1` (`6 - 1 = 5`).
+            panel_y + 5.0f32 * gui_scale
+        } else if st.dynamic_wtype == WINDOW_TYPE_SMITHING {
+            panel_y + 15.0f32 * gui_scale
+        } else {
+            panel_y + 6.0f32 * gui_scale
+        }
+        push_mc_text(mut verts, mut inds, sw, sh, title_x, title_y, gui_scale, title_str, 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        if st.dynamic_wtype == WINDOW_TYPE_SMITHING {
+            push_smithing_armor_stand_preview(mut verts, mut inds, sw, sh, panel_x, panel_y, gui_scale)
+            // `CyclingSlotBackground`: the two kinds of template take turns, 30 ticks each, over 4 of which they cross.
+            if st.open_slots.len() <= 0u64 || st.open_slots[0u64].is_empty() {
+                let icons: [(u32, u32); 2] = [(OVERLAY_EMPTY_SMITH_TPL_X, OVERLAY_EMPTY_SLOTS_Y), (OVERLAY_EMPTY_NETHERITE_X, OVERLAY_EMPTY_NETHERITE_Y)]
+                let at = (ticks / 30u64) % 2u64
+                let part = (ticks % 30u64).to_u32().to_i32()
+                let share = if ticks >= 30u64 && part < 4 { part.to_f32() / 4.0f32 } else { 1.0f32 }
+                if share < 1.0f32 {
+                    let (bx, by) = icons[1u64 - at]
+                    push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 48.0f32 * gui_scale, 16.0f32 * gui_scale, 16.0f32 * gui_scale, bx, by, 16u32, 16u32, 1.0f32 - share)
+                }
+                let (ix, iy) = icons[at]
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 48.0f32 * gui_scale, 16.0f32 * gui_scale, 16.0f32 * gui_scale, ix, iy, 16u32, 16u32, share)
+            }
+            if st.open_slots.len() <= 2u64 || st.open_slots[2u64].is_empty() {
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 44.0f32 * gui_scale, panel_y + 48.0f32 * gui_scale, 16.0f32 * gui_scale, 16.0f32 * gui_scale, OVERLAY_EMPTY_SMITH_INGOT_X, OVERLAY_EMPTY_SLOTS_Y, OVERLAY_EMPTY_SLOT_SIZE, OVERLAY_EMPTY_SLOT_SIZE, 1.0f32)
+            }
+        }
+        // `ShulkerBoxScreen.<init>` increments `imageHeight` to `167` without shifting `inventoryLabelY` (`72`).
+        let inv_ly = if st.dynamic_wtype == WINDOW_TYPE_SHULKER_BOX { 72.0f32 } else { (st.dynamic_panel_h.to_i32() - 94).to_f32() }
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + inv_ly * gui_scale, gui_scale, "Inventory", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+
+        // Authentic Vanilla container sub-sprites (`StonecutterScreen`, `LoomScreen`, `CartographyTableScreen`, `CrafterScreen`, `BrewingStandScreen`, `AnvilScreen`)
+        if st.dynamic_wtype == WINDOW_TYPE_STONECUTTER {
+            push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 119.0f32 * gui_scale, panel_y + 15.0f32 * gui_scale, 12.0f32 * gui_scale, 15.0f32 * gui_scale, SPRITE_STONECUTTER_SCROLLER_DIS_X, SPRITE_STONECUTTER_SCROLLER_DIS_Y, 12u32, 15u32, 1.0f32)
+        } else if st.dynamic_wtype == WINDOW_TYPE_LOOM {
+            push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 119.0f32 * gui_scale, panel_y + 13.0f32 * gui_scale, 12.0f32 * gui_scale, 15.0f32 * gui_scale, SPRITE_LOOM_SCROLLER_DIS_X, SPRITE_LOOM_SCROLLER_DIS_Y, 12u32, 15u32, 1.0f32)
+            if st.open_slots.len() > 0u64 && st.open_slots[0u64].is_empty() {
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 13.0f32 * gui_scale, panel_y + 26.0f32 * gui_scale, 16.0f32 * gui_scale, 16.0f32 * gui_scale, SPRITE_LOOM_BANNER_SLOT_X, SPRITE_LOOM_BANNER_SLOT_Y, 16u32, 16u32, 1.0f32)
+            }
+            if st.open_slots.len() > 1u64 && st.open_slots[1u64].is_empty() {
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 33.0f32 * gui_scale, panel_y + 26.0f32 * gui_scale, 16.0f32 * gui_scale, 16.0f32 * gui_scale, SPRITE_LOOM_DYE_SLOT_X, SPRITE_LOOM_DYE_SLOT_Y, 16u32, 16u32, 1.0f32)
+            }
+            if st.open_slots.len() > 2u64 && st.open_slots[2u64].is_empty() {
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 23.0f32 * gui_scale, panel_y + 45.0f32 * gui_scale, 16.0f32 * gui_scale, 16.0f32 * gui_scale, SPRITE_LOOM_PATTERN_SLOT_X, SPRITE_LOOM_PATTERN_SLOT_Y, 16u32, 16u32, 1.0f32)
+            }
+        } else if st.dynamic_wtype == WINDOW_TYPE_CARTOGRAPHY_TABLE {
+            // `CartographyTableScreen.renderResultingMap`: chooses scaled, duplicated, locked, or plain map from slot 1.
+            let extra = if st.open_slots.len() > 1u64 && !st.open_slots[1u64].is_empty() { item_registry_name(st.open_slots[1u64].item_id) } else { "" }
+            if extra == "paper" {
+                let (_, mx, my, _, _) = realms_art(ART_CARTOGRAPHY_SCALED)
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 67.0f32 * gui_scale, panel_y + 13.0f32 * gui_scale, 66.0f32 * gui_scale, 66.0f32 * gui_scale, mx, my, 66u32, 66u32, 1.0f32)
+            } else if extra == "map" {
+                let (_, mx, my, _, _) = realms_art(ART_CARTOGRAPHY_DUPLICATED)
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 67.0f32 * gui_scale, panel_y + 13.0f32 * gui_scale, 66.0f32 * gui_scale, 66.0f32 * gui_scale, mx, my, 66u32, 66u32, 1.0f32)
+            } else if extra == "glass_pane" {
+                let (_, mx, my, _, _) = realms_art(ART_CARTOGRAPHY_LOCKED)
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 67.0f32 * gui_scale, panel_y + 13.0f32 * gui_scale, 66.0f32 * gui_scale, 66.0f32 * gui_scale, mx, my, 66u32, 66u32, 1.0f32)
+            } else {
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 67.0f32 * gui_scale, panel_y + 13.0f32 * gui_scale, 66.0f32 * gui_scale, 66.0f32 * gui_scale, SPRITE_CARTOGRAPHY_MAP_X, SPRITE_CARTOGRAPHY_MAP_Y, 66u32, 66u32, 1.0f32)
+            }
+        } else if st.dynamic_wtype == WINDOW_TYPE_CRAFTER_3X3 {
+            // `CrafterScreen.renderRedstone` (bc 0..55): `x = width / 2 + 9 = leftPos + 97`, `y = height / 2 - 48 = topPos + 35`.
+            push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 97.0f32 * gui_scale, panel_y + 35.0f32 * gui_scale, 16.0f32 * gui_scale, 16.0f32 * gui_scale, if st.crafter_powered { SPRITE_CRAFTER_POWERED_X } else { SPRITE_CRAFTER_UNPOWERED_X }, SPRITE_CRAFTER_UNPOWERED_Y, 16u32, 16u32, 1.0f32)
+            // `CrafterScreen.renderSlot`: a switched-off slot is covered.
+            for i in 0u32..9u32 {
+                if st.crafter_disabled & (1u32 << i) == 0u32 { continue }
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + (25u32 + (i % 3u32) * 18u32).to_f32() * gui_scale, panel_y + (16u32 + (i / 3u32) * 18u32).to_f32() * gui_scale, 18.0f32 * gui_scale, 18.0f32 * gui_scale, SPRITE_CRAFTER_DISABLED_X, SPRITE_CRAFTER_DISABLED_Y, 18u32, 18u32, 1.0f32)
+            }
+        } else if st.dynamic_wtype == WINDOW_TYPE_ANVIL {
+            if st.open_slots.len() == 0u64 || st.open_slots[0u64].is_empty() {
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 59.0f32 * gui_scale, panel_y + 20.0f32 * gui_scale, 110.0f32 * gui_scale, 16.0f32 * gui_scale, SPRITE_ANVIL_TEXT_DIS_X, SPRITE_ANVIL_TEXT_DIS_Y, 110u32, 16u32, 1.0f32)
+            } else {
+                let (_, fx, fy, _, _) = realms_art(ART_ANVIL_FIELD)
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 59.0f32 * gui_scale, panel_y + 20.0f32 * gui_scale, 110.0f32 * gui_scale, 16.0f32 * gui_scale, fx, fy, 110u32, 16u32, 1.0f32)
+            }
+            append_anvil_words(mut verts, mut inds, sw, sh, gui_scale, panel_x, panel_y, st, player_xp_level, is_creative, reg)
+        } else if st.dynamic_wtype == WINDOW_TYPE_BREWING_STAND {
+            if st.brewing_fuel > 0i16 {
+                let raw_w = (18 * st.brewing_fuel.to_i32() + 19) / 20
+                let fw = if raw_w < 0 { 0u32 } else if raw_w > 18 { 18u32 } else { raw_w.to_u32() }
+                if fw > 0u32 {
+                    push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 60.0f32 * gui_scale, panel_y + 44.0f32 * gui_scale, fw.to_f32() * gui_scale, 4.0f32 * gui_scale, SPRITE_BREWING_FUEL_X, SPRITE_BREWING_FUEL_Y, fw, 4u32, 1.0f32)
+                }
+            }
+            if st.brewing_time > 0i16 {
+                let prog_h = (28.0f32 * (1.0f32 - st.brewing_time.to_f32() / 400.0f32)).to_i32()
+                let ph2 = if prog_h < 0 { 0u32 } else if prog_h > 28 { 28u32 } else { prog_h.to_u32() }
+                if ph2 > 0u32 {
+                    push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 97.0f32 * gui_scale, panel_y + 16.0f32 * gui_scale, 9.0f32 * gui_scale, ph2.to_f32() * gui_scale, SPRITE_BREWING_PROGRESS_X, SPRITE_BREWING_PROGRESS_Y, 9u32, ph2, 1.0f32)
+                }
+                let b_idx = ((st.brewing_time.to_i32() / 2) % 7 + 7) % 7
+                let bh: u32 = match b_idx { 0 => 29u32, 1 => 24u32, 2 => 20u32, 3 => 16u32, 4 => 11u32, 5 => 6u32, _ => 0u32 }
+                if bh > 0u32 {
+                    let by_off = 29u32 - bh
+                    push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 63.0f32 * gui_scale, panel_y + (14u32 + by_off).to_f32() * gui_scale, 12.0f32 * gui_scale, bh.to_f32() * gui_scale, SPRITE_BREWING_BUBBLES_X, SPRITE_BREWING_BUBBLES_Y + by_off, 12u32, bh, 1.0f32)
+                }
+            }
+        }
+    }
+
+    push_window_slots(mut verts, mut inds, sw, sh, gui_scale, st, reg, cooldowns.view_of())
+}
+
+/// The slots' items and the hovered slot's highlight.
+pub fn push_window_slots(
+    mut verts: Vec<HudVertex>, mut inds: Vec<u32>, sw: f32, sh: f32, gui_scale: f32, st: ContainerScreenState, reg: BakedRegistry, cooldowns: [ItemCooldown],
+) {
+    let (pw0, ph0) = container_panel_size(st.kind)
+    let pw = if st.kind == CONTAINER_DYNAMIC { dynamic_panel_w(st.dynamic_wtype) } else { pw0 }
+    let ph = if st.kind == CONTAINER_DYNAMIC { st.dynamic_panel_h.to_f32() } else { ph0 }
+    let panel_x = panel_left(st, (sw / gui_scale).to_i32(), pw.to_i32()).to_f32() * gui_scale
+    let panel_y = ((sh / gui_scale - ph) * 0.5f32).to_i32().to_f32() * gui_scale
+    // 3. Draw every live populated slot item + count badge + hover highlight!
+    // `MouseHandler.releaseMouse()` (bc 13..46) centers the cursor at `(sw/2, sh/2)` on screen open.
+    let eff_hov: i32 = if st.hovered_slot >= 0 {
+        st.hovered_slot
+    } else {
+        container_hit_test_slot(st, sw, sh, gui_scale, sw * 0.5f32, sh * 0.5f32)
+    }
+    let active_slots = if st.kind == CONTAINER_PLAYER_INV { st.player_slots.view_of() } else { st.open_slots.view_of() }
+    for si in 0u64..active_slots.len() {
+        let slot_pos = if st.kind == CONTAINER_DYNAMIC {
+            dynamic_container_slot_gui_pos(st.dynamic_wtype, st.dynamic_panel_h, si)
+        } else {
+            container_slot_gui_pos(st.kind, si)
+        }
+        let .Some((sx, sy)) = slot_pos else { continue }
+        let dx = panel_x + sx * gui_scale
+        let dy = panel_y + sy * gui_scale
+        let item = active_slots[si]
+        // The beacon's payment slot holds one, whatever is put in it.
+        if st.title == "__beacon__" && si == 0u64 && item.count > 1 { item.count = 1 }
+        if !item.is_empty() {
+            push_slot_stack(
+                mut verts, mut inds, sw, sh, gui_scale,
+                dx + 8.0f32 * gui_scale,
+                dy + 8.0f32 * gui_scale,
+                item,
+                reg,
+            )
+            push_slot_cooldown(mut verts, mut inds, sw, sh, gui_scale, dx + 8.0f32 * gui_scale, dy + 8.0f32 * gui_scale, item.item_id, cooldowns)
+        }
+        // `AbstractContainerScreen.renderSlotHighlight` (bc 0..24): `0x80FFFFFF` (`-2130706433`).
+        if eff_hov >= 0 && eff_hov.to_u64() == si {
+            push_solid_rect(mut verts, mut inds, sw, sh, dx, dy, 16.0f32 * gui_scale, 16.0f32 * gui_scale, 1.0f32, 1.0f32, 1.0f32, 128.0f32 / 255.0f32)
+        }
+    }
+    push_recipe_book(mut verts, mut inds, sw, sh, gui_scale, st, panel_x, panel_y, reg)
+}
+
+/// The name in the anvil's field, the item's own until it is typed over, with its cursor, and what the work costs.
+/// @derived net/minecraft/client/gui/screens/inventory/AnvilScreen.slotChanged & renderLabels & net/minecraft/client/gui/components/EditBox.renderWidget
+priv fn append_anvil_words(mut verts: Vec<HudVertex>, mut inds: Vec<u32>, sw: f32, sh: f32, scale: f32, left: f32, top: f32, st: ContainerScreenState, level: i32, creative: bool, reg: BakedRegistry) {
+    let named = st.open_slots.len() > 0u64 && !st.open_slots[0u64].is_empty()
+    let name = if named { stack_hover_name(st.open_slots[0u64], reg.lang_en_us) } else { "" }
+    // The field holds 50 characters and is 103 wide.
+    let held = if name.len() > 50u64 { name[0u64..50u64].clone() } else { name }
+    let from = 0u64
+    while from < held.len() && mc_text_width(held[from..held.len()].clone(), 1.0f32, reg) > 103.0f32 {
+        from += 1u64
+        while !held.is_char_boundary(from) { from += 1u64 }
+    }
+    let shown = held[from..held.len()].clone()
+    let y = top + 24.0f32 * scale
+    push_mc_text(mut verts, mut inds, sw, sh, left + 62.0f32 * scale, y, scale, shown.clone(), 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+    push_mc_text(mut verts, mut inds, sw, sh, left + 62.0f32 * scale + mc_text_width(shown, scale, reg), y, scale, "_", 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+    let cost = st.anvil_cost.to_i32()
+    if cost <= 0 { return }
+    let dear = cost >= 40 && !creative
+    let made = st.open_slots.len() > 2u64 && !st.open_slots[2u64].is_empty()
+    if !dear && !made { return }
+    let said = if dear { ui_lang(reg, "container.repair.expensive") } else { ui_lang(reg, "container.repair.cost").replace("%1$$s", "$cost") }
+    let red = dear || (!creative && level < cost)
+    let x = 176 - 8 - ui_text_width(said.clone(), reg) - 2
+    let back = x - 2
+    push_solid_rect(mut verts, mut inds, sw, sh, left + back.to_f32() * scale, top + 67.0f32 * scale, (168 - back).to_f32() * scale, 12.0f32 * scale, 0.0f32, 0.0f32, 0.0f32, 79.0f32 / 255.0f32)
+    let (r, g, b) = if red { (1.0f32, 96.0f32 / 255.0f32, 96.0f32 / 255.0f32) } else { (128.0f32 / 255.0f32, 1.0f32, 32.0f32 / 255.0f32) }
+    push_mc_text(mut verts, mut inds, sw, sh, left + x.to_f32() * scale, top + 69.0f32 * scale, scale, said, r, g, b, 1.0f32, true, reg)
+}

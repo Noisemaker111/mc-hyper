@@ -1,0 +1,175 @@
+namespace voxel_client
+
+/// Stone at `y = 60` in one column, air above.
+priv fn piston_yard() -> VoxelWorld {
+    let world = VoxelWorld.new()
+    for x in 0i32..16i32 { for z in 0i32..16i32 { let _ = world.set_block(x, 60, z, STATE_STONE) } }
+    world
+}
+
+test "a piston pushes a row, and each block travels a cell in two ticks" {
+    let world = piston_yard()
+    let _ = world.set_block(2, 61, 5, piston_state(false, 5u64, false))
+    let _ = world.set_block(3, 61, 5, STATE_STONE)
+    let _ = world.set_block(4, 61, 5, STATE_GLOWSTONE)
+    assert world.piston_fires((2, 61, 5), 0u8, 5u8)
+    assert world.get_block(2, 61, 5) == piston_state(false, 5u64, true)
+    assert world.moving_blocks.len() == 3u64
+    let .Some(far) = world.moving_blocks.lookup(mc_pack_block_pos_1211(5, 61, 5)) else { assert false; return }
+    assert far.state == STATE_GLOWSTONE && far.offset(far.progress_at(0.5f32)) == (-1.0f32, 0.0f32, 0.0f32)
+    world.tick_moving_blocks()
+    let .Some(half) = world.moving_blocks.lookup(mc_pack_block_pos_1211(5, 61, 5)) else { assert false; return }
+    assert half.offset(half.progress_at(0.5f32)) == (-0.75f32, 0.0f32, 0.0f32)
+    for _ in 0i32..7i32 { world.tick_moving_blocks() }
+    assert world.moving_blocks.len() == 0u64
+    assert world.get_block(3, 61, 5) == piston_head_state(false, 5u64, false)
+    assert world.get_block(4, 61, 5) == STATE_STONE && world.get_block(5, 61, 5) == STATE_GLOWSTONE
+}
+
+test "twelve blocks move, a thirteenth or obsidian stops them, and a torch in the way breaks" {
+    for n in 12i32..14i32 {
+        let world = piston_yard()
+        let _ = world.set_block(0, 61, 5, piston_state(false, 5u64, false))
+        for x in 1i32..n + 1 { let _ = world.set_block(x, 61, 5, STATE_STONE) }
+        assert world.piston_fires((0, 61, 5), 0u8, 5u8)
+        assert (world.moving_blocks.len() > 0u64) == (n == 12)
+    }
+    let world = piston_yard()
+    let _ = world.set_block(0, 61, 5, piston_state(false, 5u64, false))
+    let _ = world.set_block(1, 61, 5, STATE_STONE)
+    let _ = world.set_block(2, 61, 5, STATE_TORCH)
+    assert world.piston_fires((0, 61, 5), 0u8, 5u8)
+    assert world.moving_blocks.len() == 2u64 && world.level_events.len() == 1u64
+}
+
+test "slime takes its neighbours along but not honey, and a sticky piston pulls back" {
+    let world = piston_yard()
+    let _ = world.set_block(3, 62, 5, piston_state(true, 5u64, false))
+    let _ = world.set_block(4, 62, 5, STATE_SLIME_BLOCK)
+    let _ = world.set_block(4, 63, 5, STATE_STONE)
+    let _ = world.set_block(4, 62, 6, STATE_HONEY_BLOCK)
+    assert world.piston_fires((3, 62, 5), 0u8, 5u8)
+    assert world.moving_blocks.len() == 3u64 && world.get_block(4, 62, 6) == STATE_HONEY_BLOCK
+    for _ in 0i32..8i32 { world.tick_moving_blocks() }
+    assert world.get_block(5, 63, 5) == STATE_STONE
+    assert world.piston_fires((3, 62, 5), 1u8, 5u8)
+    for _ in 0i32..8i32 { world.tick_moving_blocks() }
+    assert world.get_block(3, 62, 5) == piston_state(true, 5u64, false)
+    assert world.get_block(4, 62, 5) == STATE_SLIME_BLOCK && world.get_block(4, 63, 5) == STATE_STONE && world.get_block(5, 62, 5) == STATE_AIR
+}
+
+test "a block a piston carries is shaded and tinted as the world has it where it stands, whatever the settings" {
+    let assets = make_test_assets()
+    let key = SectionKey { cx: 0, sy: 3, cz: 0 }
+    let settings: [VideoOptions; 3] = [VideoOptions {}, VideoOptions { smooth: false }, VideoOptions { blend: 5u8 }]
+    for turn in 0u64..6u64 {
+        let video = settings[turn % 3u64]
+        let state = if turn < 3u64 { STATE_COBBLESTONE } else { STATE_OAK_LEAVES }
+        let world = piston_yard()
+        world.video = video
+        // A desert begins a few blocks east of it.
+        if world.sections.lookup(key) is .Some(sec) {
+            for y in 0u64..4u64 { for z in 0u64..4u64 { for x in 2u64..4u64 { sec.set_biome_quart(x, y, z, BIOME_DESERT) } } }
+            world.sections.insert(key, sec)
+        }
+        let _ = world.set_block(5, 61, 5, state)
+        let _ = world.set_block(6, 61, 6, STATE_STONE)
+        let _ = world.set_block(6, 62, 5, STATE_GLOWSTONE)
+        world.run_light_checks(assets.registry)
+        let .Some(job) = build_section_mesh_job(world.sections, key, false, world.biome_zoom_seed, false, !video.smooth, video.blend.to_i64()) else { assert false; return }
+        let there = mesh_section_job(job, assets.registry)
+        let part = if turn < 3u64 { there.opaque } else { there.cutout }
+        let carried = ChunkMesh.empty()
+        let layers = ChunkMesh.empty()
+        append_world_block_model(mut carried, mut layers, world, assets.registry, state, (5, 61, 5), (5, 61, 5), (0.0f32, 0.0f32, 0.0f32), (5, 61, 5))
+        assert carried.vertices.len() == 24u64
+        let tile = carried.vertices[0u64].tile_id
+        let same = 0u64
+        let asked = 0u64
+        for i in 0u64..part.vertices.len() {
+            let v = part.vertices[i]
+            if v.tile_id != tile { continue }
+            asked += 1u64
+            for k in 0u64..24u64 {
+                let c = carried.vertices[k]
+                if c.x == v.x && c.y == v.y && c.z == v.z && (c.packed_meta & 7u32) == (v.packed_meta & 7u32) {
+                    assert (c.packed_color, c.packed_meta, c.u, c.v) == (v.packed_color, v.packed_meta, v.u, v.v)
+                    same += 1u64
+                }
+            }
+        }
+        assert asked >= 16u64 && same == asked
+    }
+}
+
+test "a falling block is shaded by what it falls past, keeps the model it let go with, and hides behind itself" {
+    let assets = make_test_assets()
+    let world = piston_yard()
+    let _ = world.set_block(6, 61, 6, STATE_STONE)
+    let _ = world.set_block(6, 62, 5, STATE_GLOWSTONE)
+    let sand = RemoteEntity {
+        entity_id: 7, entity_type: ENTITY_TYPE_FALLING_BLOCK, x: 5.5, y: 61.0, z: 5.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+        walk_phase: 0.0f32, item_state: STATE_COBBLESTONE, villager_prof: VILLAGER_PROF_NONE,
+    }
+    world.fall_starts.insert(7, (5, 74, 5))
+    world.run_light_checks(assets.registry)
+    world.upsert_entity(sand)
+    let falling = build_entity_meshes(world, assets.registry, 0.0f32).solid.vertices
+    assert falling.len() == 24u64
+    // Level with the light beside it, not all of it is as bright.
+    let (least, most) = (255u32, 0u32)
+    for i in 0u64..falling.len() {
+        let lit = (falling[i].packed_meta >> 16u32) & 255u32
+        if lit < least { least = lit }
+        if lit > most { most = lit }
+    }
+    assert most > least + 20u32
+
+    let _ = world.set_block(5, 61, 5, STATE_COBBLESTONE)
+    assert build_entity_meshes(world, assets.registry, 0.0f32).solid.vertices.is_empty()
+    let .Some(job) = build_section_mesh_job(world.sections, SectionKey { cx: 0, sy: 3, cz: 0 }, false) else { assert false; return }
+    let there = mesh_section_job(job, assets.registry)
+    let same = 0u64
+    for i in 0u64..there.opaque.vertices.len() {
+        let v = there.opaque.vertices[i]
+        for k in 0u64..falling.len() {
+            let f = falling[k]
+            if v.tile_id == f.tile_id && v.x == f.x && v.y == f.y && v.z == f.z && (v.packed_meta & 7u32) == (f.packed_meta & 7u32) {
+                assert (f.packed_color, f.packed_meta) == (v.packed_color, v.packed_meta)
+                same += 1u64
+            }
+        }
+    }
+    assert same >= 16u64
+}
+
+test "a moving stair keeps water in transit and loses its old corner on arrival" {
+    let world = piston_yard()
+    let wet = mc_rules.state_with_prop_1211(2874u16, "shape", "outer_right")
+    let _ = world.set_block(2, 61, 5, piston_state(false, 5u64, false))
+    let _ = world.set_block(3, 61, 5, wet)
+    assert world.piston_fires((2, 61, 5), 0u8, 5u8)
+    for _ in 0i32..7i32 { world.tick_moving_blocks() }
+    let .Some(piece) = world.moving_blocks.lookup(mc_pack_block_pos_1211(4, 61, 5)) else { assert false; return }
+    assert piece.state == wet
+    world.tick_moving_blocks()
+    assert world.get_block(4, 61, 5) == 2875u16
+}
+
+test "what a piston passes lets go of what it took, and what nothing holds waits for the server" {
+    let world = piston_yard()
+    let _ = world.set_block(2, 61, 5, piston_state(false, 5u64, false))
+    let post = (mc_rules.block_default_state("minecraft:oak_fence") ?? 0u32).to_u16()
+    let _ = world.set_block(3, 61, 5, STATE_STONE)
+    let _ = world.set_block(3, 61, 6, mc_rules.state_with_prop_1211(post, "north", "true"))
+    // A torch stays up until the server drops it.
+    let _ = world.set_block(3, 62, 5, STATE_TORCH)
+    assert world.piston_fires((2, 61, 5), 0u8, 5u8)
+    assert world.get_block(3, 61, 6) == post && world.get_block(3, 62, 5) == STATE_TORCH
+    for _ in 0i32..8i32 { world.tick_moving_blocks() }
+    assert world.get_block(4, 61, 5) == STATE_STONE && world.get_block(3, 61, 5) == piston_head_state(false, 5u64, false)
+    let stalk = (mc_rules.block_default_state("minecraft:kelp_plant") ?? 0u32).to_u16()
+    let _ = world.set_block(8, 61, 8, stalk)
+    world.tell_around((8, 62, 8), STATE_AIR)
+    assert mc_rules.state_name(world.get_block(8, 61, 8).to_u32()) == "minecraft:kelp"
+}

@@ -1,0 +1,269 @@
+/// The options sub-screens: each is a title, a scrolling `OptionsList` and a footer button, holding a
+/// new player's settings.
+/// @derived net/minecraft/client/gui/screens/options/OptionsSubScreen & net/minecraft/client/gui/components/OptionsList
+namespace voxel_client
+
+/// One control of a list. `value` is shown after the caption (empty for a button that only opens
+/// something); `slider` is its position from 0 to 1, or negative for a button.
+priv struct OptionRow {
+    key: str
+    value: str
+    slider: f32
+    big: bool
+    opens: str
+    /// Whether a press changes the setting.
+    turns: bool = false
+    /// A press writes the line in `opens`.
+    pressed: bool = false
+    /// Greyed: shown, and not to be changed here.
+    idle: bool = false
+}
+
+/// The line that tells the online options what a world's server set its difficulty to.
+pub const SERVER_DIFFICULTY: str = "serverDifficulty:"
+
+
+priv fn choice(key: str, value: str) -> OptionRow {
+    OptionRow { key: key.clone(), value: value.clone(), slider: -1.0f32, big: false, opens: "" }
+}
+
+/// A button that goes through a setting's values.
+priv fn turn(key: str, video: VideoOptions, reg: BakedRegistry) -> OptionRow {
+    OptionRow { key: key.clone(), value: ui_lang(reg, video.shown(key)), slider: -1.0f32, big: false, opens: "", turns: true }
+}
+
+priv fn slide(key: str, value: str, at: f32) -> OptionRow {
+    OptionRow { key: key.clone(), value: value.clone(), slider: at, big: false, opens: "" }
+}
+
+/// A slider that changes a setting, over the whole list.
+priv fn slider(key: str, video: VideoOptions, reg: BakedRegistry) -> OptionRow {
+    OptionRow { key: key.clone(), value: ui_lang(reg, video.shown(key)), slider: video.slid(key), big: true, opens: "", turns: true }
+}
+
+priv fn wide(row: OptionRow) -> OptionRow {
+    OptionRow { key: row.key.clone(), value: row.value.clone(), slider: row.slider, big: true, opens: row.opens.clone() }
+}
+
+/// A setting this client cannot change, as vanilla greys one out.
+priv fn greyed(row: OptionRow) -> OptionRow {
+    OptionRow { key: row.key.clone(), value: row.value.clone(), slider: row.slider, big: row.big, opens: row.opens.clone(), idle: true }
+}
+
+priv fn link(key: str, opens: str) -> OptionRow {
+    OptionRow { key: key.clone(), value: "", slider: -1.0f32, big: false, opens: opens.clone() }
+}
+
+/// The screen's title key, or `""` for a screen that is not a list of options.
+pub fn options_title_key(name: str) -> str {
+    if name == "VideoSettingsScreen" { return "options.videoTitle" }
+    if name == "SoundOptionsScreen" { return "options.sounds.title" }
+    if name == "ControlsScreen" { return "controls.title" }
+    if name == "MouseSettingsScreen" { return "options.mouse_settings.title" }
+    if name == "SkinCustomizationScreen" { return "options.skinCustomisation.title" }
+    if name == "OnlineOptionsScreen" { return "options.online.title" }
+    if name == "FontOptionsScreen" { return "options.font.title" }
+    if name == "ChatOptionsScreen" { return "options.chat.title" }
+    if name == "AccessibilityOptionsScreen" { return "options.accessibility.title" }
+    ""
+}
+
+/// A switch for one part of the skin's outer layer, which `options.txt` keeps as true or false.
+priv fn skin_part_row(part: str, reg: BakedRegistry, lines: [str]) -> OptionRow {
+    let shown = if setting_value(lines, "modelPart_${part}") is .Some(value) { value != "false" } else { true }
+    OptionRow {
+        key: "options.modelPart.${part}", value: ui_lang(reg, if shown { "options.on" } else { "options.off" }),
+        slider: -1.0f32, big: false, opens: "modelPart_${part}:${!shown}", turns: false, pressed: true,
+    }
+}
+
+/// A setting of `options.txt`, as its table has it.
+priv fn kept(name: str, lines: [str]) -> OptionRow {
+    let .Some(step) = setting_step(lines, name) else { return choice(name, "") }
+    let slider = if step.slider { step.at } else { -1.0f32 }
+    OptionRow { key: "", value: step.label.clone(), slider, big: false, opens: if step.slider { name.clone() } else { setting_next(lines, name) }, turns: true }
+}
+
+priv fn option_rows(name: str, reg: BakedRegistry, video: VideoOptions, lines: [str]) -> Vec<OptionRow> {
+    let rows: Vec<OptionRow> = []
+    if name == "VideoSettingsScreen" {
+        rows.push(wide(slide("options.fullscreen.resolution", ui_lang(reg, "options.fullscreen.current"), 0.0f32)))
+        rows.push(slider("options.biomeBlendRadius", video, reg))
+        rows.push(turn("options.graphics", video, reg))
+        rows.push(kept("renderDistance", lines))
+        rows.push(kept("prioritizeChunkUpdates", lines))
+        rows.push(kept("simulationDistance", lines))
+        rows.push(turn("options.ao", video, reg))
+        rows.push(kept("maxFps", lines))
+        rows.push(kept("enableVsync", lines))
+        rows.push(kept("bobView", lines))
+        rows.push(choice("options.guiScale", ui_lang(reg, "options.guiScale.auto")))
+        rows.push(kept("attackIndicator", lines))
+        rows.push(kept("gamma", lines))
+        rows.push(turn("options.renderClouds", video, reg))
+        rows.push(kept("fullscreen", lines))
+        rows.push(turn("options.particles", video, reg))
+        rows.push(kept("mipmapLevels", lines))
+        rows.push(kept("entityShadows", lines))
+        rows.push(kept("screenEffectScale", lines))
+        rows.push(kept("entityDistanceScaling", lines))
+        rows.push(kept("fovEffectScale", lines))
+        rows.push(kept("showAutosaveIndicator", lines))
+        rows.push(kept("glintSpeed", lines))
+        rows.push(kept("glintStrength", lines))
+        rows.push(kept("menuBackgroundBlurriness", lines))
+    } else if name == "SoundOptionsScreen" {
+        rows.push(wide(kept("soundCategory_master", lines)))
+        rows.push(kept("soundCategory_music", lines))
+        rows.push(kept("soundCategory_record", lines))
+        rows.push(kept("soundCategory_weather", lines))
+        rows.push(kept("soundCategory_block", lines))
+        rows.push(kept("soundCategory_hostile", lines))
+        rows.push(kept("soundCategory_neutral", lines))
+        rows.push(kept("soundCategory_player", lines))
+        rows.push(kept("soundCategory_ambient", lines))
+        rows.push(kept("soundCategory_voice", lines))
+        rows.push(wide(choice("options.audioDevice", ui_lang(reg, "options.audioDevice.default"))))
+        rows.push(kept("showSubtitles", lines))
+        rows.push(kept("directionalAudio", lines))
+    } else if name == "ControlsScreen" {
+        rows.push(link("options.mouse_settings", "MouseSettingsScreen"))
+        rows.push(link("controls.keybinds", "KeyBindsScreen"))
+        rows.push(kept("toggleCrouch", lines))
+        rows.push(kept("toggleSprint", lines))
+        rows.push(kept("autoJump", lines))
+        rows.push(kept("operatorItemsTab", lines))
+    } else if name == "MouseSettingsScreen" {
+        rows.push(kept("mouseSensitivity", lines))
+        rows.push(kept("invertYMouse", lines))
+        rows.push(kept("mouseWheelSensitivity", lines))
+        rows.push(kept("discrete_mouse_scroll", lines))
+        rows.push(kept("touchscreen", lines))
+        rows.push(kept("rawMouseInput", lines))
+    } else if name == "SkinCustomizationScreen" {
+        rows.push(skin_part_row("cape", reg, lines))
+        rows.push(skin_part_row("jacket", reg, lines))
+        rows.push(skin_part_row("left_sleeve", reg, lines))
+        rows.push(skin_part_row("right_sleeve", reg, lines))
+        rows.push(skin_part_row("left_pants_leg", reg, lines))
+        rows.push(skin_part_row("right_pants_leg", reg, lines))
+        rows.push(skin_part_row("hat", reg, lines))
+        rows.push(kept("mainHand", lines))
+    } else if name == "OnlineOptionsScreen" {
+        rows.push(kept("realmsNotifications", lines))
+        rows.push(kept("allowServerListing", lines))
+        // `OnlineOptionsScreen.createOnlineOptionsScreen`: in a world, its difficulty, which only the server sets.
+        if setting_value(lines, "serverDifficulty") is .Some(value) {
+            let name = if value == "0" { "peaceful" } else if value == "1" { "easy" } else if value == "3" { "hard" } else { "normal" }
+            rows.push(OptionRow { key: "options.difficulty.online", value: ui_lang(reg, "options.difficulty.${name}"), slider: -1.0f32, big: false, opens: "", idle: true })
+        }
+    } else if name == "FontOptionsScreen" {
+        rows.push(kept("forceUnicodeFont", lines))
+        rows.push(kept("japaneseGlyphVariants", lines))
+    } else if name == "ChatOptionsScreen" {
+        rows.push(kept("chatVisibility", lines))
+        rows.push(kept("chatColors", lines))
+        rows.push(kept("chatLinks", lines))
+        rows.push(kept("chatLinksPrompt", lines))
+        rows.push(kept("chatOpacity", lines))
+        rows.push(kept("textBackgroundOpacity", lines))
+        rows.push(kept("chatScale", lines))
+        rows.push(kept("chatLineSpacing", lines))
+        rows.push(kept("chatDelay", lines))
+        rows.push(kept("chatWidth", lines))
+        rows.push(kept("chatHeightFocused", lines))
+        rows.push(kept("chatHeightUnfocused", lines))
+        rows.push(greyed(choice("options.narrator", ui_lang(reg, "options.narrator.notavailable"))))
+        rows.push(kept("autoSuggestions", lines))
+        rows.push(kept("hideMatchedNames", lines))
+        rows.push(kept("reducedDebugInfo", lines))
+        rows.push(kept("onlyShowSecureChat", lines))
+    } else if name == "AccessibilityOptionsScreen" {
+        rows.push(greyed(choice("options.narrator", ui_lang(reg, "options.narrator.notavailable"))))
+        rows.push(kept("showSubtitles", lines))
+        rows.push(greyed(kept("highContrast", lines)))
+        rows.push(kept("autoJump", lines))
+        rows.push(kept("menuBackgroundBlurriness", lines))
+        rows.push(kept("textBackgroundOpacity", lines))
+        rows.push(kept("backgroundForChatOnly", lines))
+        rows.push(kept("chatOpacity", lines))
+        rows.push(kept("chatLineSpacing", lines))
+        rows.push(kept("chatDelay", lines))
+        rows.push(kept("notificationDisplayTime", lines))
+        rows.push(kept("bobView", lines))
+        rows.push(kept("toggleCrouch", lines))
+        rows.push(kept("toggleSprint", lines))
+        rows.push(kept("screenEffectScale", lines))
+        rows.push(kept("fovEffectScale", lines))
+        rows.push(kept("darknessEffectScale", lines))
+        rows.push(kept("damageTiltStrength", lines))
+        rows.push(kept("glintSpeed", lines))
+        rows.push(kept("glintStrength", lines))
+        rows.push(kept("hideLightningFlashes", lines))
+        rows.push(kept("darkMojangStudiosBackground", lines))
+        rows.push(kept("panoramaScrollSpeed", lines))
+        rows.push(kept("hideSplashTexts", lines))
+        rows.push(kept("narratorHotkey", lines))
+    }
+    rows
+}
+
+/// The list and footer of an options sub-screen, scrolled down by `scroll` GUI pixels; `.None` for any
+/// other screen. Rows are 25 apart from 4 under the 33-pixel header.
+pub fn options_list_widgets(name: str, gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry, video: VideoOptions = VideoOptions {}, turned: [str] = []) -> Option<Vec<UiWidget>> {
+    let title = options_title_key(name)
+    if title.is_empty() { return .None }
+    // What has been changed since the screen was opened lies over what was kept.
+    let chosen = video
+    for i in 0u64..turned.len() {
+        if turned[i].contains(":") {
+            let both = VideoOptions.read_lines("${chosen.lines()}${turned[i]}\n")
+            chosen = both
+        } else { chosen.press(turned[i]) }
+    }
+    let rows = option_rows(name, reg, chosen, turned)
+    let out: Vec<UiWidget> = []
+    let line: i32 = 0
+    let column: i32 = 0
+    let places: Vec<(i32, i32)> = []
+    for i in 0u64..rows.len() {
+        if rows[i].big && column == 1 { line += 1; column = 0 }
+        places.push((line, column))
+        if rows[i].big || column == 1 { line += 1; column = 0 } else { column = 1 }
+    }
+    let lines = if column == 1 { line + 1 } else { line }
+    let most = lines * 25 - (gui_h - 66 - 4)
+    let at = if most <= 0 || scroll <= 0 { 0 } else if scroll > most { most } else { scroll }
+    for i in 0u64..rows.len() {
+        let row = rows[i]
+        let (row_line, row_column) = places[i]
+        let y = 37 + row_line * 25 - at
+        if y + 20 <= 33 || y >= gui_h - 33 { continue }
+        let caption = if row.key.is_empty() { "" } else { ui_lang(reg, row.key) }
+        let text = if row.key.is_empty() { row.value.clone() } else if row.value.is_empty() { caption } else { "${caption}: ${row.value}" }
+        out.push(UiWidget {
+            kind: if row.slider >= 0.0f32 { WIDGET_SLIDER } else { WIDGET_BUTTON },
+            x: gui_w / 2 - 155 + row_column * 160, y, w: if row.big { 310 } else { 150 }, h: 20, text,
+            active: !row.idle,
+            action: if row.pressed { ACTION_TURN } else if row.turns { if row.slider >= 0.0f32 { ACTION_SLIDE } else { ACTION_TURN } } else if row.opens.is_empty() { ACTION_NONE } else { ACTION_OPEN },
+            opens: if row.turns && !row.key.is_empty() { row.key.clone() } else { row.opens.clone() },
+            value: if row.slider < 0.0f32 { 0.0f32 } else { row.slider }, listed: true,
+        })
+    }
+    if most > 0 {
+        // `AbstractSelectionList.renderWidget`: the thumb is as tall as the share of the list in view.
+        let view = gui_h - 66
+        let thumb = view * view / (lines * 25)
+        let thumb = if thumb < 32 { 32 } else if thumb > view - 8 { view - 8 } else { thumb }
+        let thumb_y = 33 + at * (view - thumb) / most
+        out.push(UiWidget { kind: WIDGET_SCROLLBAR, x: gui_w / 2 + 165, y: thumb_y, w: 6, h: thumb, text: "" })
+    }
+    out.push(layout_title(12, gui_w, ui_lang(reg, title), reg))
+    if name == "AccessibilityOptionsScreen" {
+        out.push(UiWidget { kind: WIDGET_BUTTON, x: gui_w / 2 - 154, y: gui_h - 26, w: 150, h: 20, text: ui_lang(reg, "options.accessibility.link") })
+        out.push(UiWidget { kind: WIDGET_BUTTON, x: gui_w / 2 + 4, y: gui_h - 26, w: 150, h: 20, text: ui_lang(reg, "gui.done"), action: ACTION_DONE })
+    } else {
+        out.push(UiWidget { kind: WIDGET_BUTTON, x: gui_w / 2 - 100, y: gui_h - 26, w: 200, h: 20, text: ui_lang(reg, "gui.done"), action: ACTION_DONE })
+    }
+    .Some(out)
+}

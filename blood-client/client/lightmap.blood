@@ -1,0 +1,323 @@
+/// Vanilla Minecraft 1.21.1 `DimensionType`, `ClientLevel`, `FogRenderer`, `LightTexture`,
+/// `Biomes` JSON loader and `EndDragonFight` boss bar: the parts of them `frame_sky.blood` draws from.
+namespace voxel_client
+
+/// Vanilla 1.21.1 `minecraft:worldgen/biome` registry loaded directly from `client.jar`
+/// (`data/minecraft/worldgen/biome/*.json` sorted alphabetically = exact protocol biome ID order).
+/// @derived net/minecraft/world/level/biome/Biomes & data/minecraft/worldgen/biome/plains.json
+pub struct VanillaBiomeRegistry {
+    pub wire_to_kind: Vec<u8>
+    pub wire_sky_hex: Vec<u32>
+    pub wire_fog_hex: Vec<u32>
+    pub wire_water_hex: Vec<u32>
+    pub wire_temp: Vec<f32>
+    pub wire_identity: Vec<u8>
+}
+
+/// Parses a signed float JSON field `"<key>": <float>` from a Mojang biome JSON byte slice.
+/// @derived net/minecraft/world/level/biome/Biome
+priv fn parse_biome_json_f32(buf: [u8], key: str, fallback: f32) -> f32 {
+    let needle = "\"${key}\""
+    let nlen = needle.len()
+    let tlen = buf.len()
+    if tlen <= nlen { return fallback }
+    let i: u64 = 0u64
+    while i + nlen < tlen {
+        let matched = true
+        for k in 0u64..nlen {
+            if buf[i + k] != needle.byte(k) { matched = false; break }
+        }
+        if matched {
+            let p = i + nlen
+            while p < tlen && (buf[p] == 32u8 || buf[p] == 58u8 || buf[p] == 9u8 || buf[p] == 10u8 || buf[p] == 13u8) {
+                p += 1u64
+            }
+            let neg = false
+            if p < tlen && buf[p] == 45u8 { neg = true; p += 1u64 }
+            let int_part: f32 = 0.0f32
+            let frac_part: f32 = 0.0f32
+            let frac_scale: f32 = 0.1f32
+            let in_frac = false
+            let digits: u64 = 0u64
+            while p < tlen {
+                let b = buf[p]
+                if b >= 48u8 && b <= 57u8 {
+                    let d = (b - 48u8).to_f32()
+                    if in_frac { frac_part += d * frac_scale; frac_scale *= 0.1f32 } else { int_part = int_part * 10.0f32 + d }
+                    digits += 1u64
+                    p += 1u64
+                } else if b == 46u8 && !in_frac {
+                    in_frac = true
+                    p += 1u64
+                } else {
+                    break
+                }
+            }
+            if digits > 0u64 {
+                let v = int_part + frac_part
+                return if neg { -v } else { v }
+            }
+        }
+        i += 1u64
+    }
+    fallback
+}
+
+/// Parses an integer JSON field `"<key>": <int>` from a Mojang biome JSON byte slice.
+/// @derived net/minecraft/world/level/biome/BiomeSpecialEffects
+priv fn parse_biome_json_u32(buf: [u8], key: str, fallback: u32) -> u32 {
+    let needle = "\"${key}\""
+    let nlen = needle.len()
+    let tlen = buf.len()
+    if tlen <= nlen { return fallback }
+    let i: u64 = 0u64
+    while i + nlen < tlen {
+        let matched = true
+        for k in 0u64..nlen {
+            if buf[i + k] != needle.byte(k) { matched = false; break }
+        }
+        if matched {
+            let p = i + nlen
+            while p < tlen && (buf[p] == 32u8 || buf[p] == 58u8 || buf[p] == 9u8 || buf[p] == 10u8 || buf[p] == 13u8) {
+                p += 1u64
+            }
+            let val: u32 = 0u32
+            let digits: u64 = 0u64
+            while p < tlen {
+                let b = buf[p]
+                if b >= 48u8 && b <= 57u8 {
+                    val = val * 10u32 + (b - 48u8).to_u32()
+                    digits += 1u64
+                    p += 1u64
+                } else {
+                    break
+                }
+            }
+            if digits > 0u64 { return val }
+        }
+        i += 1u64
+    }
+    fallback
+}
+
+/// Every biome, in the alphabetical order the protocol numbers them.
+pub const VANILLA_BIOME_NAMES: [str; 64] = [
+    "badlands", "bamboo_jungle", "basalt_deltas", "beach", "birch_forest", "cherry_grove",
+    "cold_ocean", "crimson_forest", "dark_forest", "deep_cold_ocean", "deep_dark", "deep_frozen_ocean",
+    "deep_lukewarm_ocean", "deep_ocean", "desert", "dripstone_caves", "end_barrens", "end_highlands",
+    "end_midlands", "eroded_badlands", "flower_forest", "forest", "frozen_ocean", "frozen_peaks",
+    "frozen_river", "grove", "ice_spikes", "jagged_peaks", "jungle", "lukewarm_ocean",
+    "lush_caves", "mangrove_swamp", "meadow", "mushroom_fields", "nether_wastes", "ocean",
+    "old_growth_birch_forest", "old_growth_pine_taiga", "old_growth_spruce_taiga", "plains", "river", "savanna",
+    "savanna_plateau", "small_end_islands", "snowy_beach", "snowy_plains", "snowy_slopes", "snowy_taiga",
+    "soul_sand_valley", "sparse_jungle", "stony_peaks", "stony_shore", "sunflower_plains", "swamp",
+    "taiga", "the_end", "the_void", "warm_ocean", "warped_forest", "windswept_forest",
+    "windswept_gravelly_hills", "windswept_hills", "windswept_savanna", "wooded_badlands",
+]
+
+/// Loads all 64 Vanilla 1.21.1 biome definitions directly from `data/minecraft/worldgen/biome/*.json`
+/// inside `client.jar`, in alphabetical order matching Mojang's `RegistryData` wire ID order.
+/// @derived net/minecraft/world/level/biome/Biomes & data/minecraft/worldgen/biome/plains.json
+pub fn load_vanilla_biome_registry_from_jar(jar_path: str) -> VanillaBiomeRegistry
+    needs { std.sys.Fs }
+{
+    let empty = VanillaBiomeRegistry { wire_to_kind: [], wire_sky_hex: [], wire_fog_hex: [], wire_water_hex: [], wire_temp: [], wire_identity: [] }
+    if jar_path.is_empty() { return empty }
+    let jar_bytes = try { std.sys.Fs.read(jar_path)? } catch { _ => return empty }
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(jar_bytes.view_of(), opts)? } catch { _ => return empty }
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(4096u64)
+    let w2k: Vec<u8> = Vec.with_capacity(64u64)
+    let wsky: Vec<u32> = Vec.with_capacity(64u64)
+    let wfog: Vec<u32> = Vec.with_capacity(64u64)
+    let wwater: Vec<u32> = Vec.with_capacity(64u64)
+    let wtemp: Vec<f32> = Vec.with_capacity(64u64)
+    let wid: Vec<u8> = Vec.with_capacity(64u64)
+    for idx in 0u64..64u64 {
+        let nm = VANILLA_BIOME_NAMES[idx].clone()
+        w2k.push(biome_name_to_kind(nm))
+        wid.push(idx.to_u8())
+        let sky_h: u32 = 0x78A7FFu32
+        let fog_h: u32 = 0xC0D8FFu32
+        let water_h: u32 = 4159204u32
+        let temp_v: f32 = 0.8f32
+        let path = "data/minecraft/worldgen/biome/${nm}.json"
+        buf.clear()
+        if (try archive.bytes_into(path, opts, mut scratch, mut buf)) is .Ok(_n) {
+            let bv = buf.view_of()
+            sky_h = parse_biome_json_u32(bv, "sky_color", sky_h)
+            fog_h = parse_biome_json_u32(bv, "fog_color", fog_h)
+            water_h = parse_biome_json_u32(bv, "water_color", water_h)
+            temp_v = parse_biome_json_f32(bv, "temperature", temp_v)
+        }
+        wsky.push(sky_h)
+        wfog.push(fog_h)
+        wwater.push(water_h)
+        wtemp.push(temp_v)
+    }
+    VanillaBiomeRegistry { wire_to_kind: w2k, wire_sky_hex: wsky, wire_fog_hex: wfog, wire_water_hex: wwater, wire_temp: wtemp, wire_identity: wid }
+}
+
+/// Returns the Vanilla 1.21.1 `BiomeKind` for an alphabetical `minecraft:core` protocol biome ID (`0..63`)
+/// when the server relies on `KnownPacks` (`minecraft:core 1.21.1`) instead of resending `RegistryData`.
+/// @derived net/minecraft/world/level/biome/Biomes & data/minecraft/worldgen/biome/plains.json
+pub fn vanilla_biome_kind_for_wire_id(wire_id: i32) -> u8 {
+    if wire_id < 0 || wire_id >= 64 { return BIOME_PLAINS }
+    biome_name_to_kind(VANILLA_BIOME_NAMES[wire_id.to_u64()].clone())
+}
+
+/// Returns the Vanilla 1.21.1 alphabetical `minecraft:worldgen/biome` protocol ID for a biome name.
+/// @derived net/minecraft/world/level/biome/Biomes
+pub fn vanilla_biome_wire_id_by_name(name: str) -> u8 {
+    if name == "badlands" { return 0u8 }
+    if name == "desert" { return 14u8 }
+    if name == "forest" { return 21u8 }
+    if name == "ocean" { return 35u8 }
+    if name == "plains" { return 39u8 }
+    if name == "snowy_taiga" { return 47u8 }
+    if name == "swamp" { return 53u8 }
+    39u8
+}
+
+/// Maps `WEATHER_PRECIP_*` code to Mojang `Biome.Precipitation` enum string.
+/// @derived net/minecraft/world/level/biome/Biome$Precipitation
+pub fn precipitation_kind_name(pk: u8) -> str {
+    if pk == WEATHER_PRECIP_NONE { return "NONE" }
+    if pk == WEATHER_PRECIP_SNOW { return "SNOW" }
+    "RAIN"
+}
+
+/// Returns `(sky_hex, fog_hex)` for a protocol biome ID from `VanillaBiomeRegistry`.
+/// @derived net/minecraft/world/level/biome/BiomeSpecialEffects
+pub fn VanillaBiomeRegistry.colors_for_wire(reg: VanillaBiomeRegistry, wire_id: u8) -> (u32, u32) {
+    let idx = wire_id.to_u64()
+    if idx < reg.wire_sky_hex.len() && idx < reg.wire_fog_hex.len() {
+        return (reg.wire_sky_hex[idx], reg.wire_fog_hex[idx])
+    }
+    (0x78A7FFu32, 0xC0D8FFu32)
+}
+
+/// Total buildable world height in blocks (`DimensionType.height`: 384 Overworld, 256 Nether/End).
+/// @derived net/minecraft/world/level/dimension/DimensionType
+pub fn dim_height(dim: u8) -> i32 {
+    if dim == DIM_OVERWORLD { return 384 }
+    256
+}
+
+/// Whether the dimension has a bedrock ceiling (`DimensionType.hasCeiling`: true for Nether only).
+/// @derived net/minecraft/world/level/dimension/DimensionType
+pub fn dim_has_ceiling(dim: u8) -> bool {
+    dim == DIM_NETHER
+}
+
+/// Maps Vanilla 1.21.1 `BossEvent.BossBarColor` ordinal (`0..6`) to its enum name.
+/// @derived net/minecraft/world/BossEvent$BossBarColor
+pub fn boss_bar_color_name(color: i32) -> str {
+    match color {
+        0 => "PINK",
+        1 => "BLUE",
+        2 => "RED",
+        3 => "GREEN",
+        4 => "YELLOW",
+        5 => "PURPLE",
+        6 => "WHITE",
+        _ => "PINK",
+    }
+}
+
+/// Constructs the Vanilla 1.21.1 `EndDragonFight` boss bar (`entity.minecraft.ender_dragon`, `PINK`).
+/// @derived net/minecraft/world/level/dimension/end/EndDragonFight
+pub fn ender_dragon_boss_bar(reg: BakedRegistry) -> BossBarState {
+    let title = try { reg.lang_en_us.get("entity.minecraft.ender_dragon")? } catch { std.NotFound { .. } => "" }
+    BossBarState {
+        active: !title.is_empty(),
+        title,
+        health_frac: 1.0f32,
+        color: 0,
+        division: 0,
+        flags: 0u8,
+    }
+}
+
+/// Clamps a float into `[0, 1]` (`Mth.clamp`).
+/// @derived net/minecraft/util/Mth.clamp
+priv fn lm_clamp01(v: f32) -> f32 {
+    if v < 0.0f32 { return 0.0f32 }
+    if v > 1.0f32 { return 1.0f32 }
+    v
+}
+
+/// Linear interpolation (`Mth.lerp`).
+/// @derived net/minecraft/util/Mth.lerp
+priv fn lm_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Weather darkening multiplier (`(1 - rain*5/16) * (1 - thunder*5/16)`).
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyDarken
+priv fn weather_darken_factor(rain_level: f32, thunder_level: f32) -> f32 {
+    let w_scale = 5.0f32 / 16.0f32
+    (1.0f32 - lm_clamp01(rain_level) * w_scale) * (1.0f32 - lm_clamp01(thunder_level) * w_scale)
+}
+
+/// Exact Vanilla 1.21.1 `ClientLevel.getSkyDarken` factor `[0.2, 1.0]` for `(dim, time_of_day, rain, thunder)`.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyDarken
+pub fn compute_vanilla_sky_darken(dim: u8, time_of_day: i64, rain_level: f32, thunder_level: f32) -> f32 {
+    if dim == DIM_NETHER { return 0.2f32 }
+    if dim == DIM_END { return 1.0f32 }
+    let tod_rad = vanilla_celestial_angle_rad(time_of_day)
+    let g = 1.0f32 - lm_clamp01(1.0f32 - (std.f32.cos(tod_rad) * 2.0f32 + 0.2f32))
+    let g2 = g * weather_darken_factor(rain_level, thunder_level)
+    lm_lerp(0.2f32, 1.0f32, g2)
+}
+
+/// `Level.updateSkyBrightness`: the sky-light levels night and weather take away.
+/// @derived net/minecraft/world/level/Level.updateSkyBrightness
+pub fn sky_darken_levels(dim: u8, time_of_day: i64, rain_level: f32, thunder_level: f32) -> u8 {
+    if dim != DIM_OVERWORLD { return 0u8 }
+    let bright = (compute_vanilla_sky_darken(dim, time_of_day, rain_level, thunder_level) - 0.2f32) / 0.8f32
+    ((1.0f32 - bright) * 11.0f32).to_u32().to_u8()
+}
+
+/// Converts loaded chunk count (`~(2*rd + 1)^2` Mojang chunk cache) into chunk render distance (`4..32`).
+/// @derived net/minecraft/client/Options
+pub fn render_dist_chunks_from_loaded(loaded_chunks: u64) -> u32 {
+    if loaded_chunks == 0u64 { return 4u32 }
+    let side = std.f32.sqrt(loaded_chunks.to_f32())
+    let raw = (side - 1.0f32) * 0.5f32
+    if raw < 4.0f32 { return 4u32 }
+    let rd = raw.to_u32()
+    if rd > 32u32 { return 32u32 }
+    rd
+}
+
+/// Exact Vanilla 1.21.1 `LevelRenderer.renderSky` East-West orbital sun direction vector
+/// (`(+1,0,0)` at sunrise 0, `(0,+1,0)` at noon 6000, `(-1,0,0)` at sunset 12000, `(0,-1,0)` at midnight 18000).
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderSky
+pub fn vanilla_sun_dir(time_of_day: i64) -> math.Vec3 {
+    let rad = vanilla_celestial_angle_rad(time_of_day)
+    math.Vec3.new(-std.f32.sin(rad), std.f32.cos(rad), 0.0f32).normalize_or_zero()
+}
+
+/// Returns Vanilla 1.21.1 `BiomeSpecialEffects.waterFogColor` RGB24 hex for `biome_kind`.
+/// @derived data/minecraft/worldgen/biome/*.json & net/minecraft/data/worldgen/biome/OverworldBiomes
+pub fn vanilla_biome_water_fog_hex(biome_kind: u8) -> u32 {
+    if biome_kind == BIOME_SWAMP { return 0x232317u32 }
+    if biome_kind == BIOME_MANGROVE_SWAMP { return 0x4D7A60u32 }
+    if biome_kind == BIOME_CHERRY_GROVE { return 0x5DB7EFu32 }
+    if biome_kind == BIOME_WARM_OCEAN { return 0x041F33u32 }
+    if biome_kind == BIOME_LUKEWARM_OCEAN { return 0x041633u32 }
+    0x050533u32
+}
+
+/// Exact Vanilla 1.21.1 `LocalPlayer.getWaterVision()` (`bc 12..96` in `minecraft-1.21.1-named.jar`).
+/// @derived net/minecraft/client/player/LocalPlayer.getWaterVision
+pub fn vanilla_water_vision(water_vision_ticks: i32) -> f32 {
+    if water_vision_ticks <= 0 { return 0.0f32 }
+    if water_vision_ticks >= 600 { return 1.0f32 }
+    let t = water_vision_ticks.to_f32()
+    let fast = lm_clamp01(t / 100.0f32)
+    let slow = if t < 100.0f32 { 0.0f32 } else { lm_clamp01((t - 100.0f32) / 500.0f32) }
+    fast * 0.6f32 + slow * 0.39999998f32
+}

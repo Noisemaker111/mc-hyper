@@ -1,0 +1,130 @@
+/// Protocol 767 (Minecraft 1.21.1) live mob effect tracking (`UpdateMobEffect 0x76` /
+/// `RemoveMobEffect 0x43`), and Nether biome fog colors.
+namespace voxel_client
+
+// Exact Vanilla 1.21.1 `minecraft:mob_effect` protocol registry IDs (`MOB_EFFECT_NIGHT_VISION = 15`,
+// `S2C_UPDATE_MOB_EFFECT = 0x76`, `S2C_REMOVE_MOB_EFFECT = 0x43` live in `combat.blood`).
+pub const MOB_EFFECT_REGENERATION: i32 = 9
+pub const MOB_EFFECT_FIRE_RESISTANCE: i32 = 11
+pub const MOB_EFFECT_BLINDNESS: i32 = 14
+pub const MOB_EFFECT_DARKNESS: i32 = 32
+
+/// Active status-effect bitmask tracked on the local player entity (`0..63`), plus `icon_mask`
+/// (`ClientboundUpdateMobEffectPacket.FLAG_SHOW_ICON = 0x04` for `Gui.renderEffects`) and `speed_amp`
+/// (`-1` when inactive) for Mojang `AbstractClientPlayer.getFieldOfViewModifier` Speed I/II FOV.
+/// @derived net/minecraft/world/entity/LivingEntity & net/minecraft/client/gui/Gui.renderEffects
+@derive(Copy, Eq)
+pub struct MobEffectsState {
+    pub mask: u64,
+    pub icon_mask: u64,
+    pub speed_amp: i8,
+    pub slowness_amp: i8,
+    pub absorption_amp: i8,
+    /// The effects a beacon or conduit gave, which show on their own background.
+    pub ambient: u64,
+    /// Each effect's ticks left, or -1 for one that does not end.
+    pub duration: [i32; 40],
+    pub amplifier: [i32; 40],
+}
+
+/// Empty status-effect set.
+/// @derived net/minecraft/world/entity/LivingEntity
+pub fn MobEffectsState.empty() -> MobEffectsState {
+    MobEffectsState { mask: 0u64, icon_mask: 0u64, speed_amp: -1i8, slowness_amp: -1i8, absorption_amp: -1i8, ambient: 0u64, duration: [0; 40], amplifier: [0; 40] }
+}
+
+/// A tick passes for every effect that ends.
+/// @derived net/minecraft/world/effect/MobEffectInstance.tickDownDuration
+pub fn MobEffectsState.tick(mut st: MobEffectsState) {
+    for i in 0u64..40u64 { if st.duration[i] > 0 { st.duration[i] -= 1 } }
+}
+
+/// Returns `true` when `effect_id` is currently active on the local player.
+/// @derived net/minecraft/world/entity/LivingEntity.hasEffect
+pub fn MobEffectsState.has(st: MobEffectsState, effect_id: i32) -> bool {
+    if effect_id < 0 || effect_id >= 64 { return false }
+    (st.mask & (1u64 << eff_id_bit(effect_id))) != 0u64
+}
+
+/// How strong an effect is, one less than it is shown, or -1 without it.
+pub fn MobEffectsState.level(st: MobEffectsState, effect_id: i32) -> i32 { if st.has(effect_id) { st.amplifier[effect_id.to_u64()] } else { -1i32 } }
+
+priv fn eff_id_bit(effect_id: i32) -> u64 { effect_id.to_u64() }
+
+/// Decodes Protocol 767 `ClientboundUpdateMobEffectPacket (0x76)` and updates `st` if it targets `self_eid`.
+/// Tracks `FLAG_SHOW_ICON (0x04)` in `st.icon_mask` per `Gui.renderEffects` (`MobEffectInstance.showIcon()`).
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateMobEffectPacket
+pub fn apply_update_mob_effect_1211(raw: [u8], self_eid: i32, mut st: MobEffectsState) {
+    let .Ok((eid, p1)) = try mc_read_varint(raw, 0u64) else { return }
+    if self_eid != 0 && eid != self_eid { return }
+    let .Ok((eff_id, p2)) = try mc_read_varint(raw, p1) else { return }
+    if eff_id >= 0 && eff_id < 64 {
+        let bit = 1u64 << eff_id.to_u64()
+        st.mask = st.mask | bit
+        let show_icon = true
+        if (try mc_read_varint(raw, p2)) is .Ok((amp, p3)) {
+            let amp8 = if amp < 0 { 0i8 } else if amp > 127 { 127i8 } else { amp.to_i8() }
+            if eff_id == MOB_EFFECT_SPEED {
+                st.speed_amp = amp8
+            } else if eff_id == 1 {
+                st.slowness_amp = amp8
+            } else if eff_id == 21 {
+                st.absorption_amp = amp8
+            }
+            if eff_id < 40 { st.amplifier[eff_id.to_u64()] = amp }
+            if (try mc_read_varint(raw, p3)) is .Ok((dur, p4)) {
+                if eff_id < 40 { st.duration[eff_id.to_u64()] = dur }
+                if p4 < raw.len() {
+                    show_icon = (raw[p4] & 0x04u8) != 0u8
+                    st.ambient = if (raw[p4] & 0x01u8) != 0u8 { st.ambient | bit } else { st.ambient & (bit ^ 0xffffffffffffffffu64) }
+                }
+            }
+        }
+        if show_icon {
+            st.icon_mask = st.icon_mask | bit
+        } else {
+            st.icon_mask = st.icon_mask & (bit ^ 0xffffffffffffffffu64)
+        }
+    }
+}
+
+/// Decodes Protocol 767 `ClientboundRemoveMobEffectPacket (0x43)` and clears `eff_id` if it targets `self_eid`.
+/// @derived net/minecraft/network/protocol/game/ClientboundRemoveMobEffectPacket
+pub fn apply_remove_mob_effect_1211(raw: [u8], self_eid: i32, mut st: MobEffectsState) {
+    let .Ok((eid, p1)) = try mc_read_varint(raw, 0u64) else { return }
+    if self_eid != 0 && eid != self_eid { return }
+    let .Ok((eff_id, _p2)) = try mc_read_varint(raw, p1) else { return }
+    if eff_id >= 0 && eff_id < 64 {
+        let clear = (1u64 << eff_id.to_u64()) ^ 0xffffffffffffffffu64
+        st.mask = st.mask & clear
+        st.icon_mask = st.icon_mask & clear
+        if eff_id == MOB_EFFECT_SPEED {
+            st.speed_amp = -1i8
+        } else if eff_id == 1 {
+            st.slowness_amp = -1i8
+        } else if eff_id == 21 {
+            st.absorption_amp = -1i8
+        }
+    }
+}
+
+/// An effect on, or off, what somebody rides: the server tells its riders.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleUpdateMobEffect & net/minecraft/client/multiplayer/ClientPacketListener.handleRemoveMobEffect
+pub fn VoxelWorld.effect_on_mount(mut world: VoxelWorld, raw: [u8], on: bool) {
+    let .Ok((eid, _)) = try mc_read_varint(raw, 0u64) else { return }
+    let .Some(ent) = world.entities.lookup(eid) else { return }
+    if steed_kind(ent) == STEED_OTHER { return }
+    let st = match world.mount_effects.lookup(eid) { .Some(had) => had, .None => MobEffectsState.empty() }
+    if on { apply_update_mob_effect_1211(raw, eid, mut st) } else { apply_remove_mob_effect_1211(raw, eid, mut st) }
+    world.mount_effects.insert(eid, st)
+}
+
+/// Returns exact Vanilla 1.21.1 `BiomeSpecialEffects.fogColor` RGB24 hex for all 5 Nether biomes.
+/// @derived net/minecraft/data/worldgen/biome/NetherBiomes
+pub fn vanilla_nether_biome_fog_hex(biome_kind: u8) -> u32 {
+    if biome_kind == BIOME_SOUL_SAND_VALLEY { return 0x1B4745u32 }
+    if biome_kind == BIOME_WARPED_FOREST { return 0x1A051Au32 }
+    if biome_kind == BIOME_BASALT_DELTAS { return 0x685F70u32 }
+    if biome_kind == BIOME_CRIMSON_FOREST { return 0x330303u32 }
+    0x330808u32
+}

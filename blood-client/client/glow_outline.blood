@@ -1,0 +1,40 @@
+/// Vanilla's screen-space outline around glowing entities.
+namespace voxel_client
+
+/// The glowing entities alone, each flat in its team's colour, for `entity_outline` to draw the edges of (`rendertype_outline`).
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderLevel & net/minecraft/world/entity/Entity.getTeamColor
+pub fn glowing_bodies(world: VoxelWorld, reg: BakedRegistry, teams: Map<i32, (f32, f32, f32)>, anim_time_sec: f32) -> ChunkMesh {
+    let mesh = ChunkMesh.empty()
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if (ent.villager_prof & 0x80u8) == 0u8 || ent.entity_id == world.watched || !is_supported_mob_type(ent.entity_type) { continue }
+        let first = mesh.vertices.len()
+        let _quads = emit_entity_body(mut mesh.vertices, mut mesh.indices, world, ent, reg, anim_time_sec)
+        let (r, g, b) = teams.lookup(ent.entity_id) ?? (1.0f32, 1.0f32, 1.0f32)
+        let colour = 0xff000000u32 | ((b * 255.0f32 + 0.5f32).to_u32() << 16u32) | ((g * 255.0f32 + 0.5f32).to_u32() << 8u32) | (r * 255.0f32 + 0.5f32).to_u32()
+        for v in first..mesh.vertices.len() { mesh.vertices[v].packed_color = colour }
+    }
+    mesh
+}
+
+/// The team's colour of every glowing entity that has one: a player is on a team by name, anything else by its id.
+/// @derived net/minecraft/world/entity/Entity.getScoreboardName & net/minecraft/world/entity/player/Player.getScoreboardName
+pub fn team_colours(world: VoxelWorld, board: Scoreboard) -> Map<i32, (f32, f32, f32)> {
+    let out: Map<i32, (f32, f32, f32)> = Map.new()
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if (ent.villager_prof & 0x80u8) == 0u8 { continue }
+        let names = if ent.entity_type == ENTITY_TYPE_PLAYER { world.entity_names.lookup(ent.entity_id) } else { world.entity_ids.lookup(ent.entity_id) }
+        let .Some(name) = names else { continue }
+        if board.colour_of(name) is .Some(colour) { out.insert(ent.entity_id, colour) }
+    }
+    out
+}
+
+/// Hands the glowing entities to the graphics card. True where there are any.
+pub fn upload_glowing(mesh: ChunkMesh) -> bool needs { WgpuHost } {
+    upload_or_clear_slot(GLOWING_GPU_SLOT, mesh)
+    mesh.indices.len() > 0u64
+}

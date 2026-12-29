@@ -1,0 +1,525 @@
+/// Vanilla 1.21.1's particle engine: every particle has a life of its own, ticked twenty times a second.
+/// Spawning and each class's behaviour are in `particle_kinds.blood`; what gives particles off is in
+/// `particle_sources.blood`.
+namespace voxel_client
+
+/// What a particle does each tick.
+pub const MOVE_BASE: u8 = 0u8
+pub const MOVE_CRIT: u8 = 1u8
+pub const MOVE_DRAGON_BREATH: u8 = 2u8
+pub const MOVE_CAMPFIRE: u8 = 3u8
+pub const MOVE_WAKE: u8 = 4u8
+pub const MOVE_BUBBLE: u8 = 5u8
+pub const MOVE_BUBBLE_UP: u8 = 6u8
+pub const MOVE_CURRENT_DOWN: u8 = 7u8
+pub const MOVE_WATER_DROP: u8 = 8u8
+pub const MOVE_CHERRY: u8 = 9u8
+pub const MOVE_DRIP: u8 = 10u8
+pub const MOVE_TOWN: u8 = 11u8
+pub const MOVE_PORTAL: u8 = 12u8
+pub const MOVE_REVERSE_PORTAL: u8 = 13u8
+pub const MOVE_FLY_TO: u8 = 14u8
+pub const MOVE_FLY_STRAIGHT: u8 = 15u8
+pub const MOVE_FALLING_DUST: u8 = 16u8
+pub const MOVE_VIBRATION: u8 = 17u8
+pub const MOVE_SHRIEK: u8 = 18u8
+/// Only ages, and steps through its sprites.
+pub const MOVE_STILL: u8 = 19u8
+pub const MOVE_BUBBLE_POP: u8 = 20u8
+pub const MOVE_LAVA: u8 = 21u8
+pub const MOVE_SNOWFLAKE: u8 = 22u8
+pub const MOVE_SQUID: u8 = 23u8
+pub const MOVE_ANIMATED: u8 = 24u8
+pub const MOVE_SPELL: u8 = 25u8
+pub const MOVE_CLOUD: u8 = 26u8
+pub const MOVE_PLUME: u8 = 27u8
+pub const MOVE_EXPLOSION_SEED: u8 = 28u8
+pub const MOVE_GUST_SEED: u8 = 29u8
+
+/// `getQuadSize`.
+pub const SIZE_SAME: u8 = 0u8
+pub const SIZE_GROW: u8 = 1u8
+pub const SIZE_FLAME: u8 = 2u8
+pub const SIZE_LAVA: u8 = 3u8
+pub const SIZE_PORTAL: u8 = 4u8
+pub const SIZE_REVERSE_PORTAL: u8 = 5u8
+pub const SIZE_SHRIEK: u8 = 6u8
+pub const SIZE_FLASH: u8 = 7u8
+
+/// `getLightColor`.
+pub const LIGHT_WORLD: u8 = 0u8
+pub const LIGHT_FULL: u8 = 1u8
+/// Vanilla returns 240: block light full, sky light none.
+pub const LIGHT_BLOCK: u8 = 2u8
+/// Block light rises with age.
+pub const LIGHT_WARMING: u8 = 3u8
+/// Sky light rises with the fourth power of age.
+pub const LIGHT_BRIGHTENING: u8 = 4u8
+pub const LIGHT_LAVA: u8 = 5u8
+
+/// `ParticleRenderType`, in the order the engine draws them.
+pub const LAYER_TERRAIN: u8 = 0u8
+pub const LAYER_OPAQUE: u8 = 1u8
+pub const LAYER_LIT: u8 = 2u8
+pub const LAYER_TRANSLUCENT: u8 = 3u8
+/// Drawn by nothing here: emitters, and the elder guardian's model.
+pub const LAYER_NONE: u8 = 4u8
+
+pub const FACE_CAMERA: u8 = 0u8
+pub const FACE_CAMERA_YAW: u8 = 1u8
+pub const FACE_SHRIEK: u8 = 2u8
+pub const FACE_VIBRATION: u8 = 3u8
+
+pub const PARTICLE_PHYSICS: u32 = 1u32
+pub const PARTICLE_STOPPED: u32 = 2u32
+pub const PARTICLE_ON_GROUND: u32 = 4u32
+pub const PARTICLE_SPEED_UP: u32 = 8u32
+pub const PARTICLE_REMOVED: u32 = 16u32
+/// Steps through its sprite set as it ages.
+pub const PARTICLE_AGE_SPRITE: u32 = 32u32
+pub const PARTICLE_TRAIL: u32 = 64u32
+pub const PARTICLE_TWINKLE: u32 = 128u32
+pub const PARTICLE_FADES: u32 = 256u32
+/// Counts towards spore blossom air's limit of 1,000.
+pub const PARTICLE_SPORE: u32 = 512u32
+/// Its colour runs from `r0` to `fr` over its life (`DustColorTransitionParticle`).
+pub const PARTICLE_COLOR_LERP: u32 = 1_024u32
+
+pub const MAX_PARTICLES: u64 = 16_384u64
+pub const SPORE_BLOSSOM_LIMIT: u32 = 1_000u32
+/// One quad on the GPU: five `vec4<f32>` (`wgsl_engine_particle_shader`).
+pub const PARTICLE_QUAD_BYTES: u64 = 80u64
+
+/// `net.minecraft.client.particle.Particle` and everything its subclasses add.
+@derive(Copy)
+pub struct Particle {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub xo: f64
+    pub yo: f64
+    pub zo: f64
+    pub xd: f64
+    pub yd: f64
+    pub zd: f64
+    /// The bounding box: centre of its floor. A few classes move `x` without it.
+    pub bx: f64
+    pub by: f64
+    pub bz: f64
+    pub width: f64
+    pub height: f64
+    /// Where classes that follow a path started, or where a vibration is going.
+    pub sx: f64
+    pub sy: f64
+    pub sz: f64
+    pub age: i32
+    pub lifetime: i32
+    pub gravity: f32
+    pub friction: f32
+    pub size: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+    /// Colour faded to, or faded from.
+    pub fr: f32
+    pub fg: f32
+    pub fb: f32
+    pub r0: f32
+    pub g0: f32
+    pub b0: f32
+    pub roll: f32
+    pub old_roll: f32
+    /// Per class: spin speed, swirl angle, alpha target, emitter scale or vibration pitch.
+    pub spin: f32
+    pub spin_gain: f32
+    pub old_spin: f32
+    pub u: f32
+    pub v: f32
+    pub uw: f32
+    pub vh: f32
+    pub set: u32
+    /// Per class: what it falls as next, delay, or the block it came from.
+    pub next: u32
+    pub delay: i32
+    pub fluid: u32
+    pub flags: u32
+    pub tick_kind: u8
+    pub size_kind: u8
+    pub light_kind: u8
+    pub layer: u8
+    pub facing: u8
+}
+
+/// The particle random source. Vanilla's is not replayed: only its distributions are.
+@derive(Copy)
+pub struct ParticleRandom {
+    pub seed: u64
+}
+
+@overflow(wrap)
+pub fn ParticleRandom.bits(mut r: ParticleRandom) -> u64 {
+    r.seed = r.seed + 11_400_714_819_323_198_485u64
+    let z = r.seed
+    z = (z ^ (z >> 30u32)) * 13_787_848_793_156_543_929u64
+    z = (z ^ (z >> 27u32)) * 10_723_151_780_598_845_931u64
+    z ^ (z >> 31u32)
+}
+
+pub fn ParticleRandom.double(mut r: ParticleRandom) -> f64 {
+    (r.bits() >> 11u32).to_f64() / 9_007_199_254_740_992.0
+}
+
+pub fn ParticleRandom.float(mut r: ParticleRandom) -> f32 {
+    (r.bits() >> 40u32).to_f32() / 16_777_216.0f32
+}
+
+/// `nextInt(n)`, `n` above zero.
+pub fn ParticleRandom.below(mut r: ParticleRandom, n: u32) -> i32 {
+    ((r.bits() >> 33u32) % n.to_u64()).to_i32()
+}
+
+pub fn ParticleRandom.flip(mut r: ParticleRandom) -> bool {
+    (r.bits() >> 63u32) == 1u64
+}
+
+pub fn ParticleRandom.gaussian(mut r: ParticleRandom) -> f64 {
+    let u = r.double()
+    let v = r.double()
+    std.f64.sqrt(-2.0 * std.f64.ln(if u > 0.0 { u } else { 1.0e-12 })) * std.f64.cos(std.f64.TAU * v)
+}
+
+pub struct ParticleEngine {
+    pub particles: Vec<Particle>
+    /// Added this tick; they first tick on the next.
+    pub pending: Vec<Particle>
+    pub random: ParticleRandom
+    /// Where the camera is: particles more than 32 blocks off are not made.
+    pub eye_x: f64
+    pub eye_y: f64
+    pub eye_z: f64
+    pub raining: bool
+    pub thundering: bool
+    pub spores: u32
+    pub ticks: u64
+    /// What the blocks shown this tick asked to be heard.
+    pub sounds: Vec<SoundCue> = []
+}
+
+pub fn ParticleEngine.new(seed: u64) -> ParticleEngine {
+    ParticleEngine {
+        particles: [], pending: [], random: ParticleRandom { seed },
+        eye_x: 0.0, eye_y: 0.0, eye_z: 0.0,
+        raining: false, thundering: false, spores: 0u32, ticks: 0u64,
+    }
+}
+
+pub fn ParticleEngine.set_eye(mut e: ParticleEngine, x: f64, y: f64, z: f64) {
+    e.eye_x = x
+    e.eye_y = y
+    e.eye_z = z
+}
+
+pub fn ParticleEngine.clear(mut e: ParticleEngine) {
+    e.particles.clear()
+    e.pending.clear()
+    e.spores = 0u32
+}
+
+pub fn ParticleEngine.len(e: ParticleEngine) -> u64 {
+    e.particles.len() + e.pending.len()
+}
+
+/// `ParticleEngine.add`.
+pub fn ParticleEngine.add(mut e: ParticleEngine, p: Particle) {
+    if (p.flags & PARTICLE_SPORE) != 0u32 {
+        if e.spores >= SPORE_BLOSSOM_LIMIT { return }
+        e.spores += 1u32
+    }
+    if e.len() < MAX_PARTICLES { e.pending.push(p) }
+}
+
+/// `ParticleEngine.tick`: every particle moves one tick, and the ones made meanwhile join.
+/// @derived net/minecraft/client/particle/ParticleEngine.tick
+pub fn ParticleEngine.tick(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry) {
+    e.ticks += 1u64
+    let kept: u64 = 0u64
+    let n = e.particles.len()
+    for i in 0u64..n {
+        let p = e.particles[i]
+        e.tick_particle(mut p, world, reg)
+        if (p.flags & PARTICLE_REMOVED) == 0u32 {
+            e.particles[kept] = p
+            kept += 1u64
+        } else if (p.flags & PARTICLE_SPORE) != 0u32 && e.spores > 0u32 {
+            e.spores -= 1u32
+        }
+    }
+    while e.particles.len() > kept {
+        let _ = try e.particles.pop()
+    }
+    for i in 0u64..e.pending.len() { e.particles.push(e.pending[i]) }
+    e.pending.clear()
+}
+
+/// The block holding a point.
+pub fn block_of(v: f64) -> i32 {
+    std.f64.floor(v).to_i32()
+}
+
+// -----------------------------------------------------------------------------
+// Collision
+// -----------------------------------------------------------------------------
+
+/// `Shapes.collide` along one axis, for one box: how far `d` may go before the moving box meets it.
+priv fn clip_move(d: f64, lo: f64, hi: f64, their_lo: f64, their_hi: f64) -> f64 {
+    if d > 0.0 && hi - 1.0e-7 <= their_lo { return std.f64.min(d, their_lo - hi) }
+    if d < 0.0 && lo + 1.0e-7 >= their_hi { return std.f64.max(d, their_hi - lo) }
+    d
+}
+
+priv fn overlaps(lo: f64, hi: f64, their_lo: f64, their_hi: f64) -> bool {
+    lo + 1.0e-7 < their_hi && hi - 1.0e-7 > their_lo
+}
+
+/// The collision boxes of every block the box could meet on its way.
+priv fn boxes_along(world: VoxelWorld, art: ParticleArt, lo: (f64, f64, f64), hi: (f64, f64, f64), d: (f64, f64, f64)) -> Vec<ShapeBox> {
+    let out: Vec<ShapeBox> = []
+    let x0 = block_of(lo.0 + std.f64.min(d.0, 0.0) - 1.0e-7)
+    let y0 = block_of(lo.1 + std.f64.min(d.1, 0.0) - 1.0e-7) - 1
+    let z0 = block_of(lo.2 + std.f64.min(d.2, 0.0) - 1.0e-7)
+    let x1 = block_of(hi.0 + std.f64.max(d.0, 0.0) + 1.0e-7)
+    let y1 = block_of(hi.1 + std.f64.max(d.1, 0.0) + 1.0e-7)
+    let z1 = block_of(hi.2 + std.f64.max(d.2, 0.0) + 1.0e-7)
+    for by in y0..=y1 {
+        for bz in z0..=z1 {
+            for bx in x0..=x1 {
+                let st = world.get_block(bx, by, bz)
+                if st == 0u16 { continue }
+                let shape = art.facts.state(st).coll.to_u64()
+                for i in art.facts.shape_start[shape]..art.facts.shape_start[shape + 1u64] {
+                    let s = art.facts.boxes[i.to_u64()]
+                    out.push(ShapeBox {
+                        x0: s.x0 + bx.to_f64(), y0: s.y0 + by.to_f64(), z0: s.z0 + bz.to_f64(),
+                        x1: s.x1 + bx.to_f64(), y1: s.y1 + by.to_f64(), z1: s.z1 + bz.to_f64(),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `Entity.collideBoundingBox`: up and down first, then the longer of east and south last.
+priv fn collide(world: VoxelWorld, art: ParticleArt, p: Particle, dx: f64, dy: f64, dz: f64) -> (f64, f64, f64) {
+    let half = p.width / 2.0
+    let lo = (p.bx - half, p.by, p.bz - half)
+    let hi = (p.bx + half, p.by + p.height, p.bz + half)
+    let boxes = boxes_along(world, art, lo, hi, (dx, dy, dz))
+    if boxes.is_empty() { return (dx, dy, dz) }
+    let mx: f64 = 0.0
+    let my = dy
+    let mz: f64 = 0.0
+    for i in 0u64..boxes.len() {
+        let s = boxes[i]
+        if overlaps(lo.0, hi.0, s.x0, s.x1) && overlaps(lo.2, hi.2, s.z0, s.z1) { my = clip_move(my, lo.1, hi.1, s.y0, s.y1) }
+    }
+    let z_first = std.f64.abs(dx) < std.f64.abs(dz)
+    for turn in 0u32..2u32 {
+        if (turn == 0u32) != z_first {
+            mx = dx
+            for i in 0u64..boxes.len() {
+                let s = boxes[i]
+                if overlaps(lo.1 + my, hi.1 + my, s.y0, s.y1) && overlaps(lo.2 + mz, hi.2 + mz, s.z0, s.z1) { mx = clip_move(mx, lo.0, hi.0, s.x0, s.x1) }
+            }
+        } else {
+            mz = dz
+            for i in 0u64..boxes.len() {
+                let s = boxes[i]
+                if overlaps(lo.0 + mx, hi.0 + mx, s.x0, s.x1) && overlaps(lo.1 + my, hi.1 + my, s.y0, s.y1) { mz = clip_move(mz, lo.2, hi.2, s.z0, s.z1) }
+            }
+        }
+    }
+    (mx, my, mz)
+}
+
+/// `Particle.move`.
+/// @derived net/minecraft/client/particle/Particle.move
+pub fn Particle.shift(mut p: Particle, world: VoxelWorld, art: ParticleArt, dx: f64, dy: f64, dz: f64) {
+    if (p.flags & PARTICLE_STOPPED) != 0u32 { return }
+    let (mx, my, mz) = (dx, dy, dz)
+    let len2 = dx * dx + dy * dy + dz * dz
+    if (p.flags & PARTICLE_PHYSICS) != 0u32 && len2 > 0.0 && len2 < 10_000.0 {
+        let (cx, cy, cz) = collide(world, art, p, dx, dy, dz)
+        mx = cx
+        my = cy
+        mz = cz
+    }
+    if mx != 0.0 || my != 0.0 || mz != 0.0 {
+        p.bx += mx
+        p.by += my
+        p.bz += mz
+        p.x = p.bx
+        p.y = p.by
+        p.z = p.bz
+    }
+    if std.f64.abs(dy) >= 1.0e-5 && std.f64.abs(my) < 1.0e-5 { p.flags = p.flags | PARTICLE_STOPPED }
+    if dy != my && dy < 0.0 { p.flags = p.flags | PARTICLE_ON_GROUND } else { p.flags = p.flags & ~PARTICLE_ON_GROUND }
+    if dx != mx { p.xd = 0.0 }
+    if dz != mz { p.zd = 0.0 }
+}
+
+pub fn Particle.set_pos(mut p: Particle, x: f64, y: f64, z: f64) {
+    p.x = x
+    p.y = y
+    p.z = z
+    p.bx = x
+    p.by = y
+    p.bz = z
+}
+
+pub fn Particle.remove(mut p: Particle) {
+    p.flags = p.flags | PARTICLE_REMOVED
+}
+
+// -----------------------------------------------------------------------------
+// Drawing
+// -----------------------------------------------------------------------------
+
+/// `Particle.getLightColor` as whole levels: (block, sky).
+priv fn light_levels(world: VoxelWorld, art: ParticleArt, p: Particle, partial: f32) -> (f32, f32) {
+    if p.light_kind == LIGHT_FULL { return (15.0f32, 15.0f32) }
+    if p.light_kind == LIGHT_BLOCK { return (15.0f32, 0.0f32) }
+    let (bx, by, bz) = (block_of(p.x), block_of(p.y), block_of(p.z))
+    let (sky, block) = world.get_light(bx, by, bz)
+    let emit = if art.facts.name(world.get_block(bx, by, bz)) == "magma_block" { 15u8 } else { 0u8 }
+    let b = (if emit > block { emit } else { block }).to_f32() * 16.0f32
+    let s = sky.to_f32() * 16.0f32
+    let age = std.f32.min(std.f32.max((p.age.to_f32() + partial) / p.lifetime.to_f32(), 0.0f32), 1.0f32)
+    if p.light_kind == LIGHT_WARMING { b = std.f32.min(b + std.f32.floor(age * 240.0f32), 240.0f32) }
+    if p.light_kind == LIGHT_BRIGHTENING {
+        let t = p.age.to_f32() / p.lifetime.to_f32()
+        s = std.f32.min(s + std.f32.floor(t * t * t * t * 240.0f32), 240.0f32)
+    }
+    if p.light_kind == LIGHT_LAVA { b = 240.0f32 }
+    (std.f32.floor(b / 16.0f32), std.f32.floor(s / 16.0f32))
+}
+
+priv fn quad_size(p: Particle, partial: f32) -> f32 {
+    let aged = (p.age.to_f32() + partial) / p.lifetime.to_f32()
+    if p.size_kind == SIZE_GROW { return p.size * std.f32.min(std.f32.max(aged * 32.0f32, 0.0f32), 1.0f32) }
+    if p.size_kind == SIZE_FLAME { return p.size * (1.0f32 - aged * aged * 0.5f32) }
+    if p.size_kind == SIZE_LAVA { return p.size * (1.0f32 - aged * aged) }
+    if p.size_kind == SIZE_PORTAL { let t = 1.0f32 - aged; return p.size * (1.0f32 - t * t) }
+    if p.size_kind == SIZE_REVERSE_PORTAL { return p.size * (1.0f32 - aged / 1.5f32) }
+    if p.size_kind == SIZE_SHRIEK { return p.size * std.f32.min(std.f32.max(aged * 0.75f32, 0.0f32), 1.0f32) }
+    if p.size_kind == SIZE_FLASH { return 7.1f32 * std.f32.sin((p.age.to_f32() + partial - 1.0f32) * 0.25f32 * 3.14159265f32) }
+    p.size
+}
+
+@derive(Copy)
+priv struct Axis3 {
+    x: f32
+    y: f32
+    z: f32
+}
+
+priv fn turn_x(v: Axis3, a: f32) -> Axis3 {
+    let (s, c) = (std.f32.sin(a), std.f32.cos(a))
+    Axis3 { x: v.x, y: c * v.y - s * v.z, z: s * v.y + c * v.z }
+}
+
+priv fn turn_y(v: Axis3, a: f32) -> Axis3 {
+    let (s, c) = (std.f32.sin(a), std.f32.cos(a))
+    Axis3 { x: c * v.x + s * v.z, y: v.y, z: c * v.z - s * v.x }
+}
+
+priv fn push_quad(mut out: std.bytes.Bytes, p: Particle, at: Axis3, right: Axis3, up: Axis3, half: f32, alpha: f32, light: (f32, f32)) {
+    let opaque: f32 = if p.layer == LAYER_TRANSLUCENT || p.layer == LAYER_TERRAIN { 0.0f32 } else { 1.0f32 }
+    let values: [f32; 20] = [
+        at.x, at.y, at.z, p.uw,
+        right.x * half, right.y * half, right.z * half, p.u,
+        up.x * half, up.y * half, up.z * half, p.v,
+        p.r, p.g, p.b, alpha,
+        p.vh, light.0 / 15.0f32, light.1 / 15.0f32, opaque,
+    ]
+    for i in 0u64..20u64 { out.push_u32_le(values[i].to_bits()) }
+}
+
+/// Appends a quad (two for shrieks and vibrations) for every live particle, `partial` of the way from the
+/// last tick to this one, facing a camera whose right and up are given. Returns how many quads.
+/// @derived net/minecraft/client/particle/SingleQuadParticle.render & net/minecraft/client/particle/ParticleEngine.render
+pub fn ParticleEngine.render(
+    e: ParticleEngine,
+    world: VoxelWorld,
+    art: ParticleArt,
+    right: (f32, f32, f32),
+    up: (f32, f32, f32),
+    partial: f32,
+    mut out: std.bytes.Bytes,
+) -> u32 {
+    let quads: u32 = 0u32
+    let cam_right = Axis3 { x: right.0, y: right.1, z: right.2 }
+    let cam_up = Axis3 { x: up.0, y: up.1, z: up.2 }
+    for layer in 0u8..LAYER_NONE {
+        for i in 0u64..e.particles.len() {
+            let p = e.particles[i]
+            if p.layer != layer { continue }
+            if p.tick_kind == MOVE_SHRIEK && p.delay > 0 { continue }
+            // Firework sparks that twinkle are dark every third beat of their last two thirds.
+            if (p.flags & PARTICLE_TWINKLE) != 0u32 && p.age >= p.lifetime / 3 && (p.age + p.lifetime) / 3 % 2 != 0 { continue }
+            let t = partial.to_f64()
+            let at = Axis3 {
+                x: (p.xo + (p.x - p.xo) * t).to_f32(),
+                y: (p.yo + (p.y - p.yo) * t).to_f32(),
+                z: (p.zo + (p.z - p.zo) * t).to_f32(),
+            }
+            let half = quad_size(p, partial)
+            let light = light_levels(world, art, p, partial)
+            let alpha = p.a
+            let shown = p
+            if p.tick_kind == MOVE_SHRIEK { alpha = 1.0f32 - std.f32.min(std.f32.max((p.age.to_f32() + partial) / p.lifetime.to_f32(), 0.0f32), 1.0f32) }
+            if p.size_kind == SIZE_FLASH { alpha = 0.6f32 - (p.age.to_f32() + partial - 1.0f32) * 0.125f32 }
+            // `LifetimeAlpha`: vault connections fade in over the last three quarters of their life.
+            if p.tick_kind == MOVE_FLY_TO && p.spin > 0.0f32 {
+                let k = std.f32.min(std.f32.max(((p.age.to_f32() + partial) / p.lifetime.to_f32() - 0.25f32) / 0.75f32, 0.0f32), 1.0f32)
+                alpha = p.spin * k
+            }
+            if (p.flags & PARTICLE_COLOR_LERP) != 0u32 {
+                let k = (p.age.to_f32() + partial) / (p.lifetime.to_f32() + 1.0f32)
+                shown.r = p.r0 + (p.fr - p.r0) * k
+                shown.g = p.g0 + (p.fg - p.g0) * k
+                shown.b = p.b0 + (p.fb - p.b0) * k
+            }
+            if p.facing == FACE_SHRIEK {
+                let east = Axis3 { x: 1.0f32, y: 0.0f32, z: 0.0f32 }
+                let lean = Axis3 { x: 0.0f32, y: 0.5f32, z: -0.8660254f32 }
+                push_quad(mut out, shown, at, east, lean, half, alpha, light)
+                push_quad(mut out, shown, at, Axis3 { x: -1.0f32, y: 0.0f32, z: 0.0f32 }, lean, half, alpha, light)
+                quads += 2u32
+            } else if p.facing == FACE_VIBRATION {
+                let spin = std.f32.sin((p.age.to_f32() + partial - 6.2831853f32) * 0.05f32) * 2.0f32
+                let yaw = p.old_roll + (p.roll - p.old_roll) * partial
+                let pitch = p.old_spin + (p.spin - p.old_spin) * partial + 1.5707963f32
+                let x = turn_y(Axis3 { x: 1.0f32, y: 0.0f32, z: 0.0f32 }, spin)
+                let y = Axis3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+                push_quad(mut out, shown, at, turn_y(turn_x(x, -pitch), yaw), turn_y(turn_x(y, -pitch), yaw), half, alpha, light)
+                push_quad(mut out, shown, at, turn_y(turn_x(x, pitch), yaw - 3.14159265f32), turn_y(turn_x(y, pitch), yaw - 3.14159265f32), half, alpha, light)
+                quads += 2u32
+            } else {
+                let r = cam_right
+                let u = if p.facing == FACE_CAMERA_YAW { Axis3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 } } else { cam_up }
+                let roll = p.old_roll + (p.roll - p.old_roll) * partial
+                if roll != 0.0f32 {
+                    let (s, c) = (std.f32.sin(roll), std.f32.cos(roll))
+                    let turned_right = Axis3 { x: r.x * c + u.x * s, y: r.y * c + u.y * s, z: r.z * c + u.z * s }
+                    u = Axis3 { x: u.x * c - r.x * s, y: u.y * c - r.y * s, z: u.z * c - r.z * s }
+                    r = turned_right
+                }
+                push_quad(mut out, shown, at, r, u, half, alpha, light)
+                quads += 1u32
+            }
+        }
+    }
+    quads
+}

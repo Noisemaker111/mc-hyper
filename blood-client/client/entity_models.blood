@@ -1,0 +1,1020 @@
+/// Mobs drawn from vanilla's own model layers (`entity_model_data.blood`): each one's renderer transforms and
+/// `setupAnim`, applied to the parts by name.
+namespace voxel_client
+
+/// One part's pose this frame, in model pixels and radians.
+@derive(Copy, Eq)
+struct ModelPose {
+    x: f32
+    y: f32
+    z: f32
+    xr: f32
+    yr: f32
+    zr: f32
+    /// `ModelPart.visible` off: neither it nor its children are drawn.
+    hidden: bool
+    /// `ModelPart.skipDraw`: its own cubes are left out, its children still drawn.
+    skipped: bool
+    /// `ModelPart.xScale`, `yScale` and `zScale`.
+    sx: f32
+    sy: f32
+    sz: f32
+}
+
+fn model_poses(layer: u64) -> Vec<ModelPose> {
+    let (first, count) = MODEL_LAYER_PARTS[layer]
+    let out: Vec<ModelPose> = Vec.with_capacity(count.to_u64())
+    for i in first.to_u64()..(first + count).to_u64() {
+        let (_, x, y, z, xr, yr, zr, _, _) = MODEL_PARTS[i]
+        out.push(ModelPose { x, y, z, xr, yr, zr, hidden: false, skipped: false, sx: 1.0f32, sy: 1.0f32, sz: 1.0f32 })
+    }
+    out
+}
+
+/// Where the part called `name` sits in `layer`'s list; the root when there is none.
+priv fn model_part(layer: u64, name: str) -> u64 {
+    let (first, count) = MODEL_LAYER_PARTS[layer]
+    for i in 0u64..count.to_u64() {
+        if MODEL_PART_NAMES[first.to_u64() + i] == name { return i }
+    }
+    0u64
+}
+
+/// The texture a layer is drawn with: its place and size in the atlas.
+@derive(Copy, Eq)
+struct ModelSheet {
+    x: u32
+    y: u32
+    w: u32
+    h: u32
+    /// The colour the model is multiplied by.
+    tint: (u8, u8, u8)
+}
+
+fn model_sheet(x: u32, y: u32, w: u32, h: u32) -> ModelSheet { ModelSheet { x, y, w, h, tint: (255u8, 255u8, 255u8) } }
+
+fn catmull_rom(t: f32, p0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
+    0.5f32 * (2.0f32 * p1 + (p2 - p0) * t + (2.0f32 * p0 - 5.0f32 * p1 + 4.0f32 * p2 - p3) * t * t + (3.0f32 * p1 - p0 - 3.0f32 * p2 + p3) * t * t * t)
+}
+
+/// `KeyframeAnimations.animate`: adds to each bone of `layer` what clip `anim` says `seconds` in, `scale` of it.
+/// @derived net/minecraft/client/animation/KeyframeAnimations.animate & AnimationChannel.Interpolations
+fn animate_model(layer: u64, mut poses: Vec<ModelPose>, anim: u64, seconds: f32, scale: f32) {
+    let (length, looping, first, count) = MODEL_ANIMS[anim]
+    let t = if looping { seconds - std.f32.floor(seconds / length) * length } else { seconds }
+    for c in first.to_u64()..(first + count).to_u64() {
+        let (bone, target, start, n) = ANIM_CHANNELS[c]
+        let from = start.to_u64()
+        let last = from + n.to_u64() - 1u64
+        // The key before the first at or after `t`, and the one after it.
+        let i = from
+        while i < last {
+            let (next, _, _, _, _) = ANIM_KEYS[i + 1u64]
+            if next >= t { break }
+            i += 1u64
+        }
+        let j = if i < last { i + 1u64 } else { last }
+        let (ti, xi, yi, zi, _) = ANIM_KEYS[i]
+        let (tj, xj, yj, zj, spline) = ANIM_KEYS[j]
+        let a = if j != i { std.f32.min(std.f32.max((t - ti) / (tj - ti), 0.0f32), 1.0f32) } else { 0.0f32 }
+        let x: f32 = xi + a * (xj - xi)
+        let y: f32 = yi + a * (yj - yi)
+        let z: f32 = zi + a * (zj - zi)
+        if spline {
+            let (_, xh, yh, zh, _) = ANIM_KEYS[if i > from { i - 1u64 } else { from }]
+            let (_, xk, yk, zk, _) = ANIM_KEYS[if j < last { j + 1u64 } else { last }]
+            x = catmull_rom(a, xh, xi, xj, xk)
+            y = catmull_rom(a, yh, yi, yj, yk)
+            z = catmull_rom(a, zh, zi, zj, zk)
+        }
+        let at = model_part(layer, bone)
+        let p = poses[at]
+        if target == 0u8 { p.x = p.x + x * scale; p.y = p.y + y * scale; p.z = p.z + z * scale }
+        else if target == 1u8 { p.xr = p.xr + x * scale; p.yr = p.yr + y * scale; p.zr = p.zr + z * scale }
+        else { p.sx = p.sx + x * scale; p.sy = p.sy + y * scale; p.sz = p.sz + z * scale }
+        poses[at] = p
+    }
+}
+
+/// `ModelPart.render`: every part under its parent's pose, each polygon as vanilla baked it.
+/// @derived net/minecraft/client/model/geom/ModelPart.render
+fn render_model(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, layer: u64, root: Pose4, poses: Vec<ModelPose>,
+    sheet: ModelSheet, sky8: u8, blk8: u8,
+) -> u64 {
+    let apart: Vec<(str, Pose4)> = Vec.new()
+    render_model_apart(mut verts, mut inds, layer, root, apart, poses, sheet, sky8, blk8)
+}
+
+/// `render_model` for a young animal, whose parts named in `apart` (with their children) are drawn under their own
+/// root and the rest under `root`.
+priv fn render_model_apart(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, layer: u64, root: Pose4, apart: Vec<(str, Pose4)>,
+    poses: Vec<ModelPose>, sheet: ModelSheet, sky8: u8, blk8: u8,
+) -> u64 {
+    let (first, count) = MODEL_LAYER_PARTS[layer]
+    let world: Vec<Pose4> = Vec.with_capacity(count.to_u64())
+    let unseen: Vec<bool> = Vec.with_capacity(count.to_u64())
+    let aw = ATLAS_WIDTH.to_f32(); let ah = ATLAS_HEIGHT.to_f32()
+    let quads: u64 = 0u64
+    let meta = pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, sky8, blk8)
+    for i in 0u64..count.to_u64() {
+        let (parent, _, _, _, _, _, _, quad, n) = MODEL_PARTS[first.to_u64() + i]
+        let above = if parent >= 0 { world[parent.to_u64()] } else { root }
+        if parent == 0 {
+            for (name, own) in apart { if name == MODEL_PART_NAMES[first.to_u64() + i] { above = own } }
+        }
+        let p = poses[i]
+        let turned = above.apply_model_part(p.x, p.y, p.z, p.xr, p.yr, p.zr)
+        let pose = if p.sx == 1.0f32 && p.sy == 1.0f32 && p.sz == 1.0f32 { turned } else { turned.mul(Pose4.scaling(p.sx, p.sy, p.sz)) }
+        world.push(pose)
+        unseen.push(p.hidden || (parent >= 0 && unseen[parent.to_u64()]))
+        if unseen[i] || p.skipped { continue }
+        // A negative scale turns every polygon's winding over, and vanilla turns its normals with the scale.
+        let turned_over = is_turned_over(pose)
+        for q in quad.to_u64()..(quad + n).to_u64() {
+            let at = q * 20u64
+            let c: [(f32, f32, f32); 4] = [(0.0f32, 0.0f32, 0.0f32); 4]
+            for k in 0u64..4u64 {
+                c[k] = pose.transform_pt(MODEL_QUADS[at + k * 5u64], MODEL_QUADS[at + k * 5u64 + 1u64], MODEL_QUADS[at + k * 5u64 + 2u64])
+            }
+            let light = if turned_over { vanilla_entity_mix_light_f32(c[2u64], c[1u64], c[0u64]) } else { vanilla_entity_mix_light_f32(c[0u64], c[1u64], c[2u64]) }
+            let col = pack_vertex_color(sheet.tint.0, sheet.tint.1, sheet.tint.2, light)
+            let base = verts.len().to_u32()
+            for k in 0u64..4u64 {
+                let u = (sheet.x.to_f32() + MODEL_QUADS[at + k * 5u64 + 3u64] * sheet.w.to_f32()) / aw
+                let v = (sheet.y.to_f32() + MODEL_QUADS[at + k * 5u64 + 4u64] * sheet.h.to_f32()) / ah
+                verts.push(Vertex { x: c[k].0, y: c[k].1, z: c[k].2, u, v, tile_id: 0u32, packed_color: col, packed_meta: meta })
+            }
+            inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+            inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+            quads += 1u64
+        }
+    }
+    quads
+}
+
+priv fn is_turned_over(pose: Pose4) -> bool {
+    let o = pose.transform_pt(0.0f32, 0.0f32, 0.0f32)
+    let x = pose.transform_pt(1.0f32, 0.0f32, 0.0f32)
+    let y = pose.transform_pt(0.0f32, 1.0f32, 0.0f32)
+    let z = pose.transform_pt(0.0f32, 0.0f32, 1.0f32)
+    let (ax, ay, az) = (x.0 - o.0, x.1 - o.1, x.2 - o.2)
+    let (bx, by, bz) = (y.0 - o.0, y.1 - o.1, y.2 - o.2)
+    let (cx, cy, cz) = (z.0 - o.0, z.1 - o.1, z.2 - o.2)
+    ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx) < 0.0f32
+}
+
+/// `LivingEntityRenderer.render`: stand at the entity, turn to the body, flip into model space, apply the
+/// renderer's own `scale`, then drop by the model's feet height.
+/// @derived net/minecraft/client/renderer/entity/LivingEntityRenderer.render
+fn model_root(ent: RemoteEntity, yaw_deg: f32, pitch_deg: f32, scale: (f32, f32, f32), shift: (f32, f32, f32)) -> Pose4 {
+    let d2r: f32 = 0.0174532925f32
+    living_turn(ent, yaw_deg)
+        .mul(Pose4.rot_x(pitch_deg * d2r))
+        .mul(Pose4.scaling(-scale.0, -scale.1, scale.2))
+        .mul(Pose4.translation(shift.0, shift.1, shift.2))
+        .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
+}
+
+priv fn model_cos(v: f32) -> f32 { std.f32.cos(v) }
+priv fn model_sin(v: f32) -> f32 { std.f32.sin(v) }
+
+/// `SilverfishModel` and `EndermiteModel`: each segment sways by its distance from the third.
+/// @derived net/minecraft/client/model/SilverfishModel.setupAnim & EndermiteModel.setupAnim
+priv fn sway_segments(layer: u64, mut poses: Vec<ModelPose>, count: i64, age: f32, turn: f32, slide: f32) {
+    for i in 0i64..count {
+        let at = model_part(layer, "segment$i")
+        let phase = age * 0.9f32 + i.to_f32() * 0.15f32 * 3.1415927f32
+        let far = if i > 2 { i - 2 } else { 2 - i }
+        let p = poses[at]
+        p.yr = model_cos(phase) * 3.1415927f32 * turn * (1 + far).to_f32()
+        p.x = model_sin(phase) * 3.1415927f32 * slide * far.to_f32()
+        poses[at] = p
+    }
+}
+
+/// Copies a segment's turn (and, with `slide`, its x) onto the bristle layer that rides on it.
+priv fn ride(layer: u64, mut poses: Vec<ModelPose>, rider: str, under: str, slide: bool) {
+    let from = poses[model_part(layer, under)]
+    let at = model_part(layer, rider)
+    let p = poses[at]
+    p.yr = from.yr
+    if slide { p.x = from.x }
+    poses[at] = p
+}
+
+fn turn_part(layer: u64, mut poses: Vec<ModelPose>, name: str, xr: f32, yr: f32, zr: f32) {
+    let at = model_part(layer, name)
+    let p = poses[at]
+    p.xr = xr; p.yr = yr; p.zr = zr
+    poses[at] = p
+}
+
+fn place_part(layer: u64, mut poses: Vec<ModelPose>, name: str, x: f32, y: f32, z: f32) {
+    let at = model_part(layer, name)
+    let p = poses[at]
+    p.x = x; p.y = y; p.z = z
+    poses[at] = p
+}
+
+pub fn is_model_mob(et: i32) -> bool {
+    et == ENTITY_TYPE_SILVERFISH || et == ENTITY_TYPE_ENDERMITE || et == ENTITY_TYPE_BLAZE || et == ENTITY_TYPE_PHANTOM
+        || et == ENTITY_TYPE_VEX || et == ENTITY_TYPE_GUARDIAN || et == ENTITY_TYPE_ELDER_GUARDIAN || et == ENTITY_TYPE_STRIDER
+        || et == ENTITY_TYPE_HOGLIN || et == ENTITY_TYPE_ZOGLIN || et == ENTITY_TYPE_GHAST || et == ENTITY_TYPE_MAGMA_CUBE
+        || et == ENTITY_TYPE_WITHER || et == ENTITY_TYPE_SHULKER || et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE
+        || et == ENTITY_TYPE_ZOMBIFIED_PIGLIN || et == ENTITY_TYPE_SQUID || et == ENTITY_TYPE_GLOW_SQUID
+        || is_animal_model(et) || is_villager_model(et) || is_small_model(et) || is_farm_model(et)
+        || et == ENTITY_TYPE_ALLAY || et == ENTITY_TYPE_ENDERMAN || et == ENTITY_TYPE_WARDEN || et == ENTITY_TYPE_CREEPER || is_big_model(et) || et == ENTITY_TYPE_BREEZE
+}
+
+/// Gives `over` the pose of `under`, as `ModelPart.copyFrom` does for clothes over a limb.
+priv fn dress(layer: u64, mut poses: Vec<ModelPose>, over: str, under: str) {
+    poses[model_part(layer, over)] = poses[model_part(layer, under)]
+}
+
+/// `CreeperRenderer.getWhiteOverlayProgress`: a fusing creeper blinks white, a tenth of the swell on and a tenth
+/// off, brighter as it goes. The step of white, 0 for none.
+/// @derived net/minecraft/client/renderer/entity/CreeperRenderer.getWhiteOverlayProgress
+priv fn creeper_white(ent: RemoteEntity) -> u32 {
+    let swelling = ent.swell.to_u32().to_f32() / 28.0f32
+    if (swelling * 10.0f32).to_u32() % 2u32 == 0u32 { return 0u32 }
+    let progress = std.f32.min(std.f32.max(swelling, 0.5f32), 1.0f32)
+    // `OverlayTexture`'s column, whose white is a twentieth stronger each step.
+    let column = (progress * 15.0f32).to_u32()
+    std.f32.max((column.to_f32() * 0.05f32 - 0.35f32) * 15.0f32 + 1.5f32, 1.0f32).to_u32()
+}
+
+/// `CreeperPowerLayer`'s grown model, the sheet slid by its age; the caller tints it. The sheet lies four times in
+/// the atlas so that it can run off any edge.
+/// @derived net/minecraft/client/renderer/entity/layers/EnergySwirlLayer.render & CreeperPowerLayer
+pub fn emit_creeper_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32) -> u64 {
+    let first = verts.len()
+    let q = render_model(mut verts, mut inds, MODEL_CREEPER_ARMOR, creeper_root(ent), creeper_poses(MODEL_CREEPER_ARMOR, ent), model_sheet(SPRITE_CREEPER_ARMOR_X, SPRITE_CREEPER_ARMOR_Y, 64u32, 32u32), 255u8, 255u8)
+    let turns = age * 0.01f32
+    let part = turns - std.f32.floor(turns)
+    let du = part * 64.0f32 / ATLAS_WIDTH.to_f32()
+    // Where a point lands on the line between two texels, adding this high up the atlas rounds it down where
+    // the sheet's own coordinates round it up. A five-hundredth of a texel settles it as vanilla does.
+    let dv = (part * 32.0f32 + 0.002f32) / ATLAS_HEIGHT.to_f32()
+    for i in first..verts.len() {
+        let v = verts[i]
+        v.u += du
+        v.v += dv
+        verts[i] = v
+    }
+    q
+}
+
+/// `CreeperRenderer.scale`: a fusing creeper swells and trembles.
+/// @derived net/minecraft/client/renderer/entity/CreeperRenderer.scale
+priv fn creeper_root(ent: RemoteEntity) -> Pose4 {
+    let swelling = ent.swell.to_u32().to_f32() / 28.0f32
+    let tremble = 1.0f32 + std.f32.sin(swelling * 100.0f32) * swelling * 0.01f32
+    let f = std.f32.min(swelling, 1.0f32)
+    let grown = f * f * f * f
+    let wide = (1.0f32 + grown * 0.4f32) * tremble
+    let tall = (1.0f32 + grown * 0.1f32) / tremble
+    model_root(ent, ent.yaw_deg, 0.0f32, (wide, tall, wide), (0.0f32, 0.0f32, 0.0f32))
+}
+
+/// Its constructor takes each leg by the other side's name, so the part named right swings as the left.
+/// @derived net/minecraft/client/model/CreeperModel.setupAnim
+priv fn creeper_poses(l: u64, ent: RemoteEntity) -> Vec<ModelPose> {
+    let poses = model_poses(l)
+    let g = gait(ent)
+    turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    let stride = std.f32.cos(g.swing * 0.6662f32) * 1.4f32 * g.amount
+    for (name, way) in [("right_hind_leg", -1.0f32), ("left_hind_leg", 1.0f32), ("right_front_leg", 1.0f32), ("left_front_leg", -1.0f32)] {
+        pitch_part(l, mut poses, name, stride * way)
+    }
+    poses
+}
+
+/// `PiglinModel.setupAnim` for a piglin walking or standing, over `HumanoidModel`'s head, limbs and arm bob.
+/// @derived net/minecraft/client/model/PiglinModel.setupAnim & AnimationUtils.bobModelPart
+priv fn pose_piglin(layer: u64, mut poses: Vec<ModelPose>, ent: RemoteEntity, age: f32, g: Gait, head_x: f32, head_y: f32, zombified: bool, aggressive: bool, attack: f32) {
+    turn_part(layer, mut poses, "head", head_x, head_y, 0.0f32)
+    // The ears flap with time and with the walk, wider the faster it goes.
+    let flap = age * 0.1f32 + g.swing * 0.5f32
+    let wide = 0.08f32 + g.amount * 0.4f32
+    turn_part(layer, mut poses, "left_ear", 0.0f32, 0.0f32, -0.5235988f32 - model_cos(flap * 1.2f32) * wide)
+    turn_part(layer, mut poses, "right_ear", 0.0f32, 0.0f32, 0.5235988f32 + model_cos(flap) * wide)
+    let stride = model_cos(g.swing * 0.6662f32) * g.amount
+    let roll = model_cos(age * 0.09f32) * 0.05f32 + 0.05f32
+    let nod = model_sin(age * 0.067f32) * 0.05f32
+    if zombified {
+        // `animateZombieArms` both arms held out in front, higher when aggressive.
+        let reach: f32 = -3.1415927f32 / (if aggressive { 1.5f32 } else { 2.25f32 })
+        turn_part(layer, mut poses, "right_arm", reach + nod, -0.1f32, roll)
+        turn_part(layer, mut poses, "left_arm", reach - nod, 0.1f32, -roll)
+    } else {
+        turn_part(layer, mut poses, "right_arm", -stride + nod, 0.0f32, roll)
+        turn_part(layer, mut poses, "left_arm", stride - nod, 0.0f32, -roll)
+    }
+    turn_part(layer, mut poses, "right_leg", stride * 1.4f32, 0.005f32, 0.005f32)
+    turn_part(layer, mut poses, "left_leg", -stride * 1.4f32, -0.005f32, -0.005f32)
+    if attack > 0.0f32 {
+        let (turn, chop, tip) = attack_blow(attack, head_x)
+        carry_shoulders(layer, mut poses, turn)
+        let right = poses[model_part(layer, "right_arm")]
+        let left = poses[model_part(layer, "left_arm")]
+        if zombified {
+            // `AnimationUtils.animateZombieArms` takes both arms through the blow together.
+            let f = model_sin(attack * 3.1415927f32)
+            let g = model_sin((1.0f32 - (1.0f32 - attack) * (1.0f32 - attack)) * 3.1415927f32)
+            let through = f * 1.2f32 - g * 0.4f32
+            turn_part(layer, mut poses, "right_arm", right.xr + through, -(0.1f32 - f * 0.6f32), right.zr)
+            turn_part(layer, mut poses, "left_arm", left.xr + through, 0.1f32 - f * 0.6f32, left.zr)
+        } else {
+            turn_part(layer, mut poses, "right_arm", right.xr - chop, right.yr + turn * 3.0f32, right.zr + tip)
+            turn_part(layer, mut poses, "left_arm", left.xr + turn, left.yr + turn, left.zr)
+        }
+    }
+    // `PiglinModel.setupAnim`: a dancing one bobs head, arms and body; one loading a crossbow draws the string.
+    if ent.dancing {
+        let beat = age / 60.0f32
+        let d2r: f32 = 0.0174532925f32
+        turn_part(layer, mut poses, "right_ear", 0.0f32, 0.0f32, 0.5235988f32 + d2r * model_sin(beat * 30.0f32) * 10.0f32)
+        turn_part(layer, mut poses, "left_ear", 0.0f32, 0.0f32, -0.5235988f32 - d2r * model_cos(beat * 30.0f32) * 10.0f32)
+        let head = poses[model_part(layer, "head")]
+        place_part(layer, mut poses, "head", model_sin(beat * 10.0f32), model_sin(beat * 40.0f32) + 0.4f32, head.z)
+        let out = d2r * (70.0f32 + model_cos(beat * 40.0f32) * 10.0f32)
+        for (name, side) in [("right_arm", 1.0f32), ("left_arm", -1.0f32)] {
+            let p = poses[model_part(layer, name)]
+            turn_part(layer, mut poses, name, p.xr, p.yr, side * out)
+            place_part(layer, mut poses, name, p.x, model_sin(beat * 40.0f32) * 0.5f32 + 1.5f32, p.z)
+        }
+        let body = poses[model_part(layer, "body")]
+        place_part(layer, mut poses, "body", body.x, model_sin(beat * 40.0f32) * 0.35f32, body.z)
+    } else if ent.loading {
+        // `AnimationUtils.animateCrossbowCharge`, right-handed.
+        let drawn = ent.load_ticks.to_u32().to_f32() / 25.0f32
+        turn_part(layer, mut poses, "right_arm", -0.97079635f32, -0.8f32, poses[model_part(layer, "right_arm")].zr)
+        turn_part(layer, mut poses, "left_arm", -0.97079635f32 + drawn * (-1.5707964f32 + 0.97079635f32), 0.4f32 + drawn * 0.45f32, poses[model_part(layer, "left_arm")].zr)
+    }
+    dress(layer, mut poses, "hat", "head")
+    for (over, under) in [("right_sleeve", "right_arm"), ("left_sleeve", "left_arm"), ("right_pants", "right_leg"), ("left_pants", "left_leg"), ("jacket", "body")] {
+        dress(layer, mut poses, over, under)
+    }
+    // `PlayerModel` carries a cape and an ear that no piglin wears.
+    for name in ["cloak", "ear"] {
+        let at = model_part(layer, name)
+        if at == 0u64 { continue }
+        let p = poses[at]
+        p.hidden = true
+        poses[at] = p
+    }
+}
+
+/// `LivingEntity.getAttackAnim`: how far through a swing of the arm, from 0 to 1.
+priv fn attack_time(ent: RemoteEntity) -> f32 {
+    let swung: f32 = if ent.swinging && ent.swing_tick > 0u8 { (ent.swing_tick.to_u32().to_f32() - 1.0f32) / 6.0f32 } else { 0.0f32 }
+    if swung < 1.0f32 { swung } else { 0.0f32 }
+}
+
+/// `HumanoidModel.setupAttackAnim`, on the right arm: how far the body turns into the blow and the arm chops.
+priv fn attack_blow(attack: f32, head_x: f32) -> (f32, f32, f32) {
+    let turn = model_sin(std.f32.sqrt(attack) * 6.2831855f32) * 0.2f32
+    let left = 1.0f32 - attack
+    let ease = model_sin((1.0f32 - left * left * left * left) * 3.1415927f32)
+    let chop = ease * 1.2f32 + model_sin(attack * 3.1415927f32) * -(head_x - 0.7f32) * 0.75f32
+    (turn, chop, model_sin(attack * 3.1415927f32) * -0.4f32)
+}
+
+/// The body turns, and carries the shoulders round with it.
+priv fn carry_shoulders(layer: u64, mut poses: Vec<ModelPose>, turn: f32) {
+    turn_part(layer, mut poses, "body", 0.0f32, turn, 0.0f32)
+    for (name, side) in [("right_arm", -1.0f32), ("left_arm", 1.0f32)] {
+        let p = poses[model_part(layer, name)]
+        place_part(layer, mut poses, name, side * model_cos(turn) * 5.0f32, p.y, -side * model_sin(turn) * 5.0f32)
+    }
+}
+
+/// `AllayModel.setupAnim` for a hovering allay: the body bobs, the arms sway and the wings beat.
+/// @derived net/minecraft/client/model/AllayModel.setupAnim
+priv fn pose_allay(layer: u64, mut poses: Vec<ModelPose>, ent: RemoteEntity, age: f32, g: Gait, head_x: f32, head_y: f32) {
+    let beat = age * 9.0f32 * 0.0174532925f32
+    // The faster it flies the more it leans, and the less it bobs and waves its arms.
+    let lean = std.f32.min(g.amount / 0.3f32, 1.0f32)
+    let flap = model_cos(age * 20.0f32 * 0.0174532925f32 + g.swing) * 3.1415927f32 * 0.15f32 + g.amount
+    let arm_out = 0.43633232f32 - model_cos(beat + 4.7123890f32) * 3.1415927f32 * 0.075f32 * (1.0f32 - lean)
+    // The part the body hangs from is the layer root's one child, also called `root`.
+    let hover = poses[1u64]
+    hover.y += model_cos(beat) * 0.25f32 * (1.0f32 - lean)
+    poses[1u64] = hover
+    if ent.dancing {
+        let sway = model_cos(age * 8.0f32 * 0.0174532925f32 + g.amount)
+        let spun = ent.spin_ticks.to_u32().to_f32() / 15.0f32
+        let calm = 1.0f32 - spun
+        let top = poses[1u64]
+        top.yr = if ent.dance_ticks % 55u32 < 15u32 { 12.566371f32 * spun } else { top.yr }
+        top.zr = sway * 16.0f32 * 0.0174532925f32 * calm
+        poses[1u64] = top
+        turn_part(layer, mut poses, "head", 0.0f32, sway * 30.0f32 * 0.0174532925f32 * calm, sway * 14.0f32 * 0.0174532925f32 * calm)
+    } else {
+        turn_part(layer, mut poses, "head", head_x, head_y, 0.0f32)
+    }
+    turn_part(layer, mut poses, "right_arm", 0.0f32, 0.0f32, arm_out)
+    turn_part(layer, mut poses, "left_arm", 0.0f32, 0.0f32, -arm_out)
+    turn_part(layer, mut poses, "right_wing", 0.43633232f32 * (1.0f32 - lean), -0.7853982f32 + flap, 0.0f32)
+    turn_part(layer, mut poses, "left_wing", 0.43633232f32 * (1.0f32 - lean), 0.7853982f32 - flap, 0.0f32)
+    let body = poses[model_part(layer, "body")]
+    turn_part(layer, mut poses, "body", lean * 0.7853982f32, body.yr, body.zr)
+}
+
+/// `EndermanModel.setupAnim`: a humanoid with half the arm and leg swing, its legs and head raised.
+/// @derived net/minecraft/client/model/EndermanModel.setupAnim & HumanoidModel.setupAnim
+priv fn pose_enderman(layer: u64, mut poses: Vec<ModelPose>, age: f32, g: Gait, head_x: f32, head_y: f32, attack: f32, carrying: bool) {
+    let swing = model_cos(g.swing * 0.6662f32) * g.amount
+    turn_part(layer, mut poses, "head", head_x, head_y, 0.0f32)
+    let head = poses[model_part(layer, "head")]
+    place_part(layer, mut poses, "head", head.x, -13.0f32, 0.0f32)
+    dress(layer, mut poses, "hat", "head")
+    let body = poses[model_part(layer, "body")]
+    place_part(layer, mut poses, "body", body.x, -14.0f32, 0.0f32)
+    let roll = model_cos(age * 0.09f32) * 0.05f32 + 0.05f32
+    let nod = model_sin(age * 0.067f32) * 0.05f32
+    let (turn, chop, tip) = if attack > 0.0f32 { attack_blow(attack, head_x) } else { (0.0f32, 0.0f32, 0.0f32) }
+    if attack > 0.0f32 {
+        carry_shoulders(layer, mut poses, turn)
+        // `EndermanModel` puts its arms back level with its body.
+        for name in ["right_arm", "left_arm"] {
+            let p = poses[model_part(layer, name)]
+            place_part(layer, mut poses, name, p.x, p.y, 0.0f32)
+        }
+    }
+    // `EndermanModel` halves what the humanoid arms swing by and holds it short.
+    let arm = std.f32.min(std.f32.max((nod - swing - chop) * 0.5f32, -0.4f32), 0.4f32)
+    let other = std.f32.min(std.f32.max((swing - nod + turn) * 0.5f32, -0.4f32), 0.4f32)
+    turn_part(layer, mut poses, "right_arm", arm, turn * 3.0f32, roll + tip)
+    turn_part(layer, mut poses, "left_arm", other, turn, -roll)
+    // Both arms under the block it carries.
+    if carrying {
+        turn_part(layer, mut poses, "right_arm", -0.5f32, turn * 3.0f32, 0.05f32)
+        turn_part(layer, mut poses, "left_arm", -0.5f32, turn, -0.05f32)
+    }
+    let step = std.f32.min(std.f32.max(swing * 1.4f32 * 0.5f32, -0.4f32), 0.4f32)
+    for (name, x, turn) in [("right_leg", step, 0.005f32), ("left_leg", -step, -0.005f32)] {
+        turn_part(layer, mut poses, name, x, turn, turn)
+        let leg = poses[model_part(layer, name)]
+        place_part(layer, mut poses, name, leg.x, -5.0f32, 0.0f32)
+    }
+}
+
+/// `WardenModel.setupAnim` for a warden standing still: it looks, its head and body sway, its tendrils shiver,
+/// and its attack, sonic boom and poses play their keyframes.
+/// @derived net/minecraft/client/model/WardenModel.setupAnim & world/entity/monster/warden/Warden.handleEntityEvent
+priv fn pose_warden(layer: u64, ent: RemoteEntity, mut poses: Vec<ModelPose>, age: f32, head_x: f32, head_y: f32) {
+    let sway = model_cos(age * 0.1f32)
+    let nod = model_sin(age * 0.1f32)
+    // `animateWalk`, under the idle sway.
+    let g = gait(ent)
+    let step = std.f32.min(0.5f32, 3.0f32 * g.amount)
+    let lift = std.f32.min(0.35f32, step)
+    let turn = g.swing * 0.8662f32
+    let across = model_cos(turn)
+    let along = model_sin(turn)
+    let nodding = model_cos(turn + 1.5707964f32)
+    turn_part(layer, mut poses, "head", head_x + 1.2f32 * nodding * lift + 0.06f32 * nod, head_y, 0.3f32 * along * step + 0.06f32 * sway)
+    turn_part(layer, mut poses, "body", across * lift + 0.025f32 * sway, 0.0f32, 0.1f32 * along * step + 0.025f32 * nod)
+    for (name, swung) in [("left_leg", across * step), ("right_leg", model_cos(turn + 3.1415927f32) * step),
+        ("left_arm", -(0.8f32 * across * step)), ("right_arm", -(0.8f32 * along * step))] {
+        turn_part(layer, mut poses, name, swung, 0.0f32, 0.0f32)
+    }
+    // `tendrilAnimation` starts at ten and loses one a tick.
+    let shivering = ent.age + 1u32 - ent.tendril_at
+    if ent.tendril_at > 0u32 && shivering < 10u32 {
+        let swing = (10u32 - shivering).to_f32() / 10.0f32 * model_cos(age * 2.25f32) * 3.1415927f32 * 0.1f32
+        for (name, turn) in [("left_tendril", swing), ("right_tendril", -swing)] {
+            let p = poses[model_part(layer, name)]
+            turn_part(layer, mut poses, name, turn, p.yr, p.zr)
+        }
+    }
+    let since = (ent.age + 1u32 - ent.event_at).to_f32() * 0.05f32
+    if ent.event_kind == ENTITY_EVENT_ATTACK { animate_model(layer, mut poses, ANIM_WARDEN_ATTACK, since, 1.0f32) }
+    if ent.event_kind == 62u8 { animate_model(layer, mut poses, ANIM_WARDEN_SONIC_BOOM, since, 1.0f32) }
+    // Roaring (11, which an attack cuts short), sniffing (12), emerging (13) and digging (14).
+    let held = (ent.age + 1u32 - ent.pose_since).to_f32() * 0.05f32
+    if ent.pose == 14u8 { animate_model(layer, mut poses, ANIM_WARDEN_DIG, held, 1.0f32) }
+    else if ent.pose == 13u8 { animate_model(layer, mut poses, ANIM_WARDEN_EMERGE, held, 1.0f32) }
+    else if ent.pose == 11u8 && !(ent.event_kind == ENTITY_EVENT_ATTACK && ent.event_at >= ent.pose_since) {
+        animate_model(layer, mut poses, ANIM_WARDEN_ROAR, held, 1.0f32)
+    }
+    else if ent.pose == 12u8 { animate_model(layer, mut poses, ANIM_WARDEN_SNIFF, held, 1.0f32) }
+}
+
+/// A layer that draws only the parts called `names` (`ModelPart.skipDraw` on the rest).
+priv fn only_parts(layer: u64, poses: Vec<ModelPose>, names: [str]) -> Vec<ModelPose> {
+    let out: Vec<ModelPose> = Vec.with_capacity(poses.len())
+    for i in 0u64..poses.len() {
+        let p = poses[i]
+        p.skipped = true
+        out.push(p)
+    }
+    for name in names {
+        let at = model_part(layer, name)
+        let p = out[at]
+        p.skipped = false
+        out[at] = p
+    }
+    out
+}
+
+/// `ShulkerRenderer.setupRotations`: half round from other mobs, then turned about its middle so that its shell
+/// sits against the face it holds to (`attachFace.getOpposite().getRotation()`).
+/// @derived net/minecraft/client/renderer/entity/ShulkerRenderer.setupRotations & net/minecraft/core/Direction.getRotation
+priv fn shulker_root(ent: RemoteEntity) -> Pose4 {
+    let half: f32 = 1.5707963f32
+    let (x, y, z) = match ent.attach_face {
+        1u8 => (2.0f32 * half, 0.0f32, 0.0f32),
+        2u8 => (half, 0.0f32, 0.0f32),
+        3u8 => (half, 0.0f32, 2.0f32 * half),
+        4u8 => (half, 0.0f32, -half),
+        5u8 => (half, 0.0f32, half),
+        _ => (0.0f32, 0.0f32, 0.0f32),
+    }
+    living_turn(ent, 180.0f32)
+        .mul(Pose4.translation(0.0f32, 0.5f32, 0.0f32))
+        .mul(Pose4.rot_x(x)).mul(Pose4.rot_y(y)).mul(Pose4.rot_z(z))
+        .mul(Pose4.translation(0.0f32, -0.5f32, 0.0f32))
+        .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
+        .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
+}
+
+/// `WitherBossModel.setupAnim` and the side heads' own turning.
+/// @derived net/minecraft/client/model/WitherBossModel.setupAnim & net/minecraft/world/entity/boss/wither/WitherBoss.aiStep
+priv fn pose_wither(l: u64, mut poses: Vec<ModelPose>, ent: RemoteEntity, age: f32) {
+    let pi: f32 = 3.1415927f32
+    let d2r: f32 = 0.0174532925f32
+    let breath = model_cos(age * 0.1f32)
+    let ribs = (0.065f32 + 0.05f32 * breath) * pi
+    turn_part(l, mut poses, "ribcage", ribs, 0.0f32, 0.0f32)
+    place_part(l, mut poses, "tail", -2.0f32, 6.9f32 + model_cos(ribs) * 10.0f32, -0.5f32 + model_sin(ribs) * 10.0f32)
+    turn_part(l, mut poses, "tail", (0.265f32 + 0.1f32 * breath) * pi, 0.0f32, 0.0f32)
+    turn_part(l, mut poses, "center_head", ent.pitch_deg * d2r, (ent.head_yaw_deg - ent.yaw_deg) * d2r, 0.0f32)
+    // An idle side head turns from zero to the body's yaw, ten degrees a tick.
+    let away = wrap_degrees(ent.yaw_deg)
+    let turned = std.f32.min(std.f32.max(away, -10.0f32 * (age - 1.0f32)), 10.0f32 * (age - 1.0f32))
+    let side = (turned - away) * d2r
+    turn_part(l, mut poses, "right_head", 0.0f32, side, 0.0f32)
+    turn_part(l, mut poses, "left_head", 0.0f32, side, 0.0f32)
+}
+
+/// `WitherBossRenderer.scale`: newly summoned it is smaller.
+priv fn wither_root(ent: RemoteEntity) -> Pose4 {
+    let size: f32 = if ent.variant > 0 { 2.0f32 - (ent.variant - 1).to_f32() / 440.0f32 } else { 2.0f32 }
+    model_root(ent, ent.yaw_deg, 0.0f32, (size, size, size), (0.0f32, 0.0f32, 0.0f32))
+}
+
+/// `WitherArmorLayer`, drawn additively at half health or less: the swirl slides along both ways over its sheet,
+/// which lies four times in the atlas so that it can run off any edge.
+/// @derived net/minecraft/client/renderer/entity/layers/EnergySwirlLayer.render & WitherArmorLayer
+pub fn emit_wither_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32) -> u64 {
+    let l = MODEL_WITHER_ARMOR
+    let poses = model_poses(l)
+    pose_wither(l, mut poses, ent, age)
+    let first = verts.len()
+    let q = render_model(mut verts, mut inds, l, wither_root(ent), poses, model_sheet(WITHER_SWIRL_X, WITHER_SWIRL_Y, 64u32, 64u32), 255u8, 255u8)
+    let along = model_cos(age * 0.02f32) * 3.0f32
+    let down = age * 0.01f32
+    let du = (along - std.f32.floor(along)) * 64.0f32 / ATLAS_WIDTH.to_f32()
+    let dv = (down - std.f32.floor(down)) * 64.0f32 / ATLAS_HEIGHT.to_f32()
+    for i in first..verts.len() {
+        let v = verts[i]
+        v.u += du
+        v.v += dv
+        verts[i] = v
+    }
+    q
+}
+
+/// `entity/wither/wither_armor.png`, two across and two down.
+pub const WITHER_SWIRL_X: u32 = 576u32
+pub const WITHER_SWIRL_Y: u32 = 4_096u32
+
+/// `Squid.xBodyRot` of one out of water: it leans towards a right angle by a fiftieth each tick.
+priv fn squid_pitch(age: f32) -> f32 {
+    let lean: f32 = 0.0f32
+    let tick: f32 = 1.0f32
+    while tick < age {
+        lean = lean + (-90.0f32 - lean) * 0.02f32
+        tick = tick + 1.0f32
+    }
+    lean
+}
+
+pub const WITHER_SHIELDED_X: u32 = 896u32
+pub const WITHER_SHIELDED_Y: u32 = 2_688u32
+
+/// The mobs this file draws; `.None` leaves the entity to the other emitters.
+pub fn emit_vanilla_model_mob(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, dimension: u8, wet: bool, sky8: u8, blk8: u8,
+) -> Option<u64> {
+    let et = ent.entity_type
+    let d2r: f32 = 0.0174532925f32
+    let pi: f32 = 3.1415927f32
+    let yaw: f32 = ent.yaw_deg
+    let head_y = (ent.head_yaw_deg - ent.yaw_deg) * d2r
+    let head_x = ent.pitch_deg * d2r
+    let one = (1.0f32, 1.0f32, 1.0f32)
+    let none = (0.0f32, 0.0f32, 0.0f32)
+
+    if et == ENTITY_TYPE_CREEPER {
+        let first = verts.len()
+        let q = render_model(mut verts, mut inds, MODEL_CREEPER, creeper_root(ent), creeper_poses(MODEL_CREEPER, ent), model_sheet(ENTITY_SHEET_CREEPER_X, ENTITY_SHEET_CREEPER_Y, 64u32, 32u32), sky8, blk8)
+        let white = creeper_white(ent)
+        if white != 0u32 { for i in first..verts.len() { verts[i].packed_meta = verts[i].packed_meta | (white << ENTITY_WHITE_SHIFT) } }
+        return .Some(q)
+    }
+    if et == ENTITY_TYPE_SILVERFISH {
+        let l = MODEL_SILVERFISH
+        let poses = model_poses(l)
+        sway_segments(l, mut poses, 7, age, 0.05f32, 0.2f32)
+        ride(l, mut poses, "layer0", "segment2", false)
+        ride(l, mut poses, "layer1", "segment4", true)
+        ride(l, mut poses, "layer2", "segment1", true)
+        return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, one, none), poses, model_sheet(ENTITY_SHEET_SILVERFISH_X, ENTITY_SHEET_SILVERFISH_Y, 64u32, 32u32), sky8, blk8))
+    }
+    if et == ENTITY_TYPE_ENDERMITE {
+        let l = MODEL_ENDERMITE
+        let poses = model_poses(l)
+        sway_segments(l, mut poses, 4, age, 0.01f32, 0.1f32)
+        return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, one, none), poses, model_sheet(ENTITY_SHEET_ENDERMITE_X, ENTITY_SHEET_ENDERMITE_Y, 64u32, 32u32), sky8, blk8))
+    }
+    if et == ENTITY_TYPE_BLAZE {
+        // Three rings of four rods, each circling and bobbing at its own pace. A blaze is lit as block light 15.
+        let l = MODEL_BLAZE
+        let poses = model_poses(l)
+        for i in 0i64..12i64 {
+            let ring = i / 4
+            let radius: f32 = if ring == 0 { 9.0f32 } else if ring == 1 { 7.0f32 } else { 5.0f32 }
+            let start: f32 = if ring == 0 { age * pi * -0.1f32 } else if ring == 1 { pi / 4.0f32 + age * pi * 0.03f32 } else { 0.47123894f32 + age * pi * -0.05f32 }
+            let angle = start + (i % 4).to_f32() * 1.5707964f32
+            let height: f32 = if ring == 0 { -2.0f32 + model_cos(((i * 2).to_f32() + age) * 0.25f32) }
+                else if ring == 1 { 2.0f32 + model_cos(((i * 2).to_f32() + age) * 0.25f32) }
+                else { 11.0f32 + model_cos((i.to_f32() * 1.5f32 + age) * 0.5f32) }
+            place_part(l, mut poses, "part$i", model_cos(angle) * radius, height, model_sin(angle) * radius)
+        }
+        turn_part(l, mut poses, "head", head_x, head_y, 0.0f32)
+        return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, one, none), poses, model_sheet(ENTITY_SHEET_BLAZE_X, ENTITY_SHEET_BLAZE_Y, 64u32, 32u32), sky8, 255u8))
+    }
+    if et == ENTITY_TYPE_PHANTOM {
+        let l = MODEL_PHANTOM
+        let poses = model_poses(l)
+        let flap = ((ent.entity_id * 3).to_f32() + age) * 7.448451f32 * d2r
+        let wing = model_cos(flap) * 16.0f32 * d2r
+        let tail = -(5.0f32 + model_cos(flap * 2.0f32) * 5.0f32) * d2r
+        for name in ["left_wing_base", "left_wing_tip"] { turn_part(l, mut poses, name, 0.0f32, 0.0f32, wing) }
+        for name in ["right_wing_base", "right_wing_tip"] { turn_part(l, mut poses, name, 0.0f32, 0.0f32, -wing) }
+        for name in ["tail_base", "tail_tip"] { turn_part(l, mut poses, name, tail, 0.0f32, 0.0f32) }
+        let grown = 1.0f32 + 0.15f32 * ent.size.to_f32()
+        let root = model_root(ent, yaw, ent.pitch_deg, (grown, grown, grown), (0.0f32, 1.3125f32, 0.1875f32))
+        return .Some(render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_PHANTOM_X, ENTITY_SHEET_PHANTOM_Y, 64u32, 64u32), sky8, blk8))
+    }
+    if et == ENTITY_TYPE_VEX {
+        let l = MODEL_VEX
+        let poses = model_poses(l)
+        pose_vex(l, ent, mut poses, age, head_x, head_y)
+        let (vx, vy) = if (ent.mob_flags & 0x01u8) != 0u8 { (VEX_CHARGING_X, VEX_CHARGING_Y) } else { (ENTITY_SHEET_VEX_X, ENTITY_SHEET_VEX_Y) }
+        return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, one, none), poses, model_sheet(vx, vy, 32u32, 32u32), sky8, 255u8))
+    }
+    if et == ENTITY_TYPE_GUARDIAN || et == ENTITY_TYPE_ELDER_GUARDIAN {
+        let l = MODEL_GUARDIAN
+        let poses = model_poses(l)
+        turn_part(l, mut poses, "head", head_x, head_y, 0.0f32)
+        // `Guardian.aiStep`'s `clientSideSpikesAnimation`: from nothing it stands out six hundredths of what is left
+        // each tick while still, is drawn in while moving, and flickers at random out of water. `getSpikeOffset`
+        // pulls each spike in by 0.55 of what is missing.
+        // A dead one stops where it was.
+        let ticks: f32 = age - 1.0f32 - (if ent.dead { ent.death_ticks.to_f32() } else { 0.0f32 })
+        let out: f32 = if ticks < 1.0f32 || (wet && ent.walk_speed > 0.00001f32) { 0.0f32 }
+            else if wet { 1.0f32 - std.f32.pow(0.94f32, ticks) }
+            else {
+                let drawn = std.f32.sin((ticks + ent.entity_id.to_u32().to_f32()) * 12.9898f32) * 43758.547f32
+                drawn - std.f32.floor(drawn)
+            }
+        let withdrawn = (1.0f32 - out) * 0.55f32
+        for i in 0i64..12i64 {
+            let at = model_part(l, "spike$i")
+            let p = poses[at]
+            let rest = 1.0f32 + model_cos(i.to_f32()) * 0.01f32
+            let now = 1.0f32 + model_cos(age * 1.5f32 + i.to_f32()) * 0.01f32 - withdrawn
+            p.x = p.x / rest * now; p.y = 16.0f32 + (p.y - 16.0f32) / rest * now; p.z = p.z / rest * now
+            poses[at] = p
+        }
+        let elder = et == ENTITY_TYPE_ELDER_GUARDIAN
+        let grown: f32 = if elder { 2.35f32 } else { 1.0f32 }
+        let (sx, sy) = if elder { (ENTITY_SHEET_ELDER_GUARDIAN_X, ENTITY_SHEET_ELDER_GUARDIAN_Y) } else { (ENTITY_SHEET_GUARDIAN_X, ENTITY_SHEET_GUARDIAN_Y) }
+        return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, (grown, grown, grown), none), poses, model_sheet(sx, sy, 64u32, 64u32), sky8, blk8))
+    }
+    if et == ENTITY_TYPE_STRIDER {
+        let l = MODEL_STRIDER
+        let poses = model_poses(l)
+        // `StriderModel.setupAnim`: it rocks and bobs as it walks, its legs lifting by turns.
+        let g = gait(ent)
+        let amount = std.f32.min(g.amount, 0.25f32)
+        let step = g.swing * 1.5f32 * 0.5f32
+        let ridden = (ent.stance & 0x10u8) != 0u8
+        turn_part(l, mut poses, "body", if ridden { 0.0f32 } else { head_x }, if ridden { 0.0f32 } else { head_y }, 0.1f32 * model_sin(g.swing * 1.5f32) * 4.0f32 * amount)
+        place_part(l, mut poses, "body", 0.0f32, 2.0f32 - 2.0f32 * model_cos(g.swing * 1.5f32) * 2.0f32 * amount, 0.0f32)
+        for (name, way) in [("left_leg", 1.0f32), ("right_leg", -1.0f32)] {
+            turn_part(l, mut poses, name, way * model_sin(step) * 2.0f32 * amount, 0.0f32, way * 0.17453292f32 * model_cos(step) * amount)
+            let p = poses[model_part(l, name)]
+            place_part(l, mut poses, name, p.x, 8.0f32 - way * 2.0f32 * model_sin(step) * 2.0f32 * amount, p.z)
+        }
+        let swing = model_cos(g.swing * 1.5f32 + pi) * amount
+        let bristles: [(str, f32, f32, f32, f32)] = [
+            ("right_bottom_bristle", -1.2217305f32, 1.3f32, -0.4f32, 0.05f32),
+            ("right_middle_bristle", -1.134464f32, 1.2f32, 0.2f32, 0.1f32),
+            ("right_top_bristle", -0.87266463f32, 0.6f32, 0.4f32, 0.1f32),
+            ("left_top_bristle", 0.87266463f32, 0.6f32, 0.4f32, 0.1f32),
+            ("left_middle_bristle", 1.134464f32, 1.2f32, 0.2f32, 0.1f32),
+            ("left_bottom_bristle", 1.2217305f32, 1.3f32, -0.4f32, 0.05f32),
+        ]
+        for i in 0u64..bristles.len() {
+            let (name, lean, loose, pace, reach) = bristles[i]
+            let p = poses[model_part(l, name)]
+            turn_part(l, mut poses, name, p.xr, p.yr, lean + swing * loose + reach * model_sin(age * pace))
+        }
+        // A cold strider shakes and pales (`StriderRenderer.getTextureLocation` & `isShaking`).
+        let cold = (ent.villager_prof & 0x04u8) != 0u8
+        if cold { yaw += model_cos((age - 1.0f32) * 3.25f32) * pi * 0.4f32 }
+        let size: f32 = if ent.baby { 0.5f32 } else { 1.0f32 }
+        let root = model_root(ent, yaw, 0.0f32, (size, size, size), none)
+        let skin = if cold { model_sheet(ENTITY_SHEET_STRIDER_COLD_X, ENTITY_SHEET_STRIDER_COLD_Y, 64u32, 128u32) } else { model_sheet(ENTITY_SHEET_STRIDER_X, ENTITY_SHEET_STRIDER_Y, 64u32, 128u32) }
+        let q = render_model(mut verts, mut inds, l, root, poses, skin, sky8, blk8)
+        if (ent.villager_prof & 0x01u8) != 0u8 {
+            q += render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_STRIDER_SADDLE_X, ENTITY_SHEET_STRIDER_SADDLE_Y, 64u32, 128u32), sky8, blk8)
+        }
+        return .Some(q)
+    }
+    if et == ENTITY_TYPE_HOGLIN || et == ENTITY_TYPE_ZOGLIN {
+        let l = MODEL_HOGLIN
+        let poses = model_poses(l)
+        let g = gait(ent)
+        let ear = g.amount * model_sin(g.swing)
+        for (name, lean) in [("right_ear", -0.6981317f32 - ear), ("left_ear", 0.6981317f32 + ear)] {
+            let p = poses[model_part(l, name)]
+            turn_part(l, mut poses, name, p.xr, p.yr, lean)
+        }
+        // `Hoglin.getAttackAnimationRemainingTicks`: ten ticks of tossing its head up and back.
+        let left = if ent.event_kind == ENTITY_EVENT_ATTACK { std.f32.max(10.0f32 - (ent.age - ent.event_at).to_f32(), 0.0f32) } else { 0.0f32 }
+        let toss = if left == 0.0f32 { 0.0f32 } else { 1.0f32 - std.f32.abs(10.0f32 - 2.0f32 * left) / 10.0f32 }
+        turn_part(l, mut poses, "head", 0.87266463f32 + toss * (-0.34906587f32 - 0.87266463f32), head_y, 0.0f32)
+        let head = poses[model_part(l, "head")]
+        place_part(l, mut poses, "head", head.x, 2.0f32, head.z)
+        let mane = poses[model_part(l, "mane")]
+        place_part(l, mut poses, "mane", mane.x, mane.y, -7.0f32)
+        let front = model_cos(g.swing) * 1.2f32 * g.amount
+        let other = -front
+        for (name, x) in [("right_front_leg", front), ("left_front_leg", other), ("right_hind_leg", other), ("left_hind_leg", front)] {
+            turn_part(l, mut poses, name, x, 0.0f32, 0.0f32)
+        }
+        let (sx, sy) = if et == ENTITY_TYPE_HOGLIN { (ENTITY_SHEET_HOGLIN_X, ENTITY_SHEET_HOGLIN_Y) } else { (ENTITY_SHEET_ZOGLIN_X, ENTITY_SHEET_ZOGLIN_Y) }
+        let root = model_root(ent, yaw, 0.0f32, one, none)
+        let sheet = model_sheet(sx, sy, 128u32, 64u32)
+        if !ent.baby { return .Some(render_model(mut verts, mut inds, l, root, poses, sheet, sky8, blk8)) }
+        // A young one tosses a lower head, its mane set back.
+        let raised = poses[model_part(l, "head")]
+        place_part(l, mut poses, "head", raised.x, 2.0f32 + toss * 3.0f32, raised.z)
+        let back = poses[model_part(l, "mane")]
+        place_part(l, mut poses, "mane", back.x, back.y, -3.0f32)
+        return .Some(young_model(mut verts, mut inds, l, root, "head", 1.9f32, 8.0f32, 6.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8))
+    }
+    if et == ENTITY_TYPE_GHAST {
+        let l = MODEL_GHAST
+        let poses = model_poses(l)
+        for i in 0i64..9i64 { turn_part(l, mut poses, "tentacle$i", 0.2f32 * model_sin(age * 0.3f32 + i.to_f32()) + 0.4f32, 0.0f32, 0.0f32) }
+        return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, (4.5f32, 4.5f32, 4.5f32), none), poses, if (ent.mob_flags & 0x01u8) != 0u8 { model_sheet(GHAST_SHOOTING_X, GHAST_SHOOTING_Y, 64u32, 32u32) } else { model_sheet(ENTITY_SHEET_GHAST_X, ENTITY_SHEET_GHAST_Y, 64u32, 32u32) }, sky8, blk8))
+    }
+    if et == ENTITY_TYPE_MAGMA_CUBE {
+        let grown = ent.size.to_f32()
+        if ent.size == 0 { return .Some(0u64) }
+        let (across, up) = squished(ent, grown)
+        let root = model_root(ent, yaw, 0.0f32, (grown * across, grown * up, grown * across), none)
+        // `LavaSlimeModel.prepareMobModel`: stretched, its slices draw apart.
+        let poses = model_poses(MODEL_MAGMA_CUBE)
+        let apart = std.f32.max(ent.squish, 0.0f32)
+        for i in 0i64..8i64 {
+            let p = poses[model_part(MODEL_MAGMA_CUBE, "cube$i")]
+            place_part(MODEL_MAGMA_CUBE, mut poses, "cube$i", p.x, p.y - (4i64 - i).to_f32() * apart * 1.7f32, p.z)
+        }
+        return .Some(render_model(mut verts, mut inds, MODEL_MAGMA_CUBE, root, poses, model_sheet(ENTITY_SHEET_MAGMA_CUBE_X, ENTITY_SHEET_MAGMA_CUBE_Y, 64u32, 32u32), sky8, 255u8))
+    }
+    if et == ENTITY_TYPE_WITHER {
+        let l = MODEL_WITHER
+        let poses = model_poses(l)
+        pose_wither(l, mut poses, ent, age)
+        // `WitherBossRenderer`: newly summoned it is smaller and wears its blue skin, blinking as it ends.
+        let shielded = if ent.variant > 0 { ent.variant } else { 0 }
+        let blue = shielded > 80 || (shielded > 0 && (shielded / 5) % 2 != 1)
+        let sheet = if blue { model_sheet(WITHER_SHIELDED_X, WITHER_SHIELDED_Y, 64u32, 64u32) }
+            else { model_sheet(ENTITY_SHEET_WITHER_X, ENTITY_SHEET_WITHER_Y, 64u32, 64u32) }
+        return .Some(render_model(mut verts, mut inds, l, wither_root(ent), poses, sheet, sky8, 255u8))
+    }
+    if et == ENTITY_TYPE_SHULKER {
+        let l = MODEL_SHULKER
+        let poses = model_poses(l)
+        let open = (0.5f32 + ent.item_state.to_f32() * 0.01f32) * pi
+        let bob = if open > pi { model_sin(age * 0.1f32) * 0.7f32 } else { 0.0f32 }
+        place_part(l, mut poses, "lid", 0.0f32, 16.0f32 + model_sin(open) * 8.0f32 + bob, 0.0f32)
+        let lift = -1.0f32 + model_sin(open)
+        if ent.item_state > 30 { turn_part(l, mut poses, "lid", 0.0f32, lift * lift * lift * lift * pi * 0.125f32, 0.0f32) }
+        turn_part(l, mut poses, "head", head_x, (ent.head_yaw_deg - 180.0f32) * d2r, 0.0f32)
+        // `ShulkerModel`: an invisible one is only its head.
+        if ent.invisible { hide_part(l, mut poses, "base"); hide_part(l, mut poses, "lid") }
+        let dyed = ent.villager_prof >= 1u8 && ent.villager_prof <= 16u8
+        let sx = if dyed { (ent.villager_prof - 1u8).to_u32() * 64u32 } else { ENTITY_SHEET_SHULKER_X }
+        let sy = if dyed { ENTITY_SHEET_SHULKER_DYED_Y } else { ENTITY_SHEET_SHULKER_Y }
+        // A shulker's body never turns, and `ShulkerRenderer.setupRotations` puts it half round from other mobs.
+        return .Some(render_model(mut verts, mut inds, l, shulker_root(ent), poses, model_sheet(sx, sy, 64u32, 64u32), sky8, blk8))
+    }
+    if et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE || et == ENTITY_TYPE_ZOMBIFIED_PIGLIN {
+        let (l, sx, sy) = if et == ENTITY_TYPE_PIGLIN { (MODEL_PIGLIN, ENTITY_SHEET_PIGLIN_X, ENTITY_SHEET_PIGLIN_Y) }
+            else if et == ENTITY_TYPE_PIGLIN_BRUTE { (MODEL_PIGLIN_BRUTE, ENTITY_SHEET_PIGLIN_BRUTE_X, ENTITY_SHEET_PIGLIN_BRUTE_Y) }
+            else { (MODEL_ZOMBIFIED_PIGLIN, ENTITY_SHEET_ZOMBIFIED_PIGLIN_X, ENTITY_SHEET_ZOMBIFIED_PIGLIN_Y) }
+        let poses = model_poses(l)
+        pose_piglin(l, mut poses, ent, age, gait(ent), head_x, head_y, et == ENTITY_TYPE_ZOMBIFIED_PIGLIN, ent.aggressive, attack_time(ent))
+        let root = model_root(ent, yaw, 0.0f32, one, none)
+        let sheet = model_sheet(sx, sy, 64u32, 64u32)
+        if !ent.baby { return .Some(render_model(mut verts, mut inds, l, root, poses, sheet, sky8, blk8)) }
+        return .Some(young_model(mut verts, mut inds, l, root, "head", 2.0f32, 16.0f32, 0.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8))
+    }
+    if et == ENTITY_TYPE_ALLAY {
+        // An allay lights itself.
+        let l = MODEL_ALLAY
+        let poses = model_poses(l)
+        pose_allay(l, mut poses, ent, age, gait(ent), head_x, head_y)
+        return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, one, none), poses, model_sheet(ENTITY_SHEET_ALLAY_X, ENTITY_SHEET_ALLAY_Y, 32u32, 32u32), sky8, 255u8))
+    }
+    if et == ENTITY_TYPE_ENDERMAN {
+        let l = MODEL_ENDERMAN
+        let poses = model_poses(l)
+        pose_enderman(l, mut poses, age, gait(ent), head_x, head_y, attack_time(ent), ent.item_state != STATE_AIR)
+        let root = model_root(ent, yaw, 0.0f32, one, none)
+        let q = render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_ENDERMAN_X, ENTITY_SHEET_ENDERMAN_Y, 64u32, 32u32), sky8, blk8)
+        // `EnderEyesLayer`: the model again with the eyes' texture, lit full, just proud of the skin.
+        let first = verts.len()
+        q += render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_ENDERMAN_EYES_X, ENTITY_SHEET_ENDERMAN_EYES_Y, 64u32, 32u32), 255u8, 255u8)
+        inflate_quads(mut verts, first, 0.001f32)
+        // `RenderType.eyes` takes no diffuse shade and no lightmap.
+        for i in first..verts.len() {
+            verts[i].packed_color = verts[i].packed_color | 0xff000000u32
+            verts[i].packed_meta = verts[i].packed_meta | 128u32
+        }
+        return .Some(q)
+    }
+    if et == ENTITY_TYPE_WARDEN {
+        let l = MODEL_WARDEN
+        let poses = model_poses(l)
+        pose_warden(l, ent, mut poses, age, head_x, head_y)
+        return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, one, none), poses, model_sheet(ENTITY_SHEET_WARDEN_X, ENTITY_SHEET_WARDEN_Y, 128u32, 128u32), sky8, blk8))
+    }
+    if et == ENTITY_TYPE_SQUID || et == ENTITY_TYPE_GLOW_SQUID {
+        let glow = et == ENTITY_TYPE_GLOW_SQUID
+        let l = if glow { MODEL_GLOW_SQUID } else { MODEL_SQUID }
+        let (sx, sy) = if glow { (ENTITY_SHEET_GLOW_SQUID_X, ENTITY_SHEET_GLOW_SQUID_Y) } else { (ENTITY_SHEET_SQUID_X, ENTITY_SHEET_SQUID_Y) }
+        // `SquidRenderer.setupRotations`: turned about a point half a block up, then lowered 1.2.
+        let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.5f32, ent.z.to_f32())
+            .mul(Pose4.rot_y((180.0f32 - yaw) * d2r))
+            .mul(Pose4.rot_x(squid_pitch(age) * d2r))
+            .mul(Pose4.translation(0.0f32, -1.2f32, 0.0f32))
+            .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
+            .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
+        // `Squid.aiStep` out of water: the arms open with `tentacleMovement`, which a client stops at a full turn.
+        let ticks = age - 1.0f32
+        let moved = std.f32.min(0.13333334f32 * ticks, 6.2831855f32)
+        let opened = model_sin(moved)
+        let angle = (if opened < 0.0f32 { -opened } else { opened }) * pi * 0.25f32
+        let poses = model_poses(l)
+        for i in 0i64..8i64 { turn_part(l, mut poses, "tentacle$i", angle, poses[model_part(l, "tentacle$i")].yr, 0.0f32) }
+        // `GlowSquidRenderer.getBlockLightLevel`: full light of its own, gone for a while after a hit.
+        let shine = std.f32.min(std.f32.max(15.0f32 * (1.0f32 - ent.dark_ticks.to_f32() / 10.0f32), 0.0f32), 15.0f32)
+        let own = vanilla_light_to_u8(std.f32.floor(shine))
+        return .Some(render_model(mut verts, mut inds, l, root, poses, model_sheet(sx, sy, 64u32, 32u32), sky8, if glow && own > blk8 { own } else { blk8 }))
+    }
+    // `append_breeze_mesh` draws all of a breeze.
+    if et == ENTITY_TYPE_BREEZE { return .Some(0u64) }
+    if is_big_model(et) { return .Some(emit_big_model(mut verts, mut inds, ent, sky8, blk8)) }
+    if is_villager_model(et) { return .Some(emit_villager_model(mut verts, mut inds, ent, age, sky8, blk8)) }
+    if is_small_model(et) { return .Some(emit_small_model(mut verts, mut inds, ent, age, wet, sky8, blk8)) }
+    if is_farm_model(et) { return .Some(emit_farm_model(mut verts, mut inds, ent, age, sky8, blk8)) }
+    emit_animal_model(mut verts, mut inds, ent, age, wet, sky8, blk8)
+}
+
+/// The warden's five `WardenEmissiveLayer`s, each the parts it names drawn again, blended and lit full: the
+/// bioluminescent patches, two sets of spots that brighten by turns, the tendrils as they shiver and the heart as it
+/// beats. One as faint as nothing is left out.
+/// @derived net/minecraft/client/renderer/entity/WardenRenderer & layers/WardenEmissiveLayer.render & Warden.getTendrilAnimation & getHeartAnimation
+pub fn emit_warden_glow(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, part: f32) -> u64 {
+    let d2r: f32 = 0.0174532925f32
+    let l = MODEL_WARDEN
+    let poses = model_poses(l)
+    pose_warden(l, ent, mut poses, age, ent.pitch_deg * d2r, (ent.head_yaw_deg - ent.yaw_deg) * d2r)
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+    let limbs: [str] = ["head", "left_arm", "right_arm", "left_leg", "right_leg"]
+    let spotted: [str] = ["body", "head", "left_arm", "right_arm", "left_leg", "right_leg"]
+    let tendrils: [str] = ["left_tendril", "right_tendril"]
+    let body: [str] = ["body"]
+    // Ten ticks' shiver from the event, ten from each beat.
+    let since = ent.age + 1u32 - ent.tendril_at
+    let shiver = if ent.tendril_at == 0u32 || since > 10u32 { 0.0f32 }
+        else { std.f32.min((11.0f32 - since.to_f32() - part) / 10.0f32, 1.0f32) }
+    let beaten = ent.age - ent.heart_at
+    let beat = if ent.heart_at == 0u32 || beaten > 9u32 { 0.0f32 } else { (10.0f32 - beaten.to_f32() - part) / 10.0f32 }
+    let slow = age * 0.045f32
+    let q = emit_warden_layer(mut verts, mut inds, root, poses, limbs, ENTITY_SHEET_WARDEN_GLOW_X, ENTITY_SHEET_WARDEN_GLOW_Y, 1.0f32)
+    q += emit_warden_layer(mut verts, mut inds, root, poses, spotted, WARDEN_SPOTS_1_X, WARDEN_SPOTS_1_Y, std.f32.max(0.0f32, model_cos(slow) * 0.25f32))
+    q += emit_warden_layer(mut verts, mut inds, root, poses, spotted, WARDEN_SPOTS_2_X, WARDEN_SPOTS_2_Y, std.f32.max(0.0f32, model_cos(slow + 3.1415927f32) * 0.25f32))
+    q += emit_warden_layer(mut verts, mut inds, root, poses, tendrils, ENTITY_SHEET_WARDEN_X, ENTITY_SHEET_WARDEN_Y, shiver)
+    q += emit_warden_layer(mut verts, mut inds, root, poses, body, WARDEN_HEART_X, WARDEN_HEART_Y, beat)
+    q
+}
+
+/// One of them, a thousandth of a block off the skin it lies on; each draws over the one before.
+priv fn emit_warden_layer(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, root: Pose4, poses: Vec<ModelPose>, names: [str],
+    sheet_x: u32, sheet_y: u32, opacity: f32,
+) -> u64 {
+    let alpha = (opacity * 255.0f32).to_i32()
+    if alpha <= 0 { return 0u64 }
+    let l = MODEL_WARDEN
+    let lit = only_parts(l, poses.clone(), names)
+    let first = verts.len()
+    let q = render_model(mut verts, mut inds, l, root, lit, model_sheet(sheet_x, sheet_y, 128u32, 128u32), 255u8, 255u8)
+    inflate_quads(mut verts, first, 0.001f32)
+    if alpha < 255 {
+        for i in first..verts.len() {
+            let v = verts[i]
+            v.tile_id = OPACITY_TILE + alpha.to_u32()
+            verts[i] = v
+        }
+    }
+    q
+}
+
+/// `VexModel.setupAnim`.
+priv fn pose_vex(l: u64, ent: RemoteEntity, mut poses: Vec<ModelPose>, age: f32, head_x: f32, head_y: f32) {
+    let pi: f32 = 3.1415927f32
+    let d2r: f32 = 0.0174532925f32
+    let arm = pi / 5.0f32 + model_cos(age * 5.5f32 * d2r) * 0.1f32
+    let wing = 1.0995574f32 + model_cos(age * 45.836624f32 * d2r) * d2r * 16.2f32
+    turn_part(l, mut poses, "head", head_x, head_y, 0.0f32)
+    turn_part(l, mut poses, "body", 0.15707964f32, 0.0f32, 0.0f32)
+    turn_part(l, mut poses, "right_arm", 0.0f32, 0.0f32, arm)
+    turn_part(l, mut poses, "left_arm", 0.0f32, 0.0f32, -arm)
+    turn_part(l, mut poses, "left_wing", 0.47123888f32, wing, -0.47123888f32)
+    turn_part(l, mut poses, "right_wing", 0.47123888f32, -wing, 0.47123888f32)
+    // `isCharging`: the body level, and the arms out in front or what they hold raised over the head.
+    if (ent.mob_flags & 0x01u8) == 0u8 { return }
+    turn_part(l, mut poses, "body", 0.0f32, 0.0f32, 0.0f32)
+    let out = model_cos(age * 5.5f32 * d2r) * 0.1f32
+    if ent.main_item == 0u16 && ent.off_item == 0u16 {
+        turn_part(l, mut poses, "right_arm", -1.2217305f32, 0.2617994f32, -0.47123888f32 - out)
+        turn_part(l, mut poses, "left_arm", -1.2217305f32, -0.2617994f32, 0.47123888f32 + out)
+        return
+    }
+    if ent.main_item != 0u16 { turn_part(l, mut poses, "right_arm", 3.6651914f32, 0.2617994f32, -0.47123888f32 - out) }
+    if ent.off_item != 0u16 { turn_part(l, mut poses, "left_arm", 3.6651914f32, -0.2617994f32, 0.47123888f32 + out) }
+}
+
+fn part_frame(at: Pose4, p: ModelPose) -> Pose4 {
+    at.apply_model_part(p.x, p.y, p.z, p.xr, p.yr, p.zr)
+}
+
+/// `AllayModel.translateToHand` and `VexModel.translateToHand`: both hold things far smaller than a man's arm would.
+/// @derived net/minecraft/client/model/AllayModel.translateToHand & VexModel.translateToHand
+pub fn small_hand_frame(ent: RemoteEntity, age: f32, left: bool) -> Pose4 {
+    let d2r: f32 = 0.0174532925f32
+    let head_y = (ent.head_yaw_deg - ent.yaw_deg) * d2r
+    let head_x = ent.pitch_deg * d2r
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+    if ent.entity_type == ENTITY_TYPE_ALLAY {
+        let l = MODEL_ALLAY
+        let poses = model_poses(l)
+        pose_allay(l, mut poses, ent, age, gait(ent), head_x, head_y)
+        let arm = poses[model_part(l, "right_arm")]
+        return part_frame(part_frame(root, poses[1u64]), poses[model_part(l, "body")])
+            .mul(Pose4.translation(0.0f32, 0.0625f32, 0.1875f32))
+            .mul(Pose4.rot_x(arm.xr))
+            .mul(Pose4.scaling(0.7f32, 0.7f32, 0.7f32))
+            .mul(Pose4.translation(0.0625f32, 0.0f32, 0.0f32))
+    }
+    let l = MODEL_VEX
+    let poses = model_poses(l)
+    pose_vex(l, ent, mut poses, age, head_x, head_y)
+    let arm = poses[model_part(l, if left { "left_arm" } else { "right_arm" })]
+    part_frame(part_frame(part_frame(root, poses[1u64]), poses[model_part(l, "body")]), arm)
+        .mul(Pose4.scaling(0.55f32, 0.55f32, 0.55f32))
+        .mul(Pose4.translation(if left { -0.046875f32 } else { 0.046875f32 }, -0.15625f32, 0.078125f32))
+}
+
+/// `DolphinCarryingItemLayer`: in the snout, which the pitch carries up or down.
+/// @derived net/minecraft/client/renderer/entity/layers/DolphinCarryingItemLayer.render
+pub fn dolphin_mouth_frame(ent: RemoteEntity) -> Pose4 {
+    let tip = std.f32.abs(ent.pitch_deg) / 60.0f32
+    let (y, z) = if ent.pitch_deg < 0.0f32 { (1.0f32 - tip * 0.5f32, -1.0f32 + tip * 0.5f32) }
+        else { (1.0f32 + tip * 0.8f32, -1.0f32 + tip * 0.2f32) }
+    model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32)).mul(Pose4.translation(0.0f32, y, z))
+}

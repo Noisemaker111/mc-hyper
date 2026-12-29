@@ -1,0 +1,56 @@
+//! What a block sounds like underfoot. The server plays these for everyone else, so the client plays its own.
+namespace voxel_client
+
+/// `#inside_step_sound_blocks`: heard in place of the block under them.
+/// @derived data/minecraft/tags/block/inside_step_sound_blocks
+priv fn steps_inside(name: str) -> bool {
+    name == "powder_snow" || name == "sculk_vein" || name == "glow_lichen" || name == "lily_pad" || name == "small_amethyst_bud" || name == "pink_petals"
+}
+
+/// `#combination_step_sound_blocks`: heard, and the block under them muffled along with them. Every carpet is one.
+/// @derived data/minecraft/tags/block/combination_step_sound_blocks
+priv fn steps_over(name: str) -> bool {
+    name.ends_with("_carpet") || name == "snow" || name == "nether_sprouts" || name == "warped_roots" || name == "crimson_roots"
+}
+
+/// Each sound of a step on `under` with `above` lying on it: its name, volume and pitch.
+/// @derived net/minecraft/world/entity/player/Player.playStepSound
+/// @derived net/minecraft/world/entity/Entity.playStepSound
+/// @derived net/minecraft/world/entity/Entity.playCombinationStepSounds
+/// @derived net/minecraft/world/entity/Entity.playMuffledStepSound
+/// @derived net/minecraft/world/entity/Entity.getPrimaryStepSoundBlockPos
+pub fn step_sounds(under: u16, above: u16) -> Vec<(str, f32, f32)> {
+    let (name, _) = vanilla_state_to_name_and_variant(above)
+    let over = steps_over(name.clone())
+    let first = block_sounds(if over || steps_inside(name) { above } else { under })
+    let out: Vec<(str, f32, f32)> = [(SOUND_EVENT_NAMES[first.step.to_u64()].clone(), first.volume * 0.15f32, first.pitch)]
+    if over { out.push(muffled_step(under)) }
+    out
+}
+
+pub fn muffled_step(under: u16) -> (str, f32, f32) {
+    let s = block_sounds(under)
+    (SOUND_EVENT_NAMES[s.step.to_u64()].clone(), s.volume * 0.05f32, s.pitch * 0.8f32)
+}
+
+/// The thud of a block landed on; air has none.
+/// @derived net/minecraft/world/entity/LivingEntity.playBlockFallSound
+pub fn fall_sound(st: u16) -> Option<(str, f32, f32)> {
+    if is_air_state(st) { return .None }
+    let s = block_sounds(st)
+    .Some((SOUND_EVENT_NAMES[s.fall.to_u64()].clone(), s.volume * 0.5f32, s.pitch * 0.75f32))
+}
+
+priv fn foot_cue(s: (str, f32, f32), feet: (f64, f64, f64)) -> SoundCue {
+    SoundCue { name: s.0.clone(), source: SOUND_PLAYERS, x: feet.0, y: feet.1, z: feet.2, volume: s.1, pitch: s.2 }
+}
+
+pub fn block_step_cues(world: VoxelWorld, x: i32, y: i32, z: i32, feet: (f64, f64, f64), mut cues: Vec<SoundCue>) {
+    let all = step_sounds(world.get_block(x, y, z), world.get_block(x, y + 1, z))
+    for i in 0u64..all.len() { cues.push(foot_cue(all[i], feet)) }
+}
+
+pub fn block_fall_cues(world: VoxelWorld, feet: (f64, f64, f64), mut cues: Vec<SoundCue>) {
+    let st = world.get_block(std.f64.floor(feet.0).to_i32(), std.f64.floor(feet.1 - (0.2f32).to_f64()).to_i32(), std.f64.floor(feet.2).to_i32())
+    if fall_sound(st) is .Some(s) { cues.push(foot_cue(s, feet)) }
+}

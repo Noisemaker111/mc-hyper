@@ -1,0 +1,499 @@
+/// Exact Amanatides-Woo 3D DDA voxel raycast, 3D wireframe block selection outline builder,
+/// and Minecraft-accurate player AABB (`0.6 x 1.8 x 0.6`) swept axis-separated physics
+/// with gravity, jump, sneak edge-guard, and double-tap Space / `F` fly toggle.
+namespace voxel_client
+
+pub const RAYCAST_REACH_BLOCKS: f32 = 4.5f32
+
+pub const PLAYER_HALF_WIDTH: f32 = 0.3f32
+pub const PLAYER_HEIGHT: f32 = 1.8f32
+
+pub const STATE_SLIME_BLOCK: u16 = 10_364u16
+pub const STATE_PACKED_ICE: u16 = 10_746u16
+pub const STATE_BLUE_ICE: u16 = 12_941u16
+pub const STATE_HONEY_BLOCK: u16 = 19_445u16
+
+/// Exact floor of a finite `f32` to signed `i32`.
+/// @derived net/minecraft/util/Mth.floor & net/minecraft/client/multiplayer/ClientLevel
+pub fn floor_f32_to_i32(v: f32) -> i32 {
+    let i: i32 = v.to_i64().to_i32()
+    if v < i.to_f32() { i - 1 } else { i }
+}
+
+/// Converts a unit cardinal normal `(nx, ny, nz)` into Minecraft 1.21.1 `Direction` face ID:
+/// `0 = -Y (Down)`, `1 = +Y (Up)`, `2 = -Z (North)`, `3 = +Z (South)`, `4 = -X (West)`, `5 = +X (East)`.
+/// @derived net/minecraft/core/Direction & net/minecraft/client/multiplayer/ClientLevel
+pub fn normal_to_mc_face(nx: i32, ny: i32, nz: i32) -> i32 {
+    if ny < 0 { return 0 }
+    if ny > 0 { return 1 }
+    if nz < 0 { return 2 }
+    if nz > 0 { return 3 }
+    if nx < 0 { return 4 }
+    if nx > 0 { return 5 }
+    1
+}
+
+/// Result of an Amanatides-Woo 3D DDA voxel raycast.
+@derive(Copy, Eq)
+pub struct RaycastHit {
+    pub bx: i32
+    pub by: i32
+    pub bz: i32
+    pub nx: i32
+    pub ny: i32
+    pub nz: i32
+    pub face_id: i32
+    pub state_id: u16
+    pub dist: f32
+    pub cursor_x: f32
+    pub cursor_y: f32
+    pub cursor_z: f32
+}
+
+/// The first block whose aimed shape a ray from `origin` along `dir` meets within `max_dist`.
+/// @derived net/minecraft/world/level/BlockGetter.clip
+pub fn raycast_world(
+    world: VoxelWorld,
+    reg: BakedRegistry,
+    origin: math.Vec3,
+    dir: math.Vec3,
+    max_dist: f32,
+) -> Option<RaycastHit> {
+    let d = dir.normalize_or_zero()
+    if d.x * d.x + d.y * d.y + d.z * d.z < 1e-6f32 || max_dist <= 0.0f32 { return .None }
+    let from: [f64; 3] = [origin.x.to_f64(), origin.y.to_f64(), origin.z.to_f64()]
+    let reach = max_dist.to_f64()
+    let to: [f64; 3] = [from[0u64] + d.x.to_f64() * reach, from[1u64] + d.y.to_f64() * reach, from[2u64] + d.z.to_f64() * reach]
+    pick_block(world, from, to)
+}
+
+/// What a player looking from `eye` picks at `reach`: vanilla's own view vector, in the floats and table sines it uses.
+/// @derived net/minecraft/world/entity/Entity.pick
+pub fn pick_seen(world: VoxelWorld, eye: [f64; 3], yaw_deg: f32, pitch_deg: f32, reach: f64) -> Option<RaycastHit> {
+    let f = pitch_deg * 0.017453292f32
+    let g = -yaw_deg * 0.017453292f32
+    let flat = table_cos(f)
+    let view: [f32; 3] = [table_sin(g) * flat, -table_sin(f), table_cos(g) * flat]
+    let to: [f64; 3] = [eye[0u64] + view[0u64].to_f64() * reach, eye[1u64] + view[1u64].to_f64() * reach, eye[2u64] + view[2u64].to_f64() * reach]
+    pick_block(world, eye, to)
+}
+
+/// Result of Vanilla 1.21.1 `GameRenderer.pick`: nearest hit (entity preferred when closer than block within entity reach).
+@derive(Copy)
+pub struct CrosshairPick {
+    pub hit_kind: u8 = 0u8 // 0 = miss, 1 = block, 2 = entity
+    pub entity_id: i32 = 0
+    pub block_x: i32 = 0
+    pub block_y: i32 = 0
+    pub block_z: i32 = 0
+    pub face: u8 = 0u8
+    pub distance: f64 = 0.0
+}
+
+/// Vanilla 1.21.1 `GameRenderer.pick`: picks the nearest block within `block_range` and nearest entity within `entity_range`.
+/// @derived net/minecraft/client/renderer/GameRenderer.pick
+pub fn game_renderer_pick(
+    world: VoxelWorld,
+    eye: [f64; 3],
+    yaw_deg: f32,
+    pitch_deg: f32,
+    block_range: f64,
+    entity_range: f64,
+    self_entity_id: i32 = -1,
+) -> CrosshairPick {
+    let reach = if block_range > entity_range { block_range } else { entity_range }
+    let blk = pick_seen(world, eye, yaw_deg, pitch_deg, reach)
+    let max_ent_dist = entity_range
+    if blk is .Some(h) {
+        if h.dist.to_f64() < max_ent_dist { max_ent_dist = h.dist.to_f64() }
+    }
+    let f = pitch_deg * 0.017453292f32
+    let g = -yaw_deg * 0.017453292f32
+    let flat = table_cos(f)
+    let dir = math.Vec3.new(table_sin(g) * flat, -table_sin(f), table_cos(g) * flat)
+    let eye_v = math.Vec3.new(eye[0u64].to_f32(), eye[1u64].to_f32(), eye[2u64].to_f32())
+    if raycast_entities(world, eye_v, dir, max_ent_dist.to_f32(), self_entity_id) is .Some(eh) {
+        return CrosshairPick { hit_kind: 2u8, entity_id: eh.entity_id, distance: eh.dist.to_f64() }
+    }
+    if blk is .Some(h) {
+        if h.dist.to_f64() <= block_range {
+            return CrosshairPick { hit_kind: 1u8, block_x: h.bx, block_y: h.by, block_z: h.bz, face: h.face_id.to_u8(), distance: h.dist.to_f64() }
+        }
+    }
+    CrosshairPick {}
+}
+
+/// Walks the cells between two points and meets each one's aimed shape, all in doubles so the place hit carries vanilla's bits.
+/// @derived net/minecraft/world/level/BlockGetter.traverseBlocks & net/minecraft/world/phys/AABB.clip
+pub fn pick_block(world: VoxelWorld, from: [f64; 3], to: [f64; 3]) -> Option<RaycastHit> {
+    let way: [f64; 3] = [to[0u64] - from[0u64], to[1u64] - from[1u64], to[2u64] - from[2u64]]
+    let length = std.f64.sqrt(way[0u64] * way[0u64] + way[1u64] * way[1u64] + way[2u64] * way[2u64])
+    let cell: [i32; 3] = [0; 3]
+    let step: [i32; 3] = [0; 3]
+    let next: [f64; 3] = [1e30, 1e30, 1e30]
+    let per: [f64; 3] = [1e30, 1e30, 1e30]
+    for a in 0u64..3u64 {
+        let low = std.f64.floor(from[a])
+        cell[a] = low.to_i64().to_i32()
+        if way[a] > 0.0 { step[a] = 1; per[a] = 1.0 / way[a]; next[a] = (low + 1.0 - from[a]) * per[a] }
+        if way[a] < 0.0 { step[a] = -1; per[a] = -1.0 / way[a]; next[a] = (from[a] - low) * per[a] }
+    }
+    for _ in 0u64..128u64 {
+        let state = world.get_block(cell[0u64], cell[1u64], cell[2u64])
+        if state != 0u16 {
+            if ray_meets(state, cell, from, way, length) is .Some(hit) { return .Some(hit) }
+        }
+        let a = if next[0u64] <= next[1u64] && next[0u64] <= next[2u64] { 0u64 } else if next[1u64] <= next[2u64] { 1u64 } else { 2u64 }
+        if next[a] > 1.0 { break }
+        cell[a] += step[a]
+        next[a] += per[a]
+    }
+    .None
+}
+
+/// Where the way from `from` first enters the aimed shape of the block in `cell`, if it does before the way ends.
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.clip
+priv fn ray_meets(state: u16, cell: [i32; 3], from: [f64; 3], way: [f64; 3], length: f64) -> Option<RaycastHit> {
+    let boxes: Vec<mc_rules.Box> = []
+    mc_rules.push_boxes(mut boxes, state.to_u32(), mc_rules.BlockPos { x: cell[0u64], y: cell[1u64], z: cell[2u64] }, true)
+    let best = 1.0
+    let side: u64 = 3u64
+    for i in 0u64..boxes.len() {
+        let b = boxes[i]
+        let within = true
+        for a in 0u64..3u64 {
+            let at = from[a] + way[a] * 0.001
+            if at < b.lo[a] || at >= b.hi[a] { within = false }
+        }
+        if within {
+            // Already inside: the face is the one the look points out of, backwards.
+            let ax = if std.f64.abs(way[1u64]) >= std.f64.abs(way[0u64]) && std.f64.abs(way[1u64]) >= std.f64.abs(way[2u64]) { 1u64 } else if std.f64.abs(way[0u64]) >= std.f64.abs(way[2u64]) { 0u64 } else { 2u64 }
+            return .Some(ray_hit_at(state, cell, from, way, length, 0.001, ax, 3u64))
+        }
+        for a in 0u64..3u64 {
+            if std.f64.abs(way[a]) <= 0.0000001 { continue }
+            let face = if way[a] > 0.0 { b.lo[a] } else { b.hi[a] }
+            let t = (face - from[a]) / way[a]
+            if t <= 0.0 || t >= best { continue }
+            let (one, two) = ((a + 1u64) % 3u64, (a + 2u64) % 3u64)
+            let p = from[one] + way[one] * t
+            let q = from[two] + way[two] * t
+            if p < b.lo[one] - 0.0000001 || p > b.hi[one] + 0.0000001 || q < b.lo[two] - 0.0000001 || q > b.hi[two] + 0.0000001 { continue }
+            best = t
+            side = a
+        }
+    }
+    if side == 3u64 { return .None }
+    .Some(ray_hit_at(state, cell, from, way, length, best, side, side))
+}
+
+priv fn ray_hit_at(state: u16, cell: [i32; 3], from: [f64; 3], way: [f64; 3], length: f64, t: f64, normal_axis: u64, on_face: u64) -> RaycastHit {
+    let n: [i32; 3] = [0; 3]
+    n[normal_axis] = if way[normal_axis] > 0.0 { -1 } else { 1 }
+    let put: [f32; 3] = [0.0f32; 3]
+    for a in 0u64..3u64 { put[a] = (from[a] + way[a] * t - cell[a].to_f64()).to_f32() }
+    RaycastHit {
+        bx: cell[0u64], by: cell[1u64], bz: cell[2u64],
+        nx: n[0u64], ny: n[1u64], nz: n[2u64],
+        face_id: normal_to_mc_face(n[0u64], n[1u64], n[2u64]),
+        state_id: state,
+        dist: (t * length).to_f32(),
+        cursor_x: put[0u64], cursor_y: put[1u64], cursor_z: put[2u64],
+    }
+}
+
+/// Emits one quad of a block selection outline edge beam.
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderHitOutline
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderShape
+priv fn push_beam_quad(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    p0: (f32, f32, f32),
+    p1: (f32, f32, f32),
+    p2: (f32, f32, f32),
+    p3: (f32, f32, f32),
+) {
+    let base: u32 = verts.len().to_u32()
+    let col = pack_vertex_color(255u8, 255u8, 255u8, 1.0f32)
+    let meta = pack_vertex_meta(0u32, PASS_OPAQUE, true, 255u8, 0u8)
+    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: 0.0f32, v: 0.0f32, tile_id: TILE_OUTLINE, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: 0.0f32, v: 1.0f32, tile_id: TILE_OUTLINE, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: 1.0f32, v: 1.0f32, tile_id: TILE_OUTLINE, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: 1.0f32, v: 0.0f32, tile_id: TILE_OUTLINE, packed_color: col, packed_meta: meta })
+    inds.push(base)
+    inds.push(base + 1u32)
+    inds.push(base + 2u32)
+    inds.push(base)
+    inds.push(base + 2u32)
+    inds.push(base + 3u32)
+}
+
+/// Where the outline is seen from: line width is fixed on screen, so the geometry follows the camera.
+@derive(Copy)
+pub struct OutlineView {
+    pub eye: math.Vec3
+    pub forward: math.Vec3
+    /// World units one screen pixel covers at unit depth.
+    pub pixel: f32
+    /// `RenderStateShard.LineStateShard`: `max(2.5, width / 1920 * 2.5)` pixels.
+    pub line_px: f32
+}
+
+pub fn OutlineView.of(cam: Camera, width: u32, height: u32) -> OutlineView {
+    let scaled = width.to_f32() / 1920.0f32 * 2.5f32
+    OutlineView {
+        eye: cam.position,
+        forward: cam.forward(),
+        pixel: 2.0f32 * std.f32.sin(cam.fov_y_rad * 0.5f32) / std.f32.cos(cam.fov_y_rad * 0.5f32) / height.to_f32(),
+        line_px: if scaled > 2.5f32 { scaled } else { 2.5f32 },
+    }
+}
+
+/// One edge as a camera-facing ribbon, pulled `1/256` toward the eye so the faces it lies on do not hide it.
+/// @derived net/minecraft/client/renderer/RenderStateShard$LayeringStateShard.VIEW_OFFSET_Z_LAYERING & shaders/core/rendertype_lines.vsh
+pub fn push_outline_edge(mut verts: Vec<Vertex>, mut inds: Vec<u32>, view: OutlineView, a: math.Vec3, b: math.Vec3) {
+    let near: f32 = 0.996_093_75f32
+    let dx = b.x - a.x; let dy = b.y - a.y; let dz = b.z - a.z
+    let ax = a.x - view.eye.x; let ay = a.y - view.eye.y; let az = a.z - view.eye.z
+    let sx = dy * az - dz * ay; let sy = dz * ax - dx * az; let sz = dx * ay - dy * ax
+    let len = std.f32.sqrt(sx * sx + sy * sy + sz * sz)
+    if len < 0.000_001f32 { return }
+    let base: u32 = verts.len().to_u32()
+    // The line is black at 40% (`TILE_OUTLINE`).
+    let col = pack_vertex_color(255u8, 255u8, 255u8, 1.0f32)
+    let meta = pack_vertex_meta(0u32, PASS_TRANSLUCENT, true, 255u8, 0u8)
+    let ends: [math.Vec3; 4] = [a, a, b, b]
+    let sides: [f32; 4] = [-1.0f32, 1.0f32, 1.0f32, -1.0f32]
+    for i in 0u64..4u64 {
+        let px = ends[i].x - view.eye.x; let py = ends[i].y - view.eye.y; let pz = ends[i].z - view.eye.z
+        let depth = px * view.forward.x + py * view.forward.y + pz * view.forward.z
+        let half = view.line_px * 0.5f32 * view.pixel * (if depth > 0.05f32 { depth } else { 0.05f32 }) / len * sides[i]
+        verts.push(Vertex {
+            x: view.eye.x + (px + sx * half) * near, y: view.eye.y + (py + sy * half) * near, z: view.eye.z + (pz + sz * half) * near,
+            u: 0.5f32, v: 0.5f32, tile_id: TILE_OUTLINE, packed_color: col, packed_meta: meta,
+        })
+    }
+    // Both windings: back-face culling keeps exactly one.
+    let order: [u32; 12] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 2u32, 1u32, 0u32, 3u32, 2u32]
+    for i in 0u64..order.len() { inds.push(base + order[i]) }
+}
+
+/// Returns `true` if block `(bx, by, bz)` overlaps the player's `0.6 x 1.8 x 0.6` AABB.
+/// Tests whether the player AABB at `feet` intersects block `(bx, by, bz)`.
+/// @derived net/minecraft/world/phys/AABB.intersects & net/minecraft/client/multiplayer/ClientLevel
+pub fn player_aabb_intersects_block(feet: math.Vec3, bx: i32, by: i32, bz: i32) -> bool {
+    let min_x = feet.x - PLAYER_HALF_WIDTH
+    let max_x = feet.x + PLAYER_HALF_WIDTH
+    let min_y = feet.y
+    let max_y = feet.y + PLAYER_HEIGHT
+    let min_z = feet.z - PLAYER_HALF_WIDTH
+    let max_z = feet.z + PLAYER_HALF_WIDTH
+
+    let bxf = bx.to_f32()
+    let byf = by.to_f32()
+    let bzf = bz.to_f32()
+
+    max_x > bxf && min_x < bxf + 1.0f32
+        && max_y > byf && min_y < byf + 1.0f32
+        && max_z > bzf && min_z < bzf + 1.0f32
+}
+
+/// Returns `true` if any solid block in `world` overlaps the player AABB at `(cx, feet_y, cz)`.
+/// Returns `true` if `state_id` is any Vanilla 1.21.1 water level (`minecraft:water` `80..=95`).
+/// @derived net/minecraft/world/level/material/WaterFluid & net/minecraft/client/multiplayer/ClientLevel
+pub fn is_water_state(state_id: u16) -> bool {
+    state_id >= STATE_WATER && state_id <= (STATE_WATER + 15u16)
+}
+
+/// Returns `true` if `state_id` is any Vanilla 1.21.1 lava level (`minecraft:lava` `96..=111`).
+/// @derived net/minecraft/world/level/material/LavaFluid
+pub fn is_lava_state(state_id: u16) -> bool {
+    state_id >= STATE_LAVA && state_id <= (STATE_LAVA + 15u16)
+}
+
+/// Minimal solid-stone/grass + fluid-water `BakedRegistry` for self-contained physics/combat tests.
+/// @derived net/minecraft/world/level/block/Blocks
+pub fn make_minimal_physics_registry() -> BakedRegistry {
+    let solid = BakedBlockModel.air()
+    solid.is_solid_collider = true
+    solid.is_opaque_occluder = true
+    let n = STATE_HONEY_BLOCK.to_u64() + 1u64
+    let s2m: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0u64..n { s2m.push(0u16) }
+    s2m[STATE_STONE.to_u64()] = 1u16
+    s2m[STATE_GRASS_BLOCK.to_u64()] = 1u16
+    s2m[5_850u64] = 1u16
+    s2m[STATE_SLIME_BLOCK.to_u64()] = 1u16
+    s2m[STATE_HONEY_BLOCK.to_u64()] = 1u16
+    BakedRegistry {
+        beside_states: Set.new(),
+        state_to_model: s2m,
+        models: [BakedBlockModel.air(), solid],
+        elements: [],
+        biomes: BiomeColorTable.from_colormaps(.None, .None),
+        blockstates_parsed: 0u64, models_parsed: 0u64, elements_baked: 0u64,
+        variant_states_baked: 0u64,
+        tile_outline: 0u32, tile_player_head: 0u32, tile_player_body: 0u32, tile_player_legs: 0u32,
+    }
+}
+
+test "storms darken the sky, lava closes in, and screens write what the server reads" {
+    let eye = Camera.from_angles(math.Vec3.new(0.5f32, 80.0f32, 0.5f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
+    let storm = SkyMoment.clear_noon()
+    let clear_sky = frame_sky(eye, storm)
+    storm.rain_level = 1.0f32; storm.thunder_level = 1.0f32
+    let storm_sky = frame_sky(eye, storm)
+    assert storm_sky.atmo.sky_b < clear_sky.atmo.sky_b * 0.5f32 && storm_sky.light.sky_darken < clear_sky.light.sky_darken
+    // `FogRenderer.setupFog` in lava: a quarter block to one block, whatever the view distance
+    let hot = SkyMoment.clear_noon()
+    hot.eye_block = STATE_LAVA
+    let in_lava = frame_sky(eye, hot)
+    assert in_lava.fog_start == 0.25f32 && in_lava.fog_end == 1.0f32
+
+    // Wave 23: Anvil rename, Crafting recipe click, Villager trade, Sign edit & Mount screen sync
+    assert build_rename_item_payload("Excalibur").len() == 10u64
+    assert build_place_recipe_payload(1u8, "minecraft:stick", true).len() == 18u64
+    assert build_select_trade_payload(2).len() == 1u64
+    assert build_sign_update_payload(1, 64, -2, true, "Hi", "", "", "").len() == 15u64
+    let cs23 = CombatSyncState.new(); let log23: Vec<str> = []
+    let mo_b = std.bytes.Bytes.with_capacity(8u64); mc_write_varint(mut mo_b, 2); mc_write_varint(mut mo_b, 4)
+    assert apply_screen_sync_packet(S2C_MERCHANT_OFFERS, mo_b.view_of(), mut cs23, mut log23) && log23.len() == 1u64
+
+    // Wave 24: PickItem (0x20), SetBeacon (0x2E), OpenBook (0x32), SetCamera (0x52)
+    assert build_pick_item_payload(12).len() == 1u64 && build_set_beacon_payload(0, -1).len() == 3u64
+    let cam_b = std.bytes.Bytes.with_capacity(4u64); mc_write_varint(mut cam_b, 15)
+    assert apply_screen_sync_packet(S2C_SET_CAMERA, cam_b.view_of(), mut cs23, mut log23) && log23.len() == 1u64 && cs23.watches == 15
+
+    // Wave 25: SetCreativeModeSlot (0x32), PlayerLookAt (0x3F), and CommandSuggestions (0x10)
+    assert build_set_creative_slot_payload(36i16, 1, 64).len() == 6u64 && build_set_creative_slot_payload(36i16, 0, 0).len() == 3u64
+    let la_b = std.bytes.Bytes.with_capacity(32u64)
+    mc_write_varint(mut la_b, 1); mc_write_f64_be(mut la_b, 10.5); mc_write_f64_be(mut la_b, 65.0); mc_write_f64_be(mut la_b, -4.5); la_b.push_byte(0u8)
+    assert apply_screen_sync_packet(S2C_PLAYER_LOOK_AT, la_b.view_of(), mut cs23, mut log23)
+
+    // Wave 26: ClientInformation (0x0A), CommandSuggestion (0x0B), PaddleBoat (0x1F), SetEntityLink (0x59), Elytra glide
+    assert client_information_body(ClientSettings {}).len() == 13u64
+    assert build_command_suggestion_payload(1, "/tp").len() == 5u64
+    assert build_paddle_boat_payload(true, false).len() == 2u64
+
+    // Wave 28: live container click prediction (LMB, RMB half-split, Shift quick-move) & entity shared flags
+    let c28 = ContainerScreenState.new()
+    c28.player_slots[9u64] = ContainerSlotItem { item_id: 1, count: 10, enchanted: false }
+    predict_container_slot_click(mut c28, 9, 1u8, 0) // RMB half-split -> 5 carried, 5 left
+    assert c28.carried.count == 5 && c28.player_slots[9u64].count == 5
+    predict_container_slot_click(mut c28, 10, 1u8, 0) // RMB place 1 into slot 10
+    assert c28.carried.count == 4 && c28.player_slots[10u64].count == 1
+    predict_container_slot_click(mut c28, 10, 0u8, 1) // Shift+click slot 10 -> hotbar
+    assert c28.player_slots[10u64].is_empty()
+    let ef28 = std.bytes.Bytes.with_capacity(8u64); mc_write_varint(mut ef28, 7); ef28.push_byte(0u8); ef28.push_byte(0u8); ef28.push_byte(0x42u8); ef28.push_byte(0xffu8)
+    assert decode_entity_shared_flags(ef28.view_of()) is .Some((feid, fval)) && feid == 7 && fval == 0x42u8
+
+    // Wave 29: Vanilla attack cooldown, bow draw curve, armor reduction, and scoreboard packets
+    assert compute_attack_strength_scale(12.0f32, 1.6f32) >= 0.99f32 && compute_attack_strength_scale(2.0f32, 1.6f32) < 0.25f32
+    assert compute_bow_draw_power(20) == 1.0f32 && compute_bow_draw_power(10) > 0.4f32 && compute_bow_draw_power(10) < 0.45f32
+    assert compute_armor_damage_reduction(10.0f32, 20.0f32, 8.0f32) < 6.5f32
+    // Wave 30: XP curve, survival block dig-ticks, food exhaustion
+    assert xp_needed_for_next_level(0) == 7 && xp_needed_for_next_level(15) == 37 && xp_needed_for_next_level(30) == 112
+    assert compute_tool_dig_ticks(1.5f32, 8.0f32, true, 1.0f32, false, true) == 6 // diamond pick on stone
+    let f30 = 20; let sat30 = 0.0f32; let ex30 = 4.5f32
+    assert step_survival_food_exhaustion(mut f30, mut sat30, mut ex30, 2u8) && f30 == 19 && ex30 < 0.6f32
+
+    let ov_lines: Vec<str> = [
+        "[Death] Steve fell from a high place",
+    ]
+    let ov = extract_live_overlay_state(ov_lines.view_of(), true, false, false, 0.5f32)
+    assert ov.player_dead
+    let hs35 = HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 0u32, fps: 60i64,
+        pos_x: 0.0f32, pos_y: 64.0f32, pos_z: 0.0f32, visible_chunks: 1u64, loaded_chunks: 1u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: true,
+        health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.0f32, xp_level: 0,
+        chat_lines: [], slot_tool_tiles: [], container: ContainerScreenState.new(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }
+    apply_live_overlay_to_hud_state(mut hs35, ov)
+    assert !hs35.boss_bar.active
+
+    // Wave 37: S2C_PLAYER_INFO_UPDATE ServerAddress parsing
+    let (sh37, sp37) = parse_server_address("play.example.org:25570")
+    let (sh37b, sp37b) = parse_server_address("localhost")
+    assert sh37 == "play.example.org" && sp37 == 25570u16 && sh37b == "localhost" && sp37b == 25565u16
+
+    // Wave 38: Vanilla .minecraft/servers.dat NBT parser
+    let sd38 = std.bytes.Bytes.with_capacity(64u64)
+    sd38.push_byte(8u8); sd38.push_u16_be(4u16); sd38.push_bytes(std.bytes.of_str("name").view_of())
+    sd38.push_u16_be(6u16); sd38.push_bytes(std.bytes.of_str("Hyper1").view_of())
+    sd38.push_byte(8u8); sd38.push_u16_be(2u16); sd38.push_bytes(std.bytes.of_str("ip").view_of())
+    sd38.push_u16_be(15u16); sd38.push_bytes(std.bytes.of_str("127.0.0.1:25565").view_of())
+    let sv38 = parse_servers_dat_entries(sd38.view_of())
+    assert sv38.len() == 1u64 && sv38[0u64].name == "Hyper1" && sv38[0u64].addr == "127.0.0.1:25565"
+
+    // Wave 39: Entity ground contact shadow emission & chat history scrollback slicing
+    let reg39 = make_minimal_physics_registry(); reg39.tile_entity_shadow = 77u32
+    let w39 = VoxelWorld.new(); let _ = w39.set_block(4, 63, 4, STATE_STONE)
+    w39.upsert_entity(RemoteEntity { entity_id: 9, entity_type: ENTITY_TYPE_COW, x: 4.5, y: 64.0, z: 4.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8 })
+    let sh39 = ChunkMesh.empty()
+    append_entity_ground_shadows(mut sh39, w39, reg39)
+    assert sh39.greedy_quads == 1u64 && sh39.vertices.len() == 4u64 && sh39.vertices[0u64].y > 64.0f32
+    let cl39: Vec<str> = ["m1", "m2", "m3", "m4"]
+    let sl39 = slice_chat_history_window(cl39.view_of(), 1u64, 2u64)
+    assert sl39.len() == 2u64 && sl39[0u64] == "m2" && sl39[1u64] == "m3"
+
+    // Wave 40: Entity custom-name metadata (index 2), all-entity nameplate projection, & MultiplayerPickerState
+    let md40 = std.bytes.Bytes.with_capacity(32u64)
+    mc_write_varint(mut md40, 9); md40.push_byte(2u8); mc_write_varint(mut md40, 6); md40.push_byte(1u8)
+    md40.push_byte(8u8); md40.push_u16_be(6u16); md40.push_bytes(std.bytes.of_str("Bessie").view_of()); md40.push_byte(0xffu8)
+    assert apply_entity_custom_name_metadata(md40.view_of(), mut w39)
+    let cam40 = Camera.look_at(math.Vec3.new(4.5f32, 65.5f32, 8.5f32), math.Vec3.new(4.5f32, 65.0f32, 4.5f32), 1920u32, 1080u32)
+    let tags40 = project_all_entity_nameplates(w39, cam40, 1920.0f32, 1080.0f32)
+    assert tags40.len() == 1u64 && tags40[0u64].name == "Bessie"
+    let pk40 = MultiplayerPickerState { servers: [SavedServerEntry { name: "Hyper", addr: "10.0.0.5:25566" }], selected_idx: 0u64, direct_addr: "" }
+    let (ph40, pp40) = pk40.selected_target()
+    assert ph40 == "10.0.0.5" && pp40 == 25566u16 && pk40.format_hud_lines().len() == 1u64
+
+    // Wave 41 & 42: Equipped main-hand tool + armor-slot (`S2C_SET_EQUIPMENT` slots 2..5) & eye-light sampling
+    w39.upsert_entity(RemoteEntity { entity_id: 10, entity_type: ENTITY_TYPE_ZOMBIE, x: 6.5, y: 64.0, z: 4.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: (30_000u32 + TILE_ITEM_IRON_SWORD).to_u16(), villager_prof: 0u8, gear: 0x3300u16, main_item: 833u16 })
+    let eq41 = ChunkMesh.empty()
+    // Item 833 (iron sword) draws its flat sprite, as its `models/item` JSON bakes it.
+    for i in 0u64..834u64 {
+        reg39.item_tiles.push(if i == 833u64 { TILE_ITEM_IRON_SWORD } else { 0u32 })
+        reg39.item_blocks.push(0u16)
+    }
+    reg39.held_transforms.push(ItemDisplayTransform.identity())
+    reg39.held_transforms.push(ItemDisplayTransform.identity())
+    apply_entity_eye_light_and_equipment(mut eq41, w39, reg39)
+    // 30 armour quads (helmet with its hat, chestplate with both arms), then the extruded sword.
+    assert eq41.greedy_quads > 30u64 && eq41.vertices.len() > 16u64
+
+    // Wave 43: Mojang en_us.json localization key translation in chat lines
+    let lang43: Map<str, str> = Map.new()
+    lang43.insert("advancements.story.enter_the_end.title", "The End?")
+    lang43.insert("commands.setblock.success", "Changed the block")
+    lang43.insert("commands.summon.success", "Summoned new %s")
+    assert translate_chat_line("Player got [advancements.story.enter_the_end.title]", lang43) == "Player got [The End?]"
+    assert translate_chat_line("commands.setblock.success", lang43) == "Changed the block"
+    assert translate_chat_line("commands.summon.success: Ender Dragon", lang43) == "Summoned new Ender Dragon"
+
+    // Wave 46-48: Cave biomes, OverworldBiomes.calculateSkyColor, rain desaturation, crouch/jump/air physics, & 1.21.1 MenuType IDs
+    assert biome_name_to_kind("minecraft:lush_caves") == BIOME_LUSH_CAVES
+    assert biome_name_to_kind("minecraft:dripstone_caves") == BIOME_DRIPSTONE_CAVES
+    assert biome_name_to_kind("minecraft:deep_dark") == BIOME_DEEP_DARK
+    let (sr_p, sg_p, sb_p) = calculate_vanilla_sky_color(biome_temperature(BIOME_PLAINS))
+    let (sr_d, _sg_d, _sb_d) = calculate_vanilla_sky_color(biome_temperature(BIOME_DESERT))
+    assert sr_p > 0.45f32 && sr_p < 0.50f32 && sg_p > 0.63f32 && sb_p > 0.99f32 && sr_d < sr_p
+
+    assert MENU_CRAFTING == 12 && MENU_BREWING_STAND == 11 && MENU_ANVIL == 8 && MENU_HOPPER == 16
+    assert vanilla_menu_slot_count(MENU_BREWING_STAND) == 41u64 && vanilla_menu_slot_count(MENU_ANVIL) == 39u64
+    assert vanilla_menu_panel_size(MENU_HOPPER).1 == 133.0f32 && vanilla_menu_panel_size(MENU_MERCHANT).0 == 276.0f32
+    assert vanilla_menu_texture_path(MENU_ANVIL) == "assets/minecraft/textures/gui/container/anvil.png"
+
+    // Wave 50: Complete 130 EntityType hitboxes from 1.21.1/client.jar + CombatRules magic absorb & crit damage
+    let (gh_hw, gh_h) = entity_hitbox_size(45) // ghast: 4.0 x 4.0
+    let (wd_hw, wd_h) = entity_hitbox_size(116) // warden: 0.9 x 2.9
+    let (ws_hw, ws_h) = entity_hitbox_size(120) // wither_skeleton: 0.7 x 2.4
+    let (sp_hw, sp_h) = entity_hitbox_size(100) // spider: 1.4 x 0.9
+    let (pl_hw, pl_h) = entity_hitbox_size(ENTITY_TYPE_PLAYER) // player: 0.6 x 1.8
+    assert gh_hw == 2.0f32 && gh_h == 4.0f32 && wd_hw == 0.45f32 && wd_h == 2.9f32
+    assert ws_hw == 0.35f32 && ws_h == 2.4f32 && sp_hw == 0.7f32 && sp_h == 0.9f32 && pl_hw == 0.3f32 && pl_h == 1.8f32
+    assert (compute_enchant_damage_reduction(10.0f32, 16.0f32) - 3.6f32).abs() < 0.01f32
+    assert (compute_melee_attack_damage(7.0f32, 1.0f32, true) - 10.5f32).abs() < 0.01f32
+}

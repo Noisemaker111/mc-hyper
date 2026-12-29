@@ -1,0 +1,1312 @@
+/// Authentic Vanilla Minecraft 1.21.1 2D HUD geometry builder:
+///   - Official Mojang `assets/minecraft/textures/gui/sprites/hud/crosshair.png` (`15x15`)
+///   - Official Mojang `assets/minecraft/textures/gui/sprites/hud/hotbar.png` (`182x22`)
+///   - Official Mojang `assets/minecraft/textures/gui/sprites/hud/hotbar_selection.png` (`24x23`)
+///   - Official Mojang survival hearts (`heart/container.png`, `full.png`, `half.png`),
+///     hunger drumsticks (`food_empty.png`, `food_half.png`, `food_full.png`), and
+///     experience bar (`experience_bar_background.png`, `experience_bar_progress.png`)
+///   - Live bottom-left Vanilla chat overlay driven by `SystemChat` / `PlayerChat` packets
+///   - Crisp isometric 3-face block icons (and 16x16 real Mojang tool icons) inside the 9 hotbar slots
+///   - F3 debug overlay OFF by default (only drawn when explicitly toggled via F3 key or `--f3`).
+namespace voxel_client
+
+/// 32-byte 2D HUD GPU vertex matching `HUD_WGSL` in `c/wgpu_shim.c`.
+/// Convention: `uv.x < 0.0` draws flat RGBA color; `uv.x >= 0.0` samples `atlas_tex` tinted by `color`.
+@derive(Copy, Eq)
+pub struct HudVertex {
+    pub x: f32
+    pub y: f32
+    pub u: f32
+    pub v: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+pub struct HudMesh {
+    pub vertices: Vec<HudVertex>
+    pub indices: Vec<u32>
+}
+
+/// One additional active `BossEvent (0x0A)` boss bar entry (stacked at `y = 12 + idx * 19`).
+/// @derived net/minecraft/client/gui/components/BossHealthOverlay.render
+pub struct BossBarEntry {
+    pub uuid_hi: u64
+    pub uuid_lo: u64
+    pub title: str
+    pub health_frac: f32
+    pub color: i32
+    pub division: i32
+    pub flags: u8
+}
+
+/// Live Protocol 767 `BossEvent (0x0A)` boss bar state (supports multiple stacked boss bars).
+/// @derived net/minecraft/client/gui/components/BossHealthOverlay
+pub struct BossBarState {
+    pub active: bool
+    pub title: str
+    pub health_frac: f32
+    pub color: i32
+    pub division: i32
+    pub flags: u8
+    pub uuid_hi: u64 = 0u64
+    pub uuid_lo: u64 = 0u64
+    pub extra_bars: Vec<BossBarEntry> = []
+}
+
+pub fn BossBarState.none() -> BossBarState {
+    BossBarState {
+        active: false,
+        title: "",
+        health_frac: 1.0f32,
+        color: 5, // BOSS_COLOR_PURPLE
+        division: 0,
+        flags: 0u8,
+        uuid_hi: 0u64,
+        uuid_lo: 0u64,
+        extra_bars: [],
+    }
+}
+
+pub fn BossBarState.clone_snapshot(b: BossBarState) -> BossBarState {
+    let extras: Vec<BossBarEntry> = []
+    for i in 0u64..b.extra_bars.len() {
+        let e = b.extra_bars[i]
+        extras.push(BossBarEntry {
+            uuid_hi: e.uuid_hi,
+            uuid_lo: e.uuid_lo,
+            title: e.title.clone(),
+            health_frac: e.health_frac,
+            color: e.color,
+            division: e.division,
+            flags: e.flags,
+        })
+    }
+    BossBarState {
+        active: b.active,
+        title: b.title.clone(),
+        health_frac: b.health_frac,
+        color: b.color,
+        division: b.division,
+        flags: b.flags,
+        uuid_hi: b.uuid_hi,
+        uuid_lo: b.uuid_lo,
+        extra_bars: extras,
+    }
+}
+
+/// One projected floating translucent multiplayer nameplate above a remote player's head.
+pub struct NameplateTag {
+    pub screen_x: f32
+    pub screen_y: f32
+    pub dist: f32
+    pub name: str
+}
+
+/// Interactive `T` / `/` chat input bar state machine (pure Blood, cross-platform testable).
+pub struct ChatInputState {
+    pub open: bool
+    pub text: str
+    /// The line as it was when completions were asked for, and which of them stands in it; -1 for none yet.
+    pub asked: str = ""
+    pub offered: i32 = -1
+    pub shown: str = ""
+}
+
+pub fn ChatInputState.new() -> ChatInputState {
+    ChatInputState { open: false, text: "" }
+}
+
+/// Applies raw key/char control bytes from `win32_window_poll_chat` (`0x02` = open chat,
+/// `0x03` = open `/`, `0x08` = backspace, `0x0D` = submit, `0x1B` = cancel, `32..=126` = ASCII).
+/// Returns `.Some(submitted_text)` when the user presses Enter on a non-empty message.
+pub fn ChatInputState.apply_bytes(mut chat: ChatInputState, bytes: [u8]) -> Option<str> {
+    let submitted: Option<str> = .None
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == 0x02u8 {
+            chat.open = true
+            chat.text = ""
+        } else if b == 0x03u8 {
+            chat.open = true
+            chat.text = "/"
+        } else if b == 0x1bu8 {
+            chat.open = false
+            chat.text = ""
+        } else if b == 0x0du8 {
+            if chat.open {
+                let out = chat.text.trim()
+                if !out.is_empty() {
+                    submitted = .Some(out)
+                }
+                chat.open = false
+                chat.text = ""
+            }
+        } else if b == 0x08u8 {
+            if chat.open && chat.text.len() > 0u64 {
+                chat.text = chat.text[0u64..(chat.text.len() - 1u64)].clone()
+            }
+        } else if b >= 32u8 && b <= 126u8 && chat.open && chat.text.len() < 120u64 {
+            let one: Vec<u8> = [b]
+            if (try std.text.from_utf8_slice(one.view_of())) is .Ok(ch_s) {
+                chat.text.push(ch_s)
+            }
+        }
+    }
+    submitted
+}
+
+/// Puts the next of `words` into the asked line, over its `over` bytes from `at`, going round.
+/// @derived net/minecraft/client/gui/components/CommandSuggestions$SuggestionsList.useSuggestion & .cycle
+pub fn ChatInputState.complete(mut chat: ChatInputState, words: [str], at: i32, over: i32) {
+    if words.len() == 0u64 || at < 0 || over < 0 || at.to_i64().to_u64() > chat.asked.len() { return }
+    let from = at.to_i64().to_u64()
+    let to = if from + over.to_i64().to_u64() > chat.asked.len() { chat.asked.len() } else { from + over.to_i64().to_u64() }
+    chat.offered = (chat.offered + 1) % words.len().to_u32().to_i32()
+    chat.text = "${chat.asked[0u64..from]}${words[chat.offered.to_i64().to_u64()]}${chat.asked[to..chat.asked.len()]}"
+    chat.shown = chat.text.clone()
+}
+
+/// Projects all visible remote multiplayer players (`ENTITY_TYPE_PLAYER` with a resolved name)
+/// into 2D screen-space floating Vanilla nametag anchors sorted farthest-to-nearest.
+pub fn project_player_nameplates(world: VoxelWorld, cam: Camera, sw: f32, sh: f32) -> Vec<NameplateTag> {
+    let tags: Vec<NameplateTag> = []
+    let vp = cam.view_proj_matrix()
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let eid = keys[i]
+        let .Some(ent) = world.entities.lookup(eid) else { continue }
+        if ent.entity_type != ENTITY_TYPE_PLAYER { continue }
+        let .Some(pname) = world.entity_names.lookup(eid) else { continue }
+        if pname.is_empty() { continue }
+        let wx = ent.x.to_f32()
+        let wy = ent.y.to_f32() + 2.22f32
+        let wz = ent.z.to_f32()
+        let dx = wx - cam.position.x
+        let dy = wy - cam.position.y
+        let dz = wz - cam.position.z
+        let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist < 0.8f32 || dist > 64.0f32 { continue }
+        let clip = vp.mul_vec4(math.Vec4.new(wx, wy, wz, 1.0f32))
+        if clip.w <= 0.15f32 { continue }
+        let inv_w = 1.0f32 / clip.w
+        let ndc_x = clip.x * inv_w
+        let ndc_y = clip.y * inv_w
+        let ndc_z = clip.z * inv_w
+        if ndc_x < -1.05f32 || ndc_x > 1.05f32 || ndc_y < -1.05f32 || ndc_y > 1.05f32 || ndc_z < 0.0f32 || ndc_z > 1.0f32 {
+            continue
+        }
+        let sx = (ndc_x * 0.5f32 + 0.5f32) * sw
+        let sy = (0.5f32 - ndc_y * 0.5f32) * sh
+        tags.push(NameplateTag { screen_x: sx, screen_y: sy, dist, name: pname })
+    }
+    tags
+}
+
+/// A GUI pixel in window pixels.
+priv fn gui_px(v: i32, scale: f32) -> f32 { v.to_f32() * scale }
+
+/// `Entity.getTicksRequiredToFreeze`.
+pub const TICKS_TO_FREEZE: i32 = 140
+
+/// `Gui$HeartType`, as `HudState.heart_style`.
+pub const HEART_NORMAL: u8 = 0u8
+pub const HEART_POISONED: u8 = 1u8
+pub const HEART_WITHERED: u8 = 2u8
+pub const HEART_FROZEN: u8 = 3u8
+pub const HEART_ABSORBING: u8 = 4u8
+
+/// Where the full and half heart of `style` lie in the atlas.
+/// @derived net/minecraft/client/gui/Gui$HeartType.getSprite
+priv fn heart_sprites(style: u8, hardcore: bool) -> ((u32, u32), (u32, u32)) {
+    if !hardcore && style != HEART_FROZEN {
+        if style == HEART_POISONED { return ((SPRITE_HEART_POISON_FULL_X, SPRITE_HEART_POISON_FULL_Y), (SPRITE_HEART_POISON_HALF_X, SPRITE_HEART_POISON_HALF_Y)) }
+        if style == HEART_WITHERED { return ((SPRITE_HEART_WITHER_FULL_X, SPRITE_HEART_WITHER_FULL_Y), (SPRITE_HEART_WITHER_HALF_X, SPRITE_HEART_WITHER_HALF_Y)) }
+        if style == HEART_ABSORBING { return ((SPRITE_HEART_ABSORB_FULL_X, SPRITE_HEART_ABSORB_FULL_Y), (SPRITE_HEART_ABSORB_HALF_X, SPRITE_HEART_ABSORB_HALF_Y)) }
+        return ((SPRITE_HEART_FULL_X, SPRITE_HEART_FULL_Y), (SPRITE_HEART_HALF_X, SPRITE_HEART_HALF_Y))
+    }
+    // The place of the pair's full heart among the others.
+    let slot: u32 = if style == HEART_FROZEN { if hardcore { 11u32 } else { 9u32 } }
+        else if style == HEART_POISONED { 3u32 } else if style == HEART_WITHERED { 5u32 } else if style == HEART_ABSORBING { 7u32 } else { 1u32 }
+    let x = SPRITE_HEART_MORE_X + slot * 12u32
+    ((x, SPRITE_HEART_MORE_Y), (x + 12u32, SPRITE_HEART_MORE_Y))
+}
+
+/// Snapshot of live game state displayed on the 2D HUD overlay.
+pub struct HudState {
+    pub width: u32
+    pub height: u32
+    pub selected_slot: u32
+    pub fps: i64
+    pub pos_x: f32
+    pub pos_y: f32
+    pub pos_z: f32
+    pub visible_chunks: u64
+    pub loaded_chunks: u64
+    pub flying: bool
+    pub sneaking: bool
+    pub on_ground: bool
+    pub show_f3: bool
+    pub show_survival_hud: bool
+    pub is_creative: bool = false
+    pub health: f32
+    pub food: i32
+    pub armor: i32
+    pub air: i32
+    pub underwater: bool
+    pub xp_progress: f32
+    pub xp_level: i32
+    /// The ridden mob's hearts (0 on foot or in a boat), its health in half hearts, and the jump bar.
+    pub vehicle_hearts: i32 = 0
+    pub vehicle_health: i32 = 0
+    pub jump_bar: bool = false
+    pub jump_scale: f32 = 0.0f32
+    pub chat_lines: Vec<str>
+    pub chat_input_open: bool = false
+    /// Ticks each of the last `chat_ages.len()` chat lines has been up; lines without one are fresh.
+    pub chat_ages: Vec<i32> = []
+    /// The server's title, subtitle and action bar lines, and how opaque each is now.
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub title_alpha: f32 = 0.0f32
+    pub action_bar: str = ""
+    pub action_bar_alpha: f32 = 0.0f32
+    pub chat_input_text: str = ""
+    pub nameplates: Vec<NameplateTag> = []
+    pub slot_tool_tiles: Vec<u32>
+    pub container: ContainerScreenState
+    pub boss_bar: BossBarState = BossBarState.none()
+    pub cooldowns: Vec<ItemCooldown> = []
+    /// How far the portal swirl has come on.
+    pub portal_intensity: f32 = 0.0f32
+    /// How strongly nausea lays its green over the view.
+    pub nausea: f32 = 0.0f32
+    /// How long you have lain in bed, in ticks.
+    pub sleep_ticks: i32 = 0
+    /// `Gui.scopeScale`: starts at `0.5` and eases toward `1.125` each frame while scoping
+    /// (converging in f32 just below `1.125`, so `floor(gui_h * scope_scale)` stays at `404` at 720p).
+    pub scope_scale: f32 = 1.1249998f32
+    pub sidebar: Sidebar = Sidebar {}
+    /// The active effects, for which are ambient and how long each has left.
+    pub effects: MobEffectsState = MobEffectsState.empty()
+    pub heart_style: u8 = 0u8
+    /// A hardcore world's hearts have eyes.
+    pub hardcore: bool = false
+    /// How long the player has been freezing; frozen through at `TICKS_TO_FREEZE`.
+    pub ticks_frozen: i32 = 0
+    /// Who the player list shows, and the server's lines above and below it.
+    pub players: Vec<TabEntry> = []
+    pub tab_header: str = ""
+    pub tab_footer: str = ""
+    /// Hunger swaps the drumstick sprites.
+    pub hungry: bool = false
+    pub saturation: f32 = 5.0f32
+    pub absorption_hearts: i32 = 0
+    /// `DeathScreen.delayTicker`.
+    pub dead_ticks: u32 = 0u32
+    /// `generic.max_health`, in half hearts.
+    pub max_health: f32 = 20.0f32
+    /// Client ticks so far, which `Gui` seeds its HUD shaking with.
+    pub ticks: u64 = 0u64
+    pub cursor_x: f32 = -1.0f32
+    pub cursor_y: f32 = -1.0f32
+    /// Opacity of the selected-item name (`Gui.toolHighlightTimer`); 0 once it has faded.
+    pub held_name_alpha: f32 = 1.0f32
+    pub target_hit: Option<RaycastHit>
+    pub blocks_broken: u64
+    pub blocks_placed: u64
+}
+
+priv fn px_to_ndc_x(px: f32, width: f32) -> f32 {
+    (px / width) * 2.0f32 - 1.0f32
+}
+
+priv fn px_to_ndc_y(py: f32, height: f32) -> f32 {
+    1.0f32 - (py / height) * 2.0f32
+}
+
+pub fn push_solid_rect(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    let x0 = px_to_ndc_x(x, sw)
+    let y0 = px_to_ndc_y(y, sh)
+    let x1 = px_to_ndc_x(x + w, sw)
+    let y1 = px_to_ndc_y(y + h, sh)
+    let base: u32 = verts.len().to_u32()
+    verts.push(HudVertex { x: x0, y: y0, u: -1.0f32, v: -1.0f32, r, g, b, a })
+    verts.push(HudVertex { x: x0, y: y1, u: -1.0f32, v: -1.0f32, r, g, b, a })
+    verts.push(HudVertex { x: x1, y: y1, u: -1.0f32, v: -1.0f32, r, g, b, a })
+    verts.push(HudVertex { x: x1, y: y0, u: -1.0f32, v: -1.0f32, r, g, b, a })
+    inds.push(base)
+    inds.push(base + 1u32)
+    inds.push(base + 2u32)
+    inds.push(base)
+    inds.push(base + 2u32)
+    inds.push(base + 3u32)
+}
+
+/// Draws an exact pixel-aligned official Mojang sprite rectangle from the `1024x2048` atlas tinted by `(r, g, b, alpha)`.
+pub fn push_sprite_rect_tinted(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    dst_x: f32,
+    dst_y: f32,
+    dst_w: f32,
+    dst_h: f32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    alpha: f32,
+) {
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+    // Inset by 0.08 texel so GPU nearest sampling never crosses into adjacent cells
+    // (e.g. prevents '_' at ASCII 0x5F from bleeding 1px onto the top edge of 'o' at 0x6F).
+    let eps: f32 = 0.08f32
+    let u0 = (src_x.to_f32() + eps) / aw
+    let v0 = (src_y.to_f32() + eps) / ah
+    let u1 = ((src_x + src_w).to_f32() - eps) / aw
+    let v1 = ((src_y + src_h).to_f32() - eps) / ah
+
+    let x0 = px_to_ndc_x(dst_x, sw)
+    let y0 = px_to_ndc_y(dst_y, sh)
+    let x1 = px_to_ndc_x(dst_x + dst_w, sw)
+    let y1 = px_to_ndc_y(dst_y + dst_h, sh)
+    let base: u32 = verts.len().to_u32()
+    verts.push(HudVertex { x: x0, y: y0, u: u0, v: v0, r, g, b, a: alpha })
+    verts.push(HudVertex { x: x0, y: y1, u: u0, v: v1, r, g, b, a: alpha })
+    verts.push(HudVertex { x: x1, y: y1, u: u1, v: v1, r, g, b, a: alpha })
+    verts.push(HudVertex { x: x1, y: y0, u: u1, v: v0, r, g, b, a: alpha })
+    inds.push(base)
+    inds.push(base + 1u32)
+    inds.push(base + 2u32)
+    inds.push(base)
+    inds.push(base + 2u32)
+    inds.push(base + 3u32)
+}
+
+/// Draws an exact pixel-aligned official Mojang sprite rectangle from the `1024x2048` atlas.
+pub fn push_sprite_rect(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    dst_x: f32,
+    dst_y: f32,
+    dst_w: f32,
+    dst_h: f32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    alpha: f32,
+) {
+    push_sprite_rect_tinted(mut verts, mut inds, sw, sh, dst_x, dst_y, dst_w, dst_h, src_x, src_y, src_w, src_h, 1.0f32, 1.0f32, 1.0f32, alpha)
+}
+
+priv fn push_textured_tile_quad_px(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    tile_id: u32,
+    r_mul: f32,
+    g_mul: f32,
+    b_mul: f32,
+) {
+    let tx = (tile_id % ATLAS_TILES_PER_ROW).to_f32()
+    let ty = (tile_id / ATLAS_TILES_PER_ROW).to_f32()
+    let cols = (ATLAS_WIDTH / ATLAS_TILE_PX).to_f32()
+    let rows = ATLAS_HEIGHT.to_f32() / ATLAS_TILE_PX.to_f32()
+    let eps: f32 = 0.002f32
+    let u0 = (tx + eps) / cols
+    let u1 = (tx + 1.0f32 - eps) / cols
+    let v0 = (ty + eps) / rows
+    let v1 = (ty + 1.0f32 - eps) / rows
+
+    let base: u32 = verts.len().to_u32()
+    verts.push(HudVertex { x: px_to_ndc_x(p0.0, sw), y: px_to_ndc_y(p0.1, sh), u: u0, v: v0, r: r_mul, g: g_mul, b: b_mul, a: 1.0f32 })
+    verts.push(HudVertex { x: px_to_ndc_x(p1.0, sw), y: px_to_ndc_y(p1.1, sh), u: u0, v: v1, r: r_mul, g: g_mul, b: b_mul, a: 1.0f32 })
+    verts.push(HudVertex { x: px_to_ndc_x(p2.0, sw), y: px_to_ndc_y(p2.1, sh), u: u1, v: v1, r: r_mul, g: g_mul, b: b_mul, a: 1.0f32 })
+    verts.push(HudVertex { x: px_to_ndc_x(p3.0, sw), y: px_to_ndc_y(p3.1, sh), u: u1, v: v0, r: r_mul, g: g_mul, b: b_mul, a: 1.0f32 })
+    inds.push(base)
+    inds.push(base + 1u32)
+    inds.push(base + 2u32)
+    inds.push(base)
+    inds.push(base + 2u32)
+    inds.push(base + 3u32)
+}
+
+/// Draws a crisp 3-face isometric voxel block icon centered inside a Vanilla hotbar/container slot
+/// with exact Mojang `block/block.json` GUI display shading (`top=1.0`, `left=0.8`, `right=0.6`)
+/// and 2-layer grass_block side overlay compositing.
+pub fn push_iso_block_icon(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    reg: BakedRegistry,
+    state_id: u16,
+) {
+    let m = reg.model_for_state(state_id)
+    let top_tile = m.face_tile(0u32)
+    let left_tile = m.face_tile(3u32)
+    let right_tile = m.face_tile(4u32)
+    let (tr, tg, tb) = reg.biomes.tint_for_mode(BIOME_PLAINS, m.tint_mode)
+    let rf = tr.to_f32() / 255.0f32
+    let gf = tg.to_f32() / 255.0f32
+    let bf = tb.to_f32() / 255.0f32
+    let side_tinted = m.overlay_side_tile == 0u32
+    let srf = if side_tinted { rf } else { 1.0f32 }
+    let sgf = if side_tinted { gf } else { 1.0f32 }
+    let sbf = if side_tinted { bf } else { 1.0f32 }
+
+    // Exact Vanilla 1.21.1 `models/block/block.json` `display.gui`: rotation [30, 225, 0], scale [0.625, 0.625, 0.625].
+    let edge = (radius / 6.8f32) * 10.0f32
+    let dx = edge * 0.70710678f32
+    let dy = dx * 0.5f32
+    let h = edge * 0.86602540f32
+    let half_h = dy + h * 0.5f32
+
+    let top_n = (cx, cy - half_h)
+    let top_w = (cx - dx, cy - half_h + dy)
+    let top_s = (cx, cy - half_h + dy * 2.0f32)
+    let top_e = (cx + dx, cy - half_h + dy)
+
+    let bot_w = (cx - dx, cy + half_h - dy)
+    let bot_s = (cx, cy + half_h)
+    let bot_e = (cx + dx, cy + half_h - dy)
+
+    push_textured_tile_quad_px(mut verts, mut inds, sw, sh, top_n, top_w, top_s, top_e, top_tile, rf, gf, bf)
+    push_textured_tile_quad_px(mut verts, mut inds, sw, sh, top_w, bot_w, bot_s, top_s, left_tile, srf * 0.80f32, sgf * 0.80f32, sbf * 0.80f32)
+    push_textured_tile_quad_px(mut verts, mut inds, sw, sh, top_s, bot_s, bot_e, top_e, right_tile, srf * 0.60f32, sgf * 0.60f32, sbf * 0.60f32)
+    if m.overlay_side_tile != 0u32 {
+        push_textured_tile_quad_px(mut verts, mut inds, sw, sh, top_w, bot_w, bot_s, top_s, m.overlay_side_tile, rf * 0.80f32, gf * 0.80f32, bf * 0.80f32)
+        push_textured_tile_quad_px(mut verts, mut inds, sw, sh, top_s, bot_s, bot_e, top_e, m.overlay_side_tile, rf * 0.60f32, gf * 0.60f32, bf * 0.60f32)
+    }
+}
+
+/// Measures the exact pixel width of `text` rendered with Mojang's `assets/minecraft/textures/font/ascii.png`
+/// at `scale` (where `1.0` = 1 Mojang GUI pixel, `gui_scale = 3.0` on 1080p).
+/// Exact Vanilla 1.21.1 `ChatFormatting` RGB color table (`§0..§f`).
+/// @derived net/minecraft/ChatFormatting
+pub fn chat_formatting_rgb(code: u8) -> Option<(f32, f32, f32)> {
+    let rgb: i32 = match code {
+        48u8 => 0,           // '0' BLACK
+        49u8 => 170,         // '1' DARK_BLUE
+        50u8 => 43_520,      // '2' DARK_GREEN
+        51u8 => 43_690,      // '3' DARK_AQUA
+        52u8 => 11_141_120,  // '4' DARK_RED
+        53u8 => 11_141_290,  // '5' DARK_PURPLE
+        54u8 => 16_755_200,  // '6' GOLD
+        55u8 => 11_184_810,  // '7' GRAY
+        56u8 => 5_592_405,   // '8' DARK_GRAY
+        57u8 => 5_592_575,   // '9' BLUE
+        97u8 => 5_635_925,   // 'a' GREEN
+        98u8 => 5_636_095,   // 'b' AQUA
+        99u8 => 16_733_525,  // 'c' RED
+        100u8 => 16_733_695, // 'd' LIGHT_PURPLE
+        101u8 => 16_777_045, // 'e' YELLOW
+        102u8 => 16_777_215, // 'f' WHITE
+        _ => -1,
+    }
+    if rgb < 0 { return .None }
+    .Some((
+        ((rgb >> 16) & 255).to_f32() / 255.0f32,
+        ((rgb >> 8) & 255).to_f32() / 255.0f32,
+        (rgb & 255).to_f32() / 255.0f32,
+    ))
+}
+
+/// The colour a `§` code at `at` (the byte after the sign) stands for, and where the text goes on: a letter code,
+/// or `#rrggbb` for a colour with no letter.
+/// @derived net/minecraft/network/chat/TextColor.parseColor
+pub fn format_code(raw: [u8], at: u64) -> (Option<u32>, u64) {
+    if raw[at] == 35u8 && at + 7u64 <= raw.len() {
+        let rgb = 0u32
+        for i in at + 1u64..at + 7u64 {
+            let c = raw[i]
+            let digit = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else { 0u8 }
+            rgb = rgb * 16u32 + digit.to_u32()
+        }
+        return (.Some(rgb), at + 7u64)
+    }
+    if chat_formatting_rgb(raw[at]) is .Some((r, g, b)) {
+        let rgb = ((r * 255.0f32 + 0.5f32).to_i32() << 16) | ((g * 255.0f32 + 0.5f32).to_i32() << 8) | (b * 255.0f32 + 0.5f32).to_i32()
+        return (.Some(rgb.to_u32()), at + 1u64)
+    }
+    (.None, at)
+}
+
+pub fn mc_text_width(text: str, scale: f32, reg: BakedRegistry) -> f32 {
+    let raw: [u8] = text
+    let total_px: f32 = 0.0f32
+    let bold = false
+    let font = DEFAULT_FONT
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0xc2u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 0xa7u8 {
+            let code = raw[i + 2u64]
+            let (colour, past_colour) = format_code(raw, i + 2u64)
+            if colour is .Some(_) {
+                bold = false
+                i = past_colour
+                continue
+            }
+            if code == 108u8 {
+                bold = true
+            } else if code == 114u8 {
+                bold = false
+                font = DEFAULT_FONT
+            }
+            // The whole letter after the sign is the code, however many bytes it is.
+            let (named, past) = letter_at(raw, i + 2u64)
+            if font_named(named) is .Some(mark) { font = mark }
+            i = past
+            continue
+        }
+        let (letter, next) = letter_at(raw, i)
+        let adv = reg.letter(font, letter).advance
+        total_px += if bold { adv + 1.0f32 } else { adv }
+        i = next
+    }
+    std.f32.ceil(total_px) * scale
+}
+
+/// Left edge of a centred line as `GuiGraphics.drawCenteredString` places it: `guiWidth / 2 - fontWidth / 2`
+/// in whole font pixels, so an odd-width line sits on the same pixel grid as Vanilla's.
+/// @derived net/minecraft/client/gui/GuiGraphics.drawCenteredString
+pub fn centered_text_x(screen_w: f32, gui_scale: f32, text_scale: f32, text_w: f32) -> f32 {
+    let center = (screen_w / gui_scale).to_i32() / 2
+    let font_w = (text_w / text_scale + 0.5f32).to_i32()
+    center.to_f32() * gui_scale - (font_w / 2).to_f32() * text_scale
+}
+
+/// Renders authentic mixed-case Vanilla Minecraft 1.21.1 text directly from Mojang's
+/// `assets/minecraft/textures/font/ascii.png` bitmap sheet (`128x128`, 16x16 grid of 8x8 glyphs)
+/// with exact per-glyph pixel advance widths, `ChatFormatting` `§0..§f`/`§r` colors,
+/// and optional Vanilla 1px drop shadow (`0.25x` RGB at `(+1, +1)`).
+/// @derived net/minecraft/client/gui/Font & net/minecraft/ChatFormatting
+pub fn push_mc_text(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    x: f32,
+    y: f32,
+    scale: f32,
+    text: str,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    shadow: bool,
+    reg: BakedRegistry,
+) {
+    let raw: [u8] = text
+    // Vanilla `GuiGraphics.drawString(Font, String, int x, int y, ...)` always snaps to integer GUI pixels.
+    let cx = if scale >= 1.0f32 { (x / scale).to_i32().to_f32() * scale } else { x }
+    let cy = if scale >= 1.0f32 { (y / scale).to_i32().to_f32() * scale } else { y }
+    let cr = r; let cg = g; let cb = b
+    let bold = false
+    let italic = false
+    let underlined = false
+    let struck = false
+    let font = DEFAULT_FONT
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0xc2u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 0xa7u8 {
+            let code = raw[i + 2u64]
+            let (colour, past_colour) = format_code(raw, i + 2u64)
+            if colour is .Some(rgb) {
+                cr = ((rgb >> 16u32) & 255u32).to_f32() / 255.0f32; cg = ((rgb >> 8u32) & 255u32).to_f32() / 255.0f32; cb = (rgb & 255u32).to_f32() / 255.0f32
+                bold = false; italic = false; underlined = false; struck = false
+                i = past_colour
+                continue
+            }
+            if code == 108u8 { // 'l' bold
+                bold = true
+            } else if code == 109u8 { // 'm' strikethrough
+                struck = true
+            } else if code == 110u8 { // 'n' underline
+                underlined = true
+            } else if code == 111u8 { // 'o' italic
+                italic = true
+            } else if code == 114u8 { // 'r' reset
+                cr = r; cg = g; cb = b; bold = false; italic = false; underlined = false; struck = false; font = DEFAULT_FONT
+            }
+            // The whole letter after the sign is the code, however many bytes it is.
+            let (named, past) = letter_at(raw, i + 2u64)
+            if font_named(named) is .Some(mark) { font = mark }
+            i = past
+            continue
+        }
+        let (letter, next) = letter_at(raw, i)
+        i = next
+        // Where the letter is, how big it is drawn, and how far above the baseline it starts.
+        let glyph = reg.letter(font, letter)
+        let wide = if bold { glyph.advance + 1.0f32 } else { glyph.advance }
+        let up = glyph.ascent
+        // Where the letter's top stands, and for an italic one how far its ends lean: a quarter of a pixel
+        // for each it is above the line's fourth.
+        let top = cy + (7 - up).to_f32() * scale
+        let lean_top = if italic { (1.0f32 - 0.25f32 * (7 - up).to_f32()) * scale } else { 0.0f32 }
+        let lean_foot = if italic { lean_top - 0.25f32 * glyph.tall * scale } else { 0.0f32 }
+        // Everything of the shadow is behind everything of the letter, the lines through and under it too.
+        for layer in (if shadow { 0u64 } else { 1u64 })..2u64 {
+            let (off, shade) = if layer == 0u64 { (scale, 0.25f32) } else { (0.0f32, 1.0f32) }
+            // Bold is each letter drawn again a pixel along.
+            let passes: u64 = if glyph.w == 0u32 { 0u64 } else if bold { 2u64 } else { 1u64 }
+            for p in 0u64..passes {
+                let from = verts.len()
+                push_sprite_rect_tinted(
+                    mut verts, mut inds, sw, sh,
+                    cx + off + p.to_u32().to_f32() * scale, top + off, glyph.w.to_f32() * glyph.scale() * scale, glyph.tall * scale,
+                    glyph.x, glyph.y, glyph.w, glyph.h,
+                    cr * shade, cg * shade, cb * shade, a,
+                )
+                if italic { lean_quad(mut verts, from, lean_top * 2.0f32 / sw, lean_foot * 2.0f32 / sw) }
+            }
+            let left = cx + off - scale
+            let across = wide * scale + scale
+            if struck { push_solid_rect(mut verts, mut inds, sw, sh, left, cy + off + 3.5f32 * scale, across, scale, cr * shade, cg * shade, cb * shade, a) }
+            if underlined { push_solid_rect(mut verts, mut inds, sw, sh, left, cy + off + 8.0f32 * scale, across, scale, cr * shade, cg * shade, cb * shade, a) }
+        }
+        cx += wide * scale
+    }
+}
+
+/// Shifts the top edge of the sprite quad added at `from` by `top` and its foot by `foot`.
+priv fn lean_quad(mut verts: Vec<HudVertex>, from: u64, top: f32, foot: f32) {
+    // Upper left, lower left, lower right, upper right.
+    let shifts: [f32; 4] = [top, foot, foot, top]
+    for k in 0u64..4u64 {
+        let v = verts[from + k]
+        v.x = v.x + shifts[k]
+        verts[from + k] = v
+    }
+}
+
+/// Draws a flat 16x16 real Mojang item sprite tile (e.g. `iron_pickaxe.png`) centered in a hotbar slot.
+pub fn push_item_tile_icon(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    cx: f32,
+    cy: f32,
+    size_px: f32,
+    tile_id: u32,
+) {
+    push_item_tile_icon_tinted(mut verts, mut inds, sw, sh, cx, cy, size_px, tile_id, 1.0f32, 1.0f32, 1.0f32)
+}
+
+pub fn push_item_tile_icon_tinted(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    cx: f32,
+    cy: f32,
+    size_px: f32,
+    tile_id: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+) {
+    let half = size_px * 0.5f32
+    push_textured_tile_quad_px(
+        mut verts, mut inds, sw, sh,
+        (cx - half, cy - half),
+        (cx - half, cy + half),
+        (cx + half, cy + half),
+        (cx + half, cy - half),
+        tile_id,
+        r, g, b,
+    )
+}
+
+priv fn format_coord_1dp(v: f32) -> str {
+    let scaled: i64 = (v * 10.0f32).to_i64()
+    let neg = scaled < 0i64
+    let mag: i64 = if neg { -scaled } else { scaled }
+    let whole = mag / 10i64
+    let frac = mag % 10i64
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+/// Builds the authentic Vanilla Minecraft 1.21.1 2D HUD overlay using real Mojang sprites
+/// (`crosshair.png`, `hotbar.png`, `hotbar_selection.png`) and real baked block icons.
+/// F3 debug text is omitted unless `state.show_f3` is explicitly enabled.
+/// @derived net/minecraft/client/gui/Gui.render & net/minecraft/client/gui/GuiGraphics & net/minecraft/client/gui/components/BossHealthOverlay & net/minecraft/client/gui/components/ChatComponent & net/minecraft/client/gui/components/DebugScreenOverlay
+pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
+    let vertices: Vec<HudVertex> = Vec.with_capacity(512u64)
+    let indices: Vec<u32> = Vec.with_capacity(768u64)
+
+    let sw = if state.width > 0u32 { state.width.to_f32() } else { 1920.0f32 }
+    let sh = if state.height > 0u32 { state.height.to_f32() } else { 1080.0f32 }
+    // Exact integer Vanilla GUI scale: 3x on 1080p, 2x on 720p!
+    let gui_scale: f32 = if sh >= 960.0f32 { 3.0f32 } else { 2.0f32 }
+
+    // 0.5 Floating translucent Vanilla multiplayer player nametags (projected behind HUD/menus).
+    if !state.container.is_open() && state.nameplates.len() > 0u64 {
+        for ni in 0u64..state.nameplates.len() {
+            let tag = state.nameplates[ni]
+            let dist_scale: f32 = if tag.dist < 8.0f32 {
+                1.0f32
+            } else if tag.dist > 44.0f32 {
+                0.50f32
+            } else {
+                1.0f32 - ((tag.dist - 8.0f32) / 36.0f32) * 0.50f32
+            }
+            let sc = gui_scale * 0.85f32 * dist_scale
+            let text_w = mc_text_width(tag.name, sc, reg)
+            let pad_x = sc * 2.0f32
+            let pad_y = sc * 1.5f32
+            let box_w = text_w + pad_x * 2.0f32
+            let box_h = sc * 8.0f32 + pad_y * 2.0f32
+            let bx = tag.screen_x - box_w * 0.5f32
+            let by = tag.screen_y - box_h
+            push_solid_rect(mut vertices, mut indices, sw, sh, bx, by, box_w, box_h, 0.0f32, 0.0f32, 0.0f32, 0.25f32)
+            push_mc_text(mut vertices, mut indices, sw, sh, bx + pad_x, by + pad_y, sc, tag.name, 1.0f32, 1.0f32, 1.0f32, 1.0f32, false, reg)
+        }
+    }
+
+    // 1. Official Mojang `crosshair.png` (15x15) integer-centered in GUI pixels (`Gui.renderCrosshair`: `(guiW - 15) / 2, (guiH - 15) / 2`).
+    if !state.container.is_open() {
+        let ch_w = SPRITE_CROSSHAIR_W.to_f32() * gui_scale
+        let ch_h = SPRITE_CROSSHAIR_H.to_f32() * gui_scale
+        let ch_x = (((sw / gui_scale).to_i32() - SPRITE_CROSSHAIR_W.to_i32()) / 2).to_f32() * gui_scale
+        let ch_y = (((sh / gui_scale).to_i32() - SPRITE_CROSSHAIR_H.to_i32()) / 2).to_f32() * gui_scale
+        push_sprite_rect(
+            mut vertices, mut indices, sw, sh,
+            ch_x,
+            ch_y,
+            ch_w, ch_h,
+            SPRITE_CROSSHAIR_X, SPRITE_CROSSHAIR_Y, SPRITE_CROSSHAIR_W, SPRITE_CROSSHAIR_H,
+            1.0f32,
+        )
+    }
+
+    // 2. Official Mojang `hotbar.png` (182x22) bottom-centered flush at bottom of viewport (exact Vanilla layout).
+    let bar_w = SPRITE_HOTBAR_W.to_f32() * gui_scale
+    let bar_h = SPRITE_HOTBAR_H.to_f32() * gui_scale
+    let bar_x = (sw - bar_w) * 0.5f32
+    let bar_y = sh - bar_h
+    push_sprite_rect(
+        mut vertices, mut indices, sw, sh,
+        bar_x, bar_y, bar_w, bar_h,
+        SPRITE_HOTBAR_X, SPRITE_HOTBAR_Y, SPRITE_HOTBAR_W, SPRITE_HOTBAR_H,
+        1.0f32,
+    )
+
+    // 3. `hotbar_selection.png` (24x23) framing the active slot, under every slot's item and count.
+    // @derived net/minecraft/client/gui/Gui.renderItemHotbar
+    let sel = state.selected_slot % HOTBAR_SLOTS
+    let sel_x = bar_x + (sel.to_f32() * 20.0f32 - 1.0f32) * gui_scale
+    let sel_y = bar_y - 1.0f32 * gui_scale
+    push_sprite_rect(
+        mut vertices, mut indices, sw, sh,
+        sel_x, sel_y,
+        SPRITE_HOTBAR_SEL_W.to_f32() * gui_scale,
+        SPRITE_HOTBAR_SEL_H.to_f32() * gui_scale,
+        SPRITE_HOTBAR_SEL_X, SPRITE_HOTBAR_SEL_Y, SPRITE_HOTBAR_SEL_W, SPRITE_HOTBAR_SEL_H,
+        1.0f32,
+    )
+
+    // 4. Live server hotbar stacks (when synced via `ContainerSetContent` / `ContainerSetSlot`)
+    //    or default real Mojang block/tool icons inside each of the 9 hotbar slots.
+    for si in 0u32..HOTBAR_SLOTS {
+        let slot_cx = bar_x + (11.0f32 + si.to_f32() * 20.0f32) * gui_scale
+        let slot_cy = bar_y + 11.0f32 * gui_scale
+        let live_item = state.container.hotbar_item(si)
+        if !live_item.is_empty() {
+            push_slot_stack(
+                mut vertices, mut indices, sw, sh, gui_scale,
+                slot_cx, slot_cy, live_item, reg,
+            )
+            push_slot_cooldown(mut vertices, mut indices, sw, sh, gui_scale, slot_cx, slot_cy, live_item.item_id, state.cooldowns.view_of())
+        }
+    }
+
+    // The off-hand slot sits left of the hotbar while the off hand holds something.
+    // @derived net/minecraft/client/gui/Gui.renderItemHotbar
+    if state.container.has_server_inventory && state.container.player_slots.len() > 45u64 && !state.container.player_slots[45u64].is_empty() {
+        push_sprite_rect(
+            mut vertices, mut indices, sw, sh,
+            bar_x - 29.0f32 * gui_scale, sh - 23.0f32 * gui_scale,
+            SPRITE_HOTBAR_OFFHAND_W.to_f32() * gui_scale, SPRITE_HOTBAR_OFFHAND_H.to_f32() * gui_scale,
+            SPRITE_HOTBAR_OFFHAND_X, SPRITE_HOTBAR_OFFHAND_Y, SPRITE_HOTBAR_OFFHAND_W, SPRITE_HOTBAR_OFFHAND_H,
+            1.0f32,
+        )
+        push_slot_stack(
+            mut vertices, mut indices, sw, sh, gui_scale,
+            bar_x - 18.0f32 * gui_scale, bar_y + 11.0f32 * gui_scale, state.container.player_slots[45u64], reg,
+        )
+        push_slot_cooldown(mut vertices, mut indices, sw, sh, gui_scale, bar_x - 18.0f32 * gui_scale, bar_y + 11.0f32 * gui_scale, state.container.player_slots[45u64].item_id, state.cooldowns.view_of())
+    }
+
+    // 5. Authentic Vanilla Survival HUD sprites above hotbar (XP bar, 10 hearts, 10 hunger drumsticks)
+    //    driven by live `SetHealth` / `SetExperience` packets from the server!
+    if state.show_survival_hud {
+        // 5a. Official Mojang `experience_bar_background.png` + `experience_bar_progress.png` (182x5)
+        let xp_y = sh - 29.0f32 * gui_scale
+        // `renderJumpMeter` takes the experience bar's place on a saddled mount.
+        let (bg_x, bg_y, fill_x, fill_y, progress) = if state.jump_bar {
+            (SPRITE_JUMP_BG_X, SPRITE_JUMP_BG_Y, SPRITE_JUMP_FILL_X, SPRITE_JUMP_FILL_Y, state.jump_scale)
+        } else {
+            (SPRITE_XP_BG_X, SPRITE_XP_BG_Y, SPRITE_XP_FILL_X, SPRITE_XP_FILL_Y, state.xp_progress)
+        }
+        push_sprite_rect(
+            mut vertices, mut indices, sw, sh,
+            bar_x, xp_y,
+            SPRITE_XP_BG_W.to_f32() * gui_scale,
+            SPRITE_XP_BG_H.to_f32() * gui_scale,
+            bg_x, bg_y, SPRITE_XP_BG_W, SPRITE_XP_BG_H,
+            1.0f32,
+        )
+        let xp_clamped = if progress < 0.0f32 { 0.0f32 } else if progress > 1.0f32 { 1.0f32 } else { progress }
+        let fill_px = (xp_clamped * SPRITE_XP_FILL_W.to_f32() + 0.5f32).to_u32()
+        let fill_w = if fill_px > SPRITE_XP_FILL_W { SPRITE_XP_FILL_W } else { fill_px }
+        if fill_w > 0u32 {
+            push_sprite_rect(
+                mut vertices, mut indices, sw, sh,
+                bar_x, xp_y,
+                fill_w.to_f32() * gui_scale,
+                SPRITE_XP_FILL_H.to_f32() * gui_scale,
+                fill_x, fill_y, fill_w, SPRITE_XP_FILL_H,
+                1.0f32,
+            )
+        }
+
+        // 5b. Official Mojang 10 survival hearts (`heart/container.png`, `full.png`, `poisoned_*`, `withered_*`, `absorbing_*`)
+        // @derived net/minecraft/client/gui/Gui.renderHearts & Gui$HeartType.forPlayer
+        let hp_raw = (state.health + 0.5f32).to_i64().to_i32()
+        let hp = if hp_raw < 0 { 0 } else { hp_raw }
+        // `Gui$HeartType.getSprite`: the full and half heart of this player's kind, and of the golden ones,
+        // which a withered player draws withered.
+        let (full, half) = heart_sprites(state.heart_style, state.hardcore)
+        let (gold_full, gold_half) = heart_sprites(if state.heart_style == HEART_WITHERED { HEART_WITHERED } else { HEART_ABSORBING }, state.hardcore)
+        let (bg_hx, bg_hy) = if state.hardcore { (SPRITE_HEART_MORE_X, SPRITE_HEART_MORE_Y) } else { (SPRITE_HEART_BG_X, SPRITE_HEART_BG_Y) }
+        let status_y = sh - 39.0f32 * gui_scale
+        // `renderHearts`: a container for every two points of `max_health`, golden ones after them, ten to a row
+        // going up, drawn from the last to the first. At four half hearts or fewer each hops a pixel or not.
+        // @derived net/minecraft/client/gui/Gui.renderPlayerHealth & Gui.renderHearts
+        let top_health = if state.max_health > hp.to_f32() { state.max_health } else { hp.to_f32() }
+        let containers = ((top_health + 1.999f32) / 2.0f32).to_i64().to_i32()
+        let gold = if state.absorption_hearts > 0 { state.absorption_hearts } else { 0 }
+        let rows = (containers + (gold + 1) / 2 + 9) / 10
+        let row_h = if 12 - rows > 3 { 12 - rows } else { 3 }
+        // `this.random.setSeed(tickCount * 312871)` in Java's 32-bit arithmetic; hearts draw from it first, then food.
+        let low = state.ticks.wrapping_mul(312_871u64) & 0xFFFF_FFFFu64
+        let rand = JavaRandom.seeded(if low >= 0x8000_0000u64 { low | 0xFFFF_FFFF_0000_0000u64 } else { low })
+        let size_w = SPRITE_HEART_W.to_f32() * gui_scale
+        let size_h = SPRITE_HEART_H.to_f32() * gui_scale
+        let i = containers + (gold + 1) / 2
+        while i > 0 {
+            i -= 1
+            let hx = bar_x + (i % 10 * 8).to_f32() * gui_scale
+            let hy = status_y - (i / 10 * row_h).to_f32() * gui_scale
+            if hp + gold <= 4 { hy += rand.below(2u64).to_f32() * gui_scale }
+            push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, bg_hx, bg_hy, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+            if i >= containers {
+                let j = (i - containers) * 2
+                if j < gold {
+                    push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, if j + 1 == gold { gold_half.0 } else { gold_full.0 }, if j + 1 == gold { gold_half.1 } else { gold_full.1 }, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+                }
+            }
+            if i * 2 < hp && i < containers {
+                let (ax, ay) = if i * 2 + 1 == hp { half } else { full }
+                push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, ax, ay, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+            }
+        }
+
+        // 5c. Official Mojang 10 hunger drumsticks (`food_empty.png`, `food_half.png`, `food_full.png`, right-aligned)
+        let fd = if state.food < 0 { 0 } else if state.food > 20 { 20 } else { state.food }
+        // @derived net/minecraft/client/gui/Gui.renderFood
+        let (fbg_x, fbg_y, ffl_x, ffl_y, fhf_x, fhf_y) = if state.hungry {
+            (SPRITE_FOOD_HUNGER_BG_X, SPRITE_FOOD_HUNGER_Y, SPRITE_FOOD_HUNGER_FULL_X, SPRITE_FOOD_HUNGER_Y, SPRITE_FOOD_HUNGER_HALF_X, SPRITE_FOOD_HUNGER_Y)
+        } else {
+            (SPRITE_FOOD_BG_X, SPRITE_FOOD_BG_Y, SPRITE_FOOD_FULL_X, SPRITE_FOOD_FULL_Y, SPRITE_FOOD_HALF_X, SPRITE_FOOD_HALF_Y)
+        }
+        // `renderVehicleHealth`: the mount's hearts stand where the drumsticks were, ten to a row.
+        let vehicle_rows = (state.vehicle_hearts + 9) / 10
+        for vi in 0i32..state.vehicle_hearts {
+            let vx = bar_x + (182 - 9 - (vi % 10) * 8).to_f32() * gui_scale
+            let vy = sh - (39 + (vi / 10) * 10).to_f32() * gui_scale
+            let size = SPRITE_HEART_W.to_f32() * gui_scale
+            push_sprite_rect(mut vertices, mut indices, sw, sh, vx, vy, size, size, SPRITE_HEART_VEHICLE_BG_X, SPRITE_HEART_VEHICLE_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+            if vi * 2 + 1 < state.vehicle_health {
+                push_sprite_rect(mut vertices, mut indices, sw, sh, vx, vy, size, size, SPRITE_HEART_VEHICLE_FULL_X, SPRITE_HEART_VEHICLE_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+            } else if vi * 2 + 1 == state.vehicle_health {
+                push_sprite_rect(mut vertices, mut indices, sw, sh, vx, vy, size, size, SPRITE_HEART_VEHICLE_HALF_X, SPRITE_HEART_VEHICLE_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+            }
+        }
+        let drumsticks = if state.vehicle_hearts > 0 { 0 } else { 10 }
+        for fi in 0i32..drumsticks {
+            let fx = bar_x + (182 - 9 - fi * 8).to_f32() * gui_scale
+            // With no saturation the drumsticks shake, oftener the emptier the bar.
+            let shake = if state.saturation <= 0.0f32 && state.ticks % (fd.to_u64() * 3u64 + 1u64) == 0u64 { (rand.below(3u64).to_f32() - 1.0f32) * gui_scale } else { 0.0f32 }
+            let food_y = status_y + shake
+            push_sprite_rect(
+                mut vertices, mut indices, sw, sh,
+                fx, food_y,
+                SPRITE_FOOD_W.to_f32() * gui_scale,
+                SPRITE_FOOD_H.to_f32() * gui_scale,
+                fbg_x, fbg_y, SPRITE_FOOD_W, SPRITE_FOOD_H,
+                1.0f32,
+            )
+            let full_th = (fi + 1) * 2
+            let half_th = fi * 2 + 1
+            if fd >= full_th {
+                push_sprite_rect(
+                    mut vertices, mut indices, sw, sh,
+                    fx, food_y,
+                    SPRITE_FOOD_W.to_f32() * gui_scale,
+                    SPRITE_FOOD_H.to_f32() * gui_scale,
+                    ffl_x, ffl_y, SPRITE_FOOD_W, SPRITE_FOOD_H,
+                    1.0f32,
+                )
+            } else if fd == half_th {
+                push_sprite_rect(
+                    mut vertices, mut indices, sw, sh,
+                    fx, food_y,
+                    SPRITE_FOOD_W.to_f32() * gui_scale,
+                    SPRITE_FOOD_H.to_f32() * gui_scale,
+                    fhf_x, fhf_y, SPRITE_FOOD_W, SPRITE_FOOD_H,
+                    1.0f32,
+                )
+            }
+        }
+
+        // 5d. Official Mojang 10 armor icons (`armor_empty|half|full.png`, left-aligned 10px above hearts when `armor > 0`)
+        let arm_row_y = sh - 49.0f32 * gui_scale
+        // Armor sits one row above the top heart row, which absorption pushes up.
+        // @derived net/minecraft/client/gui/Gui.renderPlayerHealth
+        let heart_rows = rows
+        let heart_row_h = row_h
+        let armor_y = sh - (49 + (heart_rows - 1) * heart_row_h).to_f32() * gui_scale
+        if state.armor > 0 {
+            let arm = if state.armor > 20 { 20 } else { state.armor }
+            for ai in 0i32..10i32 {
+                let ax = bar_x + (ai * 8).to_f32() * gui_scale
+                let full_th = (ai + 1) * 2
+                let half_th = ai * 2 + 1
+                let (asx, asy) = if arm >= full_th {
+                    (SPRITE_ARMOR_FULL_X, SPRITE_ARMOR_FULL_Y)
+                } else if arm == half_th {
+                    (SPRITE_ARMOR_HALF_X, SPRITE_ARMOR_HALF_Y)
+                } else {
+                    (SPRITE_ARMOR_EMPTY_X, SPRITE_ARMOR_EMPTY_Y)
+                }
+                push_sprite_rect(
+                    mut vertices, mut indices, sw, sh,
+                    ax, armor_y,
+                    SPRITE_ARMOR_W.to_f32() * gui_scale,
+                    SPRITE_ARMOR_H.to_f32() * gui_scale,
+                    asx, asy, SPRITE_ARMOR_W, SPRITE_ARMOR_H,
+                    1.0f32,
+                )
+            }
+        }
+
+        // 5e. Official Mojang underwater air bubbles (`air.png`, `air_bursting.png`, right-aligned 10px above hunger)
+        if state.underwater || state.air < 300 {
+            let air_clamped = if state.air < 0 { 0 } else if state.air > 300 { 300 } else { state.air }
+            let full_b = if air_clamped > 2 { ((air_clamped - 2) * 10 + 299) / 300 } else { 0 }
+            let total_b = (air_clamped * 10 + 299) / 300
+            let shown_b = if total_b > 10 { 10 } else { total_b }
+            for bi in 0i32..shown_b {
+                let bx = bar_x + (182 - 9 - bi * 8).to_f32() * gui_scale
+                let (bsx, bsy) = if bi < full_b {
+                    (SPRITE_AIR_X, SPRITE_AIR_Y)
+                } else {
+                    (SPRITE_AIR_BURST_X, SPRITE_AIR_BURST_Y)
+                }
+                push_sprite_rect(
+                    mut vertices, mut indices, sw, sh,
+                    bx, arm_row_y - (if vehicle_rows > 1 { (vehicle_rows - 1) * 10 } else { 0 }).to_f32() * gui_scale,
+                    SPRITE_AIR_W.to_f32() * gui_scale,
+                    SPRITE_AIR_H.to_f32() * gui_scale,
+                    bsx, bsy, SPRITE_AIR_W, SPRITE_AIR_H,
+                    1.0f32,
+                )
+            }
+        }
+
+        // 5f. Authentic Vanilla lime-green XP level badge with 1px black 4-way outline centered above XP bar
+        if state.xp_level > 0 && !state.jump_bar {
+            let lvl_txt = "${state.xp_level}"
+            let tw = mc_text_width(lvl_txt, gui_scale, reg)
+            // `Gui.renderExperienceLevel`: `(guiWidth - fontWidth) / 2` in whole GUI pixels.
+            let lx = (((sw / gui_scale).to_i32() - (tw / gui_scale + 0.5f32).to_i32()) / 2).to_f32() * gui_scale
+            let ly = sh - 35.0f32 * gui_scale
+            push_mc_text(mut vertices, mut indices, sw, sh, lx + gui_scale, ly, gui_scale, lvl_txt, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false, reg)
+            push_mc_text(mut vertices, mut indices, sw, sh, lx - gui_scale, ly, gui_scale, lvl_txt, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false, reg)
+            push_mc_text(mut vertices, mut indices, sw, sh, lx, ly + gui_scale, gui_scale, lvl_txt, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false, reg)
+            push_mc_text(mut vertices, mut indices, sw, sh, lx, ly - gui_scale, gui_scale, lvl_txt, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false, reg)
+            push_mc_text(mut vertices, mut indices, sw, sh, lx, ly, gui_scale, lvl_txt, 0.502f32, 1.0f32, 0.125f32, 1.0f32, false, reg)
+        }
+    }
+
+    // `Gui.renderSelectedItemName`: the held stack's name above the hotbar, over the health and armour
+    // rows it can reach and under any open screen.
+    // @derived net/minecraft/client/gui/Gui.renderSelectedItemName
+    let held_stack = state.container.hotbar_item(state.selected_slot)
+    if state.held_name_alpha > 0.0f32 && !held_stack.is_empty() {
+        let label = stack_hover_name(held_stack, reg.lang_en_us)
+        if !label.is_empty() {
+            let (lr, lg, lb) = item_rarity_rgb(held_stack.item_id, held_stack.enchanted, held_stack.rarity)
+            let text_w = (mc_text_width(label, 1.0f32, reg) + 0.5f32).to_i32()
+            let tx = ((sw / gui_scale).to_i32() - text_w) / 2
+            let ty = (sh / gui_scale).to_i32() - (if state.show_survival_hud { 59 } else { 45 })
+            push_mc_text(mut vertices, mut indices, sw, sh, tx.to_f32() * gui_scale, ty.to_f32() * gui_scale, gui_scale, label, lr, lg, lb, state.held_name_alpha, true, reg)
+        }
+    }
+
+    // 6. Authentic Vanilla bottom-left live chat overlay (`ascii.png`, 9px line height, 50% dark backdrop).
+    // Filter out internal bracket-tagged state records (`[Player]`, `[Scoreboard]`, `[Score]`, `[Title]`, etc.)
+    // so only real chat messages appear in the Vanilla chat box.
+    let visible_chat: Vec<str> = []
+    let visible_alpha: Vec<f32> = []
+    for ci in 0u64..state.chat_lines.len() {
+        let raw_txt = state.chat_lines[ci]
+        if raw_txt.is_empty()
+            || raw_txt.starts_with("[Death] ")
+            || raw_txt.starts_with("[XP] ")
+            || raw_txt.starts_with("[Sign] ")
+            || raw_txt.starts_with("[Mount] ")
+            || raw_txt.starts_with("[Villager] ")
+            || raw_txt.starts_with("[Book] ")
+            || raw_txt.starts_with("[Camera] ")
+        {
+            continue
+        }
+        // An open chat shows every line; a closed one lets them fade.
+        let lines = state.chat_lines.len()
+        let aged = state.chat_ages.len()
+        let alpha = if !state.chat_input_open && aged + ci >= lines && aged + ci - lines < aged { chat_line_alpha(state.chat_ages[aged + ci - lines]) } else { 1.0f32 }
+        if alpha <= 0.0f32 { continue }
+        // `ChatComponent.addMessageToDisplayQueue`: a message takes as many lines of 320 pixels as it needs.
+        let wrapped = wrap_chat(raw_txt, 320, reg)
+        for k in 0u64..wrapped.len() {
+            visible_alpha.push(alpha)
+            visible_chat.push(wrapped[k].clone())
+        }
+    }
+    if visible_chat.len() > 0u64 {
+        // Ten unfocused lines; each backdrop spans the whole 320px chat width plus its margins, not its text.
+        // @derived net/minecraft/client/gui/components/ChatComponent.render
+        let max_show: u64 = if state.chat_input_open { 20u64 } else { 10u64 }
+        let total_lines = visible_chat.len()
+        let start_idx: u64 = if total_lines > max_show { total_lines - max_show } else { 0u64 }
+        let shown = total_lines - start_idx
+        let line_h = 9.0f32 * gui_scale
+        // Newest first, as vanilla goes: a line's backdrop lies over what hangs out of the line below it.
+        for back in 0u64..shown {
+            let ci = shown - 1u64 - back
+            let raw_txt = visible_chat[start_idx + ci]
+            let alpha = visible_alpha[start_idx + ci]
+            let row_from_bottom = (shown - 1u64 - ci).to_f32()
+            let ly = sh - 40.0f32 * gui_scale - (row_from_bottom + 1.0f32) * line_h
+            push_solid_rect(mut vertices, mut indices, sw, sh, 0.0f32, ly, 332.0f32 * gui_scale, line_h, 0.0f32, 0.0f32, 0.0f32, 0.50f32 * alpha)
+            // The `GuiMessageTag` bar of a system or unsigned message, which is all an unsigned session receives.
+            // @derived net/minecraft/client/gui/components/ChatComponent.render & net/minecraft/client/GuiMessageTag
+            push_solid_rect(mut vertices, mut indices, sw, sh, 0.0f32, ly, 2.0f32 * gui_scale, line_h, 0.816f32, 0.816f32, 0.816f32, alpha)
+            push_mc_text(mut vertices, mut indices, sw, sh, 4.0f32 * gui_scale, ly + gui_scale, gui_scale, raw_txt, 1.0f32, 1.0f32, 1.0f32, alpha, true, reg)
+        }
+    }
+
+    // `Gui.displayScoreboardSidebar`: the title over at most fifteen rows against the right edge, a third of
+    // their height below the middle.
+    // @derived net/minecraft/client/gui/Gui.displayScoreboardSidebar
+    if state.sidebar.rows.len() > 0u64 || !state.sidebar.title.is_empty() {
+        let title_w = ui_text_width(state.sidebar.title, reg)
+        let colon_w = ui_text_width(": ", reg)
+        let widest = title_w
+        for i in 0u64..state.sidebar.rows.len() {
+            let score_w = ui_text_width(state.sidebar.rows[i].score, reg)
+            let row_w = ui_text_width(state.sidebar.rows[i].name, reg) + (if score_w > 0 { colon_w + score_w } else { 0 })
+            if row_w > widest { widest = row_w }
+        }
+        let (gui_w, gui_h) = ((sw / gui_scale).to_i32(), (sh / gui_scale).to_i32())
+        let count = state.sidebar.rows.len().to_u32().to_i32()
+        let bottom = gui_h / 2 + count * 9 / 3
+        let left = gui_w - widest - 3
+        let right = gui_w - 1
+        let top = bottom - count * 9
+        // The option's text backdrop: 0.4 behind the title, 0.3 behind the rows.
+        push_solid_rect(mut vertices, mut indices, sw, sh, gui_px(left - 2, gui_scale), gui_px(top - 10, gui_scale), gui_px(right - left + 2, gui_scale), gui_px(9, gui_scale), 0.0f32, 0.0f32, 0.0f32, 102.0f32 / 255.0f32)
+        push_solid_rect(mut vertices, mut indices, sw, sh, gui_px(left - 2, gui_scale), gui_px(top - 1, gui_scale), gui_px(right - left + 2, gui_scale), gui_px(bottom - top + 1, gui_scale), 0.0f32, 0.0f32, 0.0f32, 76.0f32 / 255.0f32)
+        push_mc_text(mut vertices, mut indices, sw, sh, gui_px(left + widest / 2 - title_w / 2, gui_scale), gui_px(top - 9, gui_scale), gui_scale, state.sidebar.title, 1.0f32, 1.0f32, 1.0f32, 1.0f32, false, reg)
+        for i in 0u64..state.sidebar.rows.len() {
+            let y = gui_px(top + i.to_u32().to_i32() * 9, gui_scale)
+            push_mc_text(mut vertices, mut indices, sw, sh, gui_px(left, gui_scale), y, gui_scale, state.sidebar.rows[i].name, 1.0f32, 1.0f32, 1.0f32, 1.0f32, false, reg)
+            push_mc_text(mut vertices, mut indices, sw, sh, gui_px(right - ui_text_width(state.sidebar.rows[i].score, reg), gui_scale), y, gui_scale, state.sidebar.rows[i].score, 1.0f32, 1.0f32, 1.0f32, 1.0f32, false, reg)
+        }
+    }
+
+    // 6.5 Interactive Vanilla bottom-left `T`-key live chat input bar (`ChatMessage 0x06` / `ChatCommand 0x04`).
+    if state.chat_input_open {
+        let bar_h_in = 12.0f32 * gui_scale
+        let in_x = 2.0f32 * gui_scale
+        let in_y = sh - bar_h_in - 2.0f32 * gui_scale
+        let in_w = sw - 4.0f32 * gui_scale
+        // `ChatScreen.render`: `Options.getBackgroundColor`, half black, and the text in the field's grey.
+        push_solid_rect(mut vertices, mut indices, sw, sh, in_x, in_y, in_w, bar_h_in, 0.0f32, 0.0f32, 0.0f32, 128.0f32 / 255.0f32)
+        let prompt_txt = "${state.chat_input_text}_"
+        push_mc_text(mut vertices, mut indices, sw, sh, in_x + 2.0f32 * gui_scale, in_y + 2.0f32 * gui_scale, gui_scale, prompt_txt, 224.0f32 / 255.0f32, 224.0f32 / 255.0f32, 224.0f32 / 255.0f32, 1.0f32, true, reg)
+    }
+
+    // 7. Optional Vanilla-style translucent grey F3 text (OFF by default!).
+    if state.show_f3 {
+        let x_txt = format_coord_1dp(state.pos_x)
+        let y_txt = format_coord_1dp(state.pos_y)
+        let z_txt = format_coord_1dp(state.pos_z)
+        let line1 = "Minecraft 1.21.1 (${state.fps} fps)"
+        let line2 = "XYZ: ${x_txt} / ${y_txt} / ${z_txt}"
+        let line3 = "C: ${state.visible_chunks}/${state.loaded_chunks}"
+
+        let f3_s = gui_scale * 0.75f32
+        let lh = 9.0f32 * f3_s
+        let lines: [str; 3] = [line1, line2, line3]
+        for li in 0u64..3u64 {
+            let txt = lines[li]
+            let bw = mc_text_width(txt, f3_s, reg) + 4.0f32 * f3_s
+            let ly = 2.0f32 * f3_s + li.to_f32() * lh
+            push_solid_rect(mut vertices, mut indices, sw, sh, 2.0f32 * f3_s, ly, bw, lh, 0.314f32, 0.314f32, 0.314f32, 0.56f32)
+            push_mc_text(mut vertices, mut indices, sw, sh, 4.0f32 * f3_s, ly + 0.5f32 * f3_s, f3_s, txt, 0.878f32, 0.878f32, 0.878f32, 1.0f32, false, reg)
+        }
+    }
+
+    // 7.5 Authentic Vanilla 1.21.1 top-center Boss Bars (`BossHealthOverlay.render`, `y = 12 + idx * 19`)
+    if state.boss_bar.active {
+        let bw = SPRITE_BOSS_BAR_W.to_f32() * gui_scale
+        let bh = SPRITE_BOSS_BAR_H.to_f32() * gui_scale
+        let bx = (sw - bw) * 0.5f32
+        let total_bars = 1u64 + state.boss_bar.extra_bars.len()
+        for bi in 0u64..total_bars {
+            let by = (12.0f32 + bi.to_f32() * 19.0f32) * gui_scale
+            if by >= sh / 3.0f32 { break }
+            let (b_color, b_hp, b_title) = if bi == 0u64 {
+                (state.boss_bar.color, state.boss_bar.health_frac, state.boss_bar.title.clone())
+            } else {
+                let e = state.boss_bar.extra_bars[bi - 1u64]
+                (e.color, e.health_frac, e.title.clone())
+            }
+            // Six, ten, twelve or twenty notches lie over the bar and over its filled part.
+            let notches = if bi == 0u64 { state.boss_bar.division } else { state.boss_bar.extra_bars[bi - 1u64].division }
+            let (bg_x, bg_y, fg_x, fg_y) = match b_color {
+                0 => (SPRITE_BOSS_PINK_BG_X, SPRITE_BOSS_PINK_BG_Y, SPRITE_BOSS_PINK_FILL_X, SPRITE_BOSS_PINK_FILL_Y),
+                1 => (SPRITE_BOSS_BLUE_BG_X, SPRITE_BOSS_BLUE_BG_Y, SPRITE_BOSS_BLUE_FILL_X, SPRITE_BOSS_BLUE_FILL_Y),
+                2 => (SPRITE_BOSS_RED_BG_X, SPRITE_BOSS_RED_BG_Y, SPRITE_BOSS_RED_FILL_X, SPRITE_BOSS_RED_FILL_Y),
+                3 => (SPRITE_BOSS_GREEN_BG_X, SPRITE_BOSS_GREEN_BG_Y, SPRITE_BOSS_GREEN_FILL_X, SPRITE_BOSS_GREEN_FILL_Y),
+                4 => (SPRITE_BOSS_YELLOW_BG_X, SPRITE_BOSS_YELLOW_BG_Y, SPRITE_BOSS_YELLOW_FILL_X, SPRITE_BOSS_YELLOW_FILL_Y),
+                6 => (SPRITE_BOSS_WHITE_BG_X, SPRITE_BOSS_WHITE_BG_Y, SPRITE_BOSS_WHITE_FILL_X, SPRITE_BOSS_WHITE_FILL_Y),
+                _ => (SPRITE_BOSS_PURPLE_BG_X, SPRITE_BOSS_PURPLE_BG_Y, SPRITE_BOSS_PURPLE_FILL_X, SPRITE_BOSS_PURPLE_FILL_Y),
+            }
+            push_sprite_rect(
+                mut vertices, mut indices, sw, sh,
+                bx, by, bw, bh,
+                bg_x, bg_y, SPRITE_BOSS_BAR_W, SPRITE_BOSS_BAR_H,
+                1.0f32,
+            )
+            let notch_x: Option<u32> = if notches >= 1 && notches <= 4 { .Some(SPRITE_NOTCH_X + (notches - 1).to_i64().to_u64().to_u32() * 184u32) } else { .None }
+            if notch_x is .Some(nx) {
+                push_sprite_rect(mut vertices, mut indices, sw, sh, bx, by, bw, bh, nx, SPRITE_NOTCH_Y, SPRITE_BOSS_BAR_W, SPRITE_BOSS_BAR_H, 1.0f32)
+            }
+            let frac = if b_hp < 0.0f32 {
+                0.0f32
+            } else if b_hp > 1.0f32 {
+                1.0f32
+            } else {
+                b_hp
+            }
+            let fill_px = (frac * SPRITE_BOSS_BAR_W.to_f32() + 0.5f32).to_u32()
+            let fill_w = if fill_px > SPRITE_BOSS_BAR_W { SPRITE_BOSS_BAR_W } else { fill_px }
+            if fill_w > 0u32 {
+                push_sprite_rect(
+                    mut vertices, mut indices, sw, sh,
+                    bx, by,
+                    fill_w.to_f32() * gui_scale, bh,
+                    fg_x, fg_y, fill_w, SPRITE_BOSS_BAR_H,
+                    1.0f32,
+                )
+                if notch_x is .Some(nx) {
+                    push_sprite_rect(mut vertices, mut indices, sw, sh, bx, by, fill_w.to_f32() * gui_scale, bh, nx, SPRITE_NOTCH_Y + 6u32, fill_w, SPRITE_BOSS_BAR_H, 1.0f32)
+                }
+            }
+            let btitle = if b_title.is_empty() { "Ender Dragon" } else { b_title }
+            let tw = mc_text_width(btitle, gui_scale, reg)
+            let tx = centered_text_x(sw, gui_scale, gui_scale, tw)
+            let ty = by - 9.0f32 * gui_scale
+            push_mc_text(mut vertices, mut indices, sw, sh, tx, ty, gui_scale, btitle, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+        }
+    }
+
+    // 8. Real Mojang 1.21.1 container GUI overlay (`inventory.png`, `crafting_table.png`, `generic_54.png`, `furnace.png`, `enchanting_table.png`)
+    if state.container.is_open() && state.container.title != "__lectern__" {
+        append_container_overlay_mesh(mut vertices, mut indices, sw, sh, gui_scale, state.container, state.xp_level, state.is_creative, reg, state.cooldowns.clone(), state.ticks)
+        if !state.container.carried.is_empty() && state.cursor_x >= 0.0f32 && state.cursor_y >= 0.0f32 {
+            push_slot_stack(
+                mut vertices, mut indices, sw, sh, gui_scale,
+                state.cursor_x, state.cursor_y,
+                state.container.carried,
+                reg,
+            )
+        }
+    }
+
+    HudMesh { vertices, indices }
+}
+
+/// Serializes `HudVertex` array into tightly packed 32-byte little-endian bytes for WebGPU upload.
+pub fn pack_hud_vertices_bytes(verts: [HudVertex]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(verts.len() * 32u64)
+    for i in 0u64..verts.len() {
+        let v = verts[i]
+        b.push_u32_le(v.x.to_bits())
+        b.push_u32_le(v.y.to_bits())
+        b.push_u32_le(v.u.to_bits())
+        b.push_u32_le(v.v.to_bits())
+        b.push_u32_le(v.r.to_bits())
+        b.push_u32_le(v.g.to_bits())
+        b.push_u32_le(v.b.to_bits())
+        b.push_u32_le(v.a.to_bits())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "tab goes round the completions of the line that was asked about" {
+    let chat = ChatInputState { open: true, text: "/gamemode s", asked: "/gamemode s" }
+    let words: [str; 2] = ["spectator", "survival"]
+    chat.complete(words, 10, 1)
+    assert chat.text == "/gamemode spectator"
+    chat.complete(words, 10, 1)
+    assert chat.text == "/gamemode survival"
+}
