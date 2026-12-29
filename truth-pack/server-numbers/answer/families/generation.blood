@@ -254,6 +254,10 @@ fn made_sum(text: str) -> str {
             h = made_times(h, 0xdc00u32 + ((c - 65536u32) & 1023u32))
         }
     }
+    made_hex(h)
+}
+
+priv fn made_hex(h: u64) -> str {
     let digits: [u8] = "0123456789abcdef"
     let out = std.bytes.Bytes.new()
     let begun = false
@@ -268,6 +272,21 @@ fn made_sum(text: str) -> str {
 
 @overflow(wrap)
 priv fn made_times(h: u64, c: u32) -> u64 { h * 31u64 + c.to_u64() }
+
+/// Feed the decimal spelling of a coordinate or state to AskWorldgen.sum
+/// without allocating a string for each block. Widen before negating i32.MIN.
+priv fn made_decimal(h: u64, value: i32) -> u64 {
+    let sum = if value < 0 { made_times(h, 45u32) } else { h }
+    let n = (if value < 0 { -value.to_i64() } else { value.to_i64() }).to_u64()
+    let scale = 1u64
+    while scale * 10u64 <= n { scale *= 10u64 }
+    while scale > 0u64 {
+        sum = made_times(sum, 48u32 + (n / scale).to_u32())
+        n %= scale
+        scale /= 10u64
+    }
+    sum
+}
 
 /// A template: its size, how many of each block, all of them in order, what they hold, and who is in it.
 fn Asking.answer_piece(mut a: Asking, mut host: WorldHost, jar: str, mut out: std.bytes.Bytes, name: str) needs { std.sys.Fs } {
@@ -297,14 +316,20 @@ fn Asking.answer_piece(mut a: Asking, mut host: WorldHost, jar: str, mut out: st
         i += n
     }
     order.sort()
-    let all: Vec<str> = []
+    let sum = 0u64
+    let first = true
     for k in 0u64..order.len() {
         // Of two at one place the later counts.
         if k + 1u64 < order.len() && order[k + 1u64].0 == order[k].0 { continue }
         let ((x, y, z), state) = piece.blocks[order[k].1]
-        all.push("$x,$y,$z,$state")
+        if !first { sum = made_times(sum, 43u32) }
+        first = false
+        sum = made_decimal(sum, x)
+        sum = made_decimal(made_times(sum, 44u32), y)
+        sum = made_decimal(made_times(sum, 44u32), z)
+        sum = made_decimal(made_times(sum, 44u32), state.to_i32())
     }
-    out.push_str(" all=${made_sum(std.text.join(all, "+"))}")
+    out.push_str(" all=${made_hex(sum)}")
     if turned == "none" && mirrored == "none" && !piece.holds.is_empty() {
         let kept: Map<str, str> = Map.new<str, str>()
         for i in 0u64..piece.holds.len() {
@@ -362,10 +387,17 @@ fn Asking.answer_pool(mut a: Asking, mut out: std.bytes.Bytes, name: str) {
 /// A structure laid out in a chunk in any biome: every piece as `AskWorldgen` says it.
 fn Asking.answer_structure(mut a: Asking, jar: str, mut out: std.bytes.Bytes, name: str) needs { std.sys.Fs } {
     let land = overworld.Land.of_world(made_int(a.said("world")), made_world(a.said("in")))
-    let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(jar)
-    if opened is .Some(archive) { land.learn(archive) }
+    // Only the template bytes and their decoded palettes come from the jar.
+    // Move them into each fresh world, then take them back even on a miss.
+    std.mem.swap(mut land.templates, mut a.structure_templates)
+    if land.templates.is_empty() {
+        let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(jar)
+        if opened is .Some(archive) { land.learn(archive) }
+    }
     let at: Vec<str> = a.said("chunk").split(",")
-    let .Some(pieces) = land.laid_out(name, made_int(at[0u64]).to_i32(), made_int(at[1u64]).to_i32()) else {
+    let layout = land.laid_out(name, made_int(at[0u64]).to_i32(), made_int(at[1u64]).to_i32())
+    std.mem.swap(mut land.templates, mut a.structure_templates)
+    let .Some(pieces) = layout else {
         out.push_byte(63u8)
         return
     }

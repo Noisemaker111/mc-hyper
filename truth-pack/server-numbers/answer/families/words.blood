@@ -20,10 +20,22 @@ fn Asking.answer_word(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Byt
     let head: str = a.word()
     let live: bool = head == "live"
     if head == "cart" {
-        let _kind = a.word()
-        let _val = a.number()
+        let which = a.word()
+        let val = a.number()
+        let kind: str = if which == "command" { "command_block_minecart" } else { "chest_minecart" }
+        let .Some(mob_kind) = mc_tick.parse_mob_kind(kind) else { return false }
+        let eid = host.put_mob(mob_kind, mid.x.to_f64() + 0.5, mid.y.to_f64() + 0.0625, mid.z.to_f64() + 0.5, 1)
+        let nbt: str = if which == "command" {
+            "{SuccessCount:$val}"
+        } else if val > 0i64 {
+            "{Items:[{Slot:0b,id:\"minecraft:diamond\",count:$val}]}"
+        } else {
+            "{}"
+        }
+        dress_summoned(mut host, eid, kind, nbt)
         let read: i32 = if read_by_comparators(host, state) { analog_signal(host, mid, state) } else { 0 }
         if read != 0 { out.push_str("$read") }
+        if host.mobs.find_index_by_id(eid) is .Some(mi) { host.mobs.discard(mi) }
         return true
     }
     if live {
