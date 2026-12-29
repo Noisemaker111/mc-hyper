@@ -1,0 +1,96 @@
+namespace mc_proto
+
+/// @derived net/minecraft/commands/arguments/EntityAnchorArgument$Anchor.apply
+priv fn source_eyes(source: Asker, slots: Vec<SessionSlot>, host: WorldHost) -> f64 {
+    if !source.eyes { return 0.0 }
+    if source.who is .Some(i) {
+        let conn = slots[i].conn
+        return if conn.gliding || is_swimming(host, conn) { 0.4f32.to_f64() } else if conn.sneaking { 1.27f32.to_f64() } else { 1.62f32.to_f64() }
+    }
+    if source.entity is .Some(p) && mc_world.entity_number(p.kind) is .Some(kind) { return mc_world.kind_eyes(kind) }
+    0.0
+}
+
+/// Heightmaps name the first free space above the highest block the chosen map counts.
+/// Read the current column, including edits since the chunk was last sent.
+/// @derived net/minecraft/world/level/levelgen/Heightmap$Types
+/// @derived net/minecraft/server/commands/ExecuteCommand.register
+priv fn command_surface(source: Asker, map: str, host: WorldHost) -> Result<i32, str> {
+    let x = floor_f64_i32(source.x)
+    let z = floor_f64_i32(source.z)
+    let y = dim_max_y(source.dim)
+    while y >= dim_min_y(source.dim) {
+        let .Ok(state) = try host.get_block_in_dim(source.dim, mc_world.BlockPos { x, y, z }) else { return .Err(refused("argument.pos.unloaded", [])) }
+        let stop = match map {
+            "world_surface" => !mc_world.is_air_state(state),
+            "ocean_floor" => mc_world.blocks_motion(state),
+            "motion_blocking" => mc_world.stops_rain(state),
+            "motion_blocking_no_leaves" => mc_world.stops_rain(state) && !mc_world.is_leaves_state(state),
+            _ => return .Err(refused("argument.heightmap.invalid", [map.clone()])),
+        }
+        if stop { return .Ok(y + 1) }
+        y -= 1
+    }
+    .Ok(dim_min_y(source.dim))
+}
+
+/// A column may be present only for its terrain. Query the chunk, independent of the supplied Y.
+/// @derived net/minecraft/server/commands/ExecuteCommand.isChunkLoaded
+priv fn command_chunk_loaded(dim: u8, cp: mc_world.ChunkPos, distance: i32, slots: Vec<SessionSlot>, host: WorldHost) -> bool {
+    if dim == DIM_OVERWORLD {
+        if !host.chunk_index.contains(cp) { return false }
+        for held in host.far_entities.view_of() { if held.0 == cp { return false } }
+        if !host.world_dir.is_empty() && !host.entities_loaded_chunks.contains(cp) { return false }
+    } else if dim == DIM_NETHER {
+        if !host.nether.chunk_index.contains(cp) || !host.nether.entities_loaded.contains(cp) { return false }
+    } else if !host.the_end.chunk_index.contains(cp) || !host.the_end.entities_loaded.contains(cp) { return false }
+    for i in players_in_play(slots).view_of() {
+        if slots[i].conn.dimension != dim { continue }
+        let x = mc_world.floor_div_16(floor_f64_i32(slots[i].conn.x))
+        let z = mc_world.floor_div_16(floor_f64_i32(slots[i].conn.z))
+        if abs_i32(x - cp.x) <= distance && abs_i32(z - cp.z) <= distance { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/server/commands/ExecuteCommand.checkCustomPredicate
+priv fn command_predicate(source: Asker, word: str, slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<bool, str> {
+    let .Some(raw) = command_resource(word, "predicate", host.loot) else { return .Err(refused("argument.resource_or_id.failed_to_parse", [word.clone()])) }
+    let ctx = LootContext { rng: host.dice, raining: host.weather_rain, thundering: host.weather_thunder, seen_from: spot_at(mut host, source.dim, source.x, source.y, source.z) }
+    if source.who is .Some(i) { ctx.this.push(see_player(slots[i].conn, mut host)) }
+    else if source.entity is .Some(p) {
+        if p.among is .Mobs && host.mobs.find_index_by_id(p.id) is .Some(mi) { ctx.this.push(see_mob(mut host, mi)) }
+        else { ctx.this.push(Seen { kind: full_id(p.kind), spot: spot_at(mut host, p.dim, p.x, p.y, p.z) }) }
+    } else { ctx.nobody = true }
+    let query = std.json.Cursor.new(raw.view_of())
+    let result = if word.starts_with("[") { try each_holds(host.loot, query, mut ctx) } else { try condition_holds(host.loot, query, mut ctx) }
+    host.dice = ctx.rng
+    if !ctx.unbuilt.is_empty() { return .Err(cannot("Unsupported predicate: ${ctx.unbuilt[0]}")) }
+    let .Ok(yes) = result else { return .Err(refused("argument.resource_or_id.failed_to_parse", [word.clone()])) }
+    .Ok(yes)
+}
+
+test "anchored commands rotate local coordinates and reset to feet after positioning" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.username = "builder"
+        slots[0].conn.x = 4.5
+        slots[0].conn.y = 200.0
+        slots[0].conn.z = 4.5
+        let line = "execute anchored eyes rotated 90 0 positioned ^ ^ ^2 run teleport @s ^ ^ ^"
+        let (reply, _) = execute_admin_command(.Some(0u64), line, ServerConfig.default(), mut slots, mut host)
+        assert !is_refused(reply)
+        assert slots[0].conn.x == 2.5 && slots[0].conn.z == 4.5
+        assert slots[0].conn.y == 200.0 + 1.62f32.to_f64()
+        let at = mc_world.BlockPos { x: 2, y: 220, z: 4 }
+        let _ = try host.set_block(at, block_named("water"))
+        let source = asker_of(slots, .Some(0u64), host)
+        assert command_surface(source, "motion_blocking", host) == .Ok(221)
+        let .Ok(floor) = command_surface(source, "ocean_floor", host) else { assert false; return }
+        assert floor < 220
+        host.release()
+    }
+}
