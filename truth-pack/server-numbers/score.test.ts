@@ -19,6 +19,31 @@ test("touches invalidates when the player setup called by the dynamic body route
   expect(key()).toBe(before);
 });
 
+test("editing goals.blood does not invalidate unrelated families like packets or loot", () => {
+  const familyFiles = analyzeFamilyFiles(join(import.meta.dir, "answer/families"));
+  expect(familyFiles.get("goals.blood")!.deps.size).toBeLessThan(familyFiles.size);
+  expect(familyFiles.get("block_actions.blood")!.prefixes.length).toBeGreaterThan(0);
+  expect(familyFiles.get("bodies.blood")!.prefixes.length).toBeGreaterThan(0);
+  expect(familyFiles.get("effects.blood")!.prefixes.length).toBeGreaterThan(0);
+  expect(familyFiles.get("impacts.blood")!.prefixes.length).toBeGreaterThan(0);
+  expect(familyFiles.get("liquids.blood")!.prefixes.length).toBeGreaterThan(0);
+  const input = (family: string, kind: string) => readFileSync(join(import.meta.dir, "recorded", `${family}.${kind}.gz`));
+  const checkUnaffected = (family: string) => {
+    const asked = input(family, "asked"), said = input(family, "said"), text = gunzipSync(asked).toString();
+    const key = () => familyCacheKey({ coreHash: "same", binary: "same", familyFiles }, family, text, asked, said, "same");
+    const before = key();
+    const goals = familyFiles.get("goals.blood")!;
+    const saved = goals.hash;
+    goals.hash = "changed";
+    expect(key()).toBe(before);
+    goals.hash = saved;
+  };
+  checkUnaffected("packets");
+  checkUnaffected("loot");
+  checkUnaffected("recipes");
+  checkUnaffected("mobs");
+});
+
 test("two scorers share one compilation and a failure releases the store", async () => {
   const dir = mkdtempSync(join(tmpdir(), "number-build-"));
   const binary = join(dir, "ready");
