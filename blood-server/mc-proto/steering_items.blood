@@ -113,7 +113,7 @@ priv fn ride_move(mut c: ConnState, mut host: WorldHost, payload: [u8]) fails { 
     let r = mob_width(kind) / 2.0
     let body = Box { lo: [mv.x[mi] - r, mv.y[mi], mv.z[mi] - r], hi: [mv.x[mi] + r, mv.y[mi] + mob_height(kind), mv.z[mi] + r] }
     let too_fast = dx * dx + dy * dy + dz * dz - mv.vx[mi] * mv.vx[mi] - mv.vy[mi] * mv.vy[mi] - mv.vz[mi] * mv.vz[mi] > 100.0
-    let by = if too_fast { [0.0, 0.0, 0.0] } else { moved_among(host, c.dimension, body, [dx, dy, dz], false) }
+    let by: [f64; 3] = if too_fast { [0.0, 0.0, 0.0] } else { moved_among(host, c.dimension, body, [dx, dy, dz], false) }
     let missed_y = if std.f64.abs(by[1] - dy) < 0.5 { 0.0 } else { by[1] - dy }
     if too_fast || (by[0] - dx) * (by[0] - dx) + missed_y * missed_y + (by[2] - dz) * (by[2] - dz) > 0.0625 {
         let out = std.bytes.Bytes.new()
@@ -178,6 +178,34 @@ test "only a matching stick boosts a saddled mount and a worn one becomes a rod"
         assert use_in_hand(mut slots, 0u64, mut host) == .Some("SUCCESS")
         assert item_name_1211(slots[0].conn.hotbar[0].item_id) == "fishing_rod"
         leave_seat(mut slots, 0u64)
+    }
+    host.release()
+}
+
+test "a mounted move carries both bodies and an excessive jump sends a correction" {
+    let host = WorldHost.generate(0, 1u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.entity_id = 100
+    slots[0].conn.hotbar[0] = stack_named("carrot_on_a_stick", 1)
+    let id = host.mobs.spawn(mc_tick.MOB_KIND_PIG, 0.5, 200.0, 0.5)
+    let mi = mob_with_id(host, id) ?? 0u64
+    let v = host.mobs.mobs.view_of_mut()
+    v.saddled[mi] = 1u8
+    assert take_saddle(mut slots, 0u64, host, mi)
+    for x in [0.75f64, 25.0f64] {
+        slots[0].conn.tx.clear()
+        let buf = std.bytes.Bytes.new()
+        write_f64_be(mut buf, x)
+        write_f64_be(mut buf, 200.0)
+        write_f64_be(mut buf, 0.5)
+        write_f32_be(mut buf, 90.0f32)
+        write_f32_be(mut buf, 0.0f32)
+        assert (try ride_move(mut slots[0].conn, mut host, buf.view_of())) is .Ok(_)
+        assert slots[0].conn.x == 0.75
+        assert host.mobs.mobs.view_of().x[mi] == 0.75
+        assert (slots[0].conn.tx.len() > 0u64) == (x > 1.0)
     }
     host.release()
 }
