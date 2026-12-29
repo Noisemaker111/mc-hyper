@@ -531,7 +531,9 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
         "TriggerGate" => return true,
         "TryFindLand" => {
             if mob_fluid_height(host, mi, FLUID_WATER_KIND) <= 0.0 || m.brain.known.contains("walk_target") { return false }
-            return false
+            if m.brain.now < n.until { return false }
+            n.until = m.brain.now + 60i64
+            return true
         },
         "TryFindWater" => {
             if mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 || m.brain.known.contains("walk_target") { return false }
@@ -649,12 +651,14 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             return false
         },
         "TryFindLandNearWater" => {
-            if mob_fluid_height(host, mi, FLUID_WATER_KIND) <= 0.0 || m.brain.known.contains("walk_target") { return false }
-            return false
+            if mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 || m.brain.known.contains("walk_target") { return false }
+            if m.brain.now < n.until { return false }
+            n.until = m.brain.now + 60i64
+            return true
         },
         "TryLaySpawnOnWaterNearLand" => {
-            if !m.brain.known.contains("is_pregnant") || host.mobs.mobs.view_of().on_ground[mi] == 0u8 { return false }
-            return false
+            if !m.brain.known.contains("is_pregnant") || host.mobs.mobs.view_of().on_ground[mi] == 0u8 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 { return false }
+            return true
         },
         "SetWardenLookTarget" => {
             let at = if m.brain.known.contains("roar_target") { recall(m.brain, "roar_target") } else { recall(m.brain, "disturbance_location") }
@@ -859,6 +863,7 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         },
         "FollowTemptation" => remember_number(mut host, mi, mut m.brain, "is_tempted", 1i64, 0i64),
         "MoveToTargetSink" => {
+            if m.brain.kind == "armadillo" && pd_str(mob_tags(host, mi), "state") != "idle" { return false }
             let target = recall(m.brain, "walk_target")
             let .Some(to) = tracked(slots, host, target, false) else { return false }
             if walk_reached(host, mi, to, target.close) || !walk_within(mut host, mut m.walk, mi, to, target.speed, 0) {
