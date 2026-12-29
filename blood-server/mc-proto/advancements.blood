@@ -315,6 +315,16 @@ pub fn step_advancements(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs
     }
 }
 
+priv fn outstanding(conn: ConnState, book: AdvancementBook, matches: [(u64, u64)], mut open: Vec<(u64, u64)>) {
+    for (ai, ci) in matches {
+        if conn.progress_places.lookup(book.all[ai].id) is .Some(at) {
+            let p = conn.progress[at]
+            if p.done || has_met(p, book.all[ai].criteria[ci].name) { continue }
+        }
+        open.push((ai, ci))
+    }
+}
+
 /// Recipe commands can unlock more recipes before the next tick. Leave previously
 /// queued movement, inventory and other events for their normal turn.
 /// @derived net/minecraft/advancements/critereon/RecipeUnlockedTrigger.trigger
@@ -329,16 +339,14 @@ priv fn judge_feats(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, f
         for n in 0u64..first { slots[si].conn.feats.push(batch[n].clone()) }
         for feat in batch[first..batch.len()] {
             let open: Vec<(u64, u64)> = []
-            let matching = if feat.trigger == "recipe_unlocked" { host.advancements.by_recipe.lookup("") ?? [] } else { host.advancements.by_trigger.lookup(feat.trigger) ?? [] }
-            if feat.trigger == "recipe_unlocked" && host.advancements.by_recipe.get_view(full_id(feat.about)) is .Some(recipes) {
-                for pair in recipes.view_of() { matching.push(pair) }
-            }
-            for (ai, ci) in matching.view_of() {
-                if slots[si].conn.progress_places.lookup(host.advancements.all[ai].id) is .Some(at) {
-                    let p = slots[si].conn.progress[at]
-                    if p.done || has_met(p, host.advancements.all[ai].criteria[ci].name) { continue }
+            if feat.trigger == "recipe_unlocked" {
+                for key in ["", full_id(feat.about)] {
+                    if host.advancements.by_recipe.get_view(key) is .Some(pairs) {
+                        outstanding(slots[si].conn, host.advancements, pairs.view_of(), mut open)
+                    }
                 }
-                open.push((ai, ci))
+            } else if host.advancements.by_trigger.get_view(feat.trigger) is .Some(pairs) {
+                outstanding(slots[si].conn, host.advancements, pairs.view_of(), mut open)
             }
             if open.is_empty() { continue }
             if player.is_empty() { player.push(see_player(slots[si].conn, mut host)) }
