@@ -1,0 +1,341 @@
+/// Natural mob spawning: weighted biome selection (`MobSpawnSettings`) and placement rules
+/// (`NaturalSpawner` + `SpawnPlacements`), derived from 1.21.1 bytecode and data.
+///
+/// @derived net/minecraft/world/level/NaturalSpawner.spawnCategoryForPosition
+namespace mc_proto
+
+priv fn spawn_block_in_tag(tag: str, block_id: i32) -> bool {
+    let prefix: str = "$tag|"
+    for line in SPAWN_BLOCK_TAGS_1211.split("\n") {
+        if !line.starts_with(prefix) { continue }
+        let rest: str = line[prefix.len()..line.len()].clone()
+        if rest.is_empty() { return false }
+        for part in rest.split(",") {
+            if table_number(part) == block_id { return true }
+        }
+        return false
+    }
+    false
+}
+
+priv fn spawn_biome_in_tag(tag: str, biome: str) -> bool {
+    let prefix: str = "$tag|"
+    for line in SPAWN_BIOME_TAGS_1211.split("\n") {
+        if !line.starts_with(prefix) { continue }
+        let rest: str = line[prefix.len()..line.len()].clone()
+        if rest.is_empty() { return false }
+        for part in rest.split(",") {
+            if part == biome { return true }
+        }
+        return false
+    }
+    false
+}
+
+/// Picks a mob and group count from a biome's `MobSpawnSettings` list for `category`.
+///
+/// @derived net/minecraft/world/level/NaturalSpawner.getRandomSpawnMobAt
+pub fn pick_natural_spawn(biome: str, category: str, mut r: JavaRandom) -> Option<(str, i32)> {
+    let prefix: str = "$biome|$category|"
+    for line in BIOME_SPAWNS_1211.split("\n") {
+        if !line.starts_with(prefix) { continue }
+        let rest: str = line[prefix.len()..line.len()].clone()
+        let entries = rest.split(";")
+        let total: i32 = 0
+        for e in entries.view_of() {
+            let p = e.split(",")
+            total += table_number(p[1u64])
+        }
+        if total <= 0 { return .None }
+        let roll: i32 = java_next_int(mut r, total)
+        for e in entries.view_of() {
+            let p = e.split(",")
+            roll -= table_number(p[1u64])
+            if roll < 0 {
+                let lo: i32 = table_number(p[2u64])
+                let hi: i32 = table_number(p[3u64])
+                let count: i32 = lo + java_next_int(mut r, 1 + hi - lo)
+                return .Some((p[0u64].clone(), count))
+            }
+        }
+    }
+    .None
+}
+
+/// Looks up `(placement_type, width, height, fire_immune)` for `mob` from `SPAWN_MOBS_1211`.
+priv fn spawn_mob_info(mob: str) -> Option<(i32, f64, f64, bool)> {
+    let prefix: str = "$mob|"
+    for line in SPAWN_MOBS_1211.split("\n") {
+        if !line.starts_with(prefix) { continue }
+        let p = line.split("|")
+        let pt: i32 = table_number(p[1u64])
+        let w: f64 = std.num.parse_f64(p[2u64]) catch { _ => 0.6 }
+        let h: f64 = std.num.parse_f64(p[3u64]) catch { _ => 1.8 }
+        let fire: bool = p[4u64] == "1"
+        return .Some((pt, w, h, fire))
+    }
+    .None
+}
+
+priv fn spawn_block_id(state: u32) -> i32 {
+    mc_world.state_block_idx(state).to_i32()
+}
+
+priv fn spawn_is_water(state: u32) -> bool {
+    let name = mc_world.state_name(state)
+    name == "minecraft:water" || name == "minecraft:bubble_column" || name == "minecraft:kelp" || name == "minecraft:kelp_plant" || name == "minecraft:seagrass" || name == "minecraft:tall_seagrass"
+}
+
+priv fn spawn_is_lava(state: u32) -> bool {
+    mc_world.state_name(state) == "minecraft:lava"
+}
+
+priv fn spawn_is_fluid(state: u32) -> bool {
+    spawn_is_water(state) || spawn_is_lava(state)
+}
+
+priv fn spawn_is_dangerous_block(mob: str, fire_immune: bool, state: u32) -> bool {
+    let name = mc_world.state_name(state)
+    if name == "minecraft:sweet_berry_bush" { return mob != "fox" }
+    if name == "minecraft:wither_rose" { return mob != "wither" && mob != "wither_skeleton" }
+    if name == "minecraft:powder_snow" { return mob != "stray" && mob != "polar_bear" && mob != "snow_golem" && mob != "fox" && mob != "rabbit" }
+    if fire_immune { return false }
+    name == "minecraft:fire" || name == "minecraft:soul_fire" || name == "minecraft:magma_block" || name == "minecraft:campfire" || name == "minecraft:soul_campfire" || name == "minecraft:lava" || name == "minecraft:cactus"
+}
+
+priv fn spawn_is_signal_source(state: u32) -> bool {
+    let name = mc_world.state_name(state)
+    name == "minecraft:redstone_wire" || name == "minecraft:redstone_torch" || name == "minecraft:redstone_wall_torch" || name == "minecraft:redstone_block" || name == "minecraft:lever" || name == "minecraft:repeater" || name == "minecraft:comparator" || name == "minecraft:observer" || name == "minecraft:tripwire_hook" || name == "minecraft:daylight_detector" || name == "minecraft:target" || name == "minecraft:lightning_rod" || name == "minecraft:trapped_chest" || name == "minecraft:lectern" || name == "minecraft:sculk_sensor" || name == "minecraft:calibrated_sculk_sensor" || name == "minecraft:detector_rail" || name.ends_with("_button") || name.ends_with("_pressure_plate")
+}
+
+/// @derived net/minecraft/world/level/NaturalSpawner.isValidEmptySpawnBlock
+priv fn spawn_is_valid_empty_block(host: WorldHost, pos: mc_world.BlockPos, mob: str, fire_immune: bool) -> bool {
+    let st: u32 = get_block_or_air(host, pos)
+    if fact(host, st, FACT_FULL) { return false }
+    if spawn_is_signal_source(st) { return false }
+    if spawn_is_fluid(st) { return false }
+    if spawn_block_in_tag("prevent_mob_spawning_inside", spawn_block_id(st)) { return false }
+    if spawn_is_dangerous_block(mob, fire_immune, st) { return false }
+    true
+}
+
+/// Whether `mob` may stand on `below_st` as `BlockState.isValidSpawn`.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isValidSpawn
+priv fn block_is_valid_spawn_for(host: WorldHost, below_st: u32, mob: str) -> bool {
+    let name = mc_world.state_name(below_st)
+    if name == "minecraft:bedrock" || name == "minecraft:barrier" || name == "minecraft:glass" || name.ends_with("_stained_glass") || name == "minecraft:tinted_glass" || name == "minecraft:ice" || name == "minecraft:packed_ice" || name == "minecraft:blue_ice" {
+        if name == "minecraft:ice" && mob == "polar_bear" { return true }
+        return false
+    }
+    if name == "minecraft:magma_block" { return mob == "magma_cube" || mob == "zombified_piglin" || mob == "piglin" || mob == "ghast" || mob == "strider" }
+    if name == "minecraft:soul_sand" { return true }
+    if spawn_block_in_tag("leaves", spawn_block_id(below_st)) { return mob == "ocelot" || mob == "parrot" }
+    // Top face must be sturdy full square (excludes bottom slabs, torches, plants, etc.).
+    sturdy(host, below_st, FACT_STURDY_UP)
+}
+
+/// @derived net/minecraft/world/entity/SpawnPlacementTypes
+priv fn placement_ok(host: WorldHost, pos: mc_world.BlockPos, pt: i32, mob: str, fire_immune: bool) -> bool {
+    if pt == 3 { return true } // NO_RESTRICTIONS
+    let here: u32 = get_block_or_air(host, pos)
+    let above: u32 = get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z })
+    let below: u32 = get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z })
+    if pt == 1 { // IN_WATER
+        return spawn_is_water(here) && !fact(host, above, FACT_CONDUCTOR)
+    }
+    if pt == 2 { // IN_LAVA
+        return spawn_is_lava(here)
+    }
+    // ON_GROUND
+    if !block_is_valid_spawn_for(host, below, mob) { return false }
+    spawn_is_valid_empty_block(host, pos, mob, fire_immune) && spawn_is_valid_empty_block(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }, mob, fire_immune)
+}
+
+/// @derived net/minecraft/world/level/levelgen/WorldgenRandom.seedSlimeChunk
+@overflow(wrap)
+priv fn is_slime_chunk(cx: i32, cz: i32, world_seed: i64) -> bool {
+    let x: i64 = cx.to_i64()
+    let z: i64 = cz.to_i64()
+    let mix: i64 = (world_seed + x * x * 4987142i64 + x * 5947611i64 + z * z * 4392871i64 + z * 389711i64) ^ 987234911i64
+    let r = JavaRandom.from_long(mix)
+    java_next_int(mut r, 10) == 0
+}
+
+/// Effective sky darkening (`Level.skyDarken`) from `day_time` in clear weather.
+priv fn sky_darken_for_time(day_time: i64) -> i32 {
+    let t: i64 = day_time % 24000i64
+    if t >= 13000i64 && t <= 23000i64 { 11 } else { 0 }
+}
+
+/// Raw brightness (`LevelReader.getRawBrightness(pos, 0)`): `max(block, sky - skyDarken)`.
+priv fn raw_brightness(mut host: WorldHost, pos: mc_world.BlockPos) -> i32 needs { std.sys.Fs } {
+    let (block, sky) = lit_at(mut host, pos)
+    std.num.max(block, sky - sky_darken_for_time(host.day_time))
+}
+
+/// `Monster.isDarkEnoughToSpawn` using precomputed `(block_l, sky_l)`.
+priv fn is_dark_enough_lit(block_l: i32, sky_l: i32, sky_dark: i32, mut r: JavaRandom) -> bool {
+    if sky_l > java_next_int(mut r, 32) { return false }
+    let eff: i32 = std.num.max(block_l, sky_l - sky_dark)
+    eff <= java_next_int(mut r, 8) && block_l <= 0
+}
+
+/// Evaluates `SpawnPlacements.checkSpawnRules` using precomputed block/light context.
+priv fn check_spawn_rules_lit(
+    host: WorldHost,
+    difficulty: u8,
+    biome: str,
+    mob: str,
+    pos: mc_world.BlockPos,
+    ly: i32,
+    here: u32,
+    below: u32,
+    below_id: i32,
+    below_name: str,
+    above: u32,
+    block_l: i32,
+    sky_l: i32,
+    above_sky_l: i32,
+    sky_dark: i32,
+    world_seed: i64,
+    mut r: JavaRandom,
+) -> bool {
+    let bright: i32 = std.num.max(block_l, sky_l)
+    let raw_b: i32 = std.num.max(block_l, sky_l - sky_dark)
+    let can_see_sky: bool = sky_l == 15
+
+    match mob {
+        "spider" | "zombie" | "zombie_villager" | "skeleton" | "creeper" | "enderman" | "witch" | "bogged" => {
+            difficulty != 0u8 && is_dark_enough_lit(block_l, sky_l, sky_dark, mut r)
+        },
+        "husk" => {
+            difficulty != 0u8 && is_dark_enough_lit(block_l, sky_l, sky_dark, mut r) && can_see_sky
+        },
+        "stray" => {
+            difficulty != 0u8 && is_dark_enough_lit(block_l, sky_l, sky_dark, mut r) && (can_see_sky || above_sky_l == 15)
+        },
+        "slime" => {
+            if difficulty == 0u8 { return false }
+            if spawn_biome_in_tag("allows_surface_slime_spawns", biome) {
+                if ly > 50 && ly < 70 && next_float(mut r) < 0.5f32 && next_float(mut r) < 1.0f32 && raw_b <= java_next_int(mut r, 8) {
+                    return true
+                }
+            }
+            if java_next_int(mut r, 10) == 0 && is_slime_chunk(pos.x >> 4, pos.z >> 4, world_seed) && ly < 40 {
+                return true
+            }
+            false
+        },
+        "drowned" => {
+            if !spawn_is_water(below) && !spawn_is_water(here) { return false }
+            let deep_ok: bool = spawn_biome_in_tag("more_frequent_drowned_spawns", biome)
+            let chance: i32 = if deep_ok { 15 } else { 40 }
+            if java_next_int(mut r, chance) != 0 { return false }
+            difficulty != 0u8 && ly < 58 && is_dark_enough_lit(block_l, sky_l, sky_dark, mut r)
+        },
+        "ghast" => difficulty != 0u8 && java_next_int(mut r, 20) == 0,
+        "magma_cube" => difficulty != 0u8,
+        "piglin" => below_name != "minecraft:nether_wart_block",
+        "zombified_piglin" => difficulty != 0u8 && below_name != "minecraft:nether_wart_block",
+        "hoglin" => below_name != "minecraft:nether_wart_block",
+        "strider" => {
+            let py: i32 = pos.y
+            while spawn_is_lava(get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: py, z: pos.z })) { py += 1 }
+            spawn_is_lava(here) && get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: py, z: pos.z }) == 0u32
+        },
+        "cow" | "pig" | "sheep" | "chicken" | "horse" | "donkey" | "llama" | "panda" => {
+            spawn_block_in_tag("animals_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:grass_block" || raw_b >= 12)
+        },
+        "armadillo" => spawn_block_in_tag("armadillo_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:grass_block" || raw_b >= 12),
+        "fox" => spawn_block_in_tag("foxes_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:grass_block" || raw_b >= 12),
+        "frog" => spawn_block_in_tag("frogs_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:grass_block" || raw_b >= 12),
+        "goat" => spawn_block_in_tag("goats_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:grass_block" || raw_b >= 12),
+        "mooshroom" => spawn_block_in_tag("mooshrooms_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:mycelium" || raw_b >= 12),
+        "ocelot" => java_next_int(mut r, 3) != 0 && ly >= 63 && (below_name == "minecraft:grass_block" || spawn_block_in_tag("leaves", below_id)),
+        "parrot" => spawn_block_in_tag("parrots_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:grass_block" || raw_b >= 12),
+        "polar_bear" => {
+            if bright <= 8 || (below_name != "minecraft:grass_block" && raw_b < 12) { return false }
+            if spawn_biome_in_tag("polar_bears_spawn_on_alternate_blocks", biome) {
+                spawn_block_in_tag("polar_bears_spawnable_on_alternate", below_id)
+            } else {
+                spawn_block_in_tag("animals_spawnable_on", below_id)
+            }
+        },
+        "rabbit" => spawn_block_in_tag("rabbits_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:grass_block" || raw_b >= 12),
+        "turtle" => ly < 67 && ly > 59 && below_name == "minecraft:sand" && bright > 8,
+        "wolf" => spawn_block_in_tag("wolves_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:grass_block" || raw_b >= 12),
+        "bat" => {
+            if ly >= 63 { return false }
+            if next_bool(mut r) { return false }
+            raw_b <= java_next_int(mut r, 4)
+        },
+        "cod" | "salmon" | "pufferfish" | "squid" | "dolphin" => {
+            ly >= 50 && ly <= 63 && spawn_is_water(below) && spawn_is_water(above)
+        },
+        "tropical_fish" => {
+            if spawn_biome_in_tag("allows_tropical_fish_spawns_at_any_height", biome) {
+                spawn_is_water(below) && spawn_is_water(above)
+            } else {
+                ly >= 50 && ly <= 63 && spawn_is_water(below) && spawn_is_water(above)
+            }
+        },
+        "axolotl" => spawn_block_in_tag("axolotls_spawnable_on", below_id),
+        "glow_squid" => ly <= 30 && raw_b == 0,
+        _ => true,
+    }
+}
+
+/// Checks whether `mob` can naturally spawn at `pos` in `biome`, matching
+/// `NaturalSpawner.isValidSpawnPostitionForType` + `NaturalSpawner.isValidPositionForMob`.
+///
+/// @derived net/minecraft/world/level/NaturalSpawner.isValidSpawnPostitionForType
+pub fn can_natural_spawn(mut host: WorldHost, biome: str, mob: str, pos: mc_world.BlockPos, world_seed: i64, mut r: JavaRandom, y_shift: i32 = 0) -> bool needs { std.sys.Fs } {
+    let .Some((pt, w, h, fire_immune)) = spawn_mob_info(mob) else { return false }
+    if !placement_ok(host, pos, pt, mob, fire_immune) { return false }
+    let body: Box = box_at(pos.x.to_f64() + 0.5, pos.y.to_f64(), pos.z.to_f64() + 0.5, w / 2.0, h)
+    if !solids_in(host, DIM_OVERWORLD, shrunk(body)).is_empty() { return false }
+    if pt == 0 {
+        if spawn_is_fluid(get_block_or_air(host, pos)) { return false }
+        if h > 1.0 && spawn_is_fluid(get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z })) { return false }
+    }
+    let here: u32 = get_block_or_air(host, pos)
+    let below: u32 = get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z })
+    let above: u32 = get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z })
+    let (block_l, sky_l) = lit_at(mut host, pos)
+    let above_sky_l: i32 = if mob == "stray" { lit_at(mut host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }).1 } else { 0 }
+    check_spawn_rules_lit(
+        host, host.rules.difficulty, biome, mob, pos, pos.y + y_shift,
+        here, below, spawn_block_id(below), mc_world.state_name(below), above,
+        block_l, sky_l, above_sky_l, sky_darken_for_time(host.day_time), world_seed, mut r,
+    )
+}
+
+/// Counts how many of `seeds` (`Scene.seed(0..seeds)`) allow `mob` to spawn at `pos`.
+pub fn count_natural_spawns(mut host: WorldHost, biome: str, mob: str, pos: mc_world.BlockPos, world_seed: i64, y_shift: i32, seeds: i32) -> i32 needs { std.sys.Fs } {
+    let .Some((pt, w, h, fire_immune)) = spawn_mob_info(mob) else { return 0 }
+    if !placement_ok(host, pos, pt, mob, fire_immune) { return 0 }
+    let body: Box = box_at(pos.x.to_f64() + 0.5, pos.y.to_f64(), pos.z.to_f64() + 0.5, w / 2.0, h)
+    if !solids_in(host, DIM_OVERWORLD, shrunk(body)).is_empty() { return 0 }
+    let here: u32 = get_block_or_air(host, pos)
+    let above_pos = mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }
+    let above: u32 = get_block_or_air(host, above_pos)
+    if pt == 0 {
+        if spawn_is_fluid(here) { return 0 }
+        if h > 1.0 && spawn_is_fluid(above) { return 0 }
+    }
+    let below: u32 = get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z })
+    let below_id: i32 = spawn_block_id(below)
+    let below_name: str = mc_world.state_name(below)
+    let (block_l, sky_l) = lit_at(mut host, pos)
+    let above_sky_l: i32 = if mob == "stray" { lit_at(mut host, above_pos).1 } else { 0 }
+    let sky_dark: i32 = sky_darken_for_time(host.day_time)
+    let ly: i32 = pos.y + y_shift
+    let yes: i32 = 0
+    for n in 0i32..seeds {
+        let seed: i64 = (worldgen.mix_stafford_13((n + 1).to_u64()) & 0xffff_ffff_ffffu64).to_i64()
+        let dice = JavaRandom.from_long(seed)
+        if check_spawn_rules_lit(host, host.rules.difficulty, biome, mob, pos, ly, here, below, below_id, below_name, above, block_l, sky_l, above_sky_l, sky_dark, world_seed, mut dice) { yes += 1 }
+    }
+    yes
+}

@@ -159,9 +159,9 @@ fn copy_slot(asker: Asker, t: [str], id: u64, slots: Vec<SessionSlot>, mut host:
     .Err(refused("commands.item.source.no_such_slot", ["$id"]))
 }
 
-/// Inline modifiers use the same functions as a data pack, written as SNBT on the command line.
+/// Modifiers and predicates can name a data pack file or give its contents inline as SNBT.
 /// @derived net/minecraft/commands/arguments/ResourceOrIdArgument
-priv fn item_modifier(text: str, data: LootData) -> Option<Vec<u8>> {
+priv fn command_resource(text: str, kind: str, data: LootData) -> Option<Vec<u8>> {
     if text.starts_with("{") || text.starts_with("[") {
         let cursor = 0u64
         let .Some(tag) = snbt_value(text, mut cursor, 0u64) else { return .None }
@@ -170,7 +170,7 @@ priv fn item_modifier(text: str, data: LootData) -> Option<Vec<u8>> {
         push_json(mut raw, tag)
         return .Some(std.bytes.Bytes.into_vec(move raw))
     }
-    let key = full_id(text).replace(":", ":item_modifier/")
+    let key = full_id(text).replace(":", ":$kind/")
     if data.files.get_view(key) is .Some(raw) { return .Some(raw.view_of().to_vec()) }
     .None
 }
@@ -251,7 +251,7 @@ pub fn item_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut hos
         }
         if modifier < n {
             let word = joined(t, modifier)
-            let .Some(data) = item_modifier(word, host.loot) else {
+            let .Some(data) = command_resource(word, "item_modifier", host.loot) else {
                 return argument_failure(line, "", "argument.resource_or_id.failed_to_parse", ["Failed to get element ResourceKey[minecraft:item_modifier / ${full_id(word)}]"])
             }
             raw = move data

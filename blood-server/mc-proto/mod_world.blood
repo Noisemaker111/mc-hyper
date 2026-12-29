@@ -687,6 +687,8 @@ pub fn pack_show_tiles(slots: Vec<SessionSlot>, mut host: WorldHost) needs { std
     for p in once(std.mem.replace(mut host.pack.side.shown, []).view_of()).view_of() {
         let dim: u8 = p.dim.to_i64().to_u64().to_u8()
         let pos = mc_world.BlockPos { x: p.x, y: p.y, z: p.z }
+        // Vanilla ChunkHolder.broadcastBlockEntityIfNeeded does not ask a block entity for its update packet when no player watches its chunk.
+        if !pack_has_viewer(slots, dim, pos.chunk_pos(), host) { continue }
         // A chest or a sign is the Blood server's own.
         if block_entity_kind_for_state(peek(host, dim, pos)).is_some() { continue }
         let tile = pack_object(mut host, host.pack.side.levels[dim.to_u64()], "method_8321", TILE_AT, [.Ref { id: pack_pos(mut host, pos)? }])?
@@ -801,6 +803,17 @@ pub fn keep_pack_tile(mut host: WorldHost, pos: mc_world.BlockPos, record: Optio
 /// Sends a packet of the game's through the layer to every player near a block.
 ///
 /// @derived net/minecraft/server/level/ChunkHolder.broadcast
+/// Whether any active Play player in `dim` has `cp` in their sent chunks and a pack join.
+///
+/// @derived net/minecraft/server/level/ChunkHolder.broadcastBlockEntityIfNeeded
+priv fn pack_has_viewer(slots: Vec<SessionSlot>, dim: u8, cp: mc_world.ChunkPos, host: WorldHost) -> bool {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim || !vec_contains_chunk(slots[i].conn.sent_chunks.view_of(), cp) { continue }
+        if host.pack.join_of(slots[i].conn.id).is_some() { return true }
+    }
+    false
+}
+
 priv fn pack_send_near(slots: Vec<SessionSlot>, dim: u8, pos: mc_world.BlockPos, packet: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let cp = pos.chunk_pos()
     for i in 0u64..slots.len() {
@@ -1403,6 +1416,14 @@ pub fn pack_click(mut slots: Vec<SessionSlot>, idx: u64, clicked: mc_world.Block
 /// @derived net/minecraft/server/dedicated/DedicatedServer.runCommand
 pub fn pack_console_command(mut slots: Vec<SessionSlot>, line: str, mut host: WorldHost) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if !host.pack.runs() || host.pack.side.levels.is_empty() || command_level(line.split(" ").view_of()[0u64]).is_some() { return .None }
+    pack_console_command_raw(mut slots, line, mut host)
+}
+
+/// Runs any command line (including `/execute in <modded_dim>`) through the pack's own console dispatcher.
+///
+/// @derived net/minecraft/server/dedicated/DedicatedServer.runCommand
+pub fn pack_console_command_raw(mut slots: Vec<SessionSlot>, line: str, mut host: WorldHost) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if !host.pack.runs() || host.pack.side.levels.is_empty() { return .None }
     let said = try pack_run_console(mut slots, line, mut host)
     host.pack.let_go()
     match said {
@@ -1505,17 +1526,31 @@ priv fn pack_set_blocks(mut slots: Vec<SessionSlot>, sets: [PackSet], mut host: 
         let state = pack_static(mut host, "net/minecraft/class_2248", "method_9531", "(I)Lnet/minecraft/class_2680;", [.Int { v: host.books.pack.blocks.number_sent(s.state).to_i32() }])? ?? jvm.JvmVal.Ref { id: 0u32 }
         let pos = pack_pos(mut host, s.pos)?
         if s.told {
-            // What it held goes with it.
-            let tile = pack_object(mut host, level, "method_8321", TILE_AT, [.Ref { id: pos }])?
-            let _cleared = pack_static(mut host, "net/minecraft/class_3829", "method_16825", "(Ljava/lang/Object;)V", [.Ref { id: tile }])?
-            let shaped = pack_static(mut host, "net/minecraft/class_2248", "method_9510", "(Lnet/minecraft/class_2680;Lnet/minecraft/class_1936;Lnet/minecraft/class_2338;)Lnet/minecraft/class_2680;", [state, .Ref { id: level }, .Ref { id: pos }])?
+            // What it held goes with it. Isolate getBlockEntity/tryClear so a block whose BlockEntity
+            // constructor throws (e.g. copycats:wrapped_copycat) cannot prevent replacing that position.
+            let cleared = try {
+                let tile = pack_object(mut host, level, "method_8321", TILE_AT, [.Ref { id: pos }])?
+                let _cleared = pack_static(mut host, "net/minecraft/class_3829", "method_16825", "(Ljava/lang/Object;)V", [.Ref { id: tile }])?
+            }
+            if cleared is .Err(.Stopped { why }) {
+                if host.pack.side.time.said.insert(why.clone()) { std.sys.Stdio.eprintln("mchyper-blood: a mod's block entity could not be cleared: $why") }
+            }
+            let shaped = try pack_static(mut host, "net/minecraft/class_2248", "method_9510", "(Lnet/minecraft/class_2680;Lnet/minecraft/class_1936;Lnet/minecraft/class_2338;)Lnet/minecraft/class_2680;", [state, .Ref { id: level }, .Ref { id: pos }])
             // What has nothing to hold it is put there all the same.
-            if shaped is .Some(.Ref { id }) && id != 0u32 && host.pack.number(id, "method_26215", "()Z", [])? == 0i32 { state = .Ref { id: host.pack.hold(id) } }
+            if shaped is .Ok(.Some(.Ref { id })) && id != 0u32 && host.pack.number(id, "method_26215", "()Z", [])? == 0i32 { state = .Ref { id: host.pack.hold(id) } }
         }
-        if pack_call(mut host, level, "method_8652", "(Lnet/minecraft/class_2338;Lnet/minecraft/class_2680;I)Z", [.Ref { id: pos }, state, .Int { v: s.flags.to_i32() }])? is .Some(.Int { v: 0i32 }) { continue }
+        let placed = try pack_call(mut host, level, "method_8652", "(Lnet/minecraft/class_2338;Lnet/minecraft/class_2680;I)Z", [.Ref { id: pos }, state, .Int { v: s.flags.to_i32() }])
+        match placed {
+            .Ok(.Some(.Int { v: 0i32 })) => continue,
+            .Ok(_) => {},
+            .Err(.Stopped { why }) => {
+                if host.pack.side.time.said.insert(why.clone()) { std.sys.Stdio.eprintln("mchyper-blood: a mod's block could not be changed: $why") }
+                continue
+            },
+        }
         if s.told { told.push((level, pos, pack_object(mut host, jval_ref(state), "method_26204", "()Lnet/minecraft/class_2248;", [])?)) }
     }
-    for (level, pos, block) in told.view_of() { let _told = pack_call(mut host, level, "method_8408", "(Lnet/minecraft/class_2338;Lnet/minecraft/class_2248;)V", [.Ref { id: pos }, .Ref { id: block }])? }
+    for (level, pos, block) in told.view_of() { let _told = try pack_call(mut host, level, "method_8408", "(Lnet/minecraft/class_2338;Lnet/minecraft/class_2248;)V", [.Ref { id: pos }, .Ref { id: block }]) }
     pack_take_world(mut slots, mut host)?
     pack_pass_packets(mut slots, mut host)?
 }

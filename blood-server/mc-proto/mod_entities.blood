@@ -145,7 +145,7 @@ pub fn pack_look_around(conn: ConnState, player: u32, mut host: WorldHost) needs
 /// Tells who can see them how the entities of a level have moved and changed, then gives each its turn.
 ///
 /// @derived net/minecraft/server/level/ChunkMap.tick, ServerLevel.tick
-pub fn pack_tick_entities(dim: u8, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn pack_tick_entities(dim: u8, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let here: Vec<(i32, u32)> = []
     for e in host.pack.side.entities.view_of() { if e.dim == dim { here.push((e.id, e.object)) } }
     if here.is_empty() { return }
@@ -172,7 +172,7 @@ pub fn pack_tick_entities(dim: u8, mut host: WorldHost) needs { std.sys.Fs, jvm.
 priv const OWN_WINDOW_PACKETS: str = "class_2653 class_2649"
 
 /// @derived net/minecraft/server/level/ServerLevel.tick
-priv fn pack_run_entities(here: [(i32, u32)], dim: u8, level: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+priv fn pack_run_entities(here: [(i32, u32)], dim: u8, level: u32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     for (_, entity) in here {
         if host.pack.number(entity, "method_31481", "()Z", [])? != 0i32 { continue }
         // The server's settings may want no animals or no villagers.
@@ -189,7 +189,11 @@ priv fn pack_run_entities(here: [(i32, u32)], dim: u8, level: u32, mut host: Wor
             if host.pack.number(carrier, "method_31481", "()Z", [])? == 0i32 && host.pack.number(carrier, "method_5626", "(Lnet/minecraft/class_1297;)Z", [.Ref { id: entity }])? != 0i32 { continue }
             let _off = pack_call(mut host, entity, "method_5848", "()V", [])?
         }
-        let _ran = pack_call(mut host, level, "method_18762", "(Lnet/minecraft/class_1297;)V", [.Ref { id: entity }])?
+        // Isolate a throwing entity tick so one broken entity (e.g. a boss segment NPE) never starves every other entity.
+        let ran = try pack_call(mut host, level, "method_18762", "(Lnet/minecraft/class_1297;)V", [.Ref { id: entity }])
+        if ran is .Err(.Stopped { why }) {
+            if host.pack.side.time.said.insert(why.clone()) { std.sys.Stdio.eprintln("mchyper-blood: a mod's entity failed in a tick: $why") }
+        }
     }
 }
 
@@ -296,8 +300,13 @@ priv fn pack_kill_entities(ids: [i32], mut slots: Vec<SessionSlot>, mut host: Wo
     pack_sync_blocks(mut host)?
     for id in ids {
         let object: u32 = for e in host.pack.side.entities.view_of() { if e.id == id { break e.object } } else { continue }
-        let _killed = pack_call(mut host, object, "method_5768", "()V", [])?
+        let killed = try pack_call(mut host, object, "method_5768", "()V", [])
+        if killed is .Err(.Stopped { why }) {
+            std.sys.Stdio.eprintln("mchyper-blood: a mod's entity could not be killed: $why")
+            let _discarded = try pack_call(mut host, object, "method_31472", "()V", [])
+        }
     }
+    pack_drop_entities(mut host)?
     pack_take_world(mut slots, mut host)?
     pack_pass_packets(mut slots, mut host)?
 }
