@@ -42,11 +42,11 @@ priv fn society_gossip(words: Vec<str>, name: str, mut out: std.bytes.Bytes) {
 /// An offer, as `AskTrades.said` and what `AskSociety` adds to it.
 priv fn society_offer(t: MerchantTrade, books: BookStore) -> str {
     let price: ItemStack = t.price()
-    let one = [t.cost_a, t.output, price]
-    let said: Vec<str> = []
-    for s in one { said.push("${books.pack.item_name(s.item_id).replace("minecraft:", "")}*${s.count}") }
-    let second: str = if t.cost_b.is_empty() { "" } else { "+${books.pack.item_name(t.cost_b.item_id).replace("minecraft:", "")}*${t.cost_b.count}" }
-    "${said[0u64]}$second>${said[1u64]}|uses:${t.max_uses}|xp:${t.xp}|dearer:${asked_number(t.price_multiplier.to_f64())}|pays-xp:true|used:${t.uses}|wanted:${t.demand}|off:${t.special}|asks:${said[2u64]}"
+    let a: str = asked_stack(t.cost_a, books.extras)
+    let second: str = if t.cost_b.is_empty() { "" } else { "+${asked_stack(t.cost_b, books.extras)}" }
+    let res: str = asked_stack(t.output, books.extras)
+    let p: str = asked_stack(price, books.extras)
+    "$a$second>$res|uses:${t.max_uses}|xp:${t.xp}|dearer:${asked_number(t.price_multiplier.to_f64())}|pays-xp:true|used:${t.uses}|wanted:${t.demand}|off:${t.special}|asks:$p"
 }
 
 priv fn society_inv_tag(inv: [ItemStack], books: BookStore) -> anvil.NbtTag {
@@ -145,7 +145,10 @@ fn Asking.answer_villager(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
     let known: Set<i32> = Set.new()
     for o in host.mech.orbs.view_of() { let _ = known.insert(o.entity_id) }
     for d in host.drops.items.view_of() { let _ = known.insert(d.entity_id) }
-    for i in 0u64..host.mobs.len() { let _ = known.insert(host.mobs.mobs.view_of().id[i]) }
+    let mv_k = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() {
+        if mv_k.alive[i] != mc_tick.MOB_GONE { let _ = known.insert(mv_k.id[i]) }
+    }
     let seen: Map<str, str> = Map.new<str, str>()
     let .Some(w) = host.mech.villagers.remove(eid) else { return }
     match asks {

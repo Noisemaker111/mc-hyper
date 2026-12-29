@@ -28,6 +28,16 @@ fn asked_somebody(mut host: WorldHost, mut slots: Vec<SessionSlot>, one: str, yo
         }
         return true
     }
+    if at[0u64] == "item" {
+        let held = at[1u64].split(":")
+        let item_name: str = if held.len() == 2u64 { held[1u64] } else { "stone" }
+        let st = asked_item(item_name)
+        if st.is_empty() { return false }
+        let drop_id: i32 = host.mobs.next_entity_id
+        host.mobs.next_entity_id += 1
+        host.drops.items.push(DroppedItem { entity_id: drop_id, item_id: st.item_id, count: st.count, data: st.data, x: ASKED_X.to_f64() + 0.5 + x, y: ASKED_Y.to_f64(), z: ASKED_Z.to_f64() + 0.5 + z, vx: 0.0, vy: 0.0, vz: 0.0, fallen: 0.0f32, burning: 0, age_ticks: 0, pickup_delay: 0u16 })
+        return true
+    }
     let other: i32 = asked_helper(mut host, at[0u64], x, z)
     let .Some(oi) = host.mobs.find_index_by_id(other) else { return false }
     set_mob_tag(mut host, oi, "UUID", anvil.NbtTag.IntArray { items: [0i32, 9, 0, idx] })
@@ -74,6 +84,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     let priority: i32 = (std.num.parse_i64(parts[2u64]) catch { _ => return false }).to_i32()
     let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
     host.mech.minds = []
+    host.drops = ItemDropPool.new()
     host.mobs.next_entity_id = 1001
     let eid: i32 = host.put_mob(kind, ASKED_X.to_f64() + 0.5, ASKED_Y.to_f64(), ASKED_Z.to_f64() + 0.5, 0)
     let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
@@ -131,7 +142,44 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     let snow_before: Option<u32> = .None
     for is in flags.view_of() {
         match is {
-            "" | "stared" | "others-young" | "owner-hits" | "owner-hit" | "trades" | "asleep" | "by-job" | "novice" => {},
+            "" | "stared" | "others-young" | "owner-hits" | "owner-hit" => {},
+            "trades" => {
+                slots[1].conn.open_window_id = 1u8
+                slots[1].conn.open_container_kind = CONTAINER_MERCHANT
+                slots[1].conn.open_merchant_eid = eid
+            },
+            "asleep" => {
+                let mv_s = host.mobs.mobs.view_of_mut()
+                mv_s.x[mi] = (ASKED_X + 4).to_f64() + 0.5
+                mv_s.y[mi] = ASKED_Y.to_f64()
+                mv_s.z[mi] = (ASKED_Z - 4).to_f64() + 0.5
+                let tags = mob_tags(host, mi)
+                tags.set("SleepingX", anvil.NbtTag.Int { v: ASKED_X + 4 })
+                tags.set("SleepingY", anvil.NbtTag.Int { v: ASKED_Y })
+                tags.set("SleepingZ", anvil.NbtTag.Int { v: ASKED_Z - 4 })
+                be_as_tagged(mut host, mi, move tags)
+            },
+            "novice" => {
+                let v = host.mech.villagers.remove(eid) ?? VillagerTradeState.new()
+                v.job = place_of(VILLAGER_JOBS_1211, "farmer")
+                v.level = 1
+                host.mech.villagers.insert(eid, move v)
+            },
+            "by-job" => {
+                let mv_p = host.mobs.mobs.view_of_mut()
+                mv_p.x[mi] = (ASKED_X - 5).to_f64() + 0.5
+                mv_p.z[mi] = (ASKED_Z + 6).to_f64() + 0.5
+            },
+            "by-bed" => {
+                let mv_p = host.mobs.mobs.view_of_mut()
+                mv_p.x[mi] = (ASKED_X + 5).to_f64() + 0.5
+                mv_p.z[mi] = (ASKED_Z - 4).to_f64() + 0.5
+            },
+            "by-door" => {
+                let mv_p = host.mobs.mobs.view_of_mut()
+                mv_p.x[mi] = (ASKED_X - 8).to_f64() + 0.5
+                mv_p.z[mi] = (ASKED_Z + 1).to_f64() + 0.5
+            },
             "raid" | "raid-won" | "raid-banner" => {
                 if mc_world.entity_is(id, "r") {
                     let ri: u64 = host.mech.raids.len()
