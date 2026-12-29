@@ -60,13 +60,18 @@ pub fn encode_disguised_chat(kind: i32, sender: str, msg: str, target: str) -> V
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundPlayerChatPacket.write
 pub fn encode_player_chat(kind: i32, uuid: [u8], sender: str, msg: str, target: str) -> Vec<u8> needs { std.sys.Clock } {
+    player_chat_body(kind, uuid, sender, msg, target, std.time.wall_ns() / 1_000_000i64, 0i64)
+}
+
+/// @derived net/minecraft/network/chat/SignedMessageBody$Packed.write
+fn player_chat_body(kind: i32, uuid: [u8], sender: str, msg: str, target: str, timestamp: i64, salt: i64) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(sender.len() + msg.len() + 80u64)
     out.push_bytes(uuid)
     write_varint(mut out, 0) // its place in the sender's signed chain
     write_bool(mut out, false) // no signature
     write_string(mut out, msg)
-    write_i64_be(mut out, std.time.wall_ns() / 1_000_000i64)
-    write_i64_be(mut out, 0i64) // salt
+    write_i64_be(mut out, timestamp)
+    write_i64_be(mut out, salt)
     write_varint(mut out, 0) // no signed lines seen before it
     write_bool(mut out, false) // nothing shown in its place
     write_varint(mut out, 0) // passes the filter

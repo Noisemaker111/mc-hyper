@@ -1,0 +1,26 @@
+namespace mc_proto
+
+test "a spectator can visit a player by UUID and other modes cannot" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot(), empty_session_slot()]
+        let uuid = offline_player_uuid("Alex")
+        for i in 0u64..2u64 {
+            slots[i].active = true
+            slots[i].conn.phase = .Play
+        }
+        slots[1].conn.uuid = uuid.clone()
+        slots[1].conn.x = 4.0
+        slots[1].conn.y = 80.0
+        slots[1].conn.yaw = 90.0f32
+        let actions: Vec<ClientAction> = []
+        let survival = try handle_play(mut slots[0].conn, C2S_TELEPORT_TO_ENTITY, uuid.view_of(), mut actions, mut host)
+        assert survival is .Ok(_) && actions.is_empty()
+        slots[0].conn.game_mode = 3
+        let received = try handle_play(mut slots[0].conn, C2S_TELEPORT_TO_ENTITY, uuid.view_of(), mut actions, mut host)
+        assert received is .Ok(_) && actions.len() == 1u64
+        dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+        assert slots[0].conn.x == 4.0 && slots[0].conn.y == 80.0 && slots[0].conn.yaw == 90.0f32
+        host.release()
+    }
+}

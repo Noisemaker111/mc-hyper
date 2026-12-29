@@ -307,10 +307,21 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     } else if conn.seated_on != 0 && packet_id == C2S_MOVE_VEHICLE {
         ride_move(mut conn, mut host, payload)?
         check_chunk_crossing(conn, mut actions)
-    } else if conn.seated_on != 0 && packet_id == C2S_PLAYER_INPUT {
-        let (flags, _) = read_u8(payload, 8u64)?
-        conn.sneaking = (flags & 2u8) != 0u8
-    } else if conn.rides && (packet_id == C2S_PLAYER_INPUT || packet_id == C2S_MOVE_VEHICLE || packet_id == C2S_PADDLE_BOAT) {
+    } else if packet_id == C2S_PLAYER_INPUT {
+        let input = player_input(payload)?
+        if conn.seated_on != 0 || conn.rides {
+            conn.riding_input = input
+            conn.sneaking = input.3
+        }
+        if conn.rides { actions.push(.PackPacket { packet_id, payload: payload.to_vec() }) }
+    } else if packet_id == C2S_PADDLE_BOAT {
+        let (left, right) = boat_paddles(payload)?
+        if conn.rides { actions.push(.PackPacket { packet_id, payload: payload.to_vec() }) }
+        else if conn.seated_on != 0 { actions.push(.Paddle { left, right }) }
+    } else if packet_id == C2S_TELEPORT_TO_ENTITY {
+        if payload.len() != 16u64 { fail WireError.InvalidLength }
+        if conn.game_mode == 3 { actions.push(.Visit { uuid: dashed_uuid(payload) }) }
+    } else if conn.rides && packet_id == C2S_MOVE_VEHICLE {
         actions.push(ClientAction.PackPacket { packet_id, payload: payload.to_vec() })
     } else if packet_id == C2S_SIGN_UPDATE {
         let pkt = decode_sign_update(payload)?
@@ -456,8 +467,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         // Whom a plugin lets fly only the plugins' side knows.
         if payload.len() > 0u64 { conn.flying = (payload[0u64] & 2u8) != 0u8 && (conn.abilities().may_fly || conn.paper) }
     } else if packet_id == C2S_PLAYER_COMMAND {
-        let (_entity, p1) = read_varint(payload, 0u64)?
-        let (action, _p2) = read_varint(payload, p1)?
+        let (_entity, action, _data) = player_command(payload)?
         if action == 0 || action == 1 { conn.sneaking = action == 0 }
         if action == 2 { actions.push(ClientAction.StopSleeping) }
         if action == 3 || action == 4 { conn.sprinting = action == 3 }
@@ -688,6 +698,11 @@ pub fn dispatch_client_actions(
                 if plugins_hear(host, PLUGIN_EVENT_MOVE) { plugin_move(mut host, mut slots, actor_idx) }
                 check_player_portal_entry(mut slots, actor_idx, mut host)
             },
+            ClientAction.Visit { uuid } => {
+                spectator_visit(mut slots, actor_idx, uuid, mut host)
+                need_vis_sync = true
+            },
+            ClientAction.Paddle { left, right } => steer_boat(mut slots, actor_idx, host, left, right),
             ClientAction.Complete { id, line } => {
                 let packet = complete_command(slots, actor_idx, host, id, line)
                 send_packet(mut slots[actor_idx].conn, S2C_COMMAND_SUGGESTIONS, packet.view_of())
