@@ -370,10 +370,12 @@ pub fn serve_live_20tps_with_rcon(
     let origin_ns: u64 = std.perf.now_ns()
     let last_tick_ns: u64 = origin_ns
     let next_tick_num: u64 = 1u64
+    let deadline: u64 = origin_ns + host.tick_rate.period()
+    let keepalive_due = origin_ns + mc_tick.TICK_BUDGET_NS * KEEPALIVE_INTERVAL_TICKS
 
     while !stopping {
         let now_ns: u64 = std.perf.now_ns()
-        let next_deadline: u64 = mc_tick.next_tick_deadline_ns(origin_ns, next_tick_num, mc_tick.TICK_BUDGET_NS)
+        let next_deadline: u64 = if host.tick_rate.sprint > 0 { now_ns } else { deadline }
         let timeout_ns: u64 = if now_ns >= next_deadline {
             0u64
         } else {
@@ -591,12 +593,13 @@ pub fn serve_live_20tps_with_rcon(
         if pack_joins_turn(mut slots, mut host) { flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions) }
         if login_turn(mut slots, cfg, mut host) { flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions) }
 
-        // Service 20 TPS tick deadline whenever reached
+        // Changing the rate applies to the next interval. Sprint ticks still service sockets.
         let tick_now: u64 = std.perf.now_ns()
-        let tick_due: u64 = mc_tick.next_tick_deadline_ns(origin_ns, next_tick_num, mc_tick.TICK_BUDGET_NS)
-        if !stopping && tick_now >= tick_due {
+        if !stopping && (tick_now >= deadline || host.tick_rate.sprint > 0) {
             let interval_ns: u64 = tick_now - last_tick_ns
-            let send_ka: bool = (next_tick_num % KEEPALIVE_INTERVAL_TICKS) == 0u64
+            let send_ka: bool = tick_now >= keepalive_due
+            if send_ka { keepalive_due = tick_now + mc_tick.TICK_BUDGET_NS * KEEPALIVE_INTERVAL_TICKS }
+            let sprinting = host.tick_rate.sprint > 0
             host.wall_s = std.time.wall_ns() / 1_000_000_000i64
             step_server_tick(mut slots, mut host, interval_ns, send_ka)
             login_tick(mut slots)
@@ -625,12 +628,8 @@ pub fn serve_live_20tps_with_rcon(
             }
             last_tick_ns = tick_now
             next_tick_num += 1u64
-            // If stalled more than 5 ticks behind, resync deadline rather than spiral.
-            let next_after: u64 = mc_tick.next_tick_deadline_ns(origin_ns, next_tick_num, mc_tick.TICK_BUDGET_NS)
-            if tick_now > next_after + mc_tick.TICK_BUDGET_NS * 5u64 {
-                origin_ns = tick_now
-                next_tick_num = 1u64
-            }
+            let period = host.tick_rate.period()
+            deadline = if sprinting || tick_now > deadline + 5u64 * period { tick_now + period } else { deadline + period }
         }
     }
 
