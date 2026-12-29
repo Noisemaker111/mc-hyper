@@ -1,7 +1,34 @@
 /// Answers for what a block does about the block beside it (ask/AskBlockUpdates.java).
 namespace mc_proto
 
-fn Asking.answer_update(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs } {
+priv fn Asking.answer_live_update(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    let mid = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+    let state: u32 = get_block_or_air(host, mid)
+    asked_clear(mut host, mut slots)
+    host.block_entities = BlockEntityStore.new()
+    if block_entity_kind_for_state(state) is .Some(kind) { let _ = host.block_entities.ensure_at(mid, kind) }
+    host.dice = JavaRandom.from_long(1i64)
+    if thing.starts_with("block-tick/") {
+        run_tick(mut slots, mut host, ScheduledBlockTick { trigger_tick: host.world_age, priority: 0i8, seq: 0u64, pos: mid, kind: TICK_KIND_BLOCK, dim: DIM_OVERWORLD, what: mc_world.state_block_idx(state).to_u32() })
+    } else if thing.starts_with("block-onPlace/") {
+        on_placed(mut host, mid, state, mc_world.AIR_STATE, false)
+    } else {
+        update_neighbor(mut host, mid, get_block_or_air(host, step(mid, WEST)), step(mid, WEST))
+    }
+    let seen: Vec<str> = []
+    for n in host.updates.notes.view_of() { if n.kind == NOTE_LEVEL_EVENT { seen.push("event=${n.a},${n.b}") } }
+    for e in host.updates.events.view_of() { seen.push("queue=${e.pos.x - ASKED_X},${e.pos.y - ASKED_Y},${e.pos.z - ASKED_Z},${e.first},${e.second}") }
+    let mv = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() { if mv.alive[i] != mc_tick.MOB_GONE { seen.push("born=${mc_tick.mob_kind_name(mv.kind[i])}") } }
+    for _ in host.drops.items.view_of() { seen.push("born=item") }
+    for _ in host.mech.primed_tnt.view_of() { seen.push("born=tnt") }
+    let diff = std.bytes.Bytes.with_capacity(256u64)
+    a.changes(mut host, mut diff, true)
+    if diff.len() != 0u64 { seen.push(std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }) }
+    out.push_str(std.text.join(seen, " "))
+}
+
+fn Asking.answer_update(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     let mid = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
     let state: u32 = get_block_or_air(host, mid)
     host.dice = JavaRandom.from_long(0i64)
@@ -24,12 +51,18 @@ fn Asking.answer_update(mut a: Asking, mut host: WorldHost, mut out: std.bytes.B
         }
         tell(mut host, BlockUpdate { kind: UPDATE_SHAPE, pos: mid, from: step(mid, side), block: other, side, flags: 3u32 })
     } else if thing.starts_with("block-neighborChanged/") {
-        let side: u64 = a.number().to_u64()
+        let first = a.word()
+        if first == "live" { a.answer_live_update(mut host, mut slots, mut out, thing); return }
+        let side: u64 = (std.num.parse_i64(first) catch { _ => 0i64 }).to_u64()
         update_neighbor(mut host, mid, a.number().to_u32(), step(mid, side))
     } else if thing.starts_with("block-tick/") {
-        host.dice = JavaRandom.from_long(a.number())
+        let first = a.word()
+        if first == "live" { a.answer_live_update(mut host, mut slots, mut out, thing); return }
+        host.dice = JavaRandom.from_long(std.num.parse_i64(first) catch { _ => 0i64 })
         if mc_world.is_fire_state(state) { eval_fire_tick(mut host, mid, host.world_age) } else { block_tick(mut host, mid, state) }
     } else if thing.starts_with("block-onPlace/") {
+        let first = a.word()
+        if first == "live" { a.answer_live_update(mut host, mut slots, mut out, thing); return }
         on_placed(mut host, mid, state, mc_world.AIR_STATE, false)
     } else {
         return
@@ -47,7 +80,7 @@ fn Asking.route_updates(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         return true
     }
     if thing.starts_with("block-canSurvive/") || thing.starts_with("block-neighborChanged/") || thing.starts_with("block-onPlace/") || thing.starts_with("block-tick/") || thing.starts_with("block-updateShape/") {
-        a.answer_update(mut host, mut out, thing)
+        a.answer_update(mut host, mut slots, mut out, thing)
         return true
     }
     false

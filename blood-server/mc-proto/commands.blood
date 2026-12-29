@@ -457,6 +457,21 @@ fn install_block_data(source: anvil.NbtCompound, state: u32, dim: u8, pos: mc_wo
     tags.set("x", anvil.NbtTag.Int { v: pos.x })
     tags.set("y", anvil.NbtTag.Int { v: pos.y })
     tags.set("z", anvil.NbtTag.Int { v: pos.z })
+    if kind == .Some(.Jigsaw) {
+        // A loaded joint defaults to aligned on a horizontal front, rollable on a vertical one.
+        let front = shape_prop(state, "orientation")
+        let joint = pd_str(tags, "joint")
+        if joint != "aligned" && joint != "rollable" {
+            tags.set("joint", anvil.NbtTag.String { v: if front.starts_with("up_") || front.starts_with("down_") { "rollable" } else { "aligned" } })
+        }
+        for key in ["name", "target", "pool", "final_state"] {
+            if !tags.contains(key) { tags.set(key.clone(), anvil.NbtTag.String { v: if key == "final_state" { "" } else { "minecraft:" } }) }
+        }
+        // Older templates omit priorities. Loaded joints serialize both.
+        for priority in ["selection_priority", "placement_priority"] {
+            if tags.find_index(priority).is_none() { tags.set(priority.clone(), anvil.NbtTag.Int { v: 0 }) }
+        }
+    }
     host.swap_dim(dim)
     let .Some(kind) = kind else {
         let block: str = mc_world.state_name(state)
@@ -464,18 +479,13 @@ fn install_block_data(source: anvil.NbtCompound, state: u32, dim: u8, pos: mc_wo
         for (ends, id) in [("_banner", "minecraft:banner"), ("_head", "minecraft:skull"), ("_skull", "minecraft:skull")] {
             if block.ends_with(ends) { tags.set("id", anvil.NbtTag.String { v: id.clone() }) }
         }
-        if block == "minecraft:jigsaw" {
-            // Older templates omit priorities. Loaded joints serialize both.
-            for priority in ["selection_priority", "placement_priority"] {
-                if tags.find_index(priority).is_none() { tags.set(priority.clone(), anvil.NbtTag.Int { v: 0 }) }
-            }
-        }
         keep_pack_tile(mut host, pos, .Some(tags))
         host.swap_dim(dim)
         return true
     }
     tags.set("id", anvil.NbtTag.String { v: if kind == BlockEntityKind.Sign && short_name(state).ends_with("_hanging_sign") { "minecraft:hanging_sign" } else { block_entity_kind_id_str(kind) } })
     let put: bool = host.block_entities.load_at(pos, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)).view_of(), mut host.books)
+    if put && kind == .CommandBlock { command_installed(mut host, pos, state) }
     host.swap_dim(dim)
     put
 }

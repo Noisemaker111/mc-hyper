@@ -77,9 +77,27 @@ fn asked_messages(sent: [u8], mut seen: Map<str, str>) -> str {
                 } else { lines.push(asked_heard(sent[start..end])) }
             }
             if id == S2C_GAME_EVENT { lines.push("game:${asked_number(asked_f32(sent, body + 1u64))}") }
-        } else if id == S2C_SYSTEM_CHAT {
-            let .Ok((msg, _)) = try anvil.decode_network_nbt_prefix(sent[body..end]) else { continue }
-            lines.push("says:${asked_text(msg)}")
+        } else if id == S2C_SYSTEM_CHAT && body < end {
+            if sent[body] == 8u8 && body + 3u64 <= end {
+                let n: u64 = (sent[body + 1u64].to_u64() << 8u64) | sent[body + 2u64].to_u64()
+                if body + 3u64 + n <= end {
+                    let s = std.text.from_utf8_slice(sent[body + 3u64..body + 3u64 + n]) catch { _ => continue }
+                    lines.push("says:${s.replace("minecraft:", "").replace(" ", "_").replace("\n", "_")}")
+                }
+            } else if sent[body] == 9u8 && body + 2u64 < end {
+                let wrap = std.bytes.Bytes.with_capacity(end - body + 12u64)
+                wrap.push_byte(10u8)
+                wrap.push_byte(9u8)
+                wrap.push_u16_be(5u16)
+                wrap.push_str("extra")
+                wrap.push_bytes(sent[body + 1u64..end - 1u64])
+                wrap.push_byte(0u8)
+                let .Ok((msg, _)) = try anvil.decode_network_nbt_prefix(wrap.view_of()) else { continue }
+                lines.push("says:${asked_text(msg)}")
+            } else {
+                let .Ok((msg, _)) = try anvil.decode_network_nbt_prefix(sent[body..end]) else { continue }
+                lines.push("says:${asked_text(msg)}")
+            }
         }
     }
     // PlayerScores.scores is a Reference2ObjectOpenHashMap keyed by Objective identity,
@@ -106,6 +124,9 @@ priv fn asked_command_world(host: WorldHost) -> Map<str, str> {
     world.insert("world.time", "${host.full_day_time()}")
     let difficulties = ["peaceful", "easy", "normal", "hard"]
     world.insert("world.difficulty", difficulties[host.rules.difficulty.to_u64()].clone())
+    world.insert("world.dice.salt", "${host.loot.salt}")
+    world.insert("world.dice.include_world_seed", if host.loot.by_world { "1" } else { "0" })
+    world.insert("world.dice.include_sequence_id", if host.loot.by_name { "1" } else { "0" })
     for id in host.loot.sequences.keys_view() {
         let .Some(r) = host.loot.sequences.lookup(id) else { continue }
         let key = "world.dice.sequences.${plain_name(id)}.source"
@@ -194,14 +215,49 @@ fn Asking.clear_command_scene(mut a: Asking, mut host: WorldHost, mut slots: Vec
 }
 
 /// Watch.start keeps the same second entity even if the command takes its tag away.
-priv fn asked_command_tags(conn: ConnState, host: WorldHost, other: Option<i32>, mut out: Map<str, str>) {
+priv fn asked_command_tags(conn: ConnState, mut host: WorldHost, other: Option<i32>, mut out: Map<str, str>) {
     level_body(conn, mut out)
     out.insert("Rotation.1", asked_number(conn.pitch.to_f64()))
-    let saved = anvil.NbtCompound.new()
-    write_command_tags(mut saved, conn.command_tags.view_of())
-    if saved.get_view("Tags") is .Some(tags) { asked_flat_one("Tags", tags, mut out) }
+    let saved = player_tags(conn, anvil.NbtCompound.new(), mut host.books)
+    for name in ["XpLevel", "XpP", "XpTotal", "Score", "playerGameType", "abilities"] {
+        if saved.get_view(name) is .Some(t) { asked_flat_one(name.clone(), t, mut out) }
+    }
+    out.insert("told.16", "${conn.score}")
+    if conn.game_mode == 3 { out.insert("told.0", "32") }
+    if conn.own_attributes.get_view("attributes") is .Some(.List { list }) {
+        let effect_mods: Vec<AttributeChange> = []
+        for e in conn.effects.view_of() { effect_changes(mut effect_mods, e) }
+        for one in list.items.view_of() {
+            let .Compound { compound: c } = one else { continue }
+            let name: str = pd_str(c, "id").replace("minecraft:", "")
+            let at: i32 = place_of(ATTRIBUTE_NAMES, name)
+            let base: f64 = pd_float(c, "base") ?? 0.0
+            let own: f64 = mc_world.kind_attribute(ENTITY_TYPE_PLAYER, at) ?? -999.0
+            let mods: Vec<str> = []
+            if c.get_view("modifiers") is .Some(.List { list: all }) {
+                for m in all.items.view_of() {
+                    if m is .Compound { compound: how } {
+                        mods.push("+${pd_str(how, "id").replace("minecraft:", "")}:${asked_number(pd_float(how, "amount") ?? 0.0)}:${pd_str(how, "operation")}")
+                    }
+                }
+            }
+            for em in effect_mods.view_of() {
+                if em.attribute != at { continue }
+                let op: str = match em.operation { 0u8 => "add_value", 1u8 => "add_multiplied_base", _ => "add_multiplied_total" }
+                mods.push("+${em.id.replace("minecraft:", "")}:${asked_number(em.amount)}:$op")
+            }
+            mods.sort()
+            if !mods.is_empty() || (base - own).abs() > 0.000001 {
+                out.insert("attribute.$name", "${asked_number(base)}${std.text.join(mods, "")}")
+            }
+        }
+    }
+    let tags_tag = anvil.NbtCompound.new()
+    write_command_tags(mut tags_tag, conn.command_tags.view_of())
+    if tags_tag.get_view("Tags") is .Some(tags) { asked_flat_one("Tags", tags, mut out) }
     if other is .Some(id) && host.mobs.find_index_by_id(id) is .Some(mi) {
         let state = asked_state(host, mi)
+        if host.mech.swirls_due.contains(id) { let _ = state.remove("told.10") }
         for key in state.keys_view() { out.insert("other.$key", state.lookup(key) ?? "") }
     }
 }
@@ -209,9 +265,8 @@ priv fn asked_command_tags(conn: ConnState, host: WorldHost, other: Option<i32>,
 fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let words: Vec<str> = []
     while a.more() { words.push(a.word()) }
-    let head: str = thing[8u64..thing.len()].clone().split("~")[0].clone()
     if asked_word(words, "asked") == "may" {
-        if command_level(head) is .Some(n) { out.push_str("from=$n") } else { out.push_byte(63u8) }
+        if command_path_level(thing[8u64..thing.len()].clone().split("~").view_of()) is .Some(n) { out.push_str("from=$n") } else { out.push_byte(63u8) }
         return
     }
     let line = asked_line(asked_word(words, "run"))
@@ -234,6 +289,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
     host.local_only = true
     host.world_read_only = true
+    host.seed = 0u64
     // The game test world disables weather and monster spawns, and Scene.open stops random ticks.
     host.storage = CommandStorage {}
     host.scores = ScoreBoard {}
@@ -275,7 +331,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     for i in 0u64..host.mobs.len() {
         if read_command_tags(mob_tags(host, i)).contains("foe") { other = .Some(host.mobs.mobs.view_of().id[i]) }
     }
-    asked_command_tags(slots[1].conn, host, other, mut before)
+    asked_command_tags(slots[1].conn, mut host, other, mut before)
     let known: Set<i32> = Set.new()
     for d in host.drops.items.view_of() { let _ = known.insert(d.entity_id) }
     for o in host.mech.orbs.view_of() { let _ = known.insert(o.entity_id) }
@@ -297,7 +353,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
         if old[i] != host.rules.values[i] { seen.insert("world.rule.${host.rules.names[i]}", host.rules.values[i].clone()) }
     }
     let now = asked_wearing(slots[1].conn, mut host.books)
-    asked_command_tags(slots[1].conn, host, other, mut now)
+    asked_command_tags(slots[1].conn, mut host, other, mut now)
     asked_difference(before, now, mut seen)
     slots[0].active = true
     send_world_notes(mut slots, mut host)

@@ -59,6 +59,23 @@ priv fn packet_first_frame(tx: [u8], mut out: std.bytes.Bytes) -> bool {
     true
 }
 
+priv fn packet_find_frame(tx: [u8], want_id: i32, mut out: std.bytes.Bytes) -> bool {
+    let at: u64 = 0u64
+    while at < tx.len() {
+        let .Ok((len, start)) = try read_varint(tx, at) else { return false }
+        if len <= 0 || start + len.to_u64() > tx.len() { return false }
+        let end: u64 = start + len.to_u64()
+        let .Ok((pid, _)) = try read_varint(tx, start) else { return false }
+        if pid == want_id {
+            out.push_str("wire=")
+            replay_push_hex(mut out, tx[start..end])
+            return true
+        }
+        at = end
+    }
+    false
+}
+
 priv fn packet_uuid_str(u: [u8]) -> str {
     if u.len() != 16u64 { return "" }
     let hex = std.bytes.Bytes.with_capacity(32u64)
@@ -99,6 +116,98 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
             let shared = build_shared_payloads()
             packet_wire_out(0x0e, shared.select_known_packs.view_of(), mut out)
             true
+        },
+        "configuration/to-client/finish_configuration" => {
+            let cfg = ServerConfig.default()
+            let shared = build_shared_payloads()
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.ConfigWaitKnownPacks
+            let actions: Vec<ClientAction> = []
+            let body: [u8; 1] = [0u8]
+            let .Ok(_) = try handle_config(mut c, 0x07, body, cfg, shared, mut host, mut actions) else { return false }
+            packet_find_frame(c.tx.view_of(), 0x03, mut out)
+        },
+        "play/to-client/initialize_border" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            send_level_info(mut c, host)
+            packet_find_frame(c.tx.view_of(), S2C_INITIALIZE_BORDER, mut out)
+        },
+        "play/to-client/player_combat_enter" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            record_damage(mut c, true)
+            packet_find_frame(c.tx.view_of(), S2C_PLAYER_COMBAT_ENTER, mut out)
+        },
+        "play/to-client/player_combat_end" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            let dur: i64 = packet_parse_i64(words, "duration")
+            c.in_combat = true
+            c.taking_damage = true
+            c.combat_began = 0i64
+            c.lived = dur
+            c.last_hurt_at = dur - 301i64
+            check_combat(mut c)
+            packet_find_frame(c.tx.view_of(), S2C_PLAYER_COMBAT_END, mut out)
+        },
+        "play/to-client/block_destruction" => {
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            let pos = packet_parse_pos(words, "pos")
+            slots[0u64].active = true
+            slots[0u64].conn.phase = ConnPhase.Play
+            slots[0u64].conn.entity_id = packet_parse_i32(words, "id")
+            slots[1u64].conn.x = pos.x.to_f64()
+            slots[1u64].conn.y = pos.y.to_f64()
+            slots[1u64].conn.z = pos.z.to_f64()
+            slots[1u64].conn.tx.clear()
+            show_cracks(mut slots, 0u64, pos, packet_parse_i32(words, "stage"))
+            packet_find_frame(slots[1u64].conn.tx.view_of(), S2C_BLOCK_DESTRUCTION, mut out)
+        },
+        "play/to-client/take_item_entity" => {
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            slots[1u64].conn.entity_id = 1
+            slots[1u64].conn.tx.clear()
+            show_pickup(mut slots, 1u64, 1, 1)
+            packet_find_frame(slots[1u64].conn.tx.view_of(), S2C_TAKE_ITEM_ENTITY, mut out)
+        },
+        "play/to-client/set_objective" => {
+            let pkt = objective_packet(ScoreObjective { name: "a", criteria: "dummy", title: "\"a\"", hearts: false, format: .None }, 1u8)
+            packet_wire_out(S2C_SET_OBJECTIVE, pkt.body.view_of(), mut out)
+            true
+        },
+        "play/to-client/set_display_objective" => {
+            let pkt = display_packet(0, "a")
+            packet_wire_out(S2C_SET_DISPLAY_OBJECTIVE, pkt.body.view_of(), mut out)
+            true
+        },
+        "play/to-client/set_score" => {
+            let pkt = score_packet(HeldScore { holder: "a", objective: "a", value: 1, display: "", format: .None })
+            packet_wire_out(S2C_SET_SCORE, pkt.body.view_of(), mut out)
+            true
+        },
+        "play/to-client/reset_score" => {
+            let pkt = reset_packet("a", "a")
+            packet_wire_out(S2C_RESET_SCORE, pkt.body.view_of(), mut out)
+            true
+        },
+        "play/to-client/set_player_team" => {
+            let pkt = team_packet(Team { name: "a", title: "\"a\"" }, 1u8, [])
+            packet_wire_out(S2C_SET_PLAYER_TEAM, pkt.body.view_of(), mut out)
+            true
+        },
+        "play/to-client/stop_sound" => {
+            let cfg = ServerConfig.default()
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            slots[1u64].conn.tx.clear()
+            let _ = execute_admin_command(.Some(1u64), "stopsound @s master minecraft:stone", cfg, mut slots, mut host)
+            packet_find_frame(slots[1u64].conn.tx.view_of(), S2C_STOP_SOUND, mut out)
+        },
+        "play/to-client/player_position" => {
+            let cfg = ServerConfig.default()
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            slots[1u64].conn.teleport_id = packet_parse_i32(words, "tid") - 1
+            slots[1u64].conn.tx.clear()
+            let cmd = "tp @s ${asked_word(words, "x")} ${asked_word(words, "y")} ${asked_word(words, "z")} ${asked_word(words, "yaw")} ${asked_word(words, "pitch")}"
+            let _ = execute_admin_command(.Some(1u64), cmd, cfg, mut slots, mut host)
+            packet_find_frame(slots[1u64].conn.tx.view_of(), S2C_SYNC_PLAYER_POS, mut out)
         },
         "play/to-client/change_difficulty" => {
             let conn = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
@@ -210,6 +319,30 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
             let st: u32 = packet_parse_i32(words, "state").to_u32()
             let payload = encode_block_update(pos, st, host.books.pack.blocks)
             packet_wire_out(S2C_BLOCK_UPDATE, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/animate" => {
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            slots[1u64].conn.entity_id = 42
+            slots[1u64].conn.tx.clear()
+            send_animate_self_and_watchers(mut slots, 1u64, 1u8)
+            packet_first_frame(slots[1u64].conn.tx.view_of(), mut out)
+        },
+        "play/to-client/container_close" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.open_container_kind = CONTAINER_PACK
+            c.open_window_id = packet_parse_i32(words, "window").to_u8()
+            let _ = next_window(mut c)
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/container_set_content" => {
+            let payload = encode_container_set_content(1u8, 1, [], ItemStack.empty(), host.books)
+            packet_wire_out(S2C_CONTAINER_SET_CONTENT, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/update_attributes" => {
+            let payload = attributes_packet(1, [])
+            packet_wire_out(S2C_UPDATE_ATTRIBUTES, payload.view_of(), mut out)
             true
         },
         "play/to-client/boss_event" => {
@@ -462,6 +595,16 @@ priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut hos
         "configuration/to-server/select_known_packs" => {
             let .Ok(has_core) = try client_selected_vanilla_core_pack(payload) else { return false }
             out.push_str("core=${if has_core { "true" } else { "false" }}")
+            true
+        },
+        "configuration/to-server/finish_configuration" => {
+            let cfg = ServerConfig.default()
+            let shared = build_shared_payloads()
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.ConfigWaitFinishAck
+            let .Ok(_) = try handle_config(mut c, packet_id, payload, cfg, shared, mut host, mut actions) else { return false }
+            if c.phase != ConnPhase.Play { return false }
+            out.push_str("ok=true")
             true
         },
         "play/to-server/accept_teleportation" => {

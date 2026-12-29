@@ -1,20 +1,26 @@
 name: dropin
-# The drop-in's locked score, on a change that can move it: five recorded sessions on a 66-mod server, beside plain Java.
-# Heavy, so it runs only on a pull request that changes the drop-in, which plays one session. All five on trunk, after such a merge or before a claim:
-# `gh workflow run dropin.yml --ref hyper-v1` (a merge by the queue starts no workflow by itself).
+# Multi-version Drop-in matrix (identical build/mc-hyper.jar dropped into mods/, no -javaagent)
+# plus the locked 66-mod ATM10 recorded-session score and nightly paired speed benchmarks.
+# Fast correctness runs on PRs; paired speed runs via workflow_dispatch or nightly schedule.
 on:
   pull_request:
     paths: ['agent/**', 'blood-dropin/**', 'blood-engine/**', '!**.md', '!agent/bench/**', '!agent/bench-client/**', '.github/workflows/dropin.yml']
+  schedule:
+    - cron: '30 4 * * *' # nightly paired speed + full multi-version matrix on hyper-v1
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'check (multi-version mods/ matrix + session), matrix (multi-version mods/ check only), speed (paired mods/ speed only), sessions (ATM10 recorded sessions only)'
+        default: 'check'
       sessions:
-        description: 'JSON list of what each runner plays; a branch plays journey, trunk all five: ["journey", "night crowd", "base rough"]; ["real-crowd", "real-explore"] run plain Java vs drop-in side by side on normal threads (218 mods)'
+        description: 'JSON list of ATM10 recorded sessions; branch plays journey, trunk all five: ["journey", "night crowd", "base rough"]; ["real-crowd", "real-explore"] for 218-mod A/B'
         default: ''
       pairs:
-        description: 'Instead of the score, time each session against plain Java beside it, two pairs a runner: [1]. More runners have not changed which side won'
+        description: 'Run agent/speed.ts paired timing on ATM10 sessions instead of score, e.g. [1]'
         default: ''
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: dropin-${{ github.ref }}-${{ inputs.sessions }}-${{ inputs.pairs }}
   cancel-in-progress: true
@@ -26,11 +32,15 @@ defaults:
   run:
     shell: bash # with pipefail: a failing score must fail through `tee`
 jobs:
-  build: # once a run: the jar, the pack cut to the recorded mods, and the harness, each kept by what it is made from
+  build: # once a run: reuse PR-built jar by source hash before compiling; prepare ATM10 session pack only when needed
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      mode: ${{ steps.plan.outputs.mode }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      run_sessions: ${{ steps.plan.outputs.run_sessions }}
+      run_matrix_check: ${{ steps.plan.outputs.run_matrix_check }}
+      run_matrix_speed: ${{ steps.plan.outputs.run_matrix_speed }}
       jar: ${{ steps.plan.outputs.jar }}
       pack: ${{ steps.plan.outputs.pack }}
     steps:
@@ -42,36 +52,88 @@ jobs:
           bun-version: 1.4.5
       - id: plan
         env:
+          EVENT: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
           SESSIONS: ${{ inputs.sessions || (github.ref_name == 'hyper-v1' && '["journey", "night crowd", "base rough"]' || '["journey"]') }}
           PAIRS: ${{ inputs.pairs }}
         run: |
-          echo "jar=dropin-jar-${{ hashFiles('agent/src/**', 'agent/tools/**', 'agent/build.ts', 'blood-dropin/**', 'blood-engine/**', 'tools/lib/**', 'tools/manifest.toml', 'workspace.blood', 'package.lock', '.github/workflows/dropin.yml') }}" >> "$GITHUB_OUTPUT"
-          echo "pack=dropin-pack-${{ hashFiles('agent/session/pack.json', 'agent/session/java/**', 'agent/session/base/**', 'tools/lib/**', 'tools/manifest.toml') }}" >> "$GITHUB_OUTPUT"
+          mode="${INPUT_MODE:-}"
+          if [ -z "$mode" ]; then
+            if [ "$EVENT" = "schedule" ]; then mode="speed"; else mode="check"; fi
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "jar=dropin-jar-${{ hashFiles('agent/src/**', 'agent/tools/**', 'agent/build.ts', 'blood-dropin/**', 'blood-engine/**', 'tools/manifest.toml', 'workspace.blood', 'package.lock') }}" >> "$GITHUB_OUTPUT"
+          echo "pack=dropin-pack-${{ hashFiles('agent/session/pack.json', 'agent/session/java/**', 'agent/session/base/**', 'tools/manifest.toml') }}" >> "$GITHUB_OUTPUT"
+          run_sessions=false
+          run_matrix_check=false
+          run_matrix_speed=false
+          if [ "$mode" = "check" ]; then run_matrix_check=true; run_sessions=true; fi
+          if [ "$mode" = "matrix" ]; then run_matrix_check=true; fi
+          if [ "$mode" = "speed" ]; then run_matrix_speed=true; fi
+          if [ "$mode" = "sessions" ]; then run_sessions=true; fi
+          if [ -n "$PAIRS" ] || [ -n "${{ inputs.sessions }}" ]; then run_sessions=true; fi
+          echo "run_sessions=$run_sessions" >> "$GITHUB_OUTPUT"
+          echo "run_matrix_check=$run_matrix_check" >> "$GITHUB_OUTPUT"
+          echo "run_matrix_speed=$run_matrix_speed" >> "$GITHUB_OUTPUT"
           bun -e 'const all = JSON.parse(process.env.SESSIONS), pairs = JSON.parse(process.env.PAIRS || "null"); console.log("matrix=" + JSON.stringify((pairs ? all.flatMap((s) => s.split(" ")) : all).flatMap((session) => (pairs || [""]).map((runner) => ({ session, runner })))))' >> "$GITHUB_OUTPUT"
       - id: jar
         uses: actions/cache@v4
         with:
           path: build/mc-hyper.jar
           key: ${{ steps.plan.outputs.jar }}
+      - id: jar_artifact
+        if: steps.jar.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JAR_KEY: ${{ steps.plan.outputs.jar }}
+        run: |
+          # Reuse a jar built on a PR (or prior run) with the exact same source hash, bridging actions/cache branch isolation.
+          run_id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${JAR_KEY}&per_page=10" --jq '.artifacts[] | select(.expired == false) | .workflow_run.id' 2>/dev/null | head -1 || true)
+          if [ -n "$run_id" ]; then
+            mkdir -p build
+            if gh run download "$run_id" -n "$JAR_KEY" -D build && [ -f build/mc-hyper.jar ]; then
+              echo "Reused $JAR_KEY from run $run_id"
+              echo "reused=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - if: steps.jar.outputs.cache-hit != 'true' && steps.jar_artifact.outputs.reused != 'true'
+        uses: actions/cache@v4 # 1 MB of a 1.7 GB download (1 min 50 s), for the Windows half of the jar
+        with:
+          path: ~/.mmt/mc-hyper/windows-libs
+          key: windows-libs-xwin-0.10.0
+      - if: steps.jar.outputs.cache-hit != 'true' && steps.jar_artifact.outputs.reused != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.blood
+            target
+          key: blood-for-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ github.sha }}
+          restore-keys: |
+            blood-for-${{ hashFiles('workspace.blood', 'package.lock') }}-
+            blood-for-
+      - if: steps.jar.outputs.cache-hit != 'true' && steps.jar_artifact.outputs.reused != 'true'
+        run: |
+          (command -v ld.lld && command -v lld-link) || for t in ld.lld lld-link; do sudo ln -sf "$(ls /usr/bin/$t-* | tail -1)" /usr/local/bin/$t; done
+          if [ ! -x ~/.blood/bin/blood ]; then
+            curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+            sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          fi
+          PATH="$HOME/.blood/bin:$PATH" bun agent/build.ts build
+      - if: steps.jar_artifact.outputs.reused != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.plan.outputs.jar }}
+          path: build/mc-hyper.jar
+          retention-days: 7
       - id: pack
+        if: steps.plan.outputs.run_sessions == 'true'
         uses: actions/cache@v4
         with:
           path: |
             ~/.mmt/packs/atm10-8.7/server
             build/session
           key: ${{ steps.plan.outputs.pack }}
-      - if: steps.jar.outputs.cache-hit != 'true'
-        uses: actions/cache@v4 # 1 MB of a 1.7 GB download (1 min 50 s), for the Windows half of the jar. A branch sees its own and trunk's: a run on hyper-v1 fills it for all
-        with:
-          path: ~/.mmt/mc-hyper/windows-libs
-          key: windows-libs-xwin-0.10.0 # another name when agent/build.ts asks for other libraries
-      - if: steps.jar.outputs.cache-hit != 'true'
-        run: |
-          (command -v ld.lld && command -v lld-link) || for t in ld.lld lld-link; do sudo ln -sf "$(ls /usr/bin/$t-* | tail -1)" /usr/local/bin/$t; done
-          curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
-          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
-          PATH="$HOME/.blood/bin:$PATH" bun agent/build.ts build
-      - if: steps.pack.outputs.cache-hit != 'true'
+      - if: steps.plan.outputs.run_sessions == 'true' && steps.pack.outputs.cache-hit != 'true'
         # Two sides that start at once on a clean machine break each other's build of the harness, so one is started here until its server is.
         run: |
           bun -e 'import { resolvePack } from "./tools/lib/pack.ts"; console.log(await resolvePack("atm10-8.7"))'
@@ -80,8 +142,114 @@ jobs:
           bun agent/session.ts control journey > /dev/null 2>&1 &
           until ls ~/.cache/mc-hyper/dropin-session/runs/*/control-journey/server.log > /dev/null 2>&1; do kill -0 $!; sleep 1; done
           kill -9 $!; pkill -9 java || true
+
+  matrix: # Fast multi-version correctness: identical mc-hyper.jar dropped into mods/ (no -javaagent)
+    needs: build
+    if: needs.build.outputs.run_matrix_check == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: fabric-1.21.1
+            optional: false
+          - target: neoforge-1.21.1
+            optional: false
+          - target: forge-1.20.1
+            optional: false
+          - target: forge-1.12.2
+            optional: true # Java 8 / 1.12.2 mods/ self-attach not yet implemented; report honestly without -javaagent
+    name: matrix ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache/restore@v4
+        with:
+          path: build/mc-hyper.jar
+          key: ${{ needs.build.outputs.jar }}
+          fail-on-cache-miss: true
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/mc-hyper/truth-pack
+            ~/.mmt/jdks
+          key: dropin-matrix-${{ matrix.target }}-${{ hashFiles('truth-pack/server/stacks.json', 'tools/manifest.toml', 'agent/matrix.ts') }}
+          restore-keys: dropin-matrix-${{ matrix.target }}-
+      - name: Check ${{ matrix.target }} (mods/ drop-in)
+        run: bun agent/matrix.ts check ${{ matrix.target }} --out build/matrix/${{ matrix.target }}.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-${{ matrix.target }}
+          path: build/matrix/${{ matrix.target }}.json
+          retention-days: 7
+
+  matrix-speed: # Paired speed across real modded servers (strictly separate from fast correctness; nightly / dispatch)
+    needs: build
+    if: needs.build.outputs.run_matrix_speed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [fabric-1.21.1, neoforge-1.21.1, forge-1.20.1]
+    name: speed ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache/restore@v4
+        with:
+          path: build/mc-hyper.jar
+          key: ${{ needs.build.outputs.jar }}
+          fail-on-cache-miss: true
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/mc-hyper/truth-pack
+            ~/.mmt/jdks
+          key: dropin-matrix-${{ matrix.target }}-${{ hashFiles('truth-pack/server/stacks.json', 'tools/manifest.toml', 'agent/matrix.ts') }}
+          restore-keys: dropin-matrix-${{ matrix.target }}-
+      - name: Paired speed ${{ matrix.target }} (mods/ drop-in)
+        run: bun agent/matrix.ts speed ${{ matrix.target }} --pairs 2 --out build/matrix/${{ matrix.target }}.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-${{ matrix.target }}
+          path: build/matrix/${{ matrix.target }}.json
+          retention-days: 7
+
+  matrix-sum:
+    needs: [build, matrix, matrix-speed]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.build.outputs.run_matrix_check == 'true' || needs.build.outputs.run_matrix_speed == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: matrix-*
+          merge-multiple: true
+          path: build/matrix
+      - run: bun agent/matrix.ts sum build/matrix | tee -a "$GITHUB_STEP_SUMMARY"
+
   run:
     needs: build
+    if: needs.build.outputs.run_sessions == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -135,7 +303,7 @@ jobs:
             ~/.cache/mc-hyper/dropin-session/runs/*/*/mc-hyper/manifest.json
   sum: # one score, or one table, from what the runners kept
     needs: [build, run]
-    if: ${{ !cancelled() && needs.build.result == 'success' && fromJSON(needs.build.outputs.matrix)[1] && !startsWith(fromJSON(needs.build.outputs.matrix)[0].session, 'real-') }} # one runner has said it all, and a real server's figures are no score
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.run_sessions == 'true' && fromJSON(needs.build.outputs.matrix)[1] && !startsWith(fromJSON(needs.build.outputs.matrix)[0].session, 'real-') }} # one runner has said it all, and a real server's figures are no score
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -162,7 +330,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/out"
           commit=$(git rev-parse HEAD)
           jq --arg commit "$commit" --arg at "$(date -u +%FT%TZ)" '. + {commit: $commit, at: $at}' "$RUNNER_TEMP/score.json" > "$RUNNER_TEMP/out/score.json"
-          jq -c '{schemaVersion: 1, label: "drop-in", message: (if .gate.pass then "\(.matched) of \(.total)" + (if .speed.server.wholeProcess.ratio then " · \(((.speed.server.wholeProcess.ratio * 100) | round) / 100)x whole process" else "" end) else "FAIL (outcome differs)" end), color: (if (.gate.pass | not) then "red" elif .matched < .total then "orange" elif (.speed.server.wholeProcess.ratio // 0) >= 1.5 then "brightgreen" elif (.speed.server.wholeProcess.ratio // 0) >= 1.05 then "blue" else "yellow" end)}' "$RUNNER_TEMP/out/score.json" > "$RUNNER_TEMP/out/badge.json"
+          jq -c '{schemaVersion: 1, label: "drop-in", message: (if .gate.pass then "\(.matched) of \(.total)" + (if .speed.server.wholeProcess.ratio then " · \(((.speed.server.wholeProcess.ratio * 100) | round) / 100)x whole process" else "" end) else "FAIL (outcome differs)" end), color: (if (.gate.pass | not) then "red" elif .matched < .total then "orange" elif (.speed.server.wholeProcess.ratio // 0) >= 1.5 then "brightgreen" elif (.speed.server.wholeProcess.ratio // 0) >= 1.05 then "blue" else "yellow" end)}' "$RUNNER_TEMP/score.json" > "$RUNNER_TEMP/out/badge.json"
           said=$(jq -r .message "$RUNNER_TEMP/out/badge.json")
           cd "$RUNNER_TEMP/out"
           export GIT_DIR="$GITHUB_WORKSPACE/.git"
