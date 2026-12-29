@@ -1207,7 +1207,7 @@ priv fn run_interactive_window_client(
     sounds.ready("weather.rain")
     let draft = BookDraft.closed()
     let author: str = username.clone()
-    let settings = settings_kept_in(own_folder()); sounds.volumes = SoundVolumes.from_settings(settings.view_of()); let integrated = IntegratedServer.none(); defer { integrated.close() }; let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}; let commanding = CommandEdit {}; let editing = AreaEdit.new(false, 0, 0, 0); let switcher = GameModeSwitcher {}; let f4_was = false; let credits = WinScreen {}; let credits_ns: u64 = 0u64
+    let settings = settings_kept_in(own_folder()); sounds.volumes = SoundVolumes.from_settings(settings.view_of()); let integrated = IntegratedServer.none(); defer { integrated.close() }; let auth = AuthSession.new(discover_msa_client_id("")); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}; let commanding = CommandEdit {}; let editing = AreaEdit.new(false, 0, 0, 0); let switcher = GameModeSwitcher {}; let f4_was = false; let credits = WinScreen {}; let credits_ns: u64 = 0u64
     if connected { let _ = conn.send_client_information(ClientSettings.from_lines(settings.view_of())) }
     let eye_clock = EyeClock {}
     let trims_told: u64 = 0u64
@@ -1386,6 +1386,17 @@ priv fn run_interactive_window_client(
                 // The statistics screen asks for its figures as it opens.
                 if action == ACTION_OPEN && opens == "StatsScreen" && connected { connected = conn.send_stats_request() }
                 if action == ACTION_OPEN && opens == "SelectWorldScreen" { menu_words = list_saved_worlds("${own_folder()}/saves") }
+                if action == ACTION_OPEN && opens == "AccountSignInScreen" { menu_words = auth.status_lines() }
+                if action == ACTION_SIGN_IN {
+                    if auth.client_id.is_empty() {
+                        auth.phase = .Failed { reason: "set MC_MSA_CLIENT_ID to enable Microsoft sign-in" }
+                    } else if (try start_msa_device_code(auth.client_id.clone())) is .Ok(code) {
+                        auth.begin_device_code(code, std.sys.Clock.now())
+                    } else {
+                        auth.phase = .Failed { reason: "could not request Microsoft device code" }
+                    }
+                    menu_words = auth.status_lines()
+                }
                 if action == ACTION_LAUNCH_SINGLEPLAYER {
                     let wname = if opens.is_empty() { "New World" } else { opens.clone() }
                     let wdir = "${own_folder()}/saves/${sanitize_world_folder(wname.clone())}"
@@ -1959,6 +1970,7 @@ pub fn main() -> u8 {
         let puppeted = false
         let force_headless = false
         let gpu_bench_frames: u64 = 0u64
+        let gpu_bench_rd: i32 = BENCH_FIXED_RADIUS
         let singleplayer_world: str = ""
         let singleplayer_seed: i64 = 123_456_789i64
         let server_bin_path: str = ""
@@ -2130,6 +2142,11 @@ pub fn main() -> u8 {
                     gpu_bench_frames = 120u64
                     i += 1u64
                 }
+            } else if a == "--rd" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => 3i64, std.Overflow { .. } => 3i64 }
+                let clamped = if parsed < 1i64 { 1i64 } else if parsed > 16i64 { 16i64 } else { parsed }
+                gpu_bench_rd = clamped.to_i32()
+                i += 2u64
             } else if a == "--singleplayer" && i + 1u64 < args.len() {
                 singleplayer_world = args[i + 1u64].clone()
                 i += 2u64
@@ -2155,7 +2172,7 @@ pub fn main() -> u8 {
         if gpu_bench_frames > 0u64 {
             let bw = if width_set { width } else { 1_920u32 }
             let bh = if height_set { height } else { 1_080u32 }
-            return run_headless_gpu_benchmark(assets_path, bw, bh, 10u64, gpu_bench_frames)
+            return run_headless_gpu_benchmark(assets_path, bw, bh, 10u64, gpu_bench_frames, gpu_bench_rd)
         }
         let sp_server = IntegratedServer.none()
         defer { sp_server.close() }

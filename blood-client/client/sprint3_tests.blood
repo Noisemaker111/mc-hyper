@@ -1,0 +1,241 @@
+/// Sprint 3 verification tests:
+/// 1. Microsoft / Mojang OAuth2 Device-Code Sign-In chain + AccountSignInScreen + online encrypted login handshake
+/// 2. Real RTX 3070 offscreen GPU pixel tests for 1.21.1 sky domes, 3D weather curtains, lightning, articulated entities, & cracks
+/// 3. Multi-chunk RD benchmark scene & frustum culling verification
+namespace voxel_client
+
+test "MSA device-code OAuth2 chain, XBL/XSTS/MC profile parsers, AccountSignInScreen, and encrypted login handshake" {
+    // 1. MSA device code request & response
+    let dc_body = msa_device_code_body("00000000-1111-2222-3333-444444444444")
+    assert dc_body.contains("client_id=00000000-1111-2222-3333-444444444444")
+    assert dc_body.contains("scope=XboxLive.signin%20offline_access")
+    let dc_json = "{\"device_code\":\"DEV_CODE_123\",\"user_code\":\"ABCD-EFGH\",\"verification_uri\":\"https://www.microsoft.com/link\",\"expires_in\":900,\"interval\":5,\"message\":\"Sign in\"}"
+    let .Ok(dc) = try parse_msa_device_code(200u16, dc_json) else { assert false; return }
+    assert dc.device_code == "DEV_CODE_123" && dc.user_code == "ABCD-EFGH" && dc.verification_uri == "https://www.microsoft.com/link" && dc.interval == 5u64
+
+    // 2. MSA token polling states (RFC 8628)
+    let poll_body = msa_token_poll_body("cid", "DEV_CODE_123")
+    assert poll_body.contains("device_code=DEV_CODE_123")
+    assert parse_msa_token_poll(400u16, "{\"error\":\"authorization_pending\"}") is .Pending
+    assert parse_msa_token_poll(400u16, "{\"error\":\"slow_down\"}") is .SlowDown
+    assert parse_msa_token_poll(400u16, "{\"error\":\"expired_token\"}") is .Expired
+    assert parse_msa_token_poll(400u16, "{\"error\":\"authorization_declined\"}") is .Declined
+    let ready = parse_msa_token_poll(200u16, "{\"access_token\":\"MSA_TOK_SECRET\",\"refresh_token\":\"MSA_REF_SECRET\",\"expires_in\":3600}")
+    let msa_tok = ""
+    if ready is .Ready { access_token, refresh_token, expires_in } {
+        assert access_token == "MSA_TOK_SECRET" && refresh_token == "MSA_REF_SECRET" && expires_in == 3_600u64
+        msa_tok = access_token
+    } else { assert false }
+
+    // 3. Xbox Live (XBL) auth
+    let xbl_req = xbl_auth_body(msa_tok)
+    assert xbl_req.contains("\"RpsTicket\":\"d=MSA_TOK_SECRET\"")
+    let .Ok(xbl) = try parse_xbl_response(200u16, "{\"Token\":\"XBL_JWT_1\",\"DisplayClaims\":{\"xui\":[{\"uhs\":\"9876543210\"}]}}") else { assert false; return }
+    assert xbl.token == "XBL_JWT_1" && xbl.uhs == "9876543210"
+
+    // 4. XSTS auth + real Xbox XErr handling
+    let xsts_req = xsts_auth_body(xbl.token)
+    assert xsts_req.contains("rp://api.minecraftservices.com/")
+    assert (try parse_xsts_response(401u16, "{\"XErr\":2148916233}")) is .Err(.NoXboxAccount)
+    assert (try parse_xsts_response(401u16, "{\"XErr\":2148916235}")) is .Err(.XboxUnavailableInRegion)
+    assert (try parse_xsts_response(401u16, "{\"XErr\":2148916238}")) is .Err(.ChildAccountNeedsConsent)
+    let .Ok(xsts) = try parse_xsts_response(200u16, "{\"Token\":\"XSTS_JWT_2\",\"DisplayClaims\":{\"xui\":[{\"uhs\":\"9876543210\"}]}}") else { assert false; return }
+    assert xsts.token == "XSTS_JWT_2" && xsts.uhs == "9876543210"
+
+    // 5. Minecraft Services login_with_xbox
+    let mc_req = mc_login_xbox_body(xsts.uhs, xsts.token)
+    assert mc_req == "{\"identityToken\":\"XBL3.0 x=9876543210;XSTS_JWT_2\"}"
+    let .Ok(mc_tok) = try parse_mc_login_response(200u16, "{\"access_token\":\"MC_JWT_SECRET\",\"expires_in\":86400}") else { assert false; return }
+    assert mc_tok.access_token == "MC_JWT_SECRET" && mc_tok.expires_in == 86_400u64
+
+    // 6. Minecraft profile fetch (UUID, name, active skin URL & slim model) + GameNotOwned 404
+    assert (try parse_mc_profile_response(404u16, "{}")) is .Err(.GameNotOwned)
+    let prof_json = "{\"id\":\"069a79f4-44e9-4726-a5be-fca90e38aaf5\",\"name\":\"HyperPlayer\",\"skins\":[{\"state\":\"INACTIVE\",\"url\":\"http://old\",\"variant\":\"CLASSIC\"},{\"state\":\"ACTIVE\",\"url\":\"https://textures.minecraft.net/texture/abc\",\"variant\":\"SLIM\"}]}"
+    let .Ok(prof) = try parse_mc_profile_response(200u16, prof_json) else { assert false; return }
+    assert prof.id == "069a79f444e94726a5befca90e38aaf5" && prof.name == "HyperPlayer"
+    assert prof.skin_url == "https://textures.minecraft.net/texture/abc" && prof.skin_slim
+
+    // 7. AuthSession state machine + zero secret leakage in UI status lines + AccountSignInScreen widgets
+    let sess = AuthSession.new("cid")
+    sess.begin_device_code(dc, 1_000_000_000u64)
+    let wait_lines = sess.status_lines()
+    assert wait_lines.len() >= 2u64 && wait_lines[1u64].contains("ABCD-EFGH")
+    sess.finish_sign_in(prof, mc_tok.access_token)
+    assert sess.account.signed_in() && sess.account.profile == "069a79f444e94726a5befca90e38aaf5"
+    let signed_lines = sess.status_lines()
+    for i in 0u64..signed_lines.len() {
+        assert !signed_lines[i].contains("MC_JWT_SECRET") && !signed_lines[i].contains("MSA_TOK_SECRET")
+    }
+    let assets = make_test_assets()
+    let no_turned: Vec<str> = []
+    let .Some(ui) = dialog_widgets("AccountSignInScreen", signed_lines.view_of(), 640, 360, assets.registry, no_turned.view_of()) else { assert false; return }
+    let has_sign_in_btn = false
+    for i in 0u64..ui.len() { if ui[i].action == ACTION_SIGN_IN { has_sign_in_btn = true } }
+    assert has_sign_in_btn
+
+    // 8. Online-mode Mojang sessionserver join request, refusal mapping, server hash & AES-128-CFB8 cipher
+    let key_bytes: [u8; 16] = [1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,16u8]
+    let pub_key: [u8; 4] = [0x30u8, 0x81u8, 0x9fu8, 0x30u8]
+    let hash = login_server_hash("", key_bytes, pub_key)
+    assert !hash.is_empty()
+    let jreq = join_request(sess.account, hash)
+    assert jreq.contains("\"selectedProfile\":\"069a79f444e94726a5befca90e38aaf5\"")
+    assert join_refusal(204u16, "") == ""
+    assert join_refusal(401u16, "{}") == "disconnect.loginFailedInfo.invalidSession"
+    assert join_refusal(503u16, "{}") == "disconnect.loginFailedInfo.serversUnavailable"
+    let enc = LoginCipher.new(key_bytes)
+    let dec = LoginCipher.new(key_bytes)
+    let plain = std.bytes.of_str("hello protocol 767")
+    let ct = std.bytes.Bytes.new()
+    enc.encrypt(plain.view_of(), mut ct)
+    let rt = std.bytes.Bytes.new()
+    dec.decrypt(ct.view_of(), mut rt)
+    assert (try rt.to_str()) == .Ok("hello protocol 767")
+}
+
+priv fn mean_bgra_rgb(buf: [u8]) -> (f64, f64, f64) {
+    let n = buf.len() / 4u64
+    if n == 0u64 { return (0.0, 0.0, 0.0) }
+    let sr = 0u64; let sg = 0u64; let sb = 0u64
+    for i in 0u64..n {
+        sb += buf[i * 4u64].to_u64()
+        sg += buf[i * 4u64 + 1u64].to_u64()
+        sr += buf[i * 4u64 + 2u64].to_u64()
+    }
+    (sr.to_f64() / n.to_f64(), sg.to_f64() / n.to_f64(), sb.to_f64() / n.to_f64())
+}
+
+priv fn diff_pixels(a: [u8], b: [u8], tol: u8) -> u64 {
+    let n = a.len() / 4u64
+    let cnt = 0u64
+    for i in 0u64..n {
+        let d = false
+        for c in 0u64..3u64 {
+            let x = a[i * 4u64 + c]; let y = b[i * 4u64 + c]
+            if (if x > y { x - y } else { y - x }) > tol { d = true }
+        }
+        if d { cnt += 1u64 }
+    }
+    cnt
+}
+
+test "RTX 3070 offscreen GPU renders distinct sky atmospheres, 3D weather curtains, lightning, articulated entities, and block-break cracks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WgpuHost } {
+        let .Some(jar_path) = discover_mc_1211_jar("") else { return }
+        let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+        let (w, h) = (320u32, 180u32)
+        assert init_wgpu_renderer(w, h) == 0
+        defer { let _ = WgpuHost.shutdown() }
+        assert WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h) == 0
+        let bpr = ((w * 4u32 + 255u32) / 256u32) * 256u32
+        let nbytes = bpr.to_u64() * h.to_u64()
+
+        // 1. Sky & fog atmospheres: Noon vs Midnight (stars/moon) vs Underwater vs Lava vs Nether vs End
+        let cam_sky = Camera.from_angles(math.Vec3.new(0.0f32, 70.0f32, 0.0f32), 0.0f32, -25.0f32, w, h)
+        let m_noon = SkyMoment.clear_noon()
+        let m_night = SkyMoment.clear_noon(); m_night.time_of_day = 18_000i64
+        let m_water = SkyMoment.clear_noon(); m_water.eye_block = STATE_WATER
+        let m_lava = SkyMoment.clear_noon(); m_lava.eye_block = STATE_LAVA
+        let m_nether = SkyMoment.clear_noon(); m_nether.dim = DIM_NETHER
+        let m_end = SkyMoment.clear_noon(); m_end.dim = DIM_END
+        let m_flash = m_night; m_flash.flash = 1.0f32
+
+        let buf_noon: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        let buf_night: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        let buf_flash: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        let buf_water: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        let buf_lava: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        let buf_nether: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        let buf_end: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+
+        assert WgpuHost.render_frame(frame_uniforms(cam_sky, m_noon, frame_sky(cam_sky, m_noon), 0.0f32).view_of(), 0u32, mut buf_noon.items.slice_mut(0u64, nbytes), bpr) == 0
+        assert WgpuHost.render_frame(frame_uniforms(cam_sky, m_night, frame_sky(cam_sky, m_night), 0.0f32).view_of(), 0u32, mut buf_night.items.slice_mut(0u64, nbytes), bpr) == 0
+        assert WgpuHost.render_frame(frame_uniforms(cam_sky, m_flash, frame_sky(cam_sky, m_flash), 0.0f32).view_of(), 0u32, mut buf_flash.items.slice_mut(0u64, nbytes), bpr) == 0
+        assert WgpuHost.render_frame(frame_uniforms(cam_sky, m_water, frame_sky(cam_sky, m_water), 0.0f32).view_of(), 0u32, mut buf_water.items.slice_mut(0u64, nbytes), bpr) == 0
+        assert WgpuHost.render_frame(frame_uniforms(cam_sky, m_lava, frame_sky(cam_sky, m_lava), 0.0f32).view_of(), 0u32, mut buf_lava.items.slice_mut(0u64, nbytes), bpr) == 0
+        assert WgpuHost.render_frame(frame_uniforms(cam_sky, m_nether, frame_sky(cam_sky, m_nether), 0.0f32).view_of(), 0u32, mut buf_nether.items.slice_mut(0u64, nbytes), bpr) == 0
+        assert WgpuHost.render_frame(frame_uniforms(cam_sky, m_end, frame_sky(cam_sky, m_end), 0.0f32).view_of(), 0u32, mut buf_end.items.slice_mut(0u64, nbytes), bpr) == 0
+
+        let (nr, ng, nb) = mean_bgra_rgb(buf_noon.view_of())
+        let (mr, mg, mb) = mean_bgra_rgb(buf_night.view_of())
+        let (fr, fg, fb) = mean_bgra_rgb(buf_flash.view_of())
+        let (wr, _, wb) = mean_bgra_rgb(buf_water.view_of())
+        let (lr, _, lb) = mean_bgra_rgb(buf_lava.view_of())
+        assert nb > mb + 50.0 && (nr + ng + nb) > (mr + mg + mb)
+        assert (fr + fg + fb) > (mr + mg + mb) + 20.0 // Lightning flash visibly brightens night sky
+        assert lr > wr + 40.0 && wb > lb + 10.0       // Lava fog is red/orange, water fog is blue
+        assert diff_pixels(buf_nether.view_of(), buf_end.view_of(), 5u8) > 10_000u64
+
+        // 2. 3D Rain curtains rendered on RTX 3070 over clear noon sky
+        let w_rain = VoxelWorld.new()
+        let (rain_bytes, rain_cnt, _) = build_weather_instances(w_rain, assets.registry, 0.0f32, 70.0f32, 0.0f32, 1.0f32, true)
+        assert rain_cnt > 0u32
+        assert WgpuHost.upload_instances(0u32, rain_bytes.view_of(), rain_cnt) == 0
+        let m_rain = SkyMoment.clear_noon(); m_rain.rain_level = 1.0f32
+        let buf_rain: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        assert WgpuHost.render_frame(frame_uniforms(cam_sky, m_rain, frame_sky(cam_sky, m_rain), 1.0f32).view_of(), 0u32, mut buf_rain.items.slice_mut(0u64, nbytes), bpr) == 0
+        assert diff_pixels(buf_noon.view_of(), buf_rain.view_of(), 3u8) > 1_000u64
+        let empty_inst: Vec<u8> = []
+        let _ = WgpuHost.upload_instances(0u32, empty_inst.view_of(), 0u32)
+
+        // 3. Articulated entity (walk/aggressive/armor/held item) + block-break crack overlay rendered on RTX 3070
+        let cam_ent = Camera.look_at(math.Vec3.new(0.5f32, 65.5f32, -3.0f32), math.Vec3.new(0.5f32, 65.0f32, 0.5f32), w, h)
+        let w_ent = VoxelWorld.new()
+        let c = Chunk.new_empty()
+        c.set(0, 0, 0, STATE_STONE)
+        w_ent.sections.insert(SectionKey { cx: 0, sy: 4, cz: 0 }, c)
+        let e = RemoteEntity {
+            entity_id: 100,
+            entity_type: ENTITY_TYPE_ZOMBIE,
+            x: 0.5,
+            y: 65.0,
+            z: 0.5,
+            yaw_deg: 0.0f32,
+            pitch_deg: 0.0f32,
+            head_yaw_deg: 0.0f32,
+            walk_phase: 0.0f32,
+            item_state: STATE_AIR,
+            villager_prof: VILLAGER_PROF_NONE,
+            gear: 0x3300u16,
+            main_item: 833u16,
+        }
+        w_ent.upsert_entity(e)
+        let em_norm = build_entities_mob_mesh(w_ent, assets.registry, 0.5f32)
+        assert !em_norm.indices.is_empty()
+        upload_or_clear_slot(AVATAR_GPU_SLOT, em_norm)
+        let cut_list = std.bytes.Bytes.with_capacity(8u64); cut_list.push_u32_le(AVATAR_GPU_SLOT)
+        assert WgpuHost.set_pass_draw_list(DRAW_PASS_CUTOUT, cut_list.view_of(), 1u32) == 0
+        let buf_norm: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        assert WgpuHost.render_frame(frame_uniforms(cam_ent, m_noon, frame_sky(cam_ent, m_noon), 0.0f32).view_of(), 0u32, mut buf_norm.items.slice_mut(0u64, nbytes), bpr) == 0
+
+        // Mid-stride + raised aggressive arms visibly articulates the rendered entity on RTX 3070
+        let e_walk = e
+        e_walk.walk_phase = 1.6f32
+        e_walk.aggressive = true
+        w_ent.upsert_entity(e_walk)
+        let em_walk = build_entities_mob_mesh(w_ent, assets.registry, 1.5f32)
+        upload_or_clear_slot(AVATAR_GPU_SLOT, em_walk)
+        let buf_walk: Vec<u8> = Vec.filled<u8>(nbytes, 0u8)
+        assert WgpuHost.render_frame(frame_uniforms(cam_ent, m_noon, frame_sky(cam_ent, m_noon), 0.0f32).view_of(), 0u32, mut buf_walk.items.slice_mut(0u64, nbytes), bpr) == 0
+        assert diff_pixels(buf_norm.view_of(), buf_walk.view_of(), 5u8) > 100u64
+
+        // Block-break crack overlay (`destroy_stage_5`) builds valid cutout geometry
+        let crack = build_block_cracks(w_ent, assets.registry, 0, 64, 0, 5)
+        assert !crack.indices.is_empty()
+    }
+}
+
+test "RD benchmark world scales to multi-chunk grids and frustum culling filters columns" {
+    let w = build_benchmark_world(BENCH_FIXED_SEED, 4i32)
+    assert w.loaded_chunks.len() == 81u64
+    let cam = Camera.from_angles(math.Vec3.new(-14.0f32, 86.0f32, -14.0f32), 0.785398f32, 0.35f32, 1_920u32, 1_080u32)
+    let frustum = Frustum.from_view_proj(cam.view_proj_matrix())
+    let vis = 0u64
+    for cz in -4i32..=4i32 {
+        for cx in -4i32..=4i32 {
+            let x0 = (cx * 16i32).to_f32(); let z0 = (cz * 16i32).to_f32()
+            if frustum.intersects_aabb(x0, 48.0f32, z0, x0 + 16.0f32, 96.0f32, z0 + 16.0f32) { vis += 1u64 }
+        }
+    }
+    assert vis > 0u64 && vis < 81u64
+}
