@@ -6,12 +6,23 @@ fn Asking.answer_update(mut a: Asking, mut host: WorldHost, mut out: std.bytes.B
     let state: u32 = get_block_or_air(host, mid)
     host.dice = JavaRandom.from_long(0i64)
     if thing.starts_with("block-canSurvive/") {
-        if supported_at(host, DIM_OVERWORLD, mid, state) { out.push_str("stays") }
+        let stays = supported_at(host, DIM_OVERWORLD, mid, state)
+        if a.word() == "result" { out.push_str("survives=$stays") }
+        else if stays { out.push_str("stays") }
         return
     }
     if thing.starts_with("block-updateShape/") {
         let side: u64 = a.number().to_u64()
-        tell(mut host, BlockUpdate { kind: UPDATE_SHAPE, pos: mid, from: step(mid, side), block: a.number().to_u32(), side, flags: 3u32 })
+        let other = a.number().to_u32()
+        if a.word() == "result" {
+            let next = reshape(mut host, mid, state, side, other)
+            out.push_str("state=$next")
+            let waits = asked_waits(host)
+            if !waits.is_empty() { out.push_str(" $waits") }
+            asked_quiet(mut host)
+            return
+        }
+        tell(mut host, BlockUpdate { kind: UPDATE_SHAPE, pos: mid, from: step(mid, side), block: other, side, flags: 3u32 })
     } else if thing.starts_with("block-neighborChanged/") {
         let side: u64 = a.number().to_u64()
         update_neighbor(mut host, mid, a.number().to_u32(), step(mid, side))

@@ -1,6 +1,16 @@
 /// Ask the block before trying its ordinary click or the held item's own use.
 namespace mc_proto
 
+/// AskMobs sets the low UUID half from the seed and the player resource name hash.
+fn asked_block_player(mut slots: Vec<SessionSlot>, seed: i64) {
+    // The listener hears packets but is not a participant in the level.
+    slots[0].conn.game_mode = 3
+    let player = std.bytes.Bytes.with_capacity(16u64)
+    write_i64_be(mut player, 7i64)
+    write_i64_be(mut player, seed ^ -913320236i64)
+    slots[1].conn.uuid = std.bytes.Bytes.into_vec(move player)
+}
+
 priv fn Asking.offer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, seed: i64, held: str, mut seen: Map<str, str>) -> BlockItemAction {
     let pos = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
     let state = get_block_or_air(host, pos)
@@ -8,6 +18,8 @@ priv fn Asking.offer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
     tool.count = std.num.min(3, tool.limit())
     if held == "potion" { tool.data.potion = 1 }
     asked_scene(mut host, mut slots, seed)
+    host.world_age = 0i64
+    asked_block_player(mut slots, seed)
     slots[1].conn.x = ASKED_X.to_f64() + 0.5
     slots[1].conn.z = ASKED_Z.to_f64() - 1.5
     slots[1].conn.personal = JavaRandom.from_long(seed)
@@ -47,6 +59,7 @@ priv fn Asking.offer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
 
 fn Asking.route_block_items(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     if !thing.starts_with("block-useItemOn/") { return false }
+    if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
     let words: Vec<str> = []
     while a.more() { words.push(a.word()) }
     let among = asked_word(words, "among")
