@@ -52,10 +52,17 @@ pub struct MobBrain {
 
 priv fn brain_of(kind: str) -> MobBrain {
     let prefix: str = "${kind}|"
-    for row in BRAIN_KINDS.split(";") {
-        if !row.starts_with(prefix) { continue }
-        let values = row.split("|")
-        return MobBrain { kind: kind.clone(), registered: values[2].split(","), active: values[1].split(","), activities: values[3].split("/"), schedule: values[4].split(",") }
+    let plen: u64 = prefix.len()
+    let n: u64 = BRAIN_KINDS.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end: u64 = pos
+        while end < n && BRAIN_KINDS.byte(end) != 59u8 { end += 1u64 }
+        if end - pos >= plen && bytes_eq_slice(BRAIN_KINDS, pos, prefix) {
+            let values = BRAIN_KINDS[pos..end].clone().split("|")
+            return MobBrain { kind: kind.clone(), registered: values[2].split(","), active: values[1].split(","), activities: values[3].split("/"), schedule: values[4].split(",") }
+        }
+        pos = end + 1u64
     }
     MobBrain {}
 }
@@ -81,9 +88,15 @@ priv fn read_behavior(mut brain: MobBrain, plan: [str], start: u64, activity: st
 
 priv fn install_behaviors(mut brain: MobBrain, select: str) {
     let prefix: str = "${brain.kind}|${select}"
-    for row in BRAIN_PLANS.split("\n") {
-        if !row.starts_with(prefix) { continue }
-        let cells = row.split("|")
+    let plen: u64 = prefix.len()
+    let n: u64 = BRAIN_PLANS.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end: u64 = pos
+        while end < n && BRAIN_PLANS.byte(end) != 10u8 { end += 1u64 }
+        if end - pos < plen || !bytes_eq_slice(BRAIN_PLANS, pos, prefix) { pos = end + 1u64; continue }
+        let cells = BRAIN_PLANS[pos..end].clone().split("|")
+        pos = end + 1u64
         let plan = cells[4].split(";")
         if !behavior_built(plan[0].split(":")[1]) { continue }
         let root = brain.nodes.len()

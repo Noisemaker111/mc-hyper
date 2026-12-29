@@ -4,30 +4,70 @@
 /// @derived net/minecraft/world/level/NaturalSpawner.spawnCategoryForPosition
 namespace mc_proto
 
+fn bytes_eq_slice(table: str, start: u64, key: str) -> bool {
+    let klen: u64 = key.len()
+    if start + klen > table.len() { return false }
+    for i in 0u64..klen {
+        if table.byte(start + i) != key.byte(i) { return false }
+    }
+    true
+}
+
+priv fn find_key_line(table: str, key: str, sep: u8) -> Option<(u64, u64)> {
+    let n: u64 = table.len()
+    let klen: u64 = key.len()
+    if klen == 0u64 { return .None }
+    if n > klen && table.byte(klen) == sep && bytes_eq_slice(table, 0u64, key) {
+        let end: u64 = klen + 1u64
+        while end < n && table.byte(end) != 10u8 { end += 1u64 }
+        return .Some((klen + 1u64, end))
+    }
+    let sep_s: str = if sep == 124u8 { "|" } else { ":" }
+    let needle: str = "\n${key}${sep_s}"
+    let at: u64 = table.find(needle) catch { NotFound => return .None }
+    let val_start: u64 = at + needle.len()
+    let end: u64 = val_start
+    while end < n && table.byte(end) != 10u8 { end += 1u64 }
+    .Some((val_start, end))
+}
+
+priv fn parse_u64_i32(table: str, start: u64, end: u64) -> i32 {
+    let pos: u64 = start
+    let neg: bool = false
+    if pos < end && table.byte(pos) == 45u8 { neg = true; pos += 1u64 }
+    let v: i32 = 0
+    while pos < end {
+        let b: u8 = table.byte(pos)
+        if b < 48u8 || b > 57u8 { break }
+        v = v * 10 + (b - 48u8).to_i32()
+        pos += 1u64
+    }
+    if neg { -v } else { v }
+}
+
 priv fn spawn_block_in_tag(tag: str, block_id: i32) -> bool {
-    let prefix: str = "$tag|"
-    for line in SPAWN_BLOCK_TAGS_1211.split("\n") {
-        if !line.starts_with(prefix) { continue }
-        let rest: str = line[prefix.len()..line.len()].clone()
-        if rest.is_empty() { return false }
-        for part in rest.split(",") {
-            if table_number(part) == block_id { return true }
-        }
-        return false
+    let .Some((val_start, end)) = find_key_line(SPAWN_BLOCK_TAGS_1211, tag, 124u8) else { return false }
+    if val_start >= end { return false }
+    let p: u64 = val_start
+    while p < end {
+        let next: u64 = p
+        while next < end && SPAWN_BLOCK_TAGS_1211.byte(next) != 44u8 { next += 1u64 }
+        if parse_u64_i32(SPAWN_BLOCK_TAGS_1211, p, next) == block_id { return true }
+        p = next + 1u64
     }
     false
 }
 
 priv fn spawn_biome_in_tag(tag: str, biome: str) -> bool {
-    let prefix: str = "$tag|"
-    for line in SPAWN_BIOME_TAGS_1211.split("\n") {
-        if !line.starts_with(prefix) { continue }
-        let rest: str = line[prefix.len()..line.len()].clone()
-        if rest.is_empty() { return false }
-        for part in rest.split(",") {
-            if part == biome { return true }
-        }
-        return false
+    let .Some((val_start, end)) = find_key_line(SPAWN_BIOME_TAGS_1211, tag, 124u8) else { return false }
+    if val_start >= end { return false }
+    let blen: u64 = biome.len()
+    let p: u64 = val_start
+    while p < end {
+        let next: u64 = p
+        while next < end && SPAWN_BIOME_TAGS_1211.byte(next) != 44u8 { next += 1u64 }
+        if next - p == blen && bytes_eq_slice(SPAWN_BIOME_TAGS_1211, p, biome) { return true }
+        p = next + 1u64
     }
     false
 }
@@ -36,45 +76,70 @@ priv fn spawn_biome_in_tag(tag: str, biome: str) -> bool {
 ///
 /// @derived net/minecraft/world/level/NaturalSpawner.getRandomSpawnMobAt
 pub fn pick_natural_spawn(biome: str, category: str, mut r: JavaRandom) -> Option<(str, i32)> {
-    let prefix: str = "$biome|$category|"
-    for line in BIOME_SPAWNS_1211.split("\n") {
-        if !line.starts_with(prefix) { continue }
-        let rest: str = line[prefix.len()..line.len()].clone()
-        let entries = rest.split(";")
-        let total: i32 = 0
-        for e in entries.view_of() {
-            let p = e.split(",")
-            total += table_number(p[1u64])
+    if biome.is_empty() || category.is_empty() { return .None }
+    let n: u64 = BIOME_SPAWNS_1211.len()
+    let prefix: str = "${biome}|${category}|"
+    let val_start: u64 = 0u64
+    if BIOME_SPAWNS_1211.starts_with(prefix) {
+        val_start = prefix.len()
+    } else {
+        let needle: str = "\n${prefix}"
+        let at: u64 = BIOME_SPAWNS_1211.find(needle) catch { NotFound => return .None }
+        val_start = at + needle.len()
+    }
+    let end: u64 = val_start
+    while end < n && BIOME_SPAWNS_1211.byte(end) != 10u8 { end += 1u64 }
+    if val_start >= end { return .None }
+    let total: i32 = 0
+    let p: u64 = val_start
+    while p < end {
+        let eend: u64 = p
+        while eend < end && BIOME_SPAWNS_1211.byte(eend) != 59u8 { eend += 1u64 }
+        let c1: u64 = p
+        while c1 < eend && BIOME_SPAWNS_1211.byte(c1) != 44u8 { c1 += 1u64 }
+        let c2: u64 = c1 + 1u64
+        while c2 < eend && BIOME_SPAWNS_1211.byte(c2) != 44u8 { c2 += 1u64 }
+        total += parse_u64_i32(BIOME_SPAWNS_1211, c1 + 1u64, c2)
+        p = eend + 1u64
+    }
+    if total <= 0 { return .None }
+    let roll: i32 = java_next_int(mut r, total)
+    p = val_start
+    while p < end {
+        let eend: u64 = p
+        while eend < end && BIOME_SPAWNS_1211.byte(eend) != 59u8 { eend += 1u64 }
+        let c1: u64 = p
+        while c1 < eend && BIOME_SPAWNS_1211.byte(c1) != 44u8 { c1 += 1u64 }
+        let c2: u64 = c1 + 1u64
+        while c2 < eend && BIOME_SPAWNS_1211.byte(c2) != 44u8 { c2 += 1u64 }
+        roll -= parse_u64_i32(BIOME_SPAWNS_1211, c1 + 1u64, c2)
+        if roll < 0 {
+            let c3: u64 = c2 + 1u64
+            while c3 < eend && BIOME_SPAWNS_1211.byte(c3) != 44u8 { c3 += 1u64 }
+            let lo: i32 = parse_u64_i32(BIOME_SPAWNS_1211, c2 + 1u64, c3)
+            let hi: i32 = parse_u64_i32(BIOME_SPAWNS_1211, c3 + 1u64, eend)
+            let count: i32 = lo + java_next_int(mut r, 1 + hi - lo)
+            return .Some((BIOME_SPAWNS_1211[p..c1].clone(), count))
         }
-        if total <= 0 { return .None }
-        let roll: i32 = java_next_int(mut r, total)
-        for e in entries.view_of() {
-            let p = e.split(",")
-            roll -= table_number(p[1u64])
-            if roll < 0 {
-                let lo: i32 = table_number(p[2u64])
-                let hi: i32 = table_number(p[3u64])
-                let count: i32 = lo + java_next_int(mut r, 1 + hi - lo)
-                return .Some((p[0u64].clone(), count))
-            }
-        }
+        p = eend + 1u64
     }
     .None
 }
 
 /// Looks up `(placement_type, width, height, fire_immune)` for `mob` from `SPAWN_MOBS_1211`.
 priv fn spawn_mob_info(mob: str) -> Option<(i32, f64, f64, bool)> {
-    let prefix: str = "$mob|"
-    for line in SPAWN_MOBS_1211.split("\n") {
-        if !line.starts_with(prefix) { continue }
-        let p = line.split("|")
-        let pt: i32 = table_number(p[1u64])
-        let w: f64 = std.num.parse_f64(p[2u64]) catch { _ => 0.6 }
-        let h: f64 = std.num.parse_f64(p[3u64]) catch { _ => 1.8 }
-        let fire: bool = p[4u64] == "1"
-        return .Some((pt, w, h, fire))
-    }
-    .None
+    let .Some((val_start, end)) = find_key_line(SPAWN_MOBS_1211, mob, 124u8) else { return .None }
+    let c1: u64 = val_start
+    while c1 < end && SPAWN_MOBS_1211.byte(c1) != 124u8 { c1 += 1u64 }
+    let c2: u64 = c1 + 1u64
+    while c2 < end && SPAWN_MOBS_1211.byte(c2) != 124u8 { c2 += 1u64 }
+    let c3: u64 = c2 + 1u64
+    while c3 < end && SPAWN_MOBS_1211.byte(c3) != 124u8 { c3 += 1u64 }
+    let pt: i32 = parse_u64_i32(SPAWN_MOBS_1211, val_start, c1)
+    let w: f64 = std.num.parse_f64(SPAWN_MOBS_1211[c1 + 1u64..c2]) catch { _ => 0.6 }
+    let h: f64 = std.num.parse_f64(SPAWN_MOBS_1211[c2 + 1u64..c3]) catch { _ => 1.8 }
+    let fire: bool = c3 + 1u64 < end && SPAWN_MOBS_1211.byte(c3 + 1u64) == 49u8
+    .Some((pt, w, h, fire))
 }
 
 priv fn spawn_block_id(state: u32) -> i32 {
@@ -333,6 +398,16 @@ pub fn count_natural_spawns(mut host: WorldHost, biome: str, mob: str, pos: mc_w
     let above_sky_l: i32 = if mob == "stray" { lit_at(mut host, above_pos).1 } else { 0 }
     let sky_dark: i32 = sky_darken_for_time(host.day_time)
     let ly: i32 = pos.y + y_shift
+    // Most mobs do not roll the RNG in checkSpawnRules; evaluate them once instead of `seeds` times.
+    let uses_rng: bool = match mob {
+        "spider" | "zombie" | "zombie_villager" | "skeleton" | "creeper" | "enderman" | "witch" | "bogged"
+        | "husk" | "stray" | "slime" | "drowned" | "ghast" | "ocelot" | "bat" => true,
+        _ => false,
+    }
+    if !uses_rng {
+        let dice = JavaRandom.from_long(0i64)
+        return if check_spawn_rules_lit(host, host.rules.difficulty, biome, mob, pos, ly, here, below, below_id, below_name, above, block_l, sky_l, above_sky_l, sky_dark, world_seed, mut dice) { seeds } else { 0 }
+    }
     let yes: i32 = 0
     for n in 0i32..seeds {
         let seed: i64 = (worldgen.mix_stafford_13((n + 1).to_u64()) & 0xffff_ffff_ffffu64).to_i64()
