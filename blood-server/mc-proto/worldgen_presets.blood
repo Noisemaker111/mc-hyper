@@ -1,0 +1,48 @@
+/// 1.21.1 server-side worldgen definitions for biomes, world presets, and flat-level generator presets.
+///
+/// @derived net/minecraft/world/level/biome/Biome.DIRECT_CODEC
+/// @derived net/minecraft/world/level/levelgen/presets/WorldPreset.DIRECT_CODEC
+/// @derived net/minecraft/world/level/levelgen/flat/FlatLevelGeneratorPreset.DIRECT_CODEC
+namespace mc_proto
+
+priv fn lookup_preset_nbt(table: str, name: str) -> Option<anvil.NbtCompound> {
+    let prefix: str = "$name|"
+    for line in table.split("\n") {
+        if !line.starts_with(prefix) { continue }
+        let hex: str = line[prefix.len()..line.len()].clone()
+        let raw: Vec<u8> = hex_bytes(hex)
+        let .Ok(root) = try anvil.decode_nbt(raw.view_of()) else { return .None }
+        return .Some(root.value)
+    }
+    .None
+}
+
+/// Returns the full `Biome.DIRECT_CODEC` NBT definition for a 1.21.1 biome (e.g. `"plains"`, `"badlands"`).
+pub fn biome_definition(name: str) -> Option<anvil.NbtCompound> {
+    lookup_preset_nbt(BIOMES_1211, name)
+}
+
+/// Returns the `WorldPreset.DIRECT_CODEC` NBT definition for a 1.21.1 world preset (e.g. `"normal"`, `"flat"`).
+pub fn world_preset_definition(name: str) -> Option<anvil.NbtCompound> {
+    lookup_preset_nbt(WORLD_PRESETS_1211, name)
+}
+
+/// Returns the `FlatLevelGeneratorPreset.DIRECT_CODEC` NBT definition for a 1.21.1 flat preset (e.g. `"classic_flat"`).
+pub fn flat_preset_definition(name: str) -> Option<anvil.NbtCompound> {
+    lookup_preset_nbt(FLAT_PRESETS_1211, name)
+}
+
+test "worldgen presets 1.21.1" {
+    let .Some(plains) = biome_definition("plains") else { assert(false); return }
+    assert(plains.get_view("effects").is_some())
+    assert(plains.get_view("spawners").is_some())
+    assert(plains.get_view("features").is_some())
+
+    let .Some(normal) = world_preset_definition("normal") else { assert(false); return }
+    assert(normal.get_view("dimensions").is_some())
+
+    let .Some(flat) = flat_preset_definition("classic_flat") else { assert(false); return }
+    assert(flat.get_view("display").is_some())
+    assert(flat.get_view("settings").is_some())
+    assert(biome_definition("nonexistent").is_none())
+}
