@@ -142,3 +142,24 @@ test "shortening client view evicts distant chunks even while standing still" {
         host.release()
     }
 }
+
+test "a play keepalive never starts a timeout for a client still receiving registries" {
+    let slots: Vec<SessionSlot> = [empty_session_slot(), empty_session_slot()]
+    slots[0].active = true
+    slots[1].active = true
+    slots[0].conn.phase = .Play
+    slots[1].conn.phase = .ConfigWaitFinishAck
+    step_keepalive(mut slots, 50_000_000u64, 20i64, true)
+    assert slots[0].conn.common.challenge == .Some(20i64)
+    assert slots[1].conn.common.challenge.is_none() && slots[1].conn.tx.len() == 0u64
+    let ack = try handle_common(mut slots[0].conn, C2S_KEEP_ALIVE, time_payload(20i64).view_of(), false)
+    assert ack is .Ok(true)
+    step_keepalive(mut slots, 14_950_000_000u64, 21i64, false)
+    assert slots[0].conn.common.challenge.is_none()
+    assert slots[1].conn.common.challenge == .Some(21i64)
+    let config_ack = try handle_common(mut slots[1].conn, 4, time_payload(21i64).view_of(), false)
+    assert config_ack is .Ok(true)
+    step_keepalive(mut slots, 50_000_000u64, 22i64, false)
+    assert slots[0].conn.common.challenge == .Some(22i64)
+    assert slots[1].conn.common.challenge.is_none() && !slots[1].conn.should_close
+}

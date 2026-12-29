@@ -374,7 +374,6 @@ pub fn serve_live_20tps_with_rcon(
     let last_tick_ns: u64 = origin_ns
     let next_tick_num: u64 = 1u64
     let deadline: u64 = origin_ns + host.tick_rate.period()
-    let keepalive_due = origin_ns + mc_tick.TICK_BUDGET_NS * KEEPALIVE_INTERVAL_TICKS
 
     while !stopping {
         let now_ns: u64 = std.perf.now_ns()
@@ -600,11 +599,9 @@ pub fn serve_live_20tps_with_rcon(
         let tick_now: u64 = std.perf.now_ns()
         if !stopping && (tick_now >= deadline || host.tick_rate.sprint > 0) {
             let interval_ns: u64 = tick_now - last_tick_ns
-            let send_ka: bool = tick_now >= keepalive_due
-            if send_ka { keepalive_due = tick_now + mc_tick.TICK_BUDGET_NS * KEEPALIVE_INTERVAL_TICKS }
             let sprinting = host.tick_rate.sprint > 0
             host.wall_s = std.time.wall_ns() / 1_000_000_000i64
-            step_server_tick(mut slots, mut host, interval_ns, send_ka)
+            step_server_tick(mut slots, mut host, interval_ns, false)
             login_tick(mut slots)
             send_held_maps(mut slots, host.block_entities.maps)
             flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions)
