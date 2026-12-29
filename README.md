@@ -85,7 +85,7 @@ The score above is what counts against these gates.
 
 Every pull request runs every test in the workspace and every tool's tests ([checks.yml](.github/workflows/checks.yml)); the queue merges what is green, then scores the server on trunk and tells a merge that lost a recorded feature ([queue.yml](.github/workflows/queue.yml)).
 
-Heavy Blood (`v0.0.19`) builds and scrubbed tests run on a Linux build host. Always run type-checking, explicit-file lint, and scrubbed release tests before landing:
+Heavy Blood (`v0.0.19`) builds and scrubbed tests run on a Linux build host. Run `blood test <pkg>` and `blood build <entry>` from the repository root so commands share the single `.blood` store instead of creating separate 200–700 MB per-package stores and re-running `check`. Always run type-checking, explicit-file lint, and scrubbed release tests before landing:
 
 ```sh
 # Unified root Blood workspace (blood-anvil, blood-worldgen, blood-overworld, blood-server, blood-mixin, blood-mod-aot, blood-jvm)

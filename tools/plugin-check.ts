@@ -25,7 +25,7 @@ if (!readFileSync(join(root, "blood-server/mc-proto/bukkit_host_classes.blood"),
 const work = mkdtempSync(join(tmpdir(), "plugin-check-"));
 if (!server) {
   server = join(work, "mchyper-blood");
-  const build = Bun.spawnSync([blood, "build", "--release", "-o", server], { cwd: join(root, "blood-server/app"), stdout: "inherit", stderr: "inherit" });
+  const build = Bun.spawnSync([blood, "build", "mchyper_blood.main", "--release", "-o", server], { cwd: root, stdout: "inherit", stderr: "inherit" });
   if (build.exitCode !== 0) throw new Error(`blood build exited ${build.exitCode}`);
 }
 const dir = join(work, "server");

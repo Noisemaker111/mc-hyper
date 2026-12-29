@@ -405,7 +405,7 @@ Sequential head-to-head run on the Linux build host (`bench_vs_mojang.ts`), load
 ## Building & Running on the Linux build host
 
 ```sh
-# From repo root (or blood-server/)
+# From repo root (shares the single root .blood store; avoid running inside blood-server/app or blood-server/mc-proto)
 blood check
 blood lint blood-anvil/*.blood blood-anvil/bench/*.blood blood-server/mc-world/*.blood blood-server/mc-tick/*.blood blood-server/mc-proto/*.blood blood-server/app/*.blood
 BLOOD_RT_SCRUB=1 blood test --release
