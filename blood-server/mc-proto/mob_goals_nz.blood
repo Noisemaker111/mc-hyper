@@ -831,14 +831,17 @@ pub fn nz_cat_relax_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
     let found: Option<u64> = for i in 0u64..slots.len() { if slots[i].conn.entity_id == g.seen { break .Some(i) } } else { .None }
     let .Some(si) = found else { return }
     let p = g.point
-    let _ = walk_to(mut host, mut m.walk, mi, [p.x.to_f64(), p.y.to_f64(), p.z.to_f64()], 1.100000023841858)
+    if !m.cat_lying {
+        let _ = walk_within(mut host, mut m.walk, mi, [p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5], 1.100000023841858, 0)
+    }
     let me = brain_feet(host, mi)
     let owner = [slots[si].conn.x, slots[si].conn.y, slots[si].conn.z]
     if far_apart(me, owner) < 2.5 {
         g.left += 1
-        if g.left > 8 {
+        if g.left > 7 {
             m.cat_lying = true
             m.cat_relax = false
+            walk_stop(mut m.walk)
         } else {
             look_at(mut m, owner[0u64], owner[1u64] + 1.62, owner[2u64], 45.0f32, 45.0f32)
             m.cat_relax = true
@@ -846,4 +849,42 @@ pub fn nz_cat_relax_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
     } else {
         m.cat_lying = false
     }
+}
+
+/// @derived net/minecraft/world/entity/animal/Rabbit.customServerAiStep
+/// @derived net/minecraft/world/entity/animal/Rabbit.jumpFromGround
+pub fn nz_rabbit_step(mut host: WorldHost, mi: u64, mut m: Mind) {
+    if m.rabbit_jump_delay > 0 { m.rabbit_jump_delay -= 1 }
+    let mv = host.mobs.mobs.view_of()
+    let grounded: bool = mv.on_ground[mi] != 0u8
+    let (x, z, vx, vy, vz): (f64, f64, f64, f64, f64) = (mv.x[mi], mv.z[mi], mv.vx[mi], mv.vy[mi], mv.vz[mi])
+    if grounded {
+        if !m.rabbit_was_grounded {
+            m.rabbit_jump_delay = if m.walk.pace < 2.2 { 10 } else { 1 }
+        }
+        let has_move: bool = !walk_done(m.walk) || m.walk.op == MOVE_TO
+        if has_move && m.rabbit_jump_delay == 0 {
+            let (tx, tz): (f64, f64) = if !walk_done(m.walk) {
+                let p = m.walk.path[m.walk.next]
+                (p.x.to_f64() + 0.5, p.z.to_f64() + 0.5)
+            } else {
+                (m.walk.wanted[0u64], m.walk.wanted[2u64])
+            }
+            let yaw: f32 = (game_atan2(tz - z, tx - x) * 57.2957763671875).to_f32() - 90.0f32
+            let mv_w = host.mobs.mobs.view_of_mut()
+            mv_w.yaw[mi] = yaw
+            m.swim_jump = true
+            m.walk.speed_factor = 1.0
+            if m.walk.pace > 0.0 && vx * vx + vz * vz < 0.01 {
+                let rad: f32 = (yaw.to_f64() * 0.01745329238474369).to_f32()
+                mv_w.vx[mi] += (0.0f32 - game_sin(rad)).to_f64() * 0.1
+                mv_w.vz[mi] += game_cos(rad).to_f64() * 0.1
+            }
+        } else if vy <= 0.0 {
+            m.walk.speed_factor = 0.0
+        }
+    } else {
+        m.walk.speed_factor = 1.0
+    }
+    m.rabbit_was_grounded = grounded
 }

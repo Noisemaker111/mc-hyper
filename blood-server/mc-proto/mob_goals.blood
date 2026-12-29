@@ -87,6 +87,8 @@ pub struct Mind {
     pub cat_lying: bool = false
     pub cat_lying_sent: bool = false
     pub cat_relax: bool = false
+    pub rabbit_jump_delay: i32 = 0
+    pub rabbit_was_grounded: bool = true
     pub breeze_sound_in: i32 = 0
     pub spell_cast: u8 = 0u8
     pub spell_id: u8 = 0u8
@@ -978,7 +980,12 @@ priv fn jump(mut host: WorldHost, mut m: Mind, mi: u64) {
     if strokes {
         mv.vy[mi] += if mc_tick.mob_kind_name(mv.kind[mi]) == "bee" { 0.01 } else { 0.03999999910593033 }
     } else if (grounded || swims && water <= deep) && m.jump_wait == 0 {
-        mv.vy[mi] = std.num.max(MOB_LEAP, mv.vy[mi])
+        let leap: f64 = if mc_tick.mob_kind_name(mv.kind[mi]) == "rabbit" {
+            let y_now: f64 = mv.y[mi]
+            let climbs: bool = (!walk_done(m.walk) && m.walk.path[m.walk.next].y.to_f64() > y_now + 0.5) || (m.walk.op == MOVE_TO && m.walk.wanted[1u64] > y_now + 0.5)
+            if climbs { 0.5 } else if m.walk.pace > 0.0 && m.walk.pace <= 0.6 { 0.2 } else { 0.3 }
+        } else { MOB_LEAP }
+        mv.vy[mi] = std.num.max(leap, mv.vy[mi])
         m.jump_wait = 10
     }
 }
