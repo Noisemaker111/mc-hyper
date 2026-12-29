@@ -11,6 +11,8 @@ fn Asking.answer_click(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     let n: [f32; 5] = [0.0f32; 5]
     for i in 0u64..5u64 { n[i] = a.number().to_f64().to_f32() / 100.0f32 }
     let sneaks: bool = a.number() == 1i64
+    let special = a.more()
+    let level = if special { a.number().to_u8() } else { 0u8 }
     host.dice = JavaRandom.from_long(0i64)
     slots.clear()
     // Whoever looked into the chest before is gone with them.
@@ -18,9 +20,17 @@ fn Asking.answer_click(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     slots.push(empty_session_slot())
     slots[0].active = true
     slots[0].conn.phase = ConnPhase.Play
-    slots[0].conn.game_mode = 0
+    slots[0].conn.game_mode = if level > 0u8 { 1 } else { 0 }
+    let local = host.local_only
+    let operators: Vec<Operator> = []
+    if special {
+        host.local_only = false
+        std.mem.swap(mut operators, mut host.operators)
+        slots[0].conn.username = "hero"
+        host.operators.push(Operator { name: "hero", uuid: dashed_uuid(slots[0].conn.uuid.view_of()), level })
+    }
     slots[0].conn.x = ASKED_X.to_f64() + 0.5
-    slots[0].conn.y = ASKED_Y.to_f64() + 20.0
+    slots[0].conn.y = ASKED_Y.to_f64() + (if special { 2.0 } else { 20.0 })
     slots[0].conn.z = ASKED_Z.to_f64() + 0.5
     slots[0].conn.yaw = n[3]
     slots[0].conn.pitch = n[4]
@@ -29,14 +39,37 @@ fn Asking.answer_click(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     slots[0].conn.hotbar[0] = ItemStack { item_id: item, count }
     let clicked = mc_world.BlockPos { x: ASKED_X + x, y: ASKED_Y + y, z: ASKED_Z + z }
     dispatch_client_actions(mut slots, 0u64, [ClientAction.PlaceBlock { clicked, face, cursor: (n[0], n[1], n[2]), sequence: 1, offhand: false }], mut host)
+    if special {
+        host.local_only = local
+        std.mem.swap(mut operators, mut host.operators)
+    }
+    if special && level == 0u8 {
+        if place_on_water(mut slots, 0u64, mut host) is .None { out.push_byte(63u8); return }
+    }
+    if slots[0].conn.open_window_id != 0u8 {
+        close_window(mut slots[0].conn, 0u8, host.books)
+        step_lids(mut slots, mut host)
+    }
     let before: u64 = out.len()
     a.changes(mut host, mut out, true)
-    if out.len() == before { return }
+    if out.len() == before && !special { return }
+    if out.len() != before { out.push_byte(32u8) }
     let left: ItemStack = slots[0].conn.hotbar[0]
-    out.push_str(if left.is_empty() { " =0,0,0" } else { " =${left.item_id},${left.count},${left.data.damage}" })
+    out.push_str(if left.is_empty() { "=0,0,0" } else { "=${left.item_id},${left.count},${left.data.damage}" })
 }
 
 fn Asking.route_placing(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if thing.starts_with("block-getStateForPlacement/") && a.word() == "direct" {
+        let state = a.number().to_u32()
+        let context = mc_rules.Placing {
+            pos: mc_rules.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, face: UP,
+            hit: (0.5, 0.0, 0.5), yaw: 3.0f32, pitch: 90.0f32, sneaking: false, into: false, held: mc_world.STONE_STATE,
+        }
+        host.dice = JavaRandom.from_long(0i64)
+        let .Some(result) = indirect_placement(mut host, context, state) else { out.push_byte(63u8); return true }
+        if result is .Some(id) { out.push_str("state=$id") } else { out.push_str("state=none") }
+        return true
+    }
     if thing.starts_with("item-useOn/") {
         a.answer_click(mut host, mut slots, mut out)
         return true
