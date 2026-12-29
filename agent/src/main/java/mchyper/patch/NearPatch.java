@@ -40,12 +40,8 @@ public final class NearPatch extends FamilyPatch implements Opcodes {
             }
             for (String one : SHAPES.get(name).split(";;")) {
                 String[] p = one.split(" ");
-                String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
-                if (!why.isEmpty()) {
-                    // Structural fallback for non-1.21.1 versions: accept when the method exists with no mixin override.
-                    MethodNode m = Hooks.method(c, p[0], p[1]);
-                    if (m == null || !Structural.hasNoMixin(c, m)) throw new Exception(why);
-                }
+                String why = Hooks.verified(loader, in, name, p[0], p[1], p[2]);
+                if (!why.isEmpty()) throw new Exception(why);
             }
             String how = name.equals(STORE) ? store(c) : name.equals(SECTION) ? section(c) : name.equals(ENTITY) ? entity(c) : "";
             Nears.PART.proved(name);

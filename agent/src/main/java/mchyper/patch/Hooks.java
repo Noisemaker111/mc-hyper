@@ -140,6 +140,8 @@ final class Hooks {
         String why = pinned(loader, now, cls, name, desc, pins);
         if (why.isEmpty()) return "";
         ClassNode c = node(now);
+        // Never apply Mojang-named Hyper* glue to SRG-obfuscated classes (e.g. Forge 1.20.1 where Entity.level() is m_9236_()).
+        if (VersionAdapter.isSrgClass(c) || VersionAdapter.mapping() == VersionAdapter.Mapping.LEGACY_MCP_SRG) return why;
         MethodNode m = method(c, name, desc);
         if (m == null || !Structural.hasNoMixin(c, m)) return why;
         byte[] jar = original(loader, cls);

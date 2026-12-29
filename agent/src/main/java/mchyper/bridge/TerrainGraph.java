@@ -102,6 +102,24 @@ final class TerrainGraph {
         if (c.equals("BlendDensity")) return read(get(f, "input"));      // only chunks that blend nothing get here
         if (c.equals("BlendAlpha")) return node(CONST, f, NONE, new double[]{1.0}, 0, 0, false);
         if (c.equals("BlendOffset")) return node(CONST, f, NONE, new double[]{0.0}, 0, 0, false);
+        if (c.equals("NoiseChunk$FlatCache")) return node(FLAT, f, new Node[]{read(call(f, "wrapped"))}, NO, 0, 0, false);
+        if (c.equals("NoiseChunk$Cache2D")) {
+            Node in = read(call(f, "wrapped"));
+            if (in.y) throw new Unsupported("a 2D cache holds a value that depends on height");
+            return in;
+        }
+        if (c.equals("NoiseChunk$CacheOnce") || c.equals("NoiseChunk$CacheAllInCell")) {
+            Node n = node(MULK, f, new Node[]{read(call(f, "wrapped"))}, new double[]{1.0}, 1, 0, false);
+            n.once = c;
+            return n;
+        }
+        if (c.equals("NoiseChunk$BlendAlpha") || c.equals("NoiseChunk$BlendOffset") || c.equals("NoiseChunk$BlendDensity")) {
+            Object nc = get(f, "this$0"), blender = get(nc, "blender");
+            if (blender != Terrain.emptyBlender(blender.getClass())) throw new Unsupported("blends into older terrain");
+            if (c.equals("NoiseChunk$BlendAlpha")) return node(CONST, f, NONE, new double[]{1.0}, 0, 0, false);
+            if (c.equals("NoiseChunk$BlendOffset")) return node(CONST, f, NONE, new double[]{0.0}, 0, 0, false);
+            return read(get(f, "input"));
+        }
         if (c.equals("Constant")) return node(CONST, f, NONE, new double[]{num(f, "value")}, 0, 0, false);
         if (c.equals("Marker")) {
             String t = ((Enum<?>) get(f, "type")).name();
@@ -729,13 +747,68 @@ final class TerrainGraph {
         try { return s.emit(n); } finally { flatten = false; }
     }
 
+    /** Structural cache key for a set of roots: identical whenever the graph topology, constants, splines and noise instances match. */
+    Signature signature(Node[] roots) {
+        StringBuilder sb = new StringBuilder(512);
+        for (Node r : roots) sb.append(r.id).append(',');
+        sb.append('|');
+        for (Node n : nodes) {
+            sb.append(n.op).append(':').append(n.e0).append(':').append(n.e1);
+            for (Node c : n.in) sb.append(',').append(c.id);
+            for (double d : n.k) sb.append(';').append(Double.doubleToRawLongBits(d));
+            if (n.spline != null) appendSpline(sb, n.spline);
+            sb.append('|');
+        }
+        Object[] noises = new Object[noiseIds.size()];
+        int idx = 0;
+        for (Object no : noiseIds.keySet()) noises[idx++] = no;
+        return new Signature(sb.toString(), noises);
+    }
+
+    private static void appendSpline(StringBuilder sb, Object s) {
+        if (s instanceof Float) { sb.append('F').append(Float.floatToRawIntBits((Float) s)); return; }
+        Object[] a = (Object[]) s;
+        sb.append('S').append(a[0]).append('[');
+        for (float f : (float[]) a[1]) sb.append(Float.floatToRawIntBits(f)).append(',');
+        sb.append(';');
+        for (float f : (float[]) a[2]) sb.append(Float.floatToRawIntBits(f)).append(',');
+        sb.append(';');
+        for (Object v : (Object[]) a[3]) { appendSpline(sb, v); sb.append(','); }
+        sb.append(']');
+    }
+
+    static final class Signature {
+        final String structure;
+        final Object[] noises;
+        final int hash;
+
+        Signature(String structure, Object[] noises) {
+            this.structure = structure;
+            this.noises = noises;
+            int h = structure.hashCode();
+            for (Object o : noises) h = h * 31 + System.identityHashCode(o);
+            this.hash = h;
+        }
+
+        @Override public int hashCode() { return hash; }
+
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof Signature)) return false;
+            Signature s = (Signature) o;
+            if (hash != s.hash || noises.length != s.noises.length || !structure.equals(s.structure)) return false;
+            for (int i = 0; i < noises.length; i++) if (noises[i] != s.noises[i]) return false;
+            return true;
+        }
+    }
+
     /** Runs every node natively and through the game's compute() at 512 points; any bit that differs stops the graph from being used. */
-    void prove() throws Exception { prove(nodes, 512); }
+    void prove() throws Exception { prove(nodes, 512, false); }
 
-    /** Proves only the given root nodes at `n` random points (much faster at start-up for multi-root graphs like Climate.Sampler). */
-    void proveRoots(Node[] roots, int n) throws Exception { prove(Arrays.asList(roots), n); }
+    /** Proves only the given root nodes at `n` quart-aligned random points (matches Climate.Sampler.sample(qx, qy, qz)). */
+    void proveQuartRoots(Node[] roots, int n) throws Exception { prove(Arrays.asList(roots), n, true); }
 
-    private void prove(List<Node> check, int n) throws Exception {
+    private void prove(List<Node> check, int n, boolean quartAligned) throws Exception {
         Program p = flat(n);
         Mem m = new Mem(p.doubles, 8), w = new Mem(p.ints, 4), g = Mem.of(new int[]{n, 0, 0, 0, 4, 8, 0, 0});
         Random rnd = new Random(20261225);
@@ -743,6 +816,7 @@ final class TerrainGraph {
         for (int i = 0; i < n; i++) {
             int far = i % 4 == 3 ? 30000000 : 20000;
             at[i][0] = rnd.nextInt(2 * far) - far; at[i][1] = i % 8 == 7 ? rnd.nextInt(4000) - 2000 : rnd.nextInt(420) - 80; at[i][2] = rnd.nextInt(2 * far) - far;
+            if (quartAligned) { at[i][0] &= ~3; at[i][1] &= ~3; at[i][2] &= ~3; }
             for (int c = 0; c < 3; c++) m.b.putDouble((c * n + i) * 8, at[i][c]);
         }
         TerrainNative.done(TerrainNative.probe(g.at, g.n, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,

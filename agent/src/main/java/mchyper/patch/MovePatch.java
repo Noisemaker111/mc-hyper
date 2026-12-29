@@ -62,15 +62,10 @@ public final class MovePatch extends FamilyPatch implements Opcodes {
                     return new ZipSwap.Result(in, "a mod answers for block shapes: the game is asked again about " + (unread.isEmpty() ? "each kind of block Blood uses" : "every block Blood uses; not read: " + unread));
                 }
                 if (p[2].equals(is)) continue;
-                String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
-                if (!why.isEmpty()) {
-                    // Structural fallback across 1.20.1 / 1.21.x: accept when the method is present with no unverified mixin override.
-                    MethodNode m = Hooks.method(c, p[0], p[1]);
-                    if (m == null || !Structural.hasNoMixin(c, m)) throw new Exception(why);
-                } else {
-                    if (name.equals(GETTER)) Moves.players = true;
-                    else Moves.asks = true;
-                }
+                String why = Hooks.verified(loader, in, name, p[0], p[1], p[2]);
+                if (!why.isEmpty()) throw new Exception(why);
+                if (name.equals(GETTER)) Moves.players = true;
+                else Moves.asks = true;
             }
             String how = null;
             if (name.equals(GETTER) || name.equals(LEVEL) || name.equals(SERVER)) how = space(loader, in, c, name);
