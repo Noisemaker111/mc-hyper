@@ -84,6 +84,7 @@ priv const VEX_RANDOM: u8 = 103u8
 priv const GHAST_FLOAT: u8 = 104u8
 priv const GHAST_LOOK: u8 = 105u8
 priv const PHANTOM_CIRCLE: u8 = 106u8
+priv const BEE_LOCATE_HIVE: u8 = 107u8
 
 priv fn approach_goal(class: str) -> u8 {
     match class {
@@ -145,7 +146,8 @@ priv fn approach_goal(class: str) -> u8 {
         "EnderMan$$EndermanFreezeWhenLookedAt" => ENDERMAN_FREEZE,
         "Dolphin$$DolphinSwimToTreasureGoal" => DOLPHIN_TREASURE,
         "Dolphin$$PlayWithItemsGoal" => DOLPHIN_PLAY,
-        "Bee$$BeePollinateGoal" | "Bee$$BeeLocateHiveGoal" => BEE_POLLINATE,
+        "Bee$$BeePollinateGoal" => BEE_POLLINATE,
+        "Bee$$BeeLocateHiveGoal" => BEE_LOCATE_HIVE,
         "Bee$$BeeGoToHiveGoal" => BEE_HIVE_GO,
         "Bee$$BeeGrowCropGoal" => BEE_CROP,
         "WanderingTrader$$WanderToPositionGoal" => TRADER_WANDER,
@@ -598,11 +600,48 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     if g.sort == BEE_POLLINATE {
         return false
     }
+    if g.sort == BEE_LOCATE_HIVE {
+        if g.running { return false }
+        if mob_tags(host, mi).contains("hive_pos") || tag_said(host, mi, "AngerTime") > 0i64 { return false }
+        if !has_tag(host, mi, "HasNectar") && host.day_time % 24000i64 < 12000i64 && !host.weather_rain { return false }
+        let mv = host.mobs.mobs.view_of()
+        let bx: i32 = floor_f64_i32(mv.x[mi])
+        let by: i32 = floor_f64_i32(mv.y[mi])
+        let bz: i32 = floor_f64_i32(mv.z[mi])
+        let best_d: i32 = 999999
+        let best: [i32; 3] = [0, 0, 0]
+        let found = false
+        for dyi in 0u64..9u64 {
+            let dy: i32 = dyi.to_i32() - 4
+            for dxi in 0u64..21u64 {
+                let dx: i32 = dxi.to_i32() - 10
+                for dzi in 0u64..21u64 {
+                    let dz: i32 = dzi.to_i32() - 10
+                    let st = walk_block(host, bx + dx, by + dy, bz + dz)
+                    if st == 0 { continue }
+                    let bname = short_name(st)
+                    if bname == "beehive" || bname == "bee_nest" {
+                        let d = dx * dx + dy * dy + dz * dz
+                        if d < best_d {
+                            best_d = d
+                            best = [bx + dx, by + dy, bz + dz]
+                            found = true
+                        }
+                    }
+                }
+            }
+        }
+        if found {
+            set_mob_tag(mut host, mi, "hive_pos", anvil.NbtTag.IntArray { items: [best[0], best[1], best[2]] })
+            return true
+        }
+        return false
+    }
     if g.sort == BEE_HIVE_GO {
         return mob_tags(host, mi).contains("hive_pos") && (has_tag(host, mi, "HasNectar") || host.day_time % 24000i64 >= 12000i64)
     }
     if g.sort == BEE_CROP {
-        return has_tag(host, mi, "HasNectar") && (pd_int(mob_tags(host, mi), "CropsGrownSincePollination") ?? 0i64) < 10i64
+        return has_tag(host, mi, "HasNectar") && tag_said(host, mi, "AngerTime") <= 0i64 && (pd_int(mob_tags(host, mi), "CropsGrownSincePollination") ?? 0i64) < 10i64
     }
     if g.sort == TRADER_WANDER {
         let mv = host.mobs.mobs.view_of()
@@ -974,7 +1013,7 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         let _ = walk_to(mut host, mut m.walk, mi, to, 0.35)
         return
     }
-    if g.sort == MOVE_VILLAGE || g.sort == SHOULDER || g.sort == CAT_RELAX || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT || g.sort == PANDA_BREED || g.sort == PANDA_AVOID || g.sort == PANDA_LIE || g.sort == PANDA_SNEEZE || g.sort == BEE_HIVE || g.sort == BEE_FLOWER || g.sort == WITHER_IDLE || g.sort == TRIDENT || g.sort == DROWNED_BEACH || g.sort == DROWNED_SWIM_UP || g.sort == CAST_SPELL || g.sort == WOLOLO || g.sort == BLINDNESS_SPELL || g.sort == TRADE_PLAYER || g.sort == SWIM_PLAYER || g.sort == ENDERMAN_LEAVE || g.sort == FOX_FACEPLANT || g.sort == FOX_STALK || g.sort == FOX_POUNCE || g.sort == FOX_SLEEP || g.sort == SILVERFISH_WAKE || g.sort == BREAK_DOOR || g.sort == OPEN_DOOR || g.sort == MOVE_TARGET || g.sort == EVOKER_SPELL || g.sort == GUARDIAN_BEAM || g.sort == BLAZE_ATTACK || g.sort == GHAST_FIREBALL || g.sort == BOW_ATTACK || g.sort == DOLPHIN_TREASURE || g.sort == DOLPHIN_PLAY || g.sort == BEE_POLLINATE || g.sort == BEE_HIVE_GO || g.sort == BEE_CROP || g.sort == PANDA_SIT || g.sort == PANDA_ROLL || g.sort == FOX_ITEMS || g.sort == FOX_BERRIES || g.sort == CROSSBOW_ATTACK || g.sort == SHULKER_ATTACK || g.sort == SHULKER_PEEK || g.sort == VEX_CHARGE || g.sort == PHANTOM_ATTACK || g.sort == TURTLE_EGG || g.sort == TURTLE_WATER || g.sort == TURTLE_HOME || g.sort == TURTLE_TRAVEL || g.sort == RABBIT_GARDEN || g.sort == STRIDER_LAVA || g.sort == PUFFER_PUFF { return }
+    if g.sort == MOVE_VILLAGE || g.sort == SHOULDER || g.sort == CAT_RELAX || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT || g.sort == PANDA_BREED || g.sort == PANDA_AVOID || g.sort == PANDA_LIE || g.sort == PANDA_SNEEZE || g.sort == BEE_HIVE || g.sort == BEE_FLOWER || g.sort == WITHER_IDLE || g.sort == TRIDENT || g.sort == DROWNED_BEACH || g.sort == DROWNED_SWIM_UP || g.sort == CAST_SPELL || g.sort == WOLOLO || g.sort == BLINDNESS_SPELL || g.sort == TRADE_PLAYER || g.sort == SWIM_PLAYER || g.sort == ENDERMAN_LEAVE || g.sort == FOX_FACEPLANT || g.sort == FOX_STALK || g.sort == FOX_POUNCE || g.sort == FOX_SLEEP || g.sort == SILVERFISH_WAKE || g.sort == BREAK_DOOR || g.sort == OPEN_DOOR || g.sort == MOVE_TARGET || g.sort == EVOKER_SPELL || g.sort == GUARDIAN_BEAM || g.sort == BLAZE_ATTACK || g.sort == GHAST_FIREBALL || g.sort == BOW_ATTACK || g.sort == DOLPHIN_TREASURE || g.sort == DOLPHIN_PLAY || g.sort == BEE_POLLINATE || g.sort == BEE_LOCATE_HIVE || g.sort == BEE_HIVE_GO || g.sort == BEE_CROP || g.sort == PANDA_SIT || g.sort == PANDA_ROLL || g.sort == FOX_ITEMS || g.sort == FOX_BERRIES || g.sort == CROSSBOW_ATTACK || g.sort == SHULKER_ATTACK || g.sort == SHULKER_PEEK || g.sort == VEX_CHARGE || g.sort == PHANTOM_ATTACK || g.sort == TURTLE_EGG || g.sort == TURTLE_WATER || g.sort == TURTLE_HOME || g.sort == TURTLE_TRAVEL || g.sort == RABBIT_GARDEN || g.sort == STRIDER_LAVA || g.sort == PUFFER_PUFF { return }
     if g.sort == GHAST_LOOK {
         let yaw_deg: f32 = if m.target != 0 && sighted_again(slots, host, m.target) is .Some(at) && far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 4096.0 {
             let mv_l = host.mobs.mobs.view_of()

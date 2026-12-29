@@ -1260,6 +1260,9 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             play_named(mut slots, DIM_OVERWORLD, wsnd, SOURCE_HOSTILE, mv_w.x[mi], mv_w.y[mi], mv_w.z[mi], 5.0f32, 1.0f32, 0)
         }
     }
+    if kind == "warden" && m.brain.now > 0i64 && m.brain.now % 20i64 == 0i64 {
+        warden_decay_anger(mut host, mi)
+    }
     if m.brain.bed_change != 0 { village_sleep(mut slots, mut host, mi, mut m.brain) }
     if m.brain.gift is .Some(to) {
         m.brain.gift = .None
@@ -1277,4 +1280,57 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     expire_memories(mut host, mi, mut m.brain)
     host.mech.minds[mi] = m
     if kind == "piglin" || kind == "villager" || kind == "allay" { gather_items(mut slots, mut host, mi, kind) }
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/AngerManagement.increaseAnger
+pub fn warden_add_anger(mut host: WorldHost, mi: u64, words: Vec<i32>, add: i32) {
+    let tags = mob_tags(host, mi)
+    let anger = if tags.get_view("anger") is .Some(.Compound { compound }) { compound.clone() } else { anvil.NbtCompound.new() }
+    let suspects: Vec<anvil.NbtTag> = []
+    let found = false
+    if anger.get_view("suspects") is .Some(.List { list }) {
+        for item in list.items.view_of() {
+            if item is .Compound { compound } {
+                let c = compound.clone()
+                if c.get_view("uuid") is .Some(.IntArray { items }) && items.view_of() == words.view_of() {
+                    let cur: i32 = (pd_int(c, "anger") ?? 0i64).to_i32()
+                    let next: i32 = std.num.min(cur + add, 150)
+                    c.set("anger", anvil.NbtTag.Int { v: next })
+                    found = true
+                }
+                suspects.push(anvil.NbtTag.Compound { compound: move c })
+            }
+        }
+    }
+    if !found {
+        let entry = anvil.NbtCompound.new()
+        entry.set("uuid", anvil.NbtTag.IntArray { items: words.clone() })
+        entry.set("anger", anvil.NbtTag.Int { v: std.num.min(add, 150) })
+        suspects.push(anvil.NbtTag.Compound { compound: move entry })
+    }
+    anger.set("suspects", anvil.NbtTag.List { list: anvil.NbtList { element_type: 10u8, items: move suspects } })
+    tags.set("anger", anvil.NbtTag.Compound { compound: move anger })
+    be_as_tagged(mut host, mi, move tags)
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/AngerManagement.tick
+priv fn warden_decay_anger(mut host: WorldHost, mi: u64) {
+    let tags = mob_tags(host, mi)
+    let .Some(.Compound { compound: anger_view }) = tags.get_view("anger") else { return }
+    let .Some(.List { list }) = anger_view.get_view("suspects") else { return }
+    if list.items.is_empty() { return }
+    let kept: Vec<anvil.NbtTag> = []
+    for item in list.items.view_of() {
+        if item is .Compound { compound } {
+            let cur: i32 = (pd_int(compound, "anger") ?? 0i64).to_i32()
+            if cur > 1 {
+                let c = compound.clone()
+                c.set("anger", anvil.NbtTag.Int { v: cur - 1 })
+                kept.push(anvil.NbtTag.Compound { compound: move c })
+            }
+        }
+    }
+    let anger = anger_view.clone()
+    anger.set("suspects", anvil.NbtTag.List { list: anvil.NbtList { element_type: 10u8, items: move kept } })
+    set_mob_tag(mut host, mi, "anger", anvil.NbtTag.Compound { compound: move anger })
 }
