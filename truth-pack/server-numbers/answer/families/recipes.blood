@@ -10,10 +10,10 @@ fn Asking.recipe(mut a: Asking, books: BookStore, mut out: std.bytes.Bytes) {
         let grid: Vec<ItemStack> = []
         for name in a.word().split(",") { grid.push(asked_cell(name)) }
         let .Some(made) = evaluate_crafting_grid(grid.view_of(), side, book) else { return }
-        out.push_str(asked_stack(made, books.extras))
+        out.push_str(recipe_stack(made, books))
         // Taking it leaves a bucket or a bottle where one was used up.
         consume_grid(mut grid, side * side, mut [])
-        for i in 0u64..side * side { if !grid[i].is_empty() { out.push_str(" | $i ${asked_stack(grid[i], books.extras)}") } }
+        for i in 0u64..side * side { if !grid[i].is_empty() { out.push_str(" | $i ${recipe_stack(grid[i], books)}") } }
     } else if how == "cook" {
         let cooker: u8 = match a.word() {
             "smelting" => COOK_SMELTING,
@@ -37,7 +37,43 @@ fn Asking.recipe(mut a: Asking, books: BookStore, mut out: std.bytes.Bytes) {
     }
 }
 
-priv fn asked_cell(name: str) -> ItemStack { if name == "-" { ItemStack.empty() } else { asked_item(name) } }
+priv fn recipe_stack(st: ItemStack, books: BookStore) -> str {
+    let base = asked_stack(st, books.extras)
+    let comps = anvil.NbtCompound.new()
+    push_item_data(mut comps, st, books)
+    let extra: Vec<str> = []
+    for e in comps.entries.view_of() {
+        let key = plain_name(e.name)
+        if key == "map_id" || key == "base_color" || key == "banner_patterns" || key == "pot_decorations" || key == "fireworks" || key == "firework_explosion" {
+            extra.push("$key=${tag_words(e.tag).replace(" ", "_")}")
+        }
+    }
+    if extra.is_empty() { return base }
+    extra.sort()
+    let joined = std.text.join(extra, ";")
+    if base.ends_with("]") { "${base[0u64..base.len() - 1u64]};$joined]" } else { "$base[$joined]" }
+}
+
+priv fn asked_cell(name: str) -> ItemStack {
+    if name == "-" { return ItemStack.empty() }
+    let parts = name.split("+")
+    let st = asked_item(parts[0u64])
+    for i in 1u64..parts.len() {
+        let kv = parts[i].split(":")
+        if kv.len() != 2u64 { continue }
+        let n: i32 = (std.num.parse_i64(kv[1u64]) catch { _ => 0i64 }).to_i32()
+        match kv[0u64] {
+            "damage" => { st.data.damage = n },
+            "potion" => { st.data.potion = potion_by_name("minecraft:${kv[1u64]}") },
+            "map" => { st.data.map_id = n + 1 },
+            "banner" => { st.data.banner = 1u64 | (14u64 << 6u64) },
+            "book" => { st.data.generation = n },
+            "star" => { st.data.fire[0u64] = (11546150u64 << 8u64) | 1u64 },
+            _ => {},
+        }
+    }
+    st
+}
 
 fn Asking.route_recipes(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     if thing.starts_with("recipe/") {

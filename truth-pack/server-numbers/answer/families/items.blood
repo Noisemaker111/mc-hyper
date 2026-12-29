@@ -178,7 +178,7 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         seen.insert("answer", "${held_ticks(id, quick)}")
     } else if asks == "item-use" && water_use(id) {
         if !a.water_item(mut host, mut slots, seed, id, words, mut seen) { out.push_byte(63u8); return }
-    } else if asks == "item-releaseUsing" || asks == "item-use" || asks == "item-finishUsingItem" || (asks == "item" && (asked_word(words, "used") == "1" || asked_word(words, "eaten") == "1")) {
+    } else if asks == "item-releaseUsing" || asks == "item-onUseTick" || asks == "item-use" || asks == "item-finishUsingItem" || (asks == "item" && (asked_word(words, "used") == "1" || asked_word(words, "eaten") == "1")) {
         if !asked_hand(mut host, mut slots, seed, id, asks, words, mut seen) { out.push_byte(63u8); return }
     } else if asks == "item" {
         if plain { asked_facts(id, mut seen) } else if what == "enchantments" {
@@ -278,7 +278,9 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
 }
 
 fn Asking.route_items(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
-    if thing.starts_with("item-asProjectile/") || thing.starts_with("item-releaseUsing/") || thing.starts_with("item-interactLivingEntity/") || thing.starts_with("item/") || thing.starts_with("item-use/") || thing.starts_with("item-getUseDuration/") || thing.starts_with("item-finishUsingItem/") || thing.starts_with("item-canAttackBlock/") || thing.starts_with("item-hurtEnemy/") || thing.starts_with("item-postHurtEnemy/") || thing.starts_with("item-onDestroyed/") || thing.starts_with("item-updateCustomBlockEntityTag/") {
+    if thing.starts_with("item-asProjectile/") || thing.starts_with("item-releaseUsing/") || thing.starts_with("item-onUseTick/") || thing.starts_with("item-interactLivingEntity/") || thing.starts_with("item/") || thing.starts_with("item-use/") || thing.starts_with("item-getUseDuration/") || thing.starts_with("item-finishUsingItem/") || thing.starts_with("item-canAttackBlock/") || thing.starts_with("item-hurtEnemy/") || thing.starts_with("item-postHurtEnemy/") || thing.starts_with("item-onDestroyed/") || thing.starts_with("item-updateCustomBlockEntityTag/") {
+        if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
+        let _ = host.know_advancements()
         a.answer_item(mut host, mut slots, mut out, thing)
         return true
     }
