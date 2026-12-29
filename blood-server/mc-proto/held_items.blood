@@ -96,3 +96,104 @@ test "an instrument cools across slots and a spyglass stays in use for its full 
     assert slots[0].conn.hotbar[1].count == 1
     host.release()
 }
+
+/// Using a held item and taking the action's actual result. A bow recognizes the item
+/// even when the player has nothing to shoot. A loaded crossbow fires immediately.
+///
+/// @derived net/minecraft/world/item/BowItem.use
+/// @derived net/minecraft/world/item/TridentItem.use
+/// @derived net/minecraft/world/item/CrossbowItem.use
+fn use_in_hand(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) -> Option<str> {
+    let held = held_stack(slots[si].conn)
+    if held.is_empty() { return .None }
+    if start_draw(mut slots[si].conn) || use_crossbow(mut slots, si, mut host) || start_trident(mut slots[si].conn, host) {
+        let fired = is_crossbow(held) && held.data.loaded > 0
+        return .Some(if fired || slots[si].conn.draw_ticks >= 0 { "CONSUME" } else { "FAIL" })
+    }
+    match item_name_1211(held.item_id) {
+        "carrot_on_a_stick" | "warped_fungus_on_a_stick" => .Some(urge_mount(mut slots, si, mut host, held)),
+        "fishing_rod" => .Some(use_rod(mut slots, si, mut host, held)),
+        "firework_rocket" => .Some(boost_elytra(mut slots, si, mut host, held)),
+        "ender_eye" => .Some(seek_stronghold(mut slots, si, mut host, held)),
+        "map" => {
+            let chart = host.block_entities.maps.chart(slots[si].conn.dimension, floor_f64_i32(slots[si].conn.x), floor_f64_i32(slots[si].conn.z))
+            spend_held(mut slots[si].conn, host.books)
+            used(mut slots[si].conn, held)
+            sound_at_player(mut slots, si, "ui.cartography_table.take_result", SOURCE_PLAYERS, 1.0f32, 1.0f32)
+            let at = slots[si].conn.held_slot.to_u64()
+            if slots[si].conn.hotbar[at].is_empty() {
+                slots[si].conn.hotbar[at] = chart
+                sync_hotbar_slot(mut slots[si].conn, at, host.books)
+            } else { hand_over(mut slots[si].conn, chart, host) }
+            .Some("CONSUME")
+        },
+        "glass_bottle" => .Some(bottle_water(mut slots, si, mut host, held)),
+        "bundle" => .Some(empty_bundle(mut slots, si, mut host, held)),
+        _ => use_handheld(mut slots, si, host),
+    }
+}
+
+/// @derived net/minecraft/world/item/BottleItem.use
+priv fn bottle_water(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, held: ItemStack) -> str {
+    let .Some(hit) = looked_at(slots[si].conn, host, true) else { return "PASS" }
+    let dim = slots[si].conn.dimension
+    if fluid_of(block_at(host, dim, hit.pos)).kind != FLUID_WATER { return "PASS" }
+    let water = stack_named("potion", 1)
+    water.data.potion = potion_by_name("minecraft:water")
+    sound_at_player(mut slots, si, "item.bottle.fill", SOURCE_NEUTRAL, 1.0f32, 1.0f32)
+    used(mut slots[si].conn, held)
+    turn_held(mut slots[si].conn, water, host)
+    "CONSUME"
+}
+
+/// @derived net/minecraft/world/item/BundleItem.dropContents
+priv fn empty_bundle(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, held: ItemStack) -> str {
+    let items = bundled(mut host.books, held)
+    if items.is_empty() { return "FAIL" }
+    let .Some(extra) = host.books.extras.at(held.data.extra) else { return "FAIL" }
+    let rest = host.books.extras.all[extra].saved.clone()
+    let .Some(at) = rest.find_index("minecraft:bundle_contents") else { return "FAIL" }
+    let _ = try rest.entries.remove(at)
+    let index = slots[si].conn.held_slot.to_u64()
+    slots[si].conn.hotbar[index].data.extra = host.books.extras.stored(rest)
+    sync_hotbar_slot(mut slots[si].conn, index, host.books)
+    drop_by_player(mut slots, mut host, si, items.view_of(), false)
+    sound_at_player(mut slots, si, "item.bundle.drop_contents", SOURCE_PLAYERS, 0.8f32, 0.8f32 + next_float(mut host.dice) * 0.4f32)
+    used(mut slots[si].conn, held)
+    "CONSUME"
+}
+
+test "a new chart is stored, a bottle draws water and a bundle empties just once" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.game_mode = 0
+        slots[0].conn.x = -64.5
+        slots[0].conn.hotbar[0] = stack_named("map", 1)
+        assert use_in_hand(mut slots, 0u64, mut host) == .Some("CONSUME")
+        let id = slots[0].conn.hotbar[0].data.map_id - 1
+        assert host.block_entities.maps.unsaved.contains(id)
+        assert host.block_entities.maps.maps.get_view(id) is .Some(map) && map.x == -128
+        slots[0].conn.x = 2.5
+        slots[0].conn.y = 112.0
+        slots[0].conn.z = 2.5
+        slots[0].conn.pitch = 60.0f32
+        slots[0].conn.hotbar[0] = stack_named("glass_bottle", 1)
+        assert use_in_hand(mut slots, 0u64, mut host) == .Some("PASS")
+        let _ = try host.set_block(mc_world.BlockPos { x: 2, y: 111, z: 3 }, mc_world.WATER_STATE)
+        assert use_in_hand(mut slots, 0u64, mut host) == .Some("CONSUME")
+        assert slots[0].conn.hotbar[0].data.potion == potion_by_name("minecraft:water")
+        let bundle = stack_named("bundle", 1)
+        let saved = anvil.NbtCompound.new()
+        let inside = stack_named("diamond", 2)
+        saved.push("minecraft:bundle_contents", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, [saved_stack(inside, host.books)]) })
+        bundle.data.extra = host.books.extras.stored(saved)
+        slots[0].conn.hotbar[0] = bundle
+        assert use_in_hand(mut slots, 0u64, mut host) == .Some("CONSUME")
+        assert use_in_hand(mut slots, 0u64, mut host) == .Some("FAIL")
+        assert host.drops.items.len() == 1u64 && dropped_stack(host.drops.items[0]) == inside
+        host.release()
+    }
+}

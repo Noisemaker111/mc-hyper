@@ -1,0 +1,133 @@
+/// Flight driven by a player or a destination, independent of ordinary arrow impacts.
+namespace mc_proto
+
+@derive(Copy, Eq, Show)
+pub enum Guidance {
+    Free,
+    Glider,
+    Hook { line: Line },
+    Stronghold { target: [f64; 3], survives: bool },
+}
+
+/// @derived net/minecraft/world/item/FireworkRocketItem.use
+priv fn boost_elytra(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, held: ItemStack) -> str {
+    if !slots[si].conn.gliding { return "PASS" }
+    if host.mech.arrows.len() >= MAX_PROJECTILES { return "FAIL" }
+    let pos = [slots[si].conn.x, slots[si].conn.y, slots[si].conn.z]
+    let .Some(a) = as_projectile(held, slots[si].conn.dimension, pos, [0, 0, 0], mut host.dice) else { return "FAIL" }
+    a.owner = slots[si].conn.entity_id
+    a.guidance = .Glider
+    shoot_arrow(mut slots, mut host, a)
+    spend_held(mut slots[si].conn, host.books)
+    "CONSUME"
+}
+
+/// @derived net/minecraft/world/entity/projectile/FireworkRocketEntity.tick
+priv fn follow_glider(mut slots: Vec<SessionSlot>, mut a: ArrowEntity) -> bool {
+    let .Some(si) = slot_of(slots, a.owner) else { return true }
+    if slots[si].conn.dimension != a.dim || slots[si].conn.is_dead { return true }
+    if slots[si].conn.gliding {
+        let yaw = slots[si].conn.yaw.to_f64() * DEG
+        let pitch = slots[si].conn.pitch.to_f64() * DEG
+        let look = [-std.f64.sin(yaw) * std.f64.cos(pitch), -std.f64.sin(pitch), std.f64.cos(yaw) * std.f64.cos(pitch)]
+        for i in 0u64..3u64 {
+            let speed = slots[si].conn.speed[i]
+            slots[si].conn.speed[i] = speed + look[i] * 0.1 + (look[i] * 1.5 - speed) * 0.5
+        }
+    }
+    a.x = slots[si].conn.x
+    a.y = slots[si].conn.y
+    a.z = slots[si].conn.z
+    a.vx = slots[si].conn.speed[0]
+    a.vy = slots[si].conn.speed[1]
+    a.vz = slots[si].conn.speed[2]
+    false
+}
+
+/// @derived net/minecraft/world/item/EnderEyeItem.use
+priv fn seek_stronghold(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, held: ItemStack) -> str {
+    let dim = slots[si].conn.dimension
+    if looked_at(slots[si].conn, host, false) is .Some(hit) && mc_world.is_end_portal_frame_state(block_at(host, dim, hit.pos)) { return "PASS" }
+    slots[si].conn.draw_ticks = 0
+    if dim != DIM_OVERWORLD || host.rules.flat { return "CONSUME" }
+    let x = slots[si].conn.x
+    let z = slots[si].conn.z
+    let y = slots[si].conn.y + (if slots[si].conn.sneaking { 0.75 } else { 0.9 })
+    let there = Shared.with_mutex(host.ground.land) { mut eng => eng.locate_structure("stronghold", floor_f64_i32(x), floor_f64_i32(z)) }
+    let .Some((sx, sy, sz)) = there else { return "CONSUME" }
+    let .Some(kind) = mc_world.entity_number("eye_of_ender") else { return "FAIL" }
+    if host.mech.arrows.len() >= MAX_PROJECTILES { return "FAIL" }
+    // @derived net/minecraft/world/entity/projectile/EyeOfEnder.signalTo
+    let dx = sx.to_f64() - x
+    let dz = sz.to_f64() - z
+    let distance = std.f64.sqrt(dx * dx + dz * dz)
+    let target = if distance > 12.0 { [x + dx / distance * 12.0, y + 8.0, z + dz / distance * 12.0] } else { [sx.to_f64(), sy.to_f64(), sz.to_f64()] }
+    let survives = java_next_int(mut slots[si].conn.personal, 5) != 0
+    shoot_arrow(mut slots, mut host, ArrowEntity {
+        entity_id: 0, dim, x, y, z, vx: 0.0, vy: 0.0, vz: 0.0, age_ticks: 0u16, active: true,
+        thrown: kind, item_id: held.item_id, held: held.data, pickup: 0u8, guidance: .Stronghold { target, survives },
+    })
+    did(mut slots[si].conn, Feat { trigger: "used_ender_eye", counts: [("distance", distance)] })
+    let pitch = 0.33f32 + next_float(mut host.dice) * (0.5f32 - 0.33f32)
+    sound_at_player(mut slots, si, "entity.ender_eye.launch", SOURCE_NEUTRAL, 1.0f32, pitch)
+    spend_held(mut slots[si].conn, host.books)
+    used(mut slots[si].conn, held)
+    "SUCCESS"
+}
+
+/// @derived net/minecraft/world/entity/projectile/EyeOfEnder.tick
+priv fn follow_eye(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity, target: [f64; 3], survives: bool) -> bool {
+    let above = a.y < target[1]
+    a.x += a.vx
+    a.y += a.vy
+    a.z += a.vz
+    let dx = target[0] - a.x
+    let dz = target[2] - a.z
+    let left = std.f64.sqrt(dx * dx + dz * dz)
+    let speed = std.f64.sqrt(a.vx * a.vx + a.vz * a.vz)
+    let next = speed + (left - speed) * 0.0025
+    if left < 1.0 { next *= 0.8; a.vy *= 0.8 }
+    let angle = std.f64.atan2(dz, dx)
+    a.vx = std.f64.cos(angle) * next
+    a.vz = std.f64.sin(angle) * next
+    a.vy += ((if above { 1.0 } else { -1.0 }) - a.vy) * 0.015f32.to_f64()
+    if a.age_ticks <= 80u16 { return false }
+    play_named(mut slots, a.dim, "entity.ender_eye.death", SOURCE_NEUTRAL, a.x, a.y, a.z, 1.0f32, 1.0f32, 0)
+    if survives {
+        note_drop(mut host, ItemStack { item_id: a.item_id, count: 1, data: a.held }, a.x, a.y, a.z)
+    } else {
+        note_level_event(mut host, 2003, mc_world.BlockPos { x: floor_f64_i32(a.x), y: floor_f64_i32(a.y), z: floor_f64_i32(a.z) }, 0)
+    }
+    true
+}
+
+test "gliding rockets follow the player and eyes fly before dropping" {
+    let host = WorldHost.generate(0, 1u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.entity_id = 2
+    slots[0].conn.game_mode = 0
+    slots[0].conn.y = 110.0
+    slots[0].conn.hotbar[0] = stack_named("firework_rocket", 3)
+    assert use_in_hand(mut slots, 0u64, mut host) == .Some("PASS")
+    slots[0].conn.gliding = true
+    assert use_in_hand(mut slots, 0u64, mut host) == .Some("CONSUME")
+    assert slots[0].conn.hotbar[0].count == 2
+    step_arrows(mut slots, mut host)
+    assert slots[0].conn.speed[2] == 0.85
+    assert host.mech.arrows[0].vz == slots[0].conn.speed[2]
+    slots[0].conn.gliding = false
+    slots[0].conn.hotbar[0] = stack_named("ender_eye", 2)
+    host.rules.flat = true
+    assert use_in_hand(mut slots, 0u64, mut host) == .Some("CONSUME")
+    assert slots[0].conn.hotbar[0].count == 2 && host.mech.arrows.len() == 1u64
+    host.rules.flat = false
+    assert use_in_hand(mut slots, 0u64, mut host) == .Some("SUCCESS")
+    assert slots[0].conn.hotbar[0].count == 1 && host.mech.arrows.len() == 2u64
+    step_arrows(mut slots, mut host)
+    assert host.mech.arrows[1].vy > 0.0
+    for _ in 0i32..80i32 { step_arrows(mut slots, mut host) }
+    assert host.mech.arrows.is_empty()
+    host.release()
+}
