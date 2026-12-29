@@ -341,3 +341,108 @@ priv fn what_it_carried(mut host: WorldHost, mi: u64, name: str, mut fell: Vec<I
         _ => {},
     }
 }
+
+/// Handles an entity status event byte on a mob, matching `LivingEntity.handleEntityEvent`
+/// and `MinecartTNT.handleEntityEvent`.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.handleEntityEvent
+/// @derived net/minecraft/world/entity/vehicle/MinecartTNT.handleEntityEvent
+pub fn mob_handle_entity_event(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, event: i32) {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, kind, x, y, z, silent): (i32, u8, f64, f64, f64, bool) = (
+        mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi],
+        mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8,
+    )
+    let id: i32 = mc_tick.mob_kind_entity_type(kind)
+    let name: str = mc_tick.mob_kind_name(kind)
+    if event == 10 && name == "tnt_minecart" {
+        let mv_m = host.mobs.mobs.view_of_mut()
+        mv_m.fuse_ticks[mi] = 81u16
+        if !silent { play_named(mut slots, DIM_OVERWORLD, "entity.tnt.primed", mc_world.kind_sound_source(id), x, y, z, 1.0f32, 1.0f32, 0) }
+        return
+    }
+    if event == 3 && mc_world.entity_is(id, "l") {
+        let cry: str = mob_cry(host, mi, true)
+        if !silent && !cry.is_empty() {
+            let dice = mob_dice(host, mi)
+            let pitch: f32 = (next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32
+            keep_dice(mut host, mi, dice)
+            let (loud, _): (f32, i32) = mc_world.kind_loudness(id)
+            let vol: f32 = if name == "slime" || name == "magma_cube" { 0.4f32 * cube_size(host, eid).to_f32() } else { loud }
+            play_named(mut slots, DIM_OVERWORLD, cry, mc_world.kind_sound_source(id), x, y, z, vol, pitch, 0)
+        }
+        let mv_d = host.mobs.mobs.view_of_mut()
+        mv_d.health[mi] = 0.0f32
+        mv_d.alive[mi] = mc_tick.MOB_DYING
+        let hit = MobHit { target_eid: eid, dmg: 0.0f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_GENERIC, cause_eid: 0, direct_eid: 0 }
+        mob_leaves(mut slots, mut host, mi, hit, ItemStack.empty(), false)
+    }
+}
+
+/// Handles an entity status event byte on a player, matching `LivingEntity.handleEntityEvent`.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.handleEntityEvent
+pub fn player_handle_entity_event(mut slots: Vec<SessionSlot>, si: u64, mut dice: JavaRandom, event: i32) {
+    if event == 3 {
+        let pitch: f32 = (next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32
+        play_named(mut slots, DIM_OVERWORLD, "entity.player.death", SOURCE_PLAYERS, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 1.0f32, pitch, 0)
+    }
+}
+
+/// Vehicle attachment Y-offset (`EntityAttachment.VEHICLE`) for a 1.21.1 entity kind.
+///
+/// @derived net/minecraft/world/entity/EntityDimensions.withAttachments
+pub fn vehicle_attachment_y(name: str) -> f64 {
+    match name {
+        "allay" | "vex" => -0.04,
+        "bogged" | "drowned" | "husk" | "piglin" | "piglin_brute" | "skeleton" | "stray" | "zombie" | "zombie_villager" | "zombified_piglin" => 0.7,
+        "evoker" | "illusioner" | "pillager" | "vindicator" => 0.6,
+        "wither_skeleton" => 0.875,
+        "spider" => 0.3125,
+        "giant" => 3.75,
+        "ghast" => -0.5,
+        "phantom" => 0.125,
+        _ => 0.0,
+    }
+}
+
+/// Runs one riding tick (`Entity.rideTick` + `LivingEntity.rideTick`) for the mob in slot `mi`
+/// seated in a boat at `vehicle_y` (boat passenger attachment Y = `0.1875`).
+///
+/// @derived net/minecraft/world/entity/LivingEntity.rideTick
+/// @derived net/minecraft/world/entity/vehicle/Boat.getPassengerAttachmentPoint
+pub fn mob_ride_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, vehicle_y: f64) {
+    let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    {
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.on_ground[mi] = 0u8
+        mv.vx[mi] = 0.0
+        mv.vy[mi] = 0.0
+        mv.vz[mi] = 0.0
+        mv.y[mi] = vehicle_y + 0.1875 - vehicle_attachment_y(name)
+    }
+    step_mob_environment(mut slots, mut host)
+    if name != "allay" {
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.vy[mi] = -0.0784
+    }
+}
+
+test "mob handleEntityEvent death and tnt_minecart prime" {
+    let host = WorldHost.generate(0, 1u64)
+    let slots: Vec<SessionSlot> = []
+    let eid: i32 = host.put_mob(mc_tick.MOB_KIND_ZOMBIE, 0.5, 64.0, 0.5, 0)
+    if host.mobs.find_index_by_id(eid) is .Some(mi) {
+        mob_handle_entity_event(mut slots, mut host, mi, 2)
+        assert(host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_LIVING)
+        mob_handle_entity_event(mut slots, mut host, mi, 3)
+        assert(host.mobs.mobs.view_of().health[mi] == 0.0f32)
+        assert(host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_DYING)
+    } else { assert(false) }
+    let eid2: i32 = host.put_mob(mc_tick.MOB_KIND_SKELETON, 0.5, 64.0, 0.5, 0)
+    if host.mobs.find_index_by_id(eid2) is .Some(mi2) {
+        mob_ride_tick(mut slots, mut host, mi2, 64.0)
+        assert(host.mobs.mobs.view_of().y[mi2] == 63.4875)
+    } else { assert(false) }
+    host.release()
+}
