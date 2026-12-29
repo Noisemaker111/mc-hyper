@@ -1,6 +1,6 @@
 # `blood-dropin`: the engine inside the drop-in
 
-Blood kernels that a real Java Minecraft calls through [`agent/`](../agent/README.md). Contract: [docs/bridge.md](../docs/bridge.md).
+Blood kernels that a real Java Minecraft calls through [`agent/`](../agent/README.md). Shared version-neutral kernels (entity spatial queries, tracking sweeps, section bitplane collision, deflate/zlib compression, biome Voronoi zoom, and SIMD climate search) live in [`blood-engine/`](../blood-engine/) (`mc_engine`) and are consumed by BOTH `blood-server` (`mc_tick`, `mc_world`) and `blood-dropin`. Contract: [docs/bridge.md](../docs/bridge.md).
 
 | File | What it does |
 | --- | --- |

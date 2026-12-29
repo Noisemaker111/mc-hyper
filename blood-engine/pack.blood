@@ -1,0 +1,59 @@
+/// Shared version-neutral chunk section palette renumbering and bit-packing.
+/// Consumed by BOTH `blood-server` (`mc_world`) and `blood-dropin` (`dropin`).
+namespace mc_engine
+
+/// Writes each id once to `order`, in the order they first appear, and every cell's dense index to `ids`; returns count.
+pub fn number_ids(raw: [u64], width: u64, cells: u64, mut seen: [i32], mut order: [i32], mut ids: [u16]) -> u64 {
+    let each = 64 / width
+    let mask: u64 = (1u64 << width) - 1
+    let n: u64 = 0
+    let w: u64 = 0
+    let c: u64 = 0
+    while c < cells {
+        let v = raw[w]
+        let end = if c + each < cells { c + each } else { cells }
+        if w > 0 && v == raw[w - 1] {
+            while c < end {
+                ids[c] = ids[c - each]
+                c += 1
+            }
+        } else {
+            while c < end {
+                let id = v & mask
+                v = v >> width
+                let had = seen[id]
+                if had == 0 {
+                    order[n] = id.to_i32()
+                    n += 1
+                    had = n.to_i32()
+                    seen[id] = had
+                }
+                ids[c] = (had - 1).to_u16()
+                c += 1
+            }
+        }
+        w += 1
+    }
+    for i in 0u64..n { seen[order[i].to_u64()] = 0 }
+    n
+}
+
+/// Packs `names[ids[c]]` at `width` bits each (no word spanning); returns number of 64-bit words written.
+pub fn pack_ids(ids: [u16], names: [i32], width: u64, mut out: [u64]) -> u64 {
+    let each = 64 / width
+    let c: u64 = 0
+    let w: u64 = 0
+    while c < ids.len() {
+        let v: u64 = 0
+        let end = if c + each < ids.len() { c + each } else { ids.len() }
+        let at: u64 = 0
+        while c < end {
+            v = v | (names[ids[c].to_u64()].to_u64() << at)
+            at += width
+            c += 1
+        }
+        out[w] = v
+        w += 1
+    }
+    w
+}

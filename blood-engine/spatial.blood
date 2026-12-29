@@ -1,0 +1,253 @@
+/// Shared version-neutral entity spatial queries and tracking visibility sweeps.
+/// Consumed by BOTH `blood-server` (`mc_tick`) and `blood-dropin` (`dropin`).
+namespace mc_engine
+
+@inline(always)
+priv fn vs(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+pub fn bitset_words(ne: u64) -> u64 {
+    (ne + 63u64) / 64u64
+}
+
+/// Exact IEEE-754 circular range check (`dx * dx + dz * dz <= r * r`, 1.18+ `ChunkMap$TrackedEntity.updatePlayer`).
+/// Uses separate multiplies + add (no FMA) to match JVM results bit-for-bit.
+@inline(always)
+pub fn pair_circle(px: f64, pz: f64, pr: i32, ex: f64, ez: f64, er: i32) -> bool {
+    let dx: f64 = px - ex
+    let dz: f64 = pz - ez
+    let ri: i32 = if er < pr { er } else { pr }
+    let r: f64 = ri.to_f64()
+    dx * dx + dz * dz <= r * r
+}
+
+/// Exact IEEE-754 square range check (`|dx| <= r && |dz| <= r`, 1.12.2 `EntityTrackerEntry.isVisibleTo`).
+@inline(always)
+pub fn pair_square(px: f64, pz: f64, pr: i32, ex: f64, ez: f64, er: i32) -> bool {
+    let dx: f64 = px - ex
+    let dz: f64 = pz - ez
+    let adx: f64 = if dx < 0.0 { 0.0 - dx } else { dx }
+    let adz: f64 = if dz < 0.0 { 0.0 - dz } else { dz }
+    let ri: i32 = if er < pr { er } else { pr }
+    let r: f64 = ri.to_f64()
+    adx <= r && adz <= r
+}
+
+/// Sets bit `i` of `row` for every entity in circular range and returns total bits set in `row`.
+/// `row` starts as the seen bits, or zero.
+pub fn track_row_circle(px: f64, pz: f64, pr: i32, xs: [f64], zs: [f64], ranges: [i32], mut row: [u64]) -> i64 {
+    let n: u64 = xs.len()
+    let pxv = vs(px)
+    let pzv = vs(pz)
+    let total: i64 = 0
+    let i: u64 = 0
+    while i < n {
+        let end: u64 = if n - i < 64 { n } else { i + 64 }
+        let word: u64 = 0
+        let j: u64 = i
+        while j + 4 <= end {
+            let dx = pxv - std.simd.f64x4.load_slice(xs, j)
+            let dz = pzv - std.simd.f64x4.load_slice(zs, j)
+            let r = std.simd.f64x4.from_array([
+                std.num.min(ranges[j], pr).to_f64(),
+                std.num.min(ranges[j + 1], pr).to_f64(),
+                std.num.min(ranges[j + 2], pr).to_f64(),
+                std.num.min(ranges[j + 3], pr).to_f64(),
+            ])
+            let hit = dx * dx + dz * dz <= r * r
+            word = word | (std.simd.boolx4.bitmask(hit).to_u64() << (j - i))
+            j += 4
+        }
+        while j < end {
+            if pair_circle(px, pz, pr, xs[j], zs[j], ranges[j]) {
+                word = word | (1u64 << (j - i))
+            }
+            j += 1
+        }
+        row[i / 64] = row[i / 64] | word
+        total += row[i / 64].popcount().to_i64()
+        i = end
+    }
+    total
+}
+
+@inline(always)
+priv fn lanes4_circle_precomp(
+    pxv: simd<f64, 4>,
+    pzv: simd<f64, 4>,
+    pr2v: simd<f64, 4>,
+    ex: [f64],
+    ez: [f64],
+    er2: [f64],
+    idx: u64,
+) -> u64 {
+    let dx = pxv - std.simd.f64x4.load_slice(ex, idx)
+    let dz = pzv - std.simd.f64x4.load_slice(ez, idx)
+    let rr = std.simd.f64x4.min(std.simd.f64x4.load_slice(er2, idx), pr2v)
+    let d1 = dx * dx + dz * dz
+    std.simd.boolx4.bitmask(d1 <= rr).to_u64()
+}
+
+/// Checked-slice 64-entity unrolled `std.simd.f64x4` L1-tiled visibility sweep (zero heap allocations).
+/// Intentionally omits `@overflow(wrap)` so LLVM preserves `nuw` and hoists bounds checks outside each 64-entity window.
+pub fn sweep_tile_circle_precomp(
+    px: f64,
+    pz: f64,
+    pr: i32,
+    ex: [f64],
+    ez: [f64],
+    er: [i32],
+    er2: [f64],
+    t: u64,
+    te: u64,
+    mut out: [u64],
+    row_base: u64,
+) requires te <= ex.len() && te <= ez.len() && te <= er.len() && te <= er2.len() {
+    let pxv = vs(px)
+    let pzv = vs(pz)
+    let prf: f64 = pr.to_f64()
+    let pr2v = vs(prf * prf)
+    let i: u64 = t
+    while i + 64u64 <= te {
+        let ex64: [f64] = ex[i..i + 64u64]
+        let ez64: [f64] = ez[i..i + 64u64]
+        let er64: [f64] = er2[i..i + 64u64]
+        let word: u64 = 0u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 0u64)
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 4u64) << 4u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 8u64) << 8u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 12u64) << 12u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 16u64) << 16u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 20u64) << 20u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 24u64) << 24u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 28u64) << 28u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 32u64) << 32u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 36u64) << 36u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 40u64) << 40u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 44u64) << 44u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 48u64) << 48u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 52u64) << 52u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 56u64) << 56u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 60u64) << 60u64
+        out[row_base + (i >> 6u64)] = word
+        i += 64u64
+    }
+    if i < te {
+        let word: u64 = 0u64
+        while i + 4u64 <= te {
+            word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex, ez, er2, i) << (i & 63u64)
+            i += 4u64
+        }
+        while i < te {
+            if pair_circle(px, pz, pr, ex[i], ez[i], er[i]) {
+                word |= 1u64 << (i & 63u64)
+            }
+            i += 1u64
+        }
+        out[row_base + (te >> 6u64)] = word
+    }
+}
+
+/// Exact Minecraft AABB intersection (`AABB.intersects` / 1.12.2 `AxisAlignedBB.intersects`).
+@inline(always)
+pub fn aabb_intersects(
+    ax0: f64, ay0: f64, az0: f64, ax1: f64, ay1: f64, az1: f64,
+    bx0: f64, by0: f64, bz0: f64, bx1: f64, by1: f64, bz1: f64,
+) -> bool {
+    ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0 && az0 < bz1 && az1 > bz0
+}
+
+priv fn slot_of(key: i64, mask: u64) -> u64 {
+    (key.to_u64().wrapping_mul(11400714819323198485u64) >> 32) & mask
+}
+
+/// Packed section key (x 22 bits, z 22, y 20).
+priv fn packed_section(x: i64, y: i64, z: i64) -> i64 {
+    ((x & 4194303) << 42) | ((z & 4194303) << 20) | (y & 1048575)
+}
+
+/// SIMD `f64x4` entity AABB spatial query across section blocks, preserving vanilla iteration order.
+pub fn near_boxes(
+    keys: [i64],
+    firsts: [i32],
+    heads: [i32],
+    boxes: [f64],
+    kinds: [i32],
+    want: [u64],
+    ax: f64, ay: f64, az: f64,
+    bx: f64, by: f64, bz: f64,
+    x0: i32, y0: i32, z0: i32,
+    x1: i32, y1: i32, z1: i32,
+    mut out: [i32],
+) -> i64 {
+    let mask = keys.len() - 1
+    let n: u64 = 0
+    let x: i64 = x0.to_i64()
+    while x <= x1.to_i64() {
+        let zs: u64 = 0
+        while zs < 2 {
+            let z: i64 = if zs == 0 && z0 < 0 { 0 } else { z0.to_i64() }
+            let zend: i64 = if zs == 1 && z1 >= 0 { -1 } else { z1.to_i64() }
+            if (zs == 0) != (zend >= 0) { zend = z - 1 }
+            while z <= zend {
+                let ys: u64 = 0
+                while ys < 2 {
+                    let y: i64 = if ys == 0 && y0 < 0 { 0 } else { y0.to_i64() }
+                    let yend: i64 = if ys == 1 && y1 >= 0 { -1 } else { y1.to_i64() }
+                    if (ys == 0) != (yend >= 0) { yend = y - 1 }
+                    while y <= yend {
+                        let key = packed_section(x, y, z)
+                        let s = slot_of(key, mask)
+                        while firsts[s] != 0 && keys[s] != key { s = (s + 1) & mask }
+                        let block: i64 = firsts[s].to_i64() - 1
+                        if block >= 0 && heads[block.to_u64() * 2 + 1] == 0 { block = -1 }
+                        while block >= 0 {
+                            let b: u64 = block.to_u64()
+                            let at: u64 = b * 96
+                            let j: u64 = 0
+                            let hits: u64 = 0
+                            while j < 16 {
+                                let i = at + j
+                                let low = std.simd.boolx4.bitmask(std.simd.f64x4.load_slice(boxes, i) < vs(bx))
+                                    & std.simd.boolx4.bitmask(std.simd.f64x4.load_slice(boxes, i + 16) < vs(by))
+                                    & std.simd.boolx4.bitmask(std.simd.f64x4.load_slice(boxes, i + 32) < vs(bz))
+                                let high = std.simd.boolx4.bitmask(std.simd.f64x4.load_slice(boxes, i + 48) > vs(ax))
+                                    & std.simd.boolx4.bitmask(std.simd.f64x4.load_slice(boxes, i + 64) > vs(ay))
+                                    & std.simd.boolx4.bitmask(std.simd.f64x4.load_slice(boxes, i + 80) > vs(az))
+                                hits = hits | ((low & high).to_u64() << j)
+                                j += 4
+                            }
+                            while hits != 0 {
+                                let row = b * 16 + hits.trailing_zeros()
+                                hits = hits & (hits - 1)
+                                let ok = true
+                                if want.len() > 0 {
+                                    let k: u64 = kinds[row].to_u64()
+                                    ok = (want[k / 64] >> (k % 64)) & 1 == 1
+                                }
+                                if ok {
+                                    out[n] = row.to_i32()
+                                    n += 1
+                                }
+                            }
+                            block = heads[b * 2].to_i64()
+                        }
+                        y += 1
+                    }
+                    ys += 1
+                }
+                z += 1
+            }
+            zs += 1
+        }
+        x += 1
+    }
+    n.to_i64()
+}
+
+/// Slot lookup in the section hash table.
+pub fn near_slot(keys: [i64], firsts: [i32], key: i64) -> i64 {
+    let mask = keys.len() - 1
+    let s = slot_of(key, mask)
+    while firsts[s] != 0 && keys[s] != key { s = (s + 1) & mask }
+    s.to_i64()
+}
