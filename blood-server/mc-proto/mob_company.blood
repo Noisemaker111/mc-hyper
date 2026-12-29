@@ -169,10 +169,42 @@ fn company_tick(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut goal
 ///
 /// @derived net/minecraft/world/entity/animal/Chicken.aiStep
 pub fn after_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
-    for mi in 0u64..std.num.min(host.mobs.len(), host.mech.minds.len()) {
+    let stop = std.num.min(host.mobs.len(), host.mech.minds.len())
+    finish_minds(mut slots, mut host, 0u64, stop)
+}
+
+priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64, stop: u64) {
+    for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
         if host.mech.minds[mi].id != mv.id[mi] { continue }
         let (eid, x, y, z, kind): (i32, f64, f64, f64, u8) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+        if host.mech.minds[mi].arms_changed {
+            host.mech.minds[mi].arms_changed = false
+            show_aggressive(mut slots, host, mi, eid, mv.aggressive[mi] != 0u8)
+        }
+        let target = host.mech.minds[mi].fire_at
+        if target != 0 {
+            let power = host.mech.minds[mi].fire_power
+            host.mech.minds[mi].fire_at = 0
+            mob_ranged_attack(mut slots, mut host, mi, target, power)
+        }
+        let victim = host.mech.minds[mi].strike
+        if victim != 0 {
+            host.mech.minds[mi].strike = 0
+            if host.mobs.find_index_by_id(victim) is .Some(ti) {
+                mob_swings(mut slots, mi, eid)
+                let _ = mob_hurts(mut slots, mut host, mi, ti)
+            } else if slot_of(slots, victim) is .Some(si) && kind != mc_tick.MOB_KIND_CREEPER && host.mobs.mobs.view_of().attack_cooldown[mi] == 0u8 {
+                strike_player_in_reach(mut slots, mut host, mi, si)
+                let updated = host.mobs.mobs.view_of_mut()
+                updated.attack_cooldown[mi] = 20u8
+            }
+        }
+        if host.mech.minds[mi].bucking != 0 {
+            let rider = host.mech.minds[mi].bucking
+            host.mech.minds[mi].bucking = 0
+            buck_rider(mut slots, mut host, mi, rider)
+        }
         if host.mech.minds[mi].relook {
             host.mech.minds[mi].relook = false
             retell(mut slots, mut host, mi)
@@ -180,8 +212,18 @@ pub fn after_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if host.mech.minds[mi].changed_pose {
             host.mech.minds[mi].changed_pose = false
             let strider: bool = mc_tick.mob_kind_name(kind) == "strider"
-            let on: bool = if strider { host.mech.minds[mi].cold } else { host.mech.minds[mi].creepy }
-            show_animal(mut slots, host, mi, if strider { 18u8 } else { 17u8 }, 8, if on { 1u8 } else { 0u8 })
+            let raider = is_raider_kind(kind)
+            let on: bool = if raider { host.mech.minds[mi].celebrating } else if strider { host.mech.minds[mi].cold } else { host.mech.minds[mi].creepy }
+            show_animal(mut slots, host, mi, if raider { 16u8 } else if strider { 18u8 } else { 17u8 }, 8, if on { 1u8 } else { 0u8 })
+        }
+        if host.mech.minds[mi].took_banner != 0 {
+            send_in_dim(mut slots, DIM_OVERWORLD, S2C_REMOVE_ENTITIES, encode_remove_entity(host.mech.minds[mi].took_banner).view_of())
+            host.mech.minds[mi].took_banner = 0
+        }
+        if host.mech.minds[mi].celebrate_voice {
+            host.mech.minds[mi].celebrate_voice = false
+            let name = mc_tick.mob_kind_name(kind)
+            mob_says(mut slots, mut host, mi, "entity.${name}.celebrate")
         }
         if host.mech.minds[mi].stand_sound {
             host.mech.minds[mi].stand_sound = false

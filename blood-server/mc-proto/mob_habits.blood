@@ -20,7 +20,18 @@ fn swishes(mut host: WorldHost, mi: u64) {
 fn habits(mut host: WorldHost, mut m: Mind, mi: u64) {
     let kind: u8 = host.mobs.mobs.view_of().kind[mi]
     let name: str = mc_tick.mob_kind_name(kind)
-    if m.standing > 0 { m.standing -= 1 }
+    // A pose can expire during travel. Update the stored metadata immediately, then
+    // the watcher pass can publish the change even when no other tags changed.
+    if m.standing > 0 || m.mouth_open > 0 {
+        let expired = m.standing == 1 || m.mouth_open == 1
+        m.standing = std.num.max(0, m.standing - 1)
+        m.mouth_open = std.num.max(0, m.mouth_open - 1)
+        if expired {
+            m.relook = true
+            let pose = (if m.standing > 0 { 32u8 } else { 0u8 }) | (if m.mouth_open > 0 { 64u8 } else { 0u8 })
+            host.mech.looks.insert(m.id, look_from_tags(kind, mob_tags(host, mi), mut host.books, pose))
+        }
+    }
     if host.mobs.mobs.view_of().in_love[mi] > 0u16 && host.mobs.mobs.view_of().in_love[mi] % 10u16 == 0u16 {
         love_particles(mut host, mut m, mi)
     }
@@ -49,7 +60,7 @@ priv fn grazes_on(mut host: WorldHost, mut m: Mind, mi: u64) {
         keep_dice(mut host, mi, dice)
         return
     }
-    if m.grazing == 0 && java_next_int(mut dice, 300) == 0 {
+    if !m.mounted && m.grazing == 0 && java_next_int(mut dice, 300) == 0 {
         let mv = host.mobs.mobs.view_of()
         let under = mc_world.BlockPos { x: floor_f64_i32(mv.x[mi]), y: floor_f64_i32(mv.y[mi]) - 1, z: floor_f64_i32(mv.z[mi]) }
         let ground: u32 = walk_block(host, under.x, under.y, under.z)
@@ -136,6 +147,7 @@ fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let name: str = mc_tick.mob_kind_name(mv.kind[mi])
     if name == "trader_llama" { trader_llama_wait(mut slots, mut host, mi); return }
     if mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
+    if name == "witch" { witch_drinks(mut slots, mut host, mi); return }
     if name == "bat" { mob_custom_server_ai_step(mut slots, mut host, mi); return }
     if name == "armadillo" { shed_scute(mut slots, mut host, mi); return }
     if name == "villager" { villager_gossip_clock(mut host, mi); return }
@@ -204,4 +216,62 @@ fn species_controls(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: 
         let v = host.mobs.mobs.view_of_mut()
         v.own_speed[mi] = speed.to_f32()
     }
+}
+
+/// @derived net/minecraft/world/entity/monster/Witch.aiStep
+priv fn witch_drinks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let id = mv.id[mi]
+    while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+    if host.mech.minds[mi].id != id {
+        host.mech.minds[mi] = new_mind(id, mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
+    }
+    let dice = mob_dice(host, mi)
+    let held = host.mech.minds[mi].drink
+    if held != 0 {
+        host.mech.minds[mi].drinking_for -= 1
+        if host.mech.minds[mi].drinking_for < 0 {
+            host.mech.minds[mi].drink = 0
+            host.mech.minds[mi].walk.speed_factor = 1.0
+            let tags = mob_tags(host, mi)
+            set_gear(mut tags, 0u64, anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() })
+            be_as_tagged(mut host, mi, move tags)
+            show_animal(mut slots, host, mi, 17u8, 8, 0u8)
+            for e in potion_effects(held).view_of() {
+                if e.id == EFFECT_HEAL { mob_heals(mut host, mi, (4 << e.amplifier).to_f32()) }
+                else { add_mob_effect(mut slots, mut host, mi, e) }
+            }
+        }
+    } else {
+        let top = mob_attribute(mut host, mi, ATTR_MAX_HEALTH).to_f32()
+        let rows = host.mech.mob_effects.view_of()
+        let p = if next_float(mut dice) < 0.15f32 && mob_fluid_height(host, mi, FLUID_WATER_KIND) > host.mech.minds[mi].eyes && mob_effect_level(rows, id, 12) == 0 {
+            "water_breathing"
+        } else if next_float(mut dice) < 0.15f32 && mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].fire_ticks > 0 && mob_effect_level(rows, id, 11) == 0 {
+            "fire_resistance"
+        } else if next_float(mut dice) < 0.05f32 && host.mobs.mobs.view_of().health[mi] < top {
+            "healing"
+        } else if next_float(mut dice) < 0.5f32 && mob_effect_level(rows, id, 0) == 0 && sighted_again(slots.view_of(), host, mob_target(host, mi)) is .Some(target) && far_apart(brain_feet(host, mi), [target.x,target.y,target.z]) > 121.0 {
+            "swiftness"
+        } else { "" }
+        if !p.is_empty() {
+            let stack = stack_named("potion", 1)
+            stack.data.potion = potion_by_name(p)
+            host.mech.minds[mi].drink = stack.data.potion
+            host.mech.minds[mi].drinking_for = 32
+            host.mech.minds[mi].walk.speed_factor = 0.0
+            let tags = mob_tags(host, mi)
+            set_gear(mut tags, 0u64, stack_tag(stack, host.books))
+            be_as_tagged(mut host, mi, move tags)
+            show_animal(mut slots, host, mi, 17u8, 8, 1u8)
+            let mv = host.mobs.mobs.view_of()
+            if mv.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
+                play_named(mut slots, DIM_OVERWORLD, "entity.witch.drink", SOURCE_HOSTILE, mv.x[mi], mv.y[mi], mv.z[mi], 1.0f32, 0.8f32 + next_float(mut dice) * 0.4f32, 0)
+            }
+        }
+    }
+    if next_float(mut dice) < 0.00075f32 {
+        send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(id, 15u8).view_of())
+    }
+    keep_dice(mut host, mi, dice)
 }

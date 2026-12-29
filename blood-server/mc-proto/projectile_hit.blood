@@ -1,0 +1,175 @@
+/// The entity and block callbacks are separate from the projectile's own onHit.
+/// A direct callback leaves the rest of the flight tick to its caller.
+namespace mc_proto
+
+pub fn projectile_impact_sound(a: ArrowEntity) -> str {
+    if a.trident && !a.stuck { "item.trident.hit_ground" } else if a.crossbow && !a.stuck { "item.crossbow.hit" } else { "entity.arrow.hit" }
+}
+
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.onHitBlock
+priv fn arrow_embeds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity, block: mc_world.BlockPos, hit: [f64; 3]) {
+    arrow_strikes(mut slots, mut host, a, hit, [block.x.to_f64(), block.y.to_f64(), block.z.to_f64()])
+    strikes_block(mut slots, mut host, a, block, hit)
+    a.vx = hit[0] - a.x
+    a.vy = hit[1] - a.y
+    a.vz = hit[2] - a.z
+    let length = std.f64.sqrt(a.vx * a.vx + a.vy * a.vy + a.vz * a.vz)
+    if length >= 0.0001 {
+        a.x -= a.vx / length * 0.05000000074505806
+        a.y -= a.vy / length * 0.05000000074505806
+        a.z -= a.vz / length * 0.05000000074505806
+    }
+    arrow_knocks(mut slots, mut host, a, false)
+    a.stuck = true
+    a.shake = 7u8
+    a.age_ticks = 0u16
+    a.in_x = block.x
+    a.in_y = block.y
+    a.in_z = block.z
+    a.pierces = 0
+    a.went_into = 0
+    a.passed = [0i32; 8]
+    if a.crit {
+        a.crit = false
+        let dull = std.bytes.Bytes.with_capacity(12u64)
+        write_varint(mut dull, a.entity_id)
+        dull.push_byte(8u8)
+        write_varint(mut dull, 0)
+        dull.push_byte(0u8)
+        dull.push_byte(0xffu8)
+        send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_DATA, dull.view_of())
+    }
+}
+
+priv fn shot_damage(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, target: i32, amount: f32, source: i32) -> bool {
+    if slot_of(slots, target) is .Some(si) {
+        return apply_damage_to_player(mut slots, si, amount, source, a.owner, "was hit by a projectile")
+    }
+    let .Some(mi) = host.mobs.find_index_by_id(target) else { return false }
+    let before = host.mobs.mobs.view_of().health[mi]
+    hurt_mob(mut slots, mut host, mi, target, amount, 0.0, 0.0, 0.0, source, a.owner, a.entity_id, slot_of(slots, a.owner))
+    host.mobs.mobs.view_of().health[mi] < before
+}
+
+/// @derived net/minecraft/world/entity/projectile/DragonFireball.onHit
+priv fn dragon_breath(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, target: i32) {
+    let cloud = a
+    let at = [a.x, a.y, a.z]
+    let near = sighted_again(slots.view_of(), host, target)
+    if near.is_none() {
+        for mi in 0u64..host.mobs.len() {
+            let mv = host.mobs.mobs.view_of()
+            if mv.id[mi] == a.owner || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { continue }
+            if far_apart(at, brain_feet(host, mi)) < 16.0 && std.f64.abs(mv.y[mi] - a.y) < 2.0 {
+                near = sighted_mob(host, mi)
+                if near.is_some() { break }
+            }
+        }
+    }
+    if near is .Some(t) && far_apart(at, [t.x,t.y,t.z]) < 16.0 {
+        cloud.x = t.x
+        cloud.y = t.y
+        cloud.z = t.z
+    }
+    cloud.potion = potion_by_name("strong_harming")
+    let p = mc_world.BlockPos { x: floor_f64_i32(a.x), y: floor_f64_i32(a.y), z: floor_f64_i32(a.z) }
+    note_level_event(mut host, 2006, p, 1)
+    leave_cloud(mut slots, mut host, cloud, 0, true)
+}
+
+/// @derived net/minecraft/world/entity/projectile/WitherSkull.onHitEntity
+/// @derived net/minecraft/world/entity/projectile/ShulkerBullet.onHitEntity
+priv fn harmful_shot(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, target: i32, skull: bool) {
+    let points = if !skull { 4.0f32 } else if a.owner != 0 { 8.0f32 } else { 5.0f32 }
+    let source = if !skull { 28 } else if a.owner != 0 { 46 } else { DAMAGE_TYPE_MAGIC }
+    if !shot_damage(mut slots, mut host, a, target, points, source) { return }
+    if skull && host.mobs.find_index_by_id(target) is .Some(ti) && host.mobs.mobs.view_of().alive[ti] != mc_tick.MOB_LIVING {
+        if host.mobs.find_index_by_id(a.owner) is .Some(owner) { mob_heals(mut host, owner, 5.0f32) }
+        return
+    }
+    let duration = if !skull { 200 } else if host.rules.difficulty == 3u8 { 800 } else if host.rules.difficulty == 2u8 { 200 } else { return }
+    let e = ActiveEffect { id: if skull { EFFECT_WITHER } else { 24 }, ticks: duration, amplifier: if skull { 1 } else { 0 } }
+    if slot_of(slots, target) is .Some(si) { apply_effect(mut slots, si, e) }
+    else if host.mobs.find_index_by_id(target) is .Some(mi) { add_mob_effect(mut slots, mut host, mi, e) }
+}
+
+/// @derived net/minecraft/world/entity/projectile/Projectile.onHit
+/// @derived net/minecraft/world/entity/projectile/windcharge/AbstractWindCharge.onHit
+/// @derived net/minecraft/world/entity/projectile/LargeFireball.onHit
+pub fn projectile_hit(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut shot: ArrowEntity, target: i32,
+        block: mc_world.BlockPos, face: u64, hit: [f64; 3], event: str) -> bool {
+    let whole = event == "onHit"
+    let entity = target != 0
+    let name = shot_name(shot)
+    if shot.guidance is .Hook { line } {
+        if entity {
+            line.hooked = target
+            shot.guidance = .Hook { line }
+            send_in_dim(mut slots, shot.dim, S2C_SET_ENTITY_DATA, hook_data(shot.entity_id, line).view_of())
+        } else {
+            let distance = std.f64.sqrt(far_apart([shot.x,shot.y,shot.z], hit))
+            fireball_speed(mut shot, distance)
+        }
+        return false
+    }
+    if !is_thrown(shot) {
+        if !entity {
+            arrow_embeds(mut slots, mut host, mut shot, block, hit)
+            return false
+        }
+        let before = shot
+        let met = arrow_hits_body(mut slots, mut host, mut shot, before, before, target)
+        if met is .ThrownBack { reverse_shot(mut host, mut shot) }
+        return met is .Gone
+    }
+    if name == "llama_spit" {
+        if entity { thrown_impact(mut slots, mut host, shot, target) }
+        return !entity
+    }
+    if name == "firework_rocket" {
+        if entity || rocket_stars(shot.held) > 0u64 { star_burst(mut slots, mut host, shot); return true }
+        return false
+    }
+    if name == "small_fireball" {
+        if entity { fireball_hit(mut slots, mut host, shot, target) }
+        else if shot.owner == 0 || slot_of(slots, shot.owner).is_some() || host.rules.is_on("mobGriefing") {
+            let next = step(block, face)
+            if empty_at(host, next) { let _ = put_state(mut host, next, fire_for(host, next, 0u32), SET_NOW) }
+        }
+        return whole
+    }
+    if name == "shulker_bullet" {
+        if entity { harmful_shot(mut slots, mut host, shot, target, false) }
+        else { play_named(mut slots, shot.dim, "entity.shulker_bullet.hit", SOURCE_HOSTILE, shot.x, shot.y, shot.z, 1.0f32, 1.0f32, 0) }
+        return whole
+    }
+    if name == "dragon_fireball" {
+        if !whole || entity && target == shot.owner { return false }
+        dragon_breath(mut slots, mut host, shot, target)
+        return true
+    }
+    if name == "fireball" || name == "wither_skull" {
+        if entity {
+            if name == "wither_skull" { harmful_shot(mut slots, mut host, shot, target, true) }
+            else { let _ = shot_damage(mut slots, mut host, shot, target, 6.0f32, 13) }
+        }
+        if whole {
+            host.mech.blasts.push(Blast { dim: shot.dim, x: shot.x, y: shot.y, z: shot.z, power: shot.explosion_power, burns: name == "fireball" && host.rules.is_on("mobGriefing"), source: shot.entity_id })
+            step_explosions(mut slots, mut host)
+        }
+        return whole
+    }
+    if name == "wind_charge" || name == "breeze_wind_charge" {
+        if entity { let _ = shot_damage(mut slots, mut host, shot, target, 1.0f32, 44) }
+        let breeze = name == "breeze_wind_charge"
+        gust(mut slots, mut host, Blast { dim: shot.dim, x: hit[0], y: hit[1], z: hit[2], power: if breeze { 3.0f32 } else { 1.2f32 },
+            wind: if breeze { 1.0f32 } else { 1.22f32 }, source: shot.entity_id, heard: sound_id(if breeze { "entity.breeze.wind_burst" } else { "entity.wind_charge.wind_burst" }) })
+        return whole || !entity
+    }
+    if whole { thrown_impact(mut slots, mut host, shot, target) }
+    else if entity && (name == "egg" || name == "snowball" || name == "ender_pearl") {
+        let blaze = host.mobs.find_index_by_id(target) is .Some(mi) && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "blaze"
+        let _ = shot_damage(mut slots, mut host, shot, target, if name == "snowball" && blaze { 3.0f32 } else { 0.0f32 }, 41)
+    }
+    whole
+}

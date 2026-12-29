@@ -1,0 +1,221 @@
+/// Goals that navigate toward an entity and keep their own path and attack clocks.
+/// @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal
+namespace mc_proto
+
+priv const MELEE: u8 = 21u8
+priv const BUCK: u8 = 22u8
+priv const CLIMB_SNOW: u8 = 23u8
+priv const SIT_DOWN: u8 = 24u8
+priv const FOLLOW_OWNER: u8 = 25u8
+
+priv const RANGED: u8 = 26u8
+
+priv fn approach_goal(class: str) -> u8 {
+    match class {
+        "MeleeAttackGoal" | "ZombieAttackGoal" | "AbstractSkeleton$$1" | "Drowned$$DrownedAttackGoal" |
+        "Spider$$SpiderAttackGoal" | "Panda$$PandaAttackGoal" | "Bee$$BeeAttackGoal" |
+        "Fox$$FoxMeleeAttackGoal" | "PolarBear$$PolarBearMeleeAttackGoal" => MELEE,
+        "RangedAttackGoal" => RANGED,
+        "RunAroundLikeCrazyGoal" => BUCK,
+        "ClimbOnTopOfPowderSnowGoal" => CLIMB_SNOW,
+        "SitWhenOrderedToGoal" => SIT_DOWN,
+        "FollowOwnerGoal" => FOLLOW_OWNER,
+        _ => raider_goal(class),
+    }
+}
+
+/// @derived net/minecraft/world/entity/Mob.getAttackBoundingBox
+priv fn reaches_body(host: WorldHost, mi: u64, at: Sighted) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let width = mob_width(mv.kind[mi]) * age_scale(host, mi)
+    let height = mob_height(mv.kind[mi]) * age_scale(host, mi)
+    let wide = 0.6
+    let tall = 1.8
+    if host.mobs.find_index_by_id(at.id) is .Some(ti) {
+        wide = mob_width(mv.kind[ti]) * age_scale(host, ti)
+        tall = mob_height(mv.kind[ti]) * age_scale(host, ti)
+    }
+    let extra = (width + wide) * 0.5 + 0.8
+    std.f64.abs(mv.x[mi] - at.x) < extra && std.f64.abs(mv.z[mi] - at.z) < extra &&
+        at.y + tall > mv.y[mi] && at.y < mv.y[mi] + height
+}
+
+priv fn rider_id(slots: [SessionSlot], host: WorldHost, id: i32) -> i32 {
+    for s in slots { if s.active && s.conn.seated_on == id { return s.conn.entity_id } }
+    for (rider, mount) in host.mech.riders.view_of() { if mount == id { return rider } }
+    0
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/ClimbOnTopOfPowderSnowGoal.canUse
+priv fn climbs_snow(host: WorldHost, mi: u64) -> bool {
+    let p = feet_of(host, mi)
+    if short_name(get_block_or_air(host, p)) != "powder_snow" { return false }
+    let above = get_block_or_air(host, step(p, UP))
+    short_name(above) == "powder_snow" || !walk_solid(above)
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/RunAroundLikeCrazyGoal.canUse
+/// @derived net/minecraft/world/entity/ai/goal/FollowOwnerGoal.canUse
+/// @derived net/minecraft/world/entity/ai/goal/SitWhenOrderedToGoal.canUse
+priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    if g.sort == CLIMB_SNOW { return climbs_snow(host, mi) }
+    if g.sort == BUCK {
+        let rider = rider_id(slots, host, m.id)
+        if rider == 0 || has_tag(host, mi, "Tame") { return false }
+        if g.running { return !walk_done(m.walk) }
+        let .Some(who) = walker_of(mut host, mi) else { return false }
+        let .Some(to) = random_place(mut host, mut dice, mi, who, 5, 4, false) else { return false }
+        m.stroll_to = to
+        g.seen = rider
+        return true
+    }
+    if g.sort == SIT_DOWN {
+        if g.running { return has_tag(host, mi, "Sitting") }
+        if !mob_tags(host, mi).contains("Owner") && !has_tag(host, mi, "Tame") || mob_is_wet(host, mi) || host.mobs.mobs.view_of().on_ground[mi] == 0u8 { return false }
+        for s in slots {
+            if s.active && s.conn.uuid.len() == 16u64 && owns(host, mi, s.conn.uuid.view_of()) { return has_tag(host, mi, "Sitting") }
+        }
+        return true
+    }
+    if g.sort == FOLLOW_OWNER {
+        if has_tag(host, mi, "Sitting") || mob_vehicle(host, m.id) != 0 || tied_to(mob_tags(host, mi)).is_some() { return false }
+        for s in slots {
+            if !s.active || s.conn.game_mode == 3 || s.conn.uuid.len() != 16u64 || !owns(host, mi, s.conn.uuid.view_of()) { continue }
+            let distance = far_apart(brain_feet(host, mi), [s.conn.x, s.conn.y, s.conn.z])
+            if g.running { return !walk_done(m.walk) && distance > g.way * g.way }
+            g.seen = s.conn.entity_id
+            g.left = 0
+            return distance >= g.chance.to_f64() * g.chance.to_f64()
+        }
+        return false
+    }
+    if g.sort == RANGED {
+        if m.target != 0 && sighted_again(slots, host, m.target).is_some() {
+            if !g.running { g.cooldown = -1; g.age = 0 }
+            g.seen = m.target
+            return true
+        }
+        return g.running && !walk_done(m.walk) && sighted_again(slots, host, g.seen).is_some()
+    }
+    if !g.running {
+        if host.world_age < g.next_try { return false }
+        g.next_try = host.world_age + 20i64
+    }
+    if m.target == 0 { return false }
+    let .Some(t) = sighted_again(slots, host, m.target) else { return false }
+    let mv = host.mobs.mobs.view_of()
+    let kind = mc_tick.mob_kind_name(mv.kind[mi])
+    if kind == "bee" && (has_tag(host, mi, "HasStung") || tag_said(host, mi, "AngerTime") <= 0i64) { return false }
+    if kind == "panda" && pd_str(mob_tags(host, mi), "MainGene") == "worried" && host.weather_rain { return false }
+    if g.running {
+        if !g.level { return !walk_done(m.walk) }
+        for s in slots { if s.conn.entity_id == t.id && s.conn.game_mode == 1 { return false } }
+        if mv.home_reach[mi] < 0 { return true }
+        let home = [mv.home_x[mi].to_f64(), mv.home_y[mi].to_f64(), mv.home_z[mi].to_f64()]
+        return far_apart(home, [t.x,t.y,t.z]) < mv.home_reach[mi].to_f64() * mv.home_reach[mi].to_f64()
+    }
+    g.seen = t.id
+    g.left = 0
+    g.cooldown = 0
+    g.age = 0
+    g.pathed = [0.0; 3]
+    // createPath(target, 0) is used to decide whether to start. The first tick
+    // requests moveTo(target, speed) against that same path.
+    let path = Walk {}
+    if walk_within(mut host, mut path, mi, [t.x,t.y,t.z], g.reach, 0) {
+        m.pending_walk = move path
+        return true
+    }
+    reaches_body(host, mi, t)
+}
+
+priv fn show_attack(mut host: WorldHost, mi: u64, mut m: Mind, raised: bool) {
+    let mv = host.mobs.mobs.view_of_mut()
+    if (mv.aggressive[mi] != 0u8) == raised { return }
+    mv.aggressive[mi] = if raised { 1u8 } else { 0u8 }
+    m.arms_changed = true
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.tick
+/// @derived net/minecraft/world/entity/ai/goal/ZombieAttackGoal.tick
+priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    if g.sort == SIT_DOWN { return }
+    if g.sort == CLIMB_SNOW { m.swim_jump = true; return }
+    if g.sort == BUCK {
+        if mob_roll(mut host, mi, 25) == 0 { m.bucking = g.seen }
+        return
+    }
+    if g.sort == MELEE { g.seen = m.target }
+    let .Some(at) = sighted_again(slots, host, g.seen) else { return }
+    let to = [at.x, at.y, at.z]
+    g.left -= 1
+    if g.sort == FOLLOW_OWNER {
+        look_at(mut m, at.x, at.y + at.eyes, at.z, 10.0f32, m.max_pitch)
+        if g.left <= 0 { g.left = 5; let _ = walk_to(mut host, mut m.walk, mi, to, g.reach) }
+        return
+    }
+    look_at(mut m, at.x, at.y + at.eyes, at.z, 30.0f32, 30.0f32)
+    let sees = aim_sees(host, mi, m.eyes, at)
+    // @derived net/minecraft/world/entity/ai/goal/RangedAttackGoal.tick
+    if g.sort == RANGED {
+        g.age = if sees { g.age + 1 } else { 0 }
+        let distance = std.f64.sqrt(far_apart(brain_feet(host, mi), to))
+        if distance > g.way || g.age < 5 { let _ = walk_to(mut host, mut m.walk, mi, to, g.reach) }
+        else { walk_stop(mut m.walk) }
+        g.cooldown -= 1
+        if g.cooldown == 0 {
+            if !sees { return }
+            m.fire_at = at.id
+            m.fire_power = std.num.clamp((distance / g.way).to_f32(), 0.1f32, 1.0f32)
+        }
+        if g.cooldown <= 0 {
+            g.cooldown = g.interval_min + ((distance / g.way) * (g.interval_max - g.interval_min).to_f64()).to_i32()
+        }
+        return
+    }
+    if g.left <= 0 && (g.level || sees) {
+        let dice = mob_dice(host, mi)
+        if g.pathed == [0.0; 3] || far_apart(g.pathed, to) >= 1.0 || next_float(mut dice) < 0.05f32 {
+            g.pathed = to
+            let far = far_apart(brain_feet(host, mi), to)
+            g.left = 4 + java_next_int(mut dice, 7) + (if far > 1024.0 { 10 } else if far > 256.0 { 5 } else { 0 })
+            if !walk_to(mut host, mut m.walk, mi, to, g.reach) { g.left += 15 }
+        }
+        keep_dice(mut host, mi, dice)
+    }
+    g.cooldown = std.num.max(0, g.cooldown - 1)
+    if g.cooldown == 0 && sees && reaches_body(host, mi, at) {
+        m.strike = at.id
+        g.cooldown = 20
+    }
+    g.age += 1
+    show_attack(mut host, mi, mut m, g.whom != 1u8 || g.age >= 5 && g.cooldown < 10)
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/RunAroundLikeCrazyGoal.tick
+priv fn buck_rider(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, rider: i32) {
+    let id = host.mobs.mobs.view_of().id[mi]
+    let name = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    if has_tag(host, mi, "Tame") { return }
+    let maximum = if name == "llama" || name == "trader_llama" { 30 } else { 100 }
+    let temper = tag_said(host, mi, "Temper").to_i32()
+    if slot_of(slots, rider) is .Some(si) {
+        if slots[si].conn.seated_on != id { return }
+        if mob_roll(mut host, mi, maximum) < temper {
+            flag(mut host, mi, "Tame", true)
+            set_mob_tag(mut host, mi, "Owner", anvil.NbtTag.IntArray { items: uuid_ints(slots[si].conn.uuid.view_of()) })
+            send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(id, 7u8).view_of())
+            did(mut slots[si].conn, Feat { trigger: "tame_animal", who: [("entity", [see_mob(mut host, mi)])] })
+            return
+        }
+        set_mob_tag(mut host, mi, "Temper", anvil.NbtTag.Int { v: std.num.min(maximum, temper + 5) })
+    }
+    for i in 0u64..slots.len() { if slots[i].conn.seated_on == id { slots[i].conn.seated_on = 0 } }
+    let keep: Vec<(i32, i32)> = []
+    for (who, on) in host.mech.riders.view_of() { if on != id { keep.push((who, on)) } }
+    host.mech.riders = move keep
+    show_passengers(mut slots, host, mi)
+    if is_grazer(name) { host.mech.minds[mi].standing = 20 }
+    mob_says(mut slots, mut host, mi, "entity.${name}.angry")
+    send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(id, 6u8).view_of())
+}

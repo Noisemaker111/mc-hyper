@@ -149,7 +149,21 @@ fn flag(mut host: WorldHost, mi: u64, key: str, on: bool) {
 fn retell(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let mv = host.mobs.mobs.view_of()
     let (eid, kind): (i32, u8) = (mv.id[mi], mv.kind[mi])
-    let look = look_from_tags(kind, mob_tags(host, mi), mut host.books)
+    let pose = 0u8
+    let tags = mob_tags(host, mi)
+    let name = mc_tick.mob_kind_name(kind)
+    if mi < host.mech.minds.len() && host.mech.minds[mi].id == eid {
+        if is_grazer(name) {
+            if host.mech.minds[mi].standing > 0 { pose |= 32u8 }
+            if host.mech.minds[mi].mouth_open > 0 { pose |= 64u8 }
+        }
+        if name == "wolf" || name == "parrot" || name == "cat" { tags.set("Sitting", nbt_flag(host.mech.minds[mi].sitting)) }
+    }
+    // Spawn metadata omits default values. A dirty flag must also send its reset.
+    if is_grazer(name) && pose == 0u8 && horse_flags(name, tags) == 0u8 {
+        show_animal(mut slots, host, mi, 17u8, 0, 0u8)
+    }
+    let look = look_from_tags(kind, tags, mut host.books, pose)
     if !look.values.is_empty() {
         let out = std.bytes.Bytes.with_capacity(look.values.len() + 8u64)
         write_varint(mut out, eid)
@@ -238,11 +252,19 @@ priv fn try_tame(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost, one
         return
     }
     set_mob_tag(mut host, c.mi, "Owner", anvil.NbtTag.IntArray { items: uuid_ints(slots[c.si].conn.uuid.view_of()) })
+    // The order is saved immediately. The pose changes when the sitting goal starts.
     flag(mut host, c.mi, "Sitting", true)
+    while host.mech.minds.len() <= c.mi { host.mech.minds.push(Mind {}) }
+    let v = host.mobs.mobs.view_of()
+    if host.mech.minds[c.mi].id != c.eid { host.mech.minds[c.mi] = new_mind(c.eid, v.kind[c.mi], v.yaw[c.mi], c.x, c.z) }
     if c.kind == "wolf" {
+        let tags = mob_tags(host, c.mi)
+        set_own_base(mut tags, mc_tick.mob_kind_entity_type(v.kind[c.mi]), ATTR_MAX_HEALTH, 40.0)
+        host.preserved_entity_nbt.insert(c.eid, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
         let mv = host.mobs.mobs.view_of_mut()
         mv.health[c.mi] = 40.0f32
     }
+    did(mut slots[c.si].conn, Feat { trigger: "tame_animal", who: [("entity", [see_mob(mut host, c.mi)])] })
     entity_said(mut slots, c, 7u8)
 }
 
@@ -274,7 +296,12 @@ priv fn bucketed(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) -> 
 /// @derived net/minecraft/world/entity/Mob.mobInteract
 priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) -> str {
     let grown: bool = c.age >= 0
+    if is_boat(c.kind) || c.kind == "minecart" {
+        let seats = if is_boat(c.kind) && !c.kind.contains("chest") { 2u64 } else { 1u64 }
+        return if mount_player(mut slots, c.si, host, c.mi, seats) { CLICK_CONSUME } else { CLICK_PASS }
+    }
     match c.kind {
+        "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "camel" => mount_click(mut slots, c, mut host),
         "cow" => {
             if c.item != "bucket" || !grown { return click_feed(mut slots, c, mut host) }
             let (x, y, z) = (slots[c.si].conn.x, slots[c.si].conn.y, slots[c.si].conn.z)

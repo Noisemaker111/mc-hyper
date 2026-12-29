@@ -128,6 +128,7 @@ priv fn hydrate_entity_chunk(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos
         if mc_world.stored_version(raw.view_of()) != DROP_IN_DATA_VERSION { host.books.held_back = "mobs" }
         if (try mc_world.decode_entities_chunk_nbt(raw.view_of())) is .Ok(ents) {
             leave_entities_to_pack(ents.view_of(), dim, mut host.waking)
+            let first_mob = host.mobs.len()
             host.disk_items_loaded += hydrate_disk_entities_into(
                 ents.view_of(),
                 dim,
@@ -137,6 +138,7 @@ priv fn hydrate_entity_chunk(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos
                 mut host.books,
                 mut host.mech,
             )
+            if dim == DIM_OVERWORLD { reconnect_raiders(mut host, first_mob) }
         }
     }
 }
@@ -163,7 +165,9 @@ priv fn wake_far_entities(mut host: WorldHost, cp: mc_world.ChunkPos) needs { st
             hydrate_entity_chunk(mut host, DIM_OVERWORLD, cp)
         } else if (try mc_world.decode_entities_chunk_nbt(held.1.view_of())) is .Ok(ents) {
             leave_entities_to_pack(ents.view_of(), DIM_OVERWORLD, mut host.waking)
+            let first_mob = host.mobs.len()
             host.disk_items_loaded += hydrate_disk_entities_into(ents.view_of(), DIM_OVERWORLD, mut host.mobs, mut host.drops, mut host.preserved_entity_nbt, mut host.books, mut host.mech)
+            reconnect_raiders(mut host, first_mob)
         }
     }
 }

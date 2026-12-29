@@ -111,7 +111,14 @@ priv fn throw_spread(mut r: JavaRandom) -> f64 {
 
 /// @derived net/minecraft/world/entity/projectile/ThrownEnderpearl.onHit
 priv fn pearl_landing(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity) {
-    let .Some(si) = slot_of(slots, a.owner) else { return }
+    let .Some(si) = slot_of(slots, a.owner) else {
+        if host.mobs.find_index_by_id(a.owner) is .Some(mi) && host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_LIVING {
+            set_rider_at(mut host, mi, (a.x, a.y, a.z))
+            if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].fallen = 0.0f32 }
+            play_named(mut slots, a.dim, "entity.player.teleport", SOURCE_PLAYERS, a.x, a.y, a.z, 1.0f32, 1.0f32, 0)
+        }
+        return
+    }
     if slots[si].conn.dimension != a.dim || slots[si].conn.is_dead || slots[si].conn.sleeping { return }
     if a.dim == DIM_OVERWORLD && host.rules.is_on("doMobSpawning") && next_float(mut host.dice) < 0.05f32 {
         if mc_tick.parse_mob_kind("endermite") is .Some(kind) {

@@ -430,6 +430,7 @@ priv fn arrow_knocks(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowE
         pitch = 1.2f32 / (roll * 0.2f32 + 0.9f32)
     }
     let name: str = if a.trident { if body { "item.trident.hit" } else { "item.trident.hit_ground" } } else if a.crossbow { "item.crossbow.hit" } else { "entity.arrow.hit" }
+    if a.silent { return }
     play_named(mut slots, a.dim, name, SOURCE_NEUTRAL, a.x, a.y, a.z, 1.0f32, pitch, 0)
 }
 
@@ -497,6 +498,7 @@ priv fn aim_shot(mut a: ArrowEntity) {
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.addAdditionalSaveData
 priv fn arrow_tags(a: ArrowEntity, books: BookStore) -> anvil.NbtCompound {
     let out = anvil.NbtCompound.with_capacity(8u64)
+    if a.silent { out.push("Silent", nbt_flag(true)) }
     out.push("Fire", anvil.NbtTag.Short { v: a.burning.to_i16() })
     out.push("HasBeenShot", anvil.NbtTag.Byte { v: if a.age_ticks > 0u16 { 1i8 } else { 0i8 } })
     out.push("FallDistance", anvil.NbtTag.Float { v: a.fallen })
@@ -508,15 +510,16 @@ priv fn arrow_tags(a: ArrowEntity, books: BookStore) -> anvil.NbtCompound {
             out.push("ShotAtAngle", anvil.NbtTag.Byte { v: if a.guidance is .Glider { 0i8 } else { 1i8 } })
         }
         let name = shot_name(a)
-        if name == "wind_charge" || name == "small_fireball" {
-            out.push("acceleration_power", anvil.NbtTag.Double { v: if name == "wind_charge" { 0.0 } else { 0.1 } })
+        if name == "fireball" { out.push("ExplosionPower", anvil.NbtTag.Byte { v: a.explosion_power.to_i32().to_i8() }) }
+        if flight_parameters(name) is .Some(profile) && profile.mode == "accelerating" {
+            out.push("acceleration_power", anvil.NbtTag.Double { v: if name.ends_with("wind_charge") { 0.0 } else { 0.1 } })
         }
         return out
     }
     if a.glow_ticks > 0 { out.push("Duration", anvil.NbtTag.Int { v: a.glow_ticks }) }
-    out.push("SoundEvent", anvil.NbtTag.String { v: if a.trident { "minecraft:item.trident.hit_ground" } else if a.crossbow { "minecraft:item.crossbow.hit" } else { "minecraft:entity.arrow.hit" } })
+    out.push("SoundEvent", nbt_word("minecraft:${projectile_impact_sound(a)}"))
     out.push("life", anvil.NbtTag.Short { v: if a.stuck { a.age_ticks.to_i16() } else { 0i16 } })
-    out.push("shake", anvil.NbtTag.Byte { v: 0i8 })
+    out.push("shake", anvil.NbtTag.Byte { v: a.shake.to_i8() })
     out.push("inGround", anvil.NbtTag.Byte { v: if a.stuck { 1i8 } else { 0i8 } })
     out.push("pickup", anvil.NbtTag.Byte { v: a.pickup.to_i8() })
     out.push("damage", anvil.NbtTag.Double { v: a.base })
@@ -573,6 +576,9 @@ priv fn arrow_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32
         thrown: if thrown { mc_world.entity_number(name) ?? -1 } else { -1 },
         potion: if thrown { ammo.data.potion } else { 0 },
         glow_ticks: if name == "spectral_arrow" { (pd_int(tags, "Duration") ?? 200i64).to_i32() } else { 0 },
+        silent: tag_is_on(tags, "Silent"),
+        explosion_power: (pd_int(tags, "ExplosionPower") ?? 1i64).to_f32(),
+        shake: (pd_int(tags, "shake") ?? 0i64).to_u32().to_u8(),
         fuse: (pd_int(tags, "LifeTime") ?? 0i64).to_i32(),
         held,
         fired_from,
@@ -708,16 +714,25 @@ priv fn first_body(slots: Vec<SessionSlot>, host: WorldHost, a: ArrowEntity, las
 ///
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.onHitEntity
 priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity, at: ArrowEntity, last: ArrowEntity, from: ArrowEntity) -> Met {
-    let flat: f64 = std.f64.sqrt(a.vx * a.vx + a.vz * a.vz)
-    let push: f64 = if flat > 0.0001 { 0.4 / flat } else { 0.0 }
-
     let (_, struck_player, found) = first_body(slots, host, a, last, at)
     let target: i32 = if found is .Some(mi) { host.mobs.mobs.view_of().id[mi] } else if struck_player is .Some(ti) { slots[ti].conn.entity_id } else { return .Nobody }
     if is_thrown(a) {
-        thrown_impact(mut slots, mut host, from, target)
-        if shot_name(a) == "llama_spit" { return .Nobody }
-        return .Gone
+        let shot = from
+        let spot = [at.x, at.y, at.z]
+        let block = mc_world.BlockPos { x: floor_f64_i32(at.x), y: floor_f64_i32(at.y), z: floor_f64_i32(at.z) }
+        return if projectile_hit(mut slots, mut host, mut shot, target, block, UP, spot, "onHit") { .Gone } else { .Nobody }
     }
+    arrow_hits_body(mut slots, mut host, mut a, at, from, target)
+}
+
+priv fn arrow_hits_body(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity, at: ArrowEntity, from: ArrowEntity, target: i32) -> Met {
+    let found = host.mobs.find_index_by_id(target)
+    let struck_player = slot_of(slots, target)
+    if found.is_none() && struck_player.is_none() { return .Nobody }
+    if a.trident { a.dealt = true }
+    let flat: f64 = std.f64.sqrt(a.vx * a.vx + a.vz * a.vz)
+    let push: f64 = if flat > 0.0001 { 0.4 / flat } else { 0.0 }
+
     if a.pierces > 0 {
         if a.went_into > a.pierces { return .Gone }
         a.passed[(a.went_into % 8).to_u32().to_u64()] = target
@@ -733,6 +748,7 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
         if a.burning > 0 && !ender { set_burning(mut slots, mut host, target, 100) }
         let had: f32 = host.mobs.mobs.view_of().health[mi]
         hurt_mob(mut slots, mut host, mi, target, points, a.vx * push, HIT_LIFT, a.vz * push, source, a.owner, a.entity_id, killer)
+        if ender { return .Nobody }
         let now: Option<u64> = mob_with_id(host, target)
         let lives: bool = if now is .Some(ni) { host.mobs.mobs.view_of().alive[ni] == mc_tick.MOB_LIVING } else { false }
         let hurt: bool = host.mob_hits_heard || !lives || now is .Some(ni) && host.mobs.mobs.view_of().health[ni] < had || now is .Some(ni) && host.mobs.mobs.view_of().hurt_cooldown[ni] == 10u8
@@ -790,10 +806,28 @@ priv fn went_through(a: ArrowEntity, id: i32) -> bool {
 /// An arrow that did not hurt whom it struck comes back slowly, turned about.
 ///
 /// @derived net/minecraft/world/entity/projectile/ProjectileDeflection.REVERSE
-priv fn throw_back(mut a: ArrowEntity, from: ArrowEntity) {
+priv fn reverse_shot(mut host: WorldHost, mut a: ArrowEntity) {
+    if a.trident {
+        a.vx *= -0.01
+        a.vy *= -0.1
+        a.vz *= -0.01
+        a.dealt = true
+        return
+    }
+    let turn = if host.mobs.find_index_by_id(a.entity_id) is .Some(mi) {
+        let dice = mob_dice(host, mi)
+        let roll = next_float(mut dice)
+        keep_dice(mut host, mi, dice)
+        roll
+    } else { next_float(mut host.dice) }
+    a.yaw += 170.0f32 + turn * 20.0f32
     a.vx *= -0.1
     a.vy *= -0.1
     a.vz *= -0.1
+}
+
+priv fn throw_back(mut host: WorldHost, mut a: ArrowEntity, from: ArrowEntity) {
+    reverse_shot(mut host, mut a)
     a.x = from.x + a.vx
     a.y = from.y + a.vy
     a.z = from.z + a.vz
@@ -836,24 +870,6 @@ priv fn take_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
         return true
     }
     false
-}
-
-/// A trident bounces off what it struck: the rest of the tick takes it back from where it began.
-///
-/// @derived net/minecraft/world/entity/projectile/ThrownTrident.onHitEntity
-/// @derived net/minecraft/world/entity/projectile/AbstractArrow.tick
-priv fn bounce_trident(mut a: ArrowEntity, from: ArrowEntity) {
-    a.dealt = true
-    a.vx *= -0.01
-    a.vy *= -0.1
-    a.vz *= -0.01
-    a.x = from.x + a.vx
-    a.y = from.y + a.vy
-    a.z = from.z + a.vz
-    a.vx *= 0.99
-    a.vy = a.vy * 0.99 - (if a.weightless { 0.0 } else { 0.05 })
-    a.vz *= 0.99
-    aim_shot(mut a)
 }
 
 /// The block an arrow or trident runs into answers it: a target gives its signal, a bell rings, a pot breaks. `spot` is where
@@ -911,6 +927,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
         return false
     }
     a.age_ticks += 1u16
+    if a.shake > 0u8 { a.shake -= 1u8 }
     // A trident someone may collect waits for them.
     if a.trident && a.pickup == ARROW_PICKUP_ALLOWED && a.age_ticks >= ARROW_LIFE_TICKS { a.age_ticks = ARROW_SHAKE_TICKS }
     if a.age_ticks >= ARROW_LIFE_TICKS || a.y < -128.0 { return true }
@@ -927,7 +944,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     }
     if a.guidance is .Stronghold { target, survives } { return follow_eye(mut slots, mut host, mut a, target, survives) }
     let rocket = shot_name(a) == "firework_rocket"
-    if rocket && a.age_ticks == 1u16 {
+    if rocket && !a.silent && a.age_ticks == 1u16 {
         play_named(mut slots, a.dim, "entity.firework_rocket.launch", 8, a.x, a.y, a.z, 3.0f32, 1.0f32, 0)
     }
     if a.guidance is .Glider && follow_glider(mut slots, mut a) { return true }
@@ -978,67 +995,31 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
                     .Gone => return true,
                     .Through => {},
                     .ThrownBack => {
-                        if a.trident { bounce_trident(mut a, from) } else { throw_back(mut a, from) }
+                        throw_back(mut host, mut a, from)
                         return false
                     },
                 }
             }
+            let point = [short.x, short.y, short.z]
+            let block = mc_world.BlockPos { x: floor_f64_i32(nx), y: floor_f64_i32(ny), z: floor_f64_i32(nz) }
+            let face = if floor_f64_i32(short.y) != block.y { if sy < 0.0 { UP } else { DOWN } }
+                else if floor_f64_i32(short.x) != block.x { if sx < 0.0 { EAST } else { WEST } }
+                else if sz < 0.0 { SOUTH } else { NORTH }
+            let landing = from
+            if projectile_hit(mut slots, mut host, mut landing, 0, block, face, point, "onHit") { return true }
             if is_thrown(a) {
-                if rocket {
-                    if rocket_stars(a.held) == 0u64 && a.age_ticks.to_i32() <= a.fuse { return false }
-                    star_burst(mut slots, mut host, short)
-                    return true
-                }
-                // @derived net/minecraft/world/entity/projectile/SmallFireball.onHitBlock
-                if shot_name(a) == "small_fireball" {
-                    let at = mc_world.BlockPos { x: floor_f64_i32(short.x), y: floor_f64_i32(short.y), z: floor_f64_i32(short.z) }
-                    if empty_at(host, at) { let _ = put_state(mut host, at, fire_for(host, at, 0u32), SET_NOW) }
-                    return true
-                }
-                // It breaks before it moves, so its burst is measured from where the tick found it.
-                thrown_impact(mut slots, mut host, from, 0)
-                return true
+                if rocket && a.age_ticks.to_i32() > a.fuse { star_burst(mut slots, mut host, short); return true }
+                return false
             }
-            arrow_strikes(mut slots, mut host, a, [a.x + sx * lo, a.y + sy * lo, a.z + sz * lo], [nx, ny, nz])
-            strikes_block(mut slots, mut host, a, mc_world.BlockPos { x: floor_f64_i32(nx), y: floor_f64_i32(ny), z: floor_f64_i32(nz) }, [a.x + sx * lo, a.y + sy * lo, a.z + sz * lo])
-            a.stuck = true
-            a.age_ticks = 0u16
-            a.pierces = 0
-            a.went_into = 0
-            a.passed = [0i32; 8]
-            // Stock leaves an arrow just short of what it struck.
-            let step: f64 = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
-            let traveled = std.f64.sqrt((a.x - from.x) * (a.x - from.x) + (a.y - from.y) * (a.y - from.y) + (a.z - from.z) * (a.z - from.z)) + lo * step
-            let along: f64 = lo - (if traveled >= 1.0e-4 && step > 0.0 { 0.05000000074505806 / step } else { 0.0 })
-            // It keeps as its speed the way it still had to go.
-            let gone: [f64; 3] = [a.x + sx * lo - from.x, a.y + sy * lo - from.y, a.z + sz * lo - from.z]
-            a.x += sx * along
-            a.y += sy * along
-            a.z += sz * along
+            // AbstractArrow.tick completes the move and applies drag after its callback.
+            a = landing
+            a.x += a.vx
+            a.y += a.vy
+            a.z += a.vz
             aim_shot(mut a)
-            a.in_x = floor_f64_i32(nx)
-            a.in_y = floor_f64_i32(ny)
-            a.in_z = floor_f64_i32(nz)
-            a.vx = gone[0u64] * 0.99
-            a.vy = gone[1u64] * 0.99 - (if a.weightless { 0.0 } else { 0.05 })
-            a.vz = gone[2u64] * 0.99
-            let heard: ArrowEntity = from
-            if step > 0.0001 {
-                heard.x -= sx / step * 0.05
-                heard.y -= sy / step * 0.05
-                heard.z -= sz / step * 0.05
-            }
-            arrow_knocks(mut slots, mut host, heard, false)
-            if a.crit {
-                a.crit = false
-                let dull = std.bytes.Bytes.with_capacity(12u64)
-                write_varint(mut dull, a.entity_id)
-                dull.push_byte(8u8)
-                write_varint(mut dull, 0)
-                dull.push_byte(0u8)
-                dull.push_byte(0xffu8)
-                send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_DATA, dull.view_of())
-            }
+            a.vx *= 0.99
+            a.vy = a.vy * 0.99 - (if a.weightless { 0.0 } else { 0.05 })
+            a.vz *= 0.99
             return false
         }
         let last: ArrowEntity = a
@@ -1052,7 +1033,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
                 .Gone => return true,
                 .Through => {},
                 .ThrownBack => {
-                    if a.trident { bounce_trident(mut a, from) } else { throw_back(mut a, from) }
+                    throw_back(mut host, mut a, from)
                     return false
                 },
             }
@@ -1065,7 +1046,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     // @derived net/minecraft/world/entity/projectile/AbstractHurtingProjectile.tick
     if params.mode == "accelerating" {
         let acceleration = if kind.ends_with("wind_charge") { 0.0 } else { 0.1 }
-        let inertia = if wet { params.liquid } else { params.inertia }
+        let inertia = if wet { params.liquid } else if a.dangerous && kind == "wither_skull" { 0.73f32 } else { params.inertia }
         fireball_speed(mut a, (speed + acceleration) * inertia.to_f64())
         aim_shot(mut a)
         return false
