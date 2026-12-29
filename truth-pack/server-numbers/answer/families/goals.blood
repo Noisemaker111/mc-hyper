@@ -131,7 +131,47 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     let snow_before: Option<u32> = .None
     for is in flags.view_of() {
         match is {
-            "" | "stared" | "others-young" | "owner-hits" | "owner-hit" | "trades" | "patrol" | "leashed" | "raid" | "raid-won" | "raid-banner" | "raided" | "raided-won" | "asleep" | "by-job" | "novice" => {},
+            "" | "stared" | "others-young" | "owner-hits" | "owner-hit" | "trades" | "asleep" | "by-job" | "novice" => {},
+            "raid" | "raid-won" | "raid-banner" => {
+                if mc_world.entity_is(id, "r") {
+                    let ri: u64 = host.mech.raids.len()
+                    let status: str = if is == "raid-won" { "loss" } else { "ongoing" }
+                    host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X + 6, y: ASKED_Y, z: ASKED_Z + 6 }, groups: 1, status })
+                    raid_join(mut host, ri, mi, 1, false)
+                    if is == "raid-banner" {
+                        let banner = raid_banner(mut host)
+                        host.drops.items.push(DroppedItem { entity_id: 1050, item_id: banner.item_id, count: banner.count, data: banner.data, x: ASKED_X.to_f64() + 0.5, y: ASKED_Y.to_f64(), z: ASKED_Z.to_f64() + 3.5, vx: 0.0, vy: 0.0, vz: 0.0, fallen: 0.0f32, burning: 0, age_ticks: 0, pickup_delay: 0u16 })
+                        set_mob_tag(mut host, mi, "PatrolLeader", nbt_flag(false))
+                    }
+                    let count_m: u64 = host.mobs.len()
+                    for oi in 0u64..count_m {
+                        if oi == mi { continue }
+                        let mv_r = host.mobs.mobs.view_of()
+                        if mv_r.alive[oi] == mc_tick.MOB_GONE { continue }
+                        if mc_world.entity_is(mc_tick.mob_kind_entity_type(mv_r.kind[oi]), "r") {
+                            raid_join(mut host, ri, oi, 1, false)
+                            let mv_hp = host.mobs.mobs.view_of_mut()
+                            mv_hp.health[oi] = 3.0f32
+                        }
+                    }
+                }
+            },
+            "raided" | "raided-won" => {
+                let status: str = if is == "raided" { "ongoing" } else { "victory" }
+                host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 1, status })
+            },
+            "patrol" => {
+                set_mob_tag(mut host, mi, "PatrolLeader", nbt_flag(true))
+                set_mob_tag(mut host, mi, "Patrolling", nbt_flag(true))
+                set_mob_tag(mut host, mi, "patrol_target", anvil.NbtTag.IntArray { items: [ASKED_X + 9, ASKED_Y, ASKED_Z + 9] })
+            },
+            "leashed" => {
+                if host.mobs.find_index_by_id(1002) is .Some(o0) {
+                    let tie = anvil.NbtCompound.with_capacity(1u64)
+                    tie.push("UUID", anvil.NbtTag.IntArray { items: [0i32, 9, 0, 1] })
+                    set_mob_tag(mut host, o0, "leash", anvil.NbtTag.Compound { compound: move tie })
+                }
+            },
             "hero" => {
                 for eff_id in 0i32..39i32 {
                     if plain_name(effect_name(eff_id)) == "hero_of_the_village" {
