@@ -1,0 +1,35 @@
+/// Raid wave counts, per-wave rosters, and bonus spawns (`ask/AskSociety.java`).
+namespace mc_proto
+
+priv fn raid_diff_code(name: str) -> u8 {
+    match name { "easy" => 1u8, "normal" => 2u8, "hard" => 3u8, _ => 0u8 }
+}
+
+fn Asking.route_raids(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if !thing.starts_with("raid-wave/") && !thing.starts_with("raid-bonus/") && thing != "raid/getNumGroups" { return false }
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    if thing == "raid/getNumGroups" {
+        let parts: Vec<str> = []
+        for d in asked_word(words, "difficulties").split(",") { parts.push("${raid_num_groups(raid_diff_code(d))}") }
+        out.push_str("waves=${std.text.join(parts, ",")}")
+        return true
+    }
+    if thing.starts_with("raid-wave/") {
+        let p = thing[10u64..thing.len()].clone().split("~")
+        let n: i32 = raid_default_spawns(p[0u64].clone(), raid_diff_code(asked_word(words, "difficulty")), made_int(p[1u64]).to_i32(), asked_word(words, "bonus") == "true")
+        out.push_str("come=$n")
+        return true
+    }
+    let who: str = thing[11u64..thing.len()].clone()
+    let diff: u8 = raid_diff_code(asked_word(words, "difficulty"))
+    let wave: i32 = made_int(asked_word(words, "wave")).to_i32()
+    let bonus: bool = asked_word(words, "bonus") == "true"
+    let vals: Vec<str> = []
+    for s in 0i32..12i32 {
+        let dice = JavaRandom.from_long((worldgen.mix_stafford_13((s + 1).to_u64()) & 0xffff_ffff_ffffu64).to_i64())
+        vals.push("${raid_bonus_spawns(who, diff, wave, bonus, mut dice)}")
+    }
+    out.push_str("come=${std.text.join(vals, ",")}")
+    true
+}
