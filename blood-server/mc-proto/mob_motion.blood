@@ -214,8 +214,10 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     let way: [f64; 3] = v
     // A dragon goes through what is in its way.
     let ghost: bool = name == "ender_dragon"
+    let step_up: f64 = mc_world.kind_attribute(mc_tick.mob_kind_entity_type(kind), ATTR_STEP_HEIGHT) ?? 0.6
+    let snow_walk: bool = name == "endermite" || name == "fox" || name == "rabbit" || name == "silverfish"
     let body: Box = box_at(x, y, z, mob_width(kind) / 2.0, mob_height(kind))
-    let got: [f64; 3] = if ghost { way } else { moved_among(host, DIM_OVERWORLD, body, way, grounded) }
+    let got: [f64; 3] = if ghost { way } else { moved_among(host, DIM_OVERWORLD, body, way, grounded, step_up, snow_walk) }
     // Entity.move resets an extinguished counter to the negative fire immunity interval
     // once the entity is outside fire and lava, including a zero-length move.
     if contact && !lava && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = false }
@@ -300,7 +302,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
             let e = host.mech.mob_exposure[mi]
             e.doused = false
             e.fallen = if got[1u64] < 0.0 { (0.0 - got[1u64]).to_f32() } else { 0.0f32 }
-            if enters {
+            if enters && e.sampled {
                 e.splash_pitch = splash_pitch(mut host, mi)
             }
             let strokes = host.mobs.mobs.view_of_mut()
@@ -555,10 +557,24 @@ pub fn move_active_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64
 }
 
 priv fn after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    mob_footfall(mut slots, mut host, mi)
     match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
         "slime" | "magma_cube" => slime_landing(mut slots, mut host, mi),
         "bat" => bat_after_travel(mut host, mi),
         "dolphin" => dolphin_after_travel(mut slots, mut host, mi),
         _ => {},
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/Strider.tick
+priv fn strider_check_cold(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mc_tick.mob_kind_name(mv.kind[mi]) != "strider" { return }
+    while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+    if host.mech.minds[mi].id != mv.id[mi] { host.mech.minds[mi] = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi]) }
+    let cold: bool = !mc_world.is_lava_state(mob_block(host, mv.x[mi], mv.y[mi] - 0.2, mv.z[mi])) && mob_fluid_height(host, mi, FLUID_LAVA_KIND) == 0.0
+    if cold != host.mech.minds[mi].cold {
+        host.mech.minds[mi].cold = cold
+        show_animal(mut slots, host, mi, 18u8, 8, if cold { 1u8 } else { 0u8 })
     }
 }

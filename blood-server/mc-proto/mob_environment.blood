@@ -33,6 +33,8 @@ pub struct MobExposure {
     pub quench_pitch: f32 = 0.0f32
     /// How far it has frozen, up to `FROZEN_STIFF`.
     pub frozen: i32 = 0
+    pub in_powder_snow: bool = false
+    pub was_in_powder_snow: bool = false
 }
 
 /// Ticks of air a mob has.
@@ -217,6 +219,7 @@ pub fn step_mob_base_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] != mc_tick.MOB_GONE && mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8 {
             advance_injury(mut host, mi)
+            strider_check_cold(mut slots, mut host, mi)
         }
     }
 }
@@ -224,7 +227,8 @@ pub fn step_mob_base_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64, stop: u64, aged: bool = false) {
     for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { continue }
+        let dying: bool = mv.alive[mi] == mc_tick.MOB_DYING
+        if (mv.alive[mi] != mc_tick.MOB_LIVING && !dying) || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { continue }
         let eid: i32 = mv.id[mi]
         let kind: u8 = mv.kind[mi]
         let x: f64 = mv.x[mi]
@@ -245,6 +249,8 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         }
 
         let feet: u32 = mob_block(host, x, y + 0.001, z)
+        e.was_in_powder_snow = e.in_powder_snow
+        e.in_powder_snow = is_block(feet, "powder_snow")
         let head: u32 = mob_block(host, x, y + 1.5, z)
         let ground: u16 = state_around(host.books.pack.facts, mob_block(host, x, y - 0.2, z))
         let facts: u16 = state_around(host.books.pack.facts, feet) | state_around(host.books.pack.facts, head)
@@ -282,12 +288,16 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         e.doused = wet || proof
         e.previous_eyes_wet = e.eyes_wet
         e.eyes_wet = under_water(host, DIM_OVERWORLD, x, y + mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)) * age_scale(host, mi), z)
-        let drowning: bool = mob_breathes(mut slots, mut host, mi, eid, kind, mut e, e.eyes_wet)
+        let drowning: bool = if !dying { mob_breathes(mut slots, mut host, mi, eid, kind, mut e, e.eyes_wet) } else { false }
         host.mech.mob_exposure[mi] = e
 
         let lit: bool = e.flames
         // Said again on each beat, so a player who just came near sees the flames.
         if lit != was_lit || beat { show_flames(mut slots, eid, lit) }
+        if dying {
+            if lava { host.mech.mob_exposure[mi].fallen *= 0.5f32 }
+            continue
+        }
         if mc_tick.mob_kind_name(kind) != "vex" && mc_tick.mob_kind_name(kind) != "ender_dragon" && mob_in_wall(host, mi) { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_IN_WALL) }
         if drowning {
             if lives_in_water(kind) { host.mech.mob_exposure[mi].dry_damage = true }
