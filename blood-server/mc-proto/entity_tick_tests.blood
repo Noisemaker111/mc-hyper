@@ -1,0 +1,75 @@
+namespace mc_proto
+
+test "single entity tick only consumes the selected mob's time" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let left = host.put_mob(mc_tick.MOB_KIND_PIG, 4.5, 170.0, 4.5, 0)
+        let right = host.put_mob(mc_tick.MOB_KIND_PIG, 8.5, 170.0, 4.5, 0)
+        let a = host.mobs.find_index_by_id(left) ?? 999u64
+        let b = host.mobs.find_index_by_id(right) ?? 999u64
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.hurt_cooldown[a] = 8u8
+        mv.hurt_cooldown[b] = 8u8
+        let other = mob_dice(host, b)
+        step_entity_tick(mut slots, mut host, a)
+        assert host.mobs.mobs.view_of().hurt_cooldown[a] == 7u8
+        assert host.mobs.mobs.view_of().hurt_cooldown[b] == 8u8
+        assert mob_dice(host, b).seed == other.seed
+        assert host.mobs.mobs.view_of().y[b] == 170.0
+        host.release()
+    }
+}
+
+test "single entity tick constructs a child before finalizing the birth" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let one = host.put_mob(mc_tick.MOB_KIND_PIG, 4.5, 170.0, 4.5, 0)
+        let two = host.put_mob(mc_tick.MOB_KIND_PIG, 5.5, 170.0, 4.5, 0)
+        let mi = host.mobs.find_index_by_id(one) ?? 999u64
+        let pi = host.mobs.find_index_by_id(two) ?? 999u64
+        let parents = host.mobs.mobs.view_of_mut()
+        parents.in_love[mi] = 400u16
+        parents.in_love[pi] = 300u16
+        let child = breed_offspring(mut host, mi, pi) ?? 999u64
+        assert child != 999u64
+        assert host.mobs.mobs.view_of().age[child] == 0
+        assert host.mobs.mobs.view_of().age[mi] == 0
+        assert host.mobs.mobs.view_of().in_love[pi] == 300u16
+        assert host.mobs.mobs.view_of().in_love[mi] == 400u16
+        assert host.mech.orbs.is_empty()
+        let slots: Vec<SessionSlot> = []
+        breed(mut slots, mut host, mi, pi)
+        assert host.mobs.mobs.view_of().age[mi] == PARENT_AGE
+        assert host.mobs.mobs.view_of().in_love[pi] == 0u16
+        let newborn = host.mobs.len() - 1u64
+        assert host.mobs.mobs.view_of().age[newborn] < 0
+        assert host.mobs.mobs.view_of().x[newborn] == 4.5
+        host.release()
+    }
+}
+
+test "single entity tick samples lava before travel and separates ignition from the flame flag" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let id = host.put_mob(mc_tick.parse_mob_kind("fireball") ?? 0u8, 5.5, 170.0, 5.5, 0)
+        let mi = host.mobs.find_index_by_id(id) ?? 999u64
+        step_entity_tick(mut slots, mut host, mi)
+        assert tag_said(host, mi, "HasBeenShot") == 1i64
+        assert tag_said(host, mi, "LeftOwner") == 1i64
+        assert !host.mech.mob_exposure[mi].flames
+        assert host.mech.mob_exposure[mi].fire_ticks == 20
+        step_entity_tick(mut slots, mut host, mi)
+        assert host.mech.mob_exposure[mi].flames
+        let cow = host.put_mob(mc_tick.MOB_KIND_COW, 8.5, 170.0, 8.5, 0)
+        let ci = host.mobs.find_index_by_id(cow) ?? 999u64
+        let _ = try host.set_block(mc_world.BlockPos { x: 8, y: 170, z: 8 }, block_named("lava"))
+        step_entity_base_tick(mut slots, mut host, ci)
+        assert host.mech.mob_exposure[ci].lava_depth > 0.0
+        assert host.mech.mob_exposure[ci].fire_ticks == 0
+        step_entity_base_tick(mut slots, mut host, ci)
+        assert host.mech.mob_exposure[ci].fire_ticks == 300
+        host.release()
+    }
+}

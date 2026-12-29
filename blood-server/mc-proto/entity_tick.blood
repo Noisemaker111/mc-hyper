@@ -1,0 +1,67 @@
+/// The single-entity entry points share the phases used by the world tick. The caller owns
+/// tickCount and the game clock, as ServerLevel.tickNonPassenger does.
+namespace mc_proto
+
+/// @derived net/minecraft/world/entity/LivingEntity.baseTick
+/// @derived net/minecraft/world/entity/Mob.baseTick
+pub fn step_entity_base_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if mi >= host.mobs.len() { return }
+    let mv = host.mobs.mobs.view_of_mut()
+    if mv.alive[mi] != mc_tick.MOB_LIVING { return }
+    let eid = mv.id[mi]
+    let cooling = mv.hurt_cooldown[mi]
+    expose_mobs(mut slots, mut host, mi, mi + 1u64)
+    let after = host.mobs.mobs.view_of_mut()
+    if cooling > 0u8 && after.hurt_cooldown[mi] == cooling { after.hurt_cooldown[mi] -= 1u8 }
+    effects_for_mobs(mut slots, mut host, .Some(eid))
+    idle_voices(mut slots, mut host, mi, mi + 1u64)
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.aiStep
+/// @derived net/minecraft/world/entity/Mob.serverAiStep
+pub fn step_entity_ai(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if mi >= host.mobs.len() { return }
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { return }
+    let kind = mc_tick.mob_kind_name(mv.kind[mi])
+    let enabled = mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) == 0u8
+    let stop = mi + 1u64
+    set_mob_alight(mut host, mi, 0)
+    age_animals(mut slots, mut host, mi, stop)
+    before_goals(mut slots, mut host, mi)
+    if enabled {
+        step_brain(mut slots, mut host, mi)
+        if turns_in_overworld(kind) { turning_mobs(mut slots, mut host, mi, stop) }
+        think_mobs(slots.view_of(), mut host, mi, stop)
+    }
+    let _ = move_mob_range(mut host, slots.view_of(), mi, stop)
+    water_hurts(mut slots, mut host, mi)
+    if !enabled && kind == "chicken" {
+        let rest = Mind {}
+        habits(mut host, mut rest, mi)
+    }
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.tick
+pub fn step_entity_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if mi >= host.mobs.len() { return }
+    let mv = host.mobs.mobs.view_of()
+    let kind = mc_tick.mob_kind_name(mv.kind[mi])
+    if mv.alive[mi] == mc_tick.MOB_GONE { return }
+    if mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 && tick_slot_projectile(mut slots, mut host, mi) { return }
+    step_entity_base_tick(mut slots, mut host, mi)
+    if !turns_in_overworld(kind) { turning_mobs(mut slots, mut host, mi, mi + 1u64) }
+    step_entity_ai(mut slots, mut host, mi)
+    if mi < host.mech.minds.len() { turn_mobs(mut host, mi, mi + 1u64) }
+}
+
+
+/// Water sensitivity belongs to the end of LivingEntity.aiStep, after travel has sampled contact.
+priv fn water_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if !hates_water(mc_tick.mob_kind_name(mv.kind[mi])) || mv.alive[mi] != mc_tick.MOB_LIVING { return }
+    let id = mv.id[mi]
+    if mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || rained_on(host, feet_of(host, mi)) {
+        scorch(mut slots, mut host, mi, id, 1.0f32, DAMAGE_TYPE_DROWN)
+    }
+}

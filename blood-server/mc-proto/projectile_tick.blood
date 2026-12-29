@@ -1,0 +1,138 @@
+/// Summoned projectiles have an entity slot. Fired ones are already in the flight pool.
+/// Both use the same flight and collision code, with the registered entity type supplying
+/// the gravity, inertia and fire policy.
+namespace mc_proto
+
+struct FlightProfile {
+    mode: str
+    gravity: f64
+    burns: bool = false
+    inertia: f32 = 0.99f32
+    liquid: f32 = 0.8f32
+}
+
+/// @derived net/minecraft/world/entity/projectile/Projectile.checkLeftOwner
+priv fn past_shooter(host: WorldHost, mi: u64, owner: i32) -> bool {
+    let .Some(shooter) = host.mobs.find_index_by_id(owner) else { return true }
+    let mv = host.mobs.mobs.view_of()
+    let body = box_at(mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]) / 2.0, mob_height(mv.kind[mi]))
+    let path = stretched(body, [mv.vx[mi], mv.vy[mi], mv.vz[mi]])
+    let half = mob_width(mv.kind[shooter]) / 2.0 + 1.0
+    mv.x[shooter] + half < path.lo[0] || mv.x[shooter] - half > path.hi[0] ||
+        mv.z[shooter] + half < path.lo[2] || mv.z[shooter] - half > path.hi[2] ||
+        mv.y[shooter] + mob_height(mv.kind[shooter]) + 1.0 < path.lo[1] || mv.y[shooter] - 1.0 > path.hi[1]
+}
+
+/// @derived net/minecraft/world/entity/projectile/Projectile.tick
+priv fn tick_slot_projectile(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let name = mc_tick.mob_kind_name(mv.kind[mi])
+    let .Some(flight) = flight_parameters(name) else { return false }
+    let rocket = flight.mode == "FireworkRocketEntity"
+    let spit = flight.mode == "LlamaSpit"
+    if !rocket && !spit && flight.mode != "accelerating" && flight.mode != "thrown" && flight.mode != "arrow" { return false }
+    let eid = mv.id[mi]
+    let e = mc_world.DiskEntity {
+        entity_id_str: "minecraft:${name}", x: mv.x[mi], y: mv.y[mi], z: mv.z[mi],
+        vx: mv.vx[mi], vy: mv.vy[mi], vz: mv.vz[mi], yaw: mv.yaw[mi], pitch: mv.pitch[mi],
+        health: mv.health[mi], on_ground: mv.on_ground[mi] != 0u8, item_id_str: "", item_count: 0, raw_compound_nbt: [],
+    }
+    let tags = mob_tags(host, mi)
+    let owner = if tags.get_view("Owner") is .Some(.IntArray { items }) && items.len() == 4u64 { mob_by_uuid(host, items.view_of()) } else { 0 }
+    let shot = arrow_from_disk(e, tags, eid, DIM_OVERWORLD, mut host.books)
+    shot.owner = owner
+    tags.set("HasBeenShot", nbt_flag(true))
+    if !tag_is_on(tags, "LeftOwner") && past_shooter(host, mi, owner) { tags.set("LeftOwner", nbt_flag(true)) }
+    set_mob_alight(mut host, mi, std.num.max(0, shot.burning))
+    let exposure = host.mech.mob_exposure[mi]
+    let wet = mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
+    let hot = exposure.sampled && mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0
+    exposure.sampled = true
+    exposure.doused = wet
+    shot.burning = if wet { 0 } else { exposure.fire_ticks }
+    // @derived net/minecraft/world/entity/projectile/FireworkRocketEntity.tick
+    if rocket && !tag_is_on(tags, "ShotAtAngle") {
+        shot.vx *= 1.15
+        shot.vz *= 1.15
+        shot.vy += 0.04
+    }
+    let motion: [f64; 3] = [shot.vx, shot.vy, shot.vz]
+    let stuck = shot.stuck
+    // @derived net/minecraft/world/entity/projectile/LlamaSpit.tick
+    let submerged = spit && (wet || !spit_touches_air(host, mi))
+    let gone = if submerged {
+        if shot.burning > 0 { shot.burning -= 1 }
+        true
+    } else { step_arrow(mut slots, mut host, mut shot) }
+    if rocket {
+        tags.set("Life", anvil.NbtTag.Int { v: shot.age_ticks.to_i32() })
+        exposure.doused = false
+    }
+    // ThrowableProjectile finishes its movement even when impact has just discarded it.
+    if gone && (flight.mode == "thrown" || spit && !submerged) {
+        let drag = if wet { flight.liquid.to_f64() } else { flight.inertia.to_f64() }
+        shot.x = e.x + e.vx
+        shot.y = e.y + e.vy
+        shot.z = e.z + e.vz
+        shot.vx = e.vx * drag
+        shot.vy = e.vy * drag - (if shot.weightless { 0.0 } else { flight.gravity })
+        shot.vz = e.vz * drag
+    }
+    if hot { shot.burning = std.num.max(shot.burning, 300) }
+    exposure.flames = shot.burning > 0
+    if flight.mode == "accelerating" && flight.burns { shot.burning = std.num.max(shot.burning, 20) }
+    exposure.fire_ticks = shot.burning
+    host.mech.mob_exposure[mi] = exposure
+    if flight.mode == "arrow" {
+        tags.set("inGround", nbt_flag(shot.stuck))
+        tags.set("life", anvil.NbtTag.Short { v: if shot.stuck { shot.age_ticks.to_i16() } else { 0i16 } })
+        if shot.stuck {
+            let shake = if stuck { std.num.max(0, (pd_int(tags, "shake") ?? 0i64).to_i32() - 1) } else { 7 }
+            tags.set("shake", anvil.NbtTag.Byte { v: shake.to_i8() })
+            tags.set("SoundEvent", nbt_word("minecraft:entity.arrow.hit"))
+            if shot.trident && shot.age_ticks > 4u16 { shot.dealt = true }
+            let state = mob_block(host, shot.in_x.to_f64(), shot.in_y.to_f64(), shot.in_z.to_f64())
+            let block = anvil.NbtCompound.new()
+            block.push("Name", nbt_word(mc_world.state_name(state)))
+            tags.set("inBlockState", anvil.NbtTag.Compound { compound: move block })
+        }
+        if shot.trident { tags.set("DealtDamage", nbt_flag(shot.dealt)) }
+    }
+    host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+    let next = host.mobs.mobs.view_of_mut()
+    if rocket { next.on_ground[mi] = 0u8 }
+    next.x[mi] = shot.x
+    next.y[mi] = shot.y
+    next.z[mi] = shot.z
+    next.vx[mi] = shot.vx
+    next.vy[mi] = shot.vy
+    next.vz[mi] = shot.vz
+    // Projectile.updateRotation precedes drag and gravity. A new stationary projectile
+    // initially has no direction, including one just released into a gravity field.
+    if !stuck && motion != [0.0; 3] {
+        let yaw = (game_atan2(motion[0], motion[2]) / DEG).to_f32()
+        let pitch = (game_atan2(motion[1], std.f64.sqrt(motion[0] * motion[0] + motion[2] * motion[2])) / DEG).to_f32()
+        next.yaw[mi] = if flight.mode == "arrow" { yaw } else { e.yaw + wrap_degrees(yaw - e.yaw) * 0.2f32 }
+        next.pitch[mi] = if flight.mode == "arrow" { pitch } else { e.pitch + wrap_degrees(pitch - e.pitch) * 0.2f32 }
+    }
+    let bodies = host.mobs.entities.view_of_mut()
+    bodies.x[mi] = shot.x
+    bodies.y[mi] = shot.y
+    bodies.z[mi] = shot.z
+    if gone { host.mobs.discard(mi) }
+    true
+}
+
+/// @derived net/minecraft/world/entity/projectile/LlamaSpit.tick
+priv fn spit_touches_air(host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let b = box_at(mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]) / 2.0, mob_height(mv.kind[mi]))
+    for x in floor_f64_i32(b.lo[0])..=floor_f64_i32(b.hi[0]) {
+        for y in floor_f64_i32(b.lo[1])..=floor_f64_i32(b.hi[1]) {
+            for z in floor_f64_i32(b.lo[2])..=floor_f64_i32(b.hi[2]) {
+                if mc_world.is_air_state(walk_block(host, x, y, z)) { return true }
+            }
+        }
+    }
+    false
+}

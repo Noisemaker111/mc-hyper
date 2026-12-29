@@ -128,7 +128,12 @@ priv fn turns_in_overworld(name: str) -> bool { name == "hoglin" || name == "pig
 /// @derived net/minecraft/world/entity/monster/Skeleton.tick
 /// @derived net/minecraft/world/entity/monster/piglin/AbstractPiglin.customServerAiStep
 pub fn step_turning(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
-    for mi in 0u64..host.mobs.len() {
+    let stop = host.mobs.len()
+    turning_mobs(mut slots, mut host, 0u64, stop)
+}
+
+priv fn turning_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64, stop: u64) {
+    for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_LIFELESS | mc_tick.STILL_FIXED) != 0u8 { continue }
         let (x, y, z, kind, eid): (f64, f64, f64, u8, i32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi], mv.id[mi])
@@ -180,7 +185,13 @@ priv fn turning_from(name: str, tags: anvil.NbtCompound) -> Turning {
 /// @derived net/minecraft/world/entity/monster/piglin/AbstractPiglin.addAdditionalSaveData
 pub fn turning_tags(mut out: anvil.NbtCompound, host: WorldHost, mi: u64) {
     let mv = host.mobs.mobs.view_of()
-    let .Some(t) = host.mech.turning.get_cloned(mv.id[mi]) else { return }
+    let kind = mc_tick.mob_kind_name(mv.kind[mi])
+    let .Some(t) = host.mech.turning.get_cloned(mv.id[mi]) else {
+        if mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 && (kind == "zombie" || kind == "husk" || kind == "zombie_villager" || kind == "drowned" || kind == "zombified_piglin") {
+            out.set("InWaterTime", anvil.NbtTag.Int { v: 0 })
+        }
+        return
+    }
     match mc_tick.mob_kind_name(mv.kind[mi]) {
         "zombie" | "husk" => {
             out.set("InWaterTime", anvil.NbtTag.Int { v: t.been })

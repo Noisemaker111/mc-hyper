@@ -445,6 +445,7 @@ pub fn mob_custom_server_ai_step(mut slots: Vec<SessionSlot>, mut host: WorldHos
 /// @derived net/minecraft/world/entity/LivingEntity.rideTick
 /// @derived net/minecraft/world/entity/vehicle/Boat.getPassengerAttachmentPoint
 pub fn mob_ride_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, vehicle_y: f64) {
+    if mi >= host.mobs.len() || host.mobs.mobs.view_of().alive[mi] != mc_tick.MOB_LIVING { return }
     let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
     {
         let mv = host.mobs.mobs.view_of_mut()
@@ -452,16 +453,15 @@ pub fn mob_ride_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, 
         mv.vx[mi] = 0.0
         mv.vy[mi] = 0.0
         mv.vz[mi] = 0.0
-        mv.y[mi] = vehicle_y + 0.1875 - vehicle_attachment_y(name)
     }
-    step_mob_environment(mut slots, mut host)
-    if name == "piglin" || name == "piglin_brute" {
-        mob_custom_server_ai_step(mut slots, mut host, mi)
-    }
-    if name != "allay" {
-        let mv = host.mobs.mobs.view_of_mut()
-        mv.vy[mi] = -0.0784
-    }
+    // The passenger ticks at its old position. Moving it to the seat is a teleport and
+    // cannot add the difference between the two attachment points to its fall.
+    step_entity_tick(mut slots, mut host, mi)
+    let seat = vehicle_y + 0.1875 - vehicle_attachment_y(name)
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.y[mi] = seat
+    mv.on_ground[mi] = 0u8
+    if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].last_y = seat }
 }
 
 test "mob handleEntityEvent death and tnt_minecart prime" {

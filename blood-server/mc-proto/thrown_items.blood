@@ -8,6 +8,7 @@ fn shot_name(a: ArrowEntity) -> str {
     if a.guidance is .Hook { .. } { return "fishing_bobber" }
     if a.guidance is .Stronghold { .. } { return "eye_of_ender" }
     if !is_thrown(a) { return if a.glow_ticks > 0 { "spectral_arrow" } else { "arrow" } }
+    if a.thrown >= 0 && mc_world.entity_field(a.thrown, 0u64) != "" { return mc_world.entity_field(a.thrown, 0u64) }
     if item_name_1211(a.item_id) == "fire_charge" { return "small_fireball" }
     if a.thrown == ENTITY_TYPE_THROWN_POTION || a.thrown < 0 && a.potion > 0 { return "potion" }
     item_name_1211(a.item_id)
@@ -138,15 +139,18 @@ fn thrown_impact(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntit
     if kind == "potion" { burst_potion(mut slots, mut host, a, target); return }
     if kind == "experience_bottle" {
         let pos = mc_world.BlockPos { x: floor_f64_i32(a.x), y: floor_f64_i32(a.y), z: floor_f64_i32(a.z) }
-        note_level_event(mut host, 2002, pos, 0x385dc6)
+        note_level_event(mut host, 2002, pos, 0x385dc6 - 16777216)
         let amount = 3 + java_next_int(mut host.dice, 5) + java_next_int(mut host.dice, 5)
         award_orbs(mut host.mech, mut host.dice, mut host.mobs.next_entity_id, a.dim, a.x, a.y, a.z, amount)
         return
     }
+    // @derived net/minecraft/world/entity/projectile/LlamaSpit.onHitEntity
+    let spit = kind == "llama_spit"
+    if spit && (target == 0 || a.owner == 0) { return }
     let wind = kind == "wind_charge"
     if target != 0 {
-        let source: i32 = if wind { 44 } else { 41 }
-        let base: f32 = if wind { 1.0f32 } else { 0.0f32 }
+        let source: i32 = if spit { 35 } else if wind { 44 } else { 41 }
+        let base: f32 = if wind || spit { 1.0f32 } else { 0.0f32 }
         if slot_of(slots, target) is .Some(si) {
             let _ = apply_damage_to_player(mut slots, si, base, source, a.owner, "was hit by a projectile")
         } else if host.mobs.find_index_by_id(target) is .Some(mi) {
@@ -155,6 +159,7 @@ fn thrown_impact(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntit
             hurt_mob(mut slots, mut host, mi, target, points, 0.0, 0.0, 0.0, source, a.owner, a.entity_id, slot_of(slots, a.owner))
         }
     }
+    if spit { return }
     if wind {
         gust(mut slots, mut host, Blast { dim: a.dim, x: a.x, y: a.y, z: a.z, power: 1.2f32, wind: 1.22f32, source: a.entity_id, heard: sound_id("entity.wind_charge.wind_burst") })
     } else if kind == "ender_pearl" {

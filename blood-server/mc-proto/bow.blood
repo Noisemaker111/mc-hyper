@@ -419,8 +419,16 @@ priv fn arrow_data(a: ArrowEntity) -> Option<Vec<u8>> {
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.onHitBlock
 /// @derived net/minecraft/world/entity/projectile/ThrownTrident.onHitEntity
 priv fn arrow_knocks(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, body: bool) {
-    let dice = world_random(mut host.mech)
-    let pitch: f32 = if a.trident && body { 1.0f32 } else { 1.2f32 / (next_double(mut dice).to_f32() * 0.2f32 + 0.9f32) }
+    let pitch = 1.0f32
+    if !a.trident || !body {
+        let roll = if host.mobs.find_index_by_id(a.entity_id) is .Some(mi) {
+            let dice = mob_dice(host, mi)
+            let sample = next_float(mut dice)
+            keep_dice(mut host, mi, dice)
+            sample
+        } else { next_float(mut host.dice) }
+        pitch = 1.2f32 / (roll * 0.2f32 + 0.9f32)
+    }
     let name: str = if a.trident { if body { "item.trident.hit" } else { "item.trident.hit_ground" } } else if a.crossbow { "item.crossbow.hit" } else { "entity.arrow.hit" }
     play_named(mut slots, a.dim, name, SOURCE_NEUTRAL, a.x, a.y, a.z, 1.0f32, pitch, 0)
 }
@@ -684,7 +692,7 @@ priv fn first_body(slots: Vec<SessionSlot>, host: WorldHost, a: ArrowEntity, las
     if a.dim == DIM_OVERWORLD {
         let mv = host.mobs.mobs.view_of()
         for mi in 0u64..host.mobs.len() {
-            if mv.alive[mi] != mc_tick.MOB_LIVING || went_through(a, mv.id[mi]) { continue }
+            if mv.alive[mi] != mc_tick.MOB_LIVING || mv.id[mi] == a.entity_id || went_through(a, mv.id[mi]) { continue }
             let .Some(along) = enters_body(last, at, mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]), mob_height(mv.kind[mi])) else { continue }
             if along < nearest {
                 nearest = along
@@ -707,6 +715,7 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     let target: i32 = if found is .Some(mi) { host.mobs.mobs.view_of().id[mi] } else if struck_player is .Some(ti) { slots[ti].conn.entity_id } else { return .Nobody }
     if is_thrown(a) {
         thrown_impact(mut slots, mut host, from, target)
+        if shot_name(a) == "llama_spit" { return .Nobody }
         return .Gone
     }
     if a.pierces > 0 {
@@ -917,12 +926,15 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
         }
     }
     if a.guidance is .Stronghold { target, survives } { return follow_eye(mut slots, mut host, mut a, target, survives) }
-    if a.fuse > 0 && a.age_ticks == 1u16 {
+    let rocket = shot_name(a) == "firework_rocket"
+    if rocket && a.age_ticks == 1u16 {
         play_named(mut slots, a.dim, "entity.firework_rocket.launch", 8, a.x, a.y, a.z, 3.0f32, 1.0f32, 0)
     }
     if a.guidance is .Glider && follow_glider(mut slots, mut a) { return true }
-    if a.fuse > 0 && a.age_ticks.to_i32() > a.fuse { star_burst(mut slots, mut host, a); return true }
-    if a.guidance is .Glider { return false }
+    if a.guidance is .Glider {
+        if a.age_ticks.to_i32() > a.fuse { star_burst(mut slots, mut host, a); return true }
+        return false
+    }
     if a.stuck {
         // It falls again when what held it is gone.
         if !open_air(host, a.in_x.to_f64() + 0.5, a.in_y.to_f64() + 0.5, a.in_z.to_f64() + 0.5) {
@@ -949,7 +961,8 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
         if !open_air(host, nx, ny, nz) {
             let lo: f64 = 0.0
             let hi: f64 = 1.0
-            for _ in 0i64..10i64 {
+            // Resolve contact to less than a billionth of a block before the arrow backs off.
+            for _ in 0i64..32i64 {
                 let mid: f64 = (lo + hi) / 2.0
                 if open_air(host, a.x + sx * mid, a.y + sy * mid, a.z + sz * mid) { lo = mid } else { hi = mid }
             }
@@ -971,8 +984,8 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
                 }
             }
             if is_thrown(a) {
-                if a.fuse > 0 {
-                    if rocket_stars(a.held) == 0u64 { return false }
+                if rocket {
+                    if rocket_stars(a.held) == 0u64 && a.age_ticks.to_i32() <= a.fuse { return false }
                     star_burst(mut slots, mut host, short)
                     return true
                 }
@@ -995,7 +1008,8 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
             a.passed = [0i32; 8]
             // Stock leaves an arrow just short of what it struck.
             let step: f64 = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
-            let along: f64 = lo - (if step > 0.0001 { 0.05 / step } else { 0.0 })
+            let traveled = std.f64.sqrt((a.x - from.x) * (a.x - from.x) + (a.y - from.y) * (a.y - from.y) + (a.z - from.z) * (a.z - from.z)) + lo * step
+            let along: f64 = lo - (if traveled >= 1.0e-4 && step > 0.0 { 0.05000000074505806 / step } else { 0.0 })
             // It keeps as its speed the way it still had to go.
             let gone: [f64; 3] = [a.x + sx * lo - from.x, a.y + sy * lo - from.y, a.z + sz * lo - from.z]
             a.x += sx * along
@@ -1046,21 +1060,22 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     }
     // Water holds back an arrow and a bottle; a trident flies through it.
     let wet: bool = !a.trident && (facts_at(host, a.dim, from.x, from.y, from.z) & FACT_WATER) != 0u16
-    let kind = if is_thrown(a) { shot_name(a) } else { "" }
+    let kind = shot_name(a)
+    let .Some(params) = flight_parameters(kind) else { return true }
     // @derived net/minecraft/world/entity/projectile/AbstractHurtingProjectile.tick
-    if kind == "small_fireball" {
-        fireball_speed(mut a, (speed + 0.1) * (if wet { 0.8f32 } else { 0.95f32 }).to_f64())
+    if params.mode == "accelerating" {
+        let acceleration = if kind.ends_with("wind_charge") { 0.0 } else { 0.1 }
+        let inertia = if wet { params.liquid } else { params.inertia }
+        fireball_speed(mut a, (speed + acceleration) * inertia.to_f64())
         aim_shot(mut a)
         return false
     }
-    if a.fuse > 0 { return false }
-    let drag: f64 = if kind == "wind_charge" { 1.0 } else if !wet { 0.99 } else if is_thrown(a) { 0.8 } else { 0.6 }
-    let gravity: f64 = match kind {
-        "experience_bottle" => 0.07,
-        "snowball" | "egg" | "ender_pearl" => 0.03,
-        "wind_charge" => 0.0,
-        _ => 0.05,
+    if rocket {
+        if a.age_ticks.to_i32() > a.fuse { star_burst(mut slots, mut host, a); return true }
+        return false
     }
+    let drag: f64 = if !wet { 0.99 } else if is_thrown(a) { 0.8 } else { 0.6 }
+    let gravity = params.gravity
     a.vx *= drag
     a.vy = a.vy * drag - (if a.weightless { 0.0 } else { gravity })
     a.vz *= drag

@@ -1,0 +1,138 @@
+/// Construction is separate from Animal.finalizeSpawnChildFromBreeding. The parents keep their
+/// age and love until the child is admitted to the world, when references and rewards are ready.
+namespace mc_proto
+
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.createOffspringAttribute
+priv fn inherit_stat(one: f64, other: f64, low: f64, high: f64, mut dice: JavaRandom) -> f64 {
+    let a = std.num.min(high, std.num.max(low, one))
+    let b = std.num.min(high, std.num.max(low, other))
+    let span = std.f64.abs(a - b) + 0.3 * (high - low)
+    let draw = (next_double(mut dice) + next_double(mut dice) + next_double(mut dice)) / 3.0 - 0.5
+    let value = (a + b) / 2.0 + span * draw
+    if value > high { high - (value - high) } else if value < low { low + (low - value) } else { value }
+}
+
+priv fn inherit_tag(mut tags: anvil.NbtCompound, source: anvil.NbtCompound, key: str) {
+    if source.find_index(key) is .Some(at) { tags.set(key.clone(), source.entries[at].tag.clone()) }
+}
+
+priv fn foal_attributes(mut host: WorldHost, mi: u64, pi: u64, kind: u8, mut tags: anvil.NbtCompound, mut dice: JavaRandom) {
+    let ranges: [(i32, f64, f64); 3] = [(ATTR_MAX_HEALTH, 15.0, 30.0), (ATTR_JUMP_STRENGTH, 0.4f32.to_f64(), 1.0), (ATTR_MOVEMENT_SPEED, 0.1125f32.to_f64(), 0.3375f32.to_f64())]
+    for (attribute, low, high) in ranges {
+        let one = mob_attribute(mut host, mi, attribute)
+        let other = mob_attribute(mut host, pi, attribute)
+        set_own_base(mut tags, mc_tick.mob_kind_entity_type(kind), attribute, inherit_stat(one, other, low, high, mut dice))
+    }
+}
+
+/// Create the parents' offspring at its constructor position. The caller supplies its final
+/// position and age, and decides whether the birth takes place.
+/// @derived net/minecraft/world/entity/AgeableMob.getBreedOffspring
+pub fn breed_offspring(mut host: WorldHost, mi: u64, pi: u64) -> Option<u64> {
+    if mi >= host.mobs.len() || pi >= host.mobs.len() { return .None }
+    let mv = host.mobs.mobs.view_of()
+    let name = mc_tick.mob_kind_name(mv.kind[mi])
+    let other = mc_tick.mob_kind_name(mv.kind[pi])
+    if !AGEABLE_KINDS.split(" ").contains(name) || name == "parrot" || name == "wandering_trader" { return .None }
+    let mule = name == "horse" && other == "donkey" || name == "donkey" && other == "horse"
+    if name != other && !mule { return .None }
+    let kind = if mule { mc_tick.parse_mob_kind("mule") ?? mv.kind[mi] } else { mv.kind[mi] }
+    let coats: [u8; 2] = [mv.coat[mi] & 15u8, mv.coat[pi] & 15u8]
+    let child = host.mobs.spawn(kind, 0.0, 0.0, 0.0)
+    let .Some(ci) = host.mobs.find_index_by_id(child) else { return .None }
+    make_new(mut host, ci)
+    // LivingEntity's constructor draws animation speed, time offset and initial yaw from
+    // Math.random, independently of both the parent's source and the level's source.
+    let _ = next_double(mut host.chance)
+    let _ = next_double(mut host.chance)
+    let yaw = (next_double(mut host.chance) * 6.2831854820251465).to_f32()
+    let born = host.mobs.mobs.view_of_mut()
+    born.yaw[ci] = yaw
+    born.on_ground[ci] = 0u8
+    let first = mob_tags(host, mi)
+    let second = mob_tags(host, pi)
+    let tags = mob_tags(host, ci)
+    let dice = mob_dice(host, mi)
+    let jump = 0
+    let ram = 0
+    match name {
+        "sheep" => tags.set("Color", anvil.NbtTag.Byte { v: lamb_coat(mut host, coats[0], coats[1]).to_i8() }),
+        "horse" | "donkey" | "llama" | "trader_llama" => {
+            if name == "horse" && !mule {
+                let a = tag_said(host, mi, "Variant").to_i32()
+                let b = tag_said(host, pi, "Variant").to_i32()
+                let roll = java_next_int(mut dice, 9)
+                let color = if roll < 4 { a & 255 } else if roll < 8 { b & 255 } else { java_next_int(mut dice, 7) }
+                let marks = java_next_int(mut dice, 5)
+                let pattern = if marks < 2 { a & 65280 } else if marks < 4 { b & 65280 } else { java_next_int(mut dice, 5) << 8 }
+                tags.set("Variant", anvil.NbtTag.Int { v: color | pattern })
+            }
+            foal_attributes(mut host, mi, pi, kind, mut tags, mut dice)
+            if name == "llama" || name == "trader_llama" {
+                let most = std.num.max(1, std.num.max(tag_said(host, mi, "Strength").to_i32(), tag_said(host, pi, "Strength").to_i32()))
+                let strength = 1 + java_next_int(mut dice, most)
+                if next_float(mut dice) < 0.03f32 { strength += 1 }
+                tags.set("Strength", anvil.NbtTag.Int { v: std.num.min(5, strength) })
+                if next_bool(mut dice) { inherit_tag(mut tags, first, "Variant") } else { inherit_tag(mut tags, second, "Variant") }
+            }
+        },
+        "cat" | "wolf" => {
+            if next_bool(mut dice) { inherit_tag(mut tags, first, "variant") } else { inherit_tag(mut tags, second, "variant") }
+            if first.contains("Owner") {
+                inherit_tag(mut tags, first, "Owner")
+                if next_bool(mut dice) { inherit_tag(mut tags, first, "CollarColor") } else { inherit_tag(mut tags, second, "CollarColor") }
+            }
+        },
+        "axolotl" => {
+            if java_next_int(mut dice, 1200) == 0 { tags.set("Variant", anvil.NbtTag.Int { v: 4 }) }
+            else if next_bool(mut dice) { inherit_tag(mut tags, first, "Variant") } else { inherit_tag(mut tags, second, "Variant") }
+            tags.set("PersistenceRequired", nbt_flag(true))
+        },
+        "hoglin" => tags.set("PersistenceRequired", nbt_flag(true)),
+        "goat" => {
+            jump = roll_within(mut host.dice, 600, 1200)
+            ram = roll_within(mut host.dice, 600, 6000)
+            let scream = if next_bool(mut host.dice) { tag_is_on(first, "IsScreamingGoat") } else { tag_is_on(second, "IsScreamingGoat") }
+            tags.set("IsScreamingGoat", nbt_flag(scream || next_double(mut host.dice) < 0.02))
+        },
+        "fox" | "mooshroom" => {
+            if name == "mooshroom" && pd_str(first, "Type") == pd_str(second, "Type") && java_next_int(mut dice, 1024) == 0 {
+                tags.set("Type", nbt_word(if pd_str(first, "Type") == "red" { "brown" } else { "red" }))
+            } else if next_bool(mut dice) { inherit_tag(mut tags, first, "Type") } else { inherit_tag(mut tags, second, "Type") }
+        },
+        "rabbit" => {
+            let at = feet_of(host, mi)
+            let home = mc_world.biome_kinds(biome_at(host, at).replace("minecraft:", ""))
+            let roll = java_next_int(mut host.dice, 100)
+            let wild = if home[2] == "white" { if roll < 80 { 1 } else { 3 } } else if home[2] == "gold" { 4 } else if roll < 50 { 0 } else if roll < 90 { 5 } else { 2 }
+            if java_next_int(mut dice, 20) == 0 { tags.set("RabbitType", anvil.NbtTag.Int { v: wild }) }
+            else if next_bool(mut dice) { inherit_tag(mut tags, first, "RabbitType") } else { inherit_tag(mut tags, second, "RabbitType") }
+        },
+        "panda" => {
+            let cub = mob_dice(host, ci)
+            let swap = next_bool(mut cub)
+            for key in ["MainGene", "HiddenGene"] {
+                let gene = if next_bool(mut cub) { "MainGene" } else { "HiddenGene" }
+                let variant = if (key == "MainGene") != swap { pd_str(first, gene) } else { pd_str(second, gene) }
+                tags.set(key.clone(), nbt_word(if java_next_int(mut cub, 32) == 0 { panda_gene(mut cub) } else { variant }))
+            }
+            keep_dice(mut host, ci, cub)
+        },
+        _ => {},
+    }
+    keep_dice(mut host, mi, dice)
+    be_as_tagged(mut host, ci, move tags)
+    if name == "goat" {
+        brain_remember(mut host, ci, "minecraft:long_jump_cooling_down", anvil.NbtTag.Int { v: jump }, 0i64)
+        brain_remember(mut host, ci, "minecraft:ram_cooldown_ticks", anvil.NbtTag.Int { v: ram }, 0i64)
+    }
+    if name == "frog" {
+        let cool = roll_within(mut host.dice, 100, 140)
+        brain_remember(mut host, ci, "minecraft:long_jump_cooling_down", anvil.NbtTag.Int { v: cool }, 0i64)
+    }
+    if name == "villager" {
+        let luck = luck_now(host)
+        let _ = give_birth(mut host, ci, .Breeding, luck, .None)
+    }
+    .Some(ci)
+}

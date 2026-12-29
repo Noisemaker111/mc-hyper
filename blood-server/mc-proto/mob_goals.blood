@@ -754,7 +754,9 @@ priv fn sets_out(mut host: WorldHost, mut m: Mind, goal: Goal, mut dice: JavaRan
 ///
 /// @derived net/minecraft/world/entity/ai/goal/FloatGoal.canUse
 priv fn floats(host: WorldHost, mi: u64) -> bool {
-    mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > jump_depth(host, mi)
+    if mi >= host.mech.mob_exposure.len() { return false }
+    let contact = host.mech.mob_exposure[mi]
+    contact.mob_id == host.mobs.mobs.view_of().id[mi] && (contact.lava_depth > 0.0 || contact.fluid_depth > jump_depth(host, mi))
 }
 
 /// @derived net/minecraft/world/entity/Entity.getFluidJumpThreshold
@@ -828,8 +830,13 @@ priv fn hunt_as_aimed(slots: [SessionSlot], mut host: WorldHost, m: Mind, mi: u6
 ///
 /// @derived net/minecraft/world/entity/Mob.serverAiStep
 pub fn step_minds(slots: [SessionSlot], mut host: WorldHost) {
+    let stop = host.mobs.len()
+    think_mobs(slots, mut host, 0u64, stop)
+}
+
+priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: u64) {
     while host.mech.minds.len() < host.mobs.len() { host.mech.minds.push(Mind {}) }
-    for mi in 0u64..host.mobs.len() {
+    for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
         // A kind whose walking and fighting are not built (`STILL_MINDLESS`) still has the goals that are.
         if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED | mc_tick.STILL_LIFELESS) != 0u8 { continue }
@@ -904,7 +911,12 @@ pub fn step_minds(slots: [SessionSlot], mut host: WorldHost) {
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.tick
 pub fn turn_bodies(mut host: WorldHost) {
-    for mi in 0u64..std.num.min(host.mobs.len(), host.mech.minds.len()) {
+    let stop = std.num.min(host.mobs.len(), host.mech.minds.len())
+    turn_mobs(mut host, 0u64, stop)
+}
+
+priv fn turn_mobs(mut host: WorldHost, first: u64, stop: u64) {
+    for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED | mc_tick.STILL_LIFELESS) != 0u8 || host.mech.minds[mi].id != mv.id[mi] { continue }
         let (x, z, yaw): (f64, f64, f32) = (mv.x[mi], mv.z[mi], mv.yaw[mi])
