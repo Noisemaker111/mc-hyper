@@ -530,7 +530,7 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
         },
         "TriggerGate" => return true,
         "TryFindLand" => {
-            if mob_fluid_height(host, mi, FLUID_WATER_KIND) <= 0.0 || m.brain.known.contains("walk_target") { return false }
+            if !is_block(mob_block(host, host.mobs.mobs.view_of().x[mi], host.mobs.mobs.view_of().y[mi], host.mobs.mobs.view_of().z[mi]), "water") || m.brain.known.contains("walk_target") { return false }
             if m.brain.now < n.until { return false }
             n.until = m.brain.now + 60i64
             return true
@@ -877,17 +877,27 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
             if !m.brain.known.contains("play_dead_ticks") { return false }
         },
         "LongJumpMidJump" => {
-            let mv = host.mobs.mobs.view_of()
-            if mv.on_ground[mi] != 0u8 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 { return false }
+            if !m.brain.known.contains("long_jump_mid_jump") { return false }
         },
         "CrossbowAttack" => {
             if !m.brain.known.contains("attack_target") || !is_crossbow(read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books)) { return false }
         },
         "Shoot" | "Slide" | "LongJump" | "ShootWhenStuck" => {
             if !m.brain.known.contains("attack_target") { return false }
-            if n.action == "Shoot" && m.brain.known.contains("breeze_shoot_cooldown") { return false }
+            if n.action == "Slide" {
+                if m.brain.known.contains("walk_target") || m.brain.now < n.until { return false }
+                n.until = m.brain.now + 60i64
+            }
+            if n.action == "Shoot" {
+                if !m.brain.known.contains("breeze_shoot") || m.brain.known.contains("breeze_shoot_cooldown") { return false }
+                n.delay = 21
+                m.brain.pose_change = "breeze_inhale"
+            }
             if n.action == "LongJump" && (m.brain.known.contains("breeze_jump_cooldown") || host.mobs.mobs.view_of().on_ground[mi] == 0u8) { return false }
-            if n.action == "ShootWhenStuck" && !m.brain.known.contains("breeze_leaving_water") { return false }
+            if n.action == "ShootWhenStuck" {
+                if m.brain.known.contains("breeze_shoot") || (!m.riding && mob_vehicle(host, m.id) == 0 && mob_fluid_height(host, mi, FLUID_WATER_KIND) <= 0.0) { return false }
+                remember_number(mut host, mi, mut m.brain, "breeze_shoot", 1i64, 60i64)
+            }
         },
         "SlideToTargetSink" => {
             let target = recall(m.brain, "walk_target")
@@ -904,14 +914,16 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         },
         "LongJumpToPreferredBlock" | "LongJumpToRandomPos" => {
             if m.brain.known.contains("long_jump_cooling_down") || host.mobs.mobs.view_of().on_ground[mi] == 0u8 { return false }
-            return false
+            if n.action == "LongJumpToPreferredBlock" { n.delay = 1 }
         },
         "RamTarget" => {
             if !m.brain.known.contains("ram_target") || m.brain.known.contains("ram_cooldown_ticks") { return false }
         },
         "PrepareRamNearestTarget" => {
-            if m.brain.known.contains("ram_cooldown_ticks") || !m.brain.known.contains("visible_mobs") { return false }
-            return false
+            if m.brain.known.contains("ram_cooldown_ticks") { return false }
+            if !m.brain.known.contains("visible_mobs") {
+                remember_number(mut host, mi, mut m.brain, "ram_cooldown_ticks", 600i64, 0i64)
+            }
         },
         "FinishedDigging" | "Searching" | "FeelingHappy" | "Digging" | "Scenting" | "Sniffing" => {
             if n.action == "Digging" && m.brain.kind == "warden" {
@@ -1102,6 +1114,24 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             if far_apart(brain_feet(host, mi), to) < 6.25 { let _ = m.brain.known.remove("walk_target") }
             else { remember_walk(mut m.brain, target, 1.0, 2) }
         },
+        "LongJumpMidJump" => {
+            let mv = host.mobs.mobs.view_of()
+            if mv.on_ground[mi] != 0u8 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 { return false }
+        },
+        "LongJumpToRandomPos" => {
+            if host.mobs.mobs.view_of().on_ground[mi] == 0u8 { return false }
+        },
+        "LongJumpToPreferredBlock" => {
+            if n.delay <= 0 { return false }
+            n.delay -= 1
+        },
+        "ShootWhenStuck" | "Slide" => return false,
+        "Shoot" => {
+            if !m.brain.known.contains("attack_target") || n.delay <= 0 { return false }
+            n.delay -= 1
+            if n.delay == 11 { m.brain.pose_change = "breeze_shoot" }
+        },
+        "PrepareRamNearestTarget" => return m.brain.known.contains("visible_mobs"),
         "DoNothing" => {},
         _ => return false,
     }
@@ -1110,6 +1140,20 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
 
 priv fn end_behavior(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
     match n.action {
+        "Shoot" => {
+            m.brain.known.insert("breeze_shoot_cooldown", Recollection { value: 1i64, until: m.brain.now + 40i64 })
+            let _ = m.brain.known.remove("breeze_shoot")
+        },
+        "LongJumpMidJump" => {
+            let cd: i64 = if m.brain.kind == "goat" { (600 + java_next_int(mut host.dice, 601)).to_i64() } else { (100 + java_next_int(mut host.dice, 41)).to_i64() }
+            remember_number(mut host, mi, mut m.brain, "long_jump_cooling_down", cd, 0i64)
+            forget(mut host, mi, mut m.brain, "long_jump_mid_jump")
+            m.brain.pose_change = if m.brain.kind == "goat" { "land_goat" } else { "land_frog" }
+        },
+        "LongJumpToPreferredBlock" => {
+            let cd: i64 = ((100 + java_next_int(mut host.dice, 41)) / 2).to_i64()
+            remember_number(mut host, mi, mut m.brain, "long_jump_cooling_down", cd, 0i64)
+        },
         "SlideToTargetSink" => if m.brain.known.contains("attack_target") { remember_number(mut host, mi, mut m.brain, "breeze_shoot", 1i64, 60i64) },
         "SleepInBed" => {
             m.brain.bed_change = -1
@@ -1244,6 +1288,40 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             m.brain.pose_ticks = 0
         }
         shed_scute(mut slots, mut host, mi)
+    }
+    if m.brain.pose_change == "breeze_inhale" || m.brain.pose_change == "breeze_shoot" {
+        let is_shoot: bool = m.brain.pose_change == "breeze_shoot"
+        m.brain.pose_change = ""
+        let (bx, by, bz, silent): (f64, f64, f64, bool) = {
+            let mv_b = host.mobs.mobs.view_of()
+            (mv_b.x[mi], mv_b.y[mi], mv_b.z[mi], mv_b.no_ai[mi] & mc_tick.STILL_SILENT != 0u8)
+        }
+        if !silent {
+            let bsnd: str = if is_shoot { "entity.breeze.shoot" } else { "entity.breeze.inhale" }
+            let bvol: f32 = if is_shoot { 1.5f32 } else { 1.0f32 }
+            play_named(mut slots, DIM_OVERWORLD, bsnd, SOURCE_HOSTILE, bx, by, bz, bvol, 1.0f32, 0)
+        }
+        if is_shoot && mc_world.entity_number("breeze_wind_charge") is .Some(bnum) {
+            let shot = ArrowEntity {
+                entity_id: 0,
+                owner: host.mobs.mobs.view_of().id[mi],
+                x: bx, y: by + 1.0, z: bz,
+                vx: 0.0, vy: 0.0, vz: 0.7,
+                age_ticks: 0u16,
+                active: true,
+                pickup: ARROW_PICKUP_NONE,
+                thrown: bnum,
+            }
+            shoot_arrow(mut slots, mut host, shot)
+        }
+    }
+    if m.brain.pose_change == "land_goat" || m.brain.pose_change == "land_frog" {
+        let lsnd: str = if m.brain.pose_change == "land_goat" { "entity.goat.step" } else { "entity.frog.step" }
+        m.brain.pose_change = ""
+        let mv_l = host.mobs.mobs.view_of()
+        if mv_l.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
+            play_named(mut slots, DIM_OVERWORLD, lsnd, SOURCE_NEUTRAL, mv_l.x[mi], mv_l.y[mi], mv_l.z[mi], 2.0f32, 1.0f32, 0)
+        }
     }
     if kind == "breeze" && m.brain.pose_change == "sliding" {
         m.brain.pose_change = ""
