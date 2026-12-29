@@ -1,0 +1,136 @@
+/// Scatter entities, or one group per team, without moving anyone before a
+/// full set of safe positions has been found.
+namespace mc_proto
+
+@derive(Copy)
+priv struct ScatterPoint { x: f64, z: f64, y: i32 = 0 }
+
+priv fn scatter_draw(mid: ScatterPoint, radius: f64, mut rng: JavaRandom) -> ScatterPoint {
+    ScatterPoint { x: mid.x - radius + next_double(mut rng) * radius * 2.0, z: mid.z - radius + next_double(mut rng) * radius * 2.0 }
+}
+
+priv fn separation(a: ScatterPoint, b: ScatterPoint) -> f64 {
+    let x = a.x - b.x
+    let z = a.z - b.z
+    std.f64.sqrt(x*x + z*z)
+}
+
+/// Find the highest floor with two cells of air above it. Unsafe floors
+/// discard the column, including a liquid surface with land beneath it.
+/// @derived net/minecraft/server/commands/SpreadPlayersCommand$Position.getSpawnY
+/// @derived net/minecraft/server/commands/SpreadPlayersCommand$Position.isSafe
+priv fn scatter_floor(mut host: WorldHost, dim: u8, p: ScatterPoint, limit: i32) -> Option<i32> needs { std.sys.Fs } {
+    if std.f64.abs(p.x) >= 30000000.0 || std.f64.abs(p.z) >= 30000000.0 { return .None }
+    let x = floor_f64_i32(p.x)
+    let z = floor_f64_i32(p.z)
+    let _ = host.ensure_chunk_loaded_in_dim(dim, mc_world.ChunkPos { x: mc_world.floor_div_16(x), z: mc_world.floor_div_16(z) })
+    let y = std.num.min(limit, dim_max_y(dim) + 1) + 1
+    let air = 0i32
+    while y >= dim_min_y(dim) {
+        let state = host.get_block_in_dim(dim, mc_world.BlockPos { x, y, z }) catch { _ => mc_world.AIR_STATE }
+        if mc_world.is_air_state(state) { air += 1 }
+        else if air >= 2 {
+            if mc_world.is_fluid_state(state) || is_block(state, "fire") || is_block(state, "soul_fire") { return .None }
+            return .Some(y + 1)
+        } else { air = 0 }
+        y -= 1
+    }
+    .None
+}
+
+/// @derived net/minecraft/server/commands/SpreadPlayersCommand.spreadPositions
+priv fn scatter_points(mut points: Vec<ScatterPoint>, mid: ScatterPoint, radius: f64, gap: f64, dim: u8, top: i32, mut host: WorldHost) -> Option<f64> needs { std.sys.Fs } {
+    let closest: f64 = 0.0
+    for _ in 0u64..10000u64 {
+        let moved = false
+        closest = radius * 4.0
+        for i in 0u64..points.len() {
+            let p = points[i]
+            let dx: f64 = 0.0
+            let dz: f64 = 0.0
+            let near: f64 = 0.0
+            for j in 0u64..points.len() {
+                if i == j { continue }
+                let distance = separation(p, points[j])
+                closest = std.num.min(closest, distance)
+                if distance < gap {
+                    dx += p.x - points[j].x
+                    dz += p.z - points[j].z
+                    near += 1.0
+                }
+            }
+            if near > 0.0 {
+                dx /= near
+                dz /= near
+                let length = std.f64.sqrt(dx*dx + dz*dz)
+                if length > 0.0 {
+                    points[i].x = std.num.clamp(p.x + dx / length, mid.x - radius, mid.x + radius)
+                    points[i].z = std.num.clamp(p.z + dz / length, mid.z - radius, mid.z + radius)
+                } else { points[i] = scatter_draw(mid, radius, mut host.dice) }
+                moved = true
+            }
+        }
+        if moved { continue }
+        for i in 0u64..points.len() {
+            if scatter_floor(mut host, dim, points[i], top) is .Some(y) { points[i].y = y }
+            else { points[i] = scatter_draw(mid, radius, mut host.dice); moved = true }
+        }
+        if !moved { return .None }
+    }
+    .Some(if points.len() < 2u64 { 0.0 } else { closest })
+}
+
+/// @derived net/minecraft/server/commands/SpreadPlayersCommand.setPlayerPositions
+fn spread_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs } {
+    let n = t.len()
+    if n != 7u64 && (n != 9u64 || t[5] != "under") { return unknown_command(joined(t, 0u64)) }
+    let (.Some(x), .Some(z)) = (coordinate(t[1], asker.x, true), coordinate(t[2], asker.z, true)) else { return refused("argument.pos.missing.double", []) }
+    let mid = ScatterPoint { x: x.to_f32().to_f64(), z: z.to_f32().to_f64() }
+    let gap = std.num.parse_f64(t[3]) catch { _ => return refused("parsing.float.invalid", [t[3].clone()]) }
+    let radius = std.num.parse_f64(t[4]) catch { _ => return refused("parsing.float.invalid", [t[4].clone()]) }
+    if gap < 0.0 || radius < 1.0 { return unknown_command(joined(t, 0u64)) }
+    let top = if n == 7u64 { dim_max_y(asker.dim) + 1 } else {
+        match command_integer(t, 6u64, -2147483648, 2147483647) { .Ok(v) => v, .Err(why) => return why }
+    }
+    let teams = t[n - 2u64] == "true"
+    if !teams && t[n - 2u64] != "false" { return refused("parsing.bool.invalid", [t[n - 2u64].clone()]) }
+    host.command_value = .Some(0)
+    let found = match entities_named(slots, t[n - 1u64], asker, host) { .Ok(f) => f, .Err(why) => return why }
+    if top < dim_min_y(asker.dim) { return refused("commands.spreadplayers.failed.invalid.height", ["$top", "${dim_min_y(asker.dim)}"]) }
+    let groups: Vec<Option<u64>> = []
+    let places: Vec<u64> = []
+    let points: Vec<ScatterPoint> = []
+    for p in found.view_of() {
+        if p.player_slot().is_none() && (!(p.among is .Mobs) || asker.dim != DIM_OVERWORLD) { return cannot("This server cannot move that entity there yet") }
+        let team: Option<u64> = if p.player_slot() is .Some(who) { host.scores.team_of(slots[who].conn.username) } else { .None }
+        let index = points.len()
+        if teams { for i in 0u64..groups.len() { if groups[i] == team { index = i; break } } }
+        if index == points.len() {
+            points.push(scatter_draw(mid, radius, mut host.dice))
+            groups.push(team)
+        }
+        places.push(index)
+    }
+    let which = if teams { "teams" } else { "entities" }
+    let count = points.len()
+    if scatter_points(mut points, mid, radius, gap, asker.dim, top, mut host) is .Some(distance) {
+        return refused("commands.spreadplayers.failed.$which", ["$count", java_float(mid.x), java_float(mid.z), hundredths(distance)])
+    }
+    let total: f64 = 0.0
+    for i in 0u64..found.len() {
+        let p = found[i]
+        let q = points[places[i]]
+        let pos = (q.x.floor() + 0.5, q.y.to_f64(), q.z.floor() + 0.5)
+        if p.player_slot() is .Some(who) {
+            if slots[who].conn.dimension != asker.dim { transition_player_dimension(mut slots, who, asker.dim, pos.0, pos.1, pos.2, mut host) }
+            else { move_player_to(mut slots, who, pos, p.look, 0u8, mut host) }
+        } else { teleport_mob(mut slots, mut host, p.id, pos, p.look, false) }
+        if count > 1u64 {
+            let nearest = 4.0 * radius
+            for j in 0u64..count { if j != places[i] { nearest = std.num.min(nearest, separation(q, points[j])) } }
+            total += nearest
+        }
+    }
+    host.command_value = .Some(count.to_i32())
+    worded("commands.spreadplayers.success.$which", ["$count", java_float(mid.x), java_float(mid.z), hundredths(total / found.len().to_f64())])
+}

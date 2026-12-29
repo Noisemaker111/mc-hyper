@@ -84,3 +84,41 @@ test "an enabled pack loads nested functions and ordered tags before the first t
         }
     }
 }
+
+test "pack order chooses the winning function and reload keeps timers and disabled packs" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        provide { std.sys.MemFs } {
+            let host = WorldHost.generate(0, 1u64)
+            host.world_dir = "w"
+            let slots: Vec<SessionSlot> = []
+            let cfg = ServerConfig.default()
+            for name in ["base", "addon"] {
+                let root = "w/datapacks/$name"
+                assert (try std.sys.Fs.make_dir_all("$root/data/demo/function")) is .Ok(_)
+                assert (try std.sys.write_text("$root/pack.mcmeta", r#"{"pack":{"description":"demo","pack_format":48}}"#)) is .Ok(_)
+                assert (try std.sys.write_text("$root/data/demo/function/test.mcfunction", "say $name")) is .Ok(_)
+            }
+            assert (try std.sys.Fs.make_dir_all("w/datapacks/addon/data/demo/loot_table")) is .Ok(_)
+            assert (try std.sys.write_text("w/datapacks/addon/data/demo/loot_table/reward.json", r#"{"pools":[]}"#)) is .Ok(_)
+            host.functions.enqueue(100i64, "demo:test")
+            let _ = execute_admin_command(.None, "datapack enable \"file/base\" first", cfg, mut slots, mut host)
+            assert host.functions.packs.enabled == ["file/base", "vanilla"]
+            let _ = execute_admin_command(.None, "datapack enable \"file/addon\" after \"file/base\"", cfg, mut slots, mut host)
+            assert host.functions.bodies.lookup("demo:test") == .Some(["say addon"])
+            assert host.loot.files.contains("demo:loot_table/reward")
+            let _ = execute_admin_command(.None, "datapack disable \"file/addon\"", cfg, mut slots, mut host)
+            assert host.functions.bodies.lookup("demo:test") == .Some(["say base"])
+            assert !host.loot.files.contains("demo:loot_table/reward")
+            assert (try std.sys.write_text("w/datapacks/base/data/demo/function/test.mcfunction", "say changed")) is .Ok(_)
+            let _ = execute_admin_command(.None, "reload", cfg, mut slots, mut host)
+            assert host.functions.bodies.lookup("demo:test") == .Some(["say changed"])
+            assert host.functions.pending.len() == 1u64
+            let data = anvil.NbtCompound.new()
+            host.functions.packs.save(mut data)
+            let saved = DataPacks.read(data)
+            assert saved.enabled == ["file/base", "vanilla"]
+            assert saved.disabled == ["file/addon"]
+            host.release()
+        }
+    }
+}

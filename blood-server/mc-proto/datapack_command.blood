@@ -1,0 +1,166 @@
+/// File packs, ordered from the lowest to the highest priority. Feature packs
+/// are fixed by the world at creation and cannot be toggled like file packs.
+namespace mc_proto
+
+struct DataPacks {
+    enabled: Vec<str> = ["vanilla"]
+    disabled: Vec<str> = []
+    features: Vec<str> = ["minecraft:vanilla"]
+    changed: bool = false
+}
+
+priv fn pack_filename(name: str) -> bool {
+    !name.is_empty() && name != ".." && name != "." && !name.contains("/") && !name.contains("\\") && !name.contains(":")
+}
+
+priv fn pack_ids(data: anvil.NbtCompound, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tag in list_of(data, key) {
+        if tag is .String { v } && !out.contains(v) { out.push(v.clone()) }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/level/DataPackConfig
+fn DataPacks.read(data: anvil.NbtCompound) -> DataPacks {
+    let c = compound_at(data, "DataPacks")
+    let packs = DataPacks {}
+    if c.contains("Enabled") { packs.enabled = pack_ids(c, "Enabled") }
+    packs.disabled = pack_ids(c, "Disabled")
+    if data.contains("enabled_features") { packs.features = pack_ids(data, "enabled_features") }
+    packs
+}
+
+fn DataPacks.save(packs: DataPacks, mut data: anvil.NbtCompound) {
+    if !packs.changed { return }
+    let c = compound_at(data, "DataPacks")
+    c.set("Enabled", nbt_words(packs.enabled.view_of()))
+    c.set("Disabled", nbt_words(packs.disabled.view_of()))
+    data.set("DataPacks", anvil.NbtTag.Compound { compound: move c })
+}
+
+/// @derived net/minecraft/server/packs/repository/FolderRepositorySource.discoverPacks
+priv fn pack_manifest(path: str, zip: bool) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !zip { return try std.sys.Fs.read(std.path.join(path, "pack.mcmeta")) }
+    let jar: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_game(path)
+    let .Some(pack) = jar else { return .None }
+    try pack.read_entry("pack.mcmeta")
+}
+
+priv fn pack_allowed(raw: [u8], features: Vec<str>) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let pack = root.field("pack")?
+    if pack.field("pack_format")?.as_i64()? <= 0i64 || pack.opt_field("description")?.is_none() { return false }
+    if root.opt_field("features")? is .Some(flags) {
+        let names = flags.field("enabled")?
+        loop {
+            let .Some(id) = names.next_elem()? else { break }
+            if !features.contains(full_id(id.as_str()?)) { return false }
+        }
+    }
+    true
+}
+
+priv fn offered_packs(world: str, packs: DataPacks) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = ["vanilla"]
+    if world.is_empty() { return names }
+    let folder = std.path.join(world, "datapacks")
+    let .Ok(entries) = try std.sys.Fs.list(folder) else { return names }
+    for entry in entries.view_of() {
+        if !pack_filename(entry.name) { continue }
+        let zip = entry.kind == .File && entry.name.ends_with(".zip")
+        if !zip && entry.kind != .Dir { continue }
+        let .Some(raw) = pack_manifest(std.path.join(folder, entry.name), zip) else { continue }
+        if pack_allowed(raw.view_of(), packs.features) catch { _ => false } { names.push("file/${entry.name}") }
+    }
+    names.sort()
+    names
+}
+
+priv fn pack_link(id: str) -> str {
+    let source = if id.starts_with("file/") { keyed("pack.source.world", "World") } else { keyed("pack.source.builtin", "Built-in") }
+    worded("chat.square_brackets", [worded("pack.nameAndSource", [id.clone(), source])])
+}
+
+priv fn listed_packs(which: str, names: [str]) -> str {
+    if names.is_empty() { return worded("commands.datapack.list.$which.none", []) }
+    let links: Vec<str> = []
+    for id in names { links.push(pack_link(id)) }
+    worded("commands.datapack.list.$which.success", ["${names.len()}", command_list(links.view_of())])
+}
+
+priv fn pack_argument(token: str) -> str {
+    if token.starts_with("\"") || token.starts_with("'") {
+        let at = 0u64
+        if snbt_word(token, mut at) is .Some(name) && at == token.len() { return name.clone() }
+    }
+    token.clone()
+}
+
+/// @derived net/minecraft/server/commands/DataPackCommand
+/// @derived net/minecraft/server/commands/ReloadCommand.discoverNewPacks
+fn datapack_command(t: [str], mut host: WorldHost) -> str needs { std.sys.Fs } {
+    let n = t.len()
+    let packs = host.functions.packs.clone()
+    let all = offered_packs(host.world_dir, packs)
+    let available: Vec<str> = []
+    for id in all.view_of() { if !packs.enabled.contains(id) { available.push(id.clone()) } }
+    let reply = ""
+    if t[0] == "reload" && n == 1u64 {
+        packs.enabled.retain({ id => !id.starts_with("file/") || all.contains(id) })
+        for id in available.view_of() { if !packs.disabled.contains(id) { packs.enabled.push(id.clone()) } }
+        host.command_value = .Some(0)
+        reply = worded("commands.reload.success", [])
+    } else if n >= 2u64 && t[1] == "list" && n <= 3u64 {
+        let which = if n == 2u64 { "" } else { t[2] }
+        let count = 0i32
+        if which.is_empty() || which == "enabled" {
+            reply = listed_packs("enabled", packs.enabled.view_of())
+            count += packs.enabled.len().to_i32()
+        }
+        if which.is_empty() || which == "available" {
+            reply = also(reply, listed_packs("available", available.view_of()))
+            count += available.len().to_i32()
+        }
+        if reply.is_empty() { return unknown_command(joined(t, 0u64)) }
+        host.command_value = .Some(count)
+        return reply
+    } else if n >= 3u64 && (t[1] == "enable" || t[1] == "disable") {
+        let id = pack_argument(t[2])
+        let enable = t[1] == "enable"
+        let order = if n == 3u64 { "last" } else { t[3] }
+        let relative = order == "before" || order == "after"
+        if !enable && n != 3u64 || relative && n != 5u64 || !relative && (n > 4u64 || order != "first" && order != "last") { return unknown_command(joined(t, 0u64)) }
+        host.command_value = .Some(0)
+        if !all.contains(id) && !packs.enabled.contains(id) {
+            return refused("commands.datapack.unknown", [id])
+        }
+        if enable == packs.enabled.contains(id) { return refused("commands.datapack.${t[1]}.failed", [id]) }
+        if enable {
+            let anchor = if relative { pack_argument(t[4]) } else { "" }
+            if relative && !packs.enabled.contains(anchor) {
+                return refused(if all.contains(anchor) { "commands.datapack.disable.failed" } else { "commands.datapack.unknown" }, [anchor])
+            }
+            let next: Vec<str> = []
+            if order == "first" { next.push(id.clone()) }
+            for old in packs.enabled.view_of() {
+                if order == "before" && anchor == old { next.push(id.clone()) }
+                next.push(old.clone())
+                if order == "after" && anchor == old { next.push(id.clone()) }
+            }
+            if order == "last" { next.push(id.clone()) }
+            packs.enabled = move next
+            packs.disabled.retain({ old => old != id })
+        } else {
+            if !id.starts_with("file/") && id != "vanilla" { return refused("commands.datapack.disable.failed.feature", [id]) }
+            packs.enabled.retain({ old => old != id })
+            if !packs.disabled.contains(id) { packs.disabled.push(id.clone()) }
+        }
+        host.command_value = .Some(packs.enabled.len().to_i32())
+        reply = worded("commands.datapack.modify.${t[1]}", [pack_link(id)])
+    } else { return unknown_command(joined(t, 0u64)) }
+    packs.changed = true
+    host.functions.packs = move packs
+    reload_functions(mut host)
+    reply
+}

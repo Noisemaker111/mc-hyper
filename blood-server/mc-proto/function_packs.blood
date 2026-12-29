@@ -20,6 +20,11 @@ priv fn read_function_group(mut f: Functions, id: str, bytes: [u8]) -> bool fail
 
 /// @derived net/minecraft/server/ServerFunctionLibrary.reload
 priv fn function_resource(mut f: Functions, path: str, bytes: [u8]) -> bool {
+    let key = loot_file(path)
+    if reloadable_table(key) {
+        f.displaced.insert(key.clone(), .Some(bytes.to_vec()))
+        return true
+    }
     if !path.starts_with("data/") { return true }
     let raw = path[5u64..path.len()].clone()
     let .Ok(cut) = try raw.find("/") else { return true }
@@ -57,7 +62,7 @@ priv fn function_pack(mut f: Functions, root: str, mut log: Vec<str>) needs { st
         let jar: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_game(root)
         let .Some(pack) = jar else { log.push("Cannot read data pack $root"); return }
         for path in pack.names.view_of() {
-            if !path.starts_with("data/") || !(path.ends_with(".mcfunction") || path.contains("/tags/function/") && path.ends_with(".json")) { continue }
+            if !path.starts_with("data/") || !(path.ends_with(".mcfunction") || path.ends_with(".json") && (path.contains("/tags/function/") || reloadable_table(loot_file(path)))) { continue }
             let .Ok(raw) = try pack.read_entry(path) else { log.push("Cannot read $path in $root"); continue }
             if !function_resource(mut f, path, raw.view_of()) { log.push("Invalid function resource $path in $root") }
         }
@@ -66,20 +71,60 @@ priv fn function_pack(mut f: Functions, root: str, mut log: Vec<str>) needs { st
     let .Ok(spaces) = try std.sys.Fs.list(std.path.join(root, "data")) else { log.push("Cannot read data pack $root"); return }
     for space in spaces.view_of() {
         if space.kind != .Dir { continue }
-        function_folder(mut f, root, "data/${space.name}/function", 0u64, mut log)
-        function_folder(mut f, root, "data/${space.name}/tags/function", 0u64, mut log)
+        for part in ["function", "tags/function", "loot_table", "predicate", "item_modifier"] {
+            function_folder(mut f, root, "data/${space.name}/$part", 0u64, mut log)
+        }
     }
 }
 
 fn load_functions(mut host: WorldHost, data: anvil.NbtCompound) needs { std.sys.Fs } {
-    let packs = compound_at(data, "DataPacks")
+    host.functions.packs = DataPacks.read(data)
+    reload_functions(mut host)
+}
+
+/// Replace the library, keeping the scheduled calls which resolve against it.
+priv fn reload_functions(mut host: WorldHost) needs { std.sys.Fs } {
     let folder = std.path.join(host.world_dir, "datapacks")
-    for entry in list_of(packs, "Enabled").view_of() {
-        let .String { v } = entry else { continue }
-        if !v.starts_with("file/") { continue }
-        let name = v[5u64..v.len()].clone()
-        if name.is_empty() || name == ".." || name == "." || name.contains("/") || name.contains("\\") || name.contains(":") { continue }
-        function_pack(mut host.functions, std.path.join(folder, name), mut host.plugin_log)
+    // First undo the previous selection. A removed pack must not leave a table behind.
+    for key in host.functions.displaced.keys_view() {
+        let .Some(saved) = host.functions.displaced.lookup(key) else { continue }
+        if saved is .Some(raw) { host.loot.files.insert(key.clone(), raw.clone()) }
+        else { let _ = host.loot.files.remove(key) }
     }
+    host.functions.displaced.clear()
+    let library = Functions {}
+    for v in host.functions.packs.enabled.view_of() {
+        if v == "vanilla" {
+            // A file pack below vanilla wins only for keys the game does not supply.
+            for key in host.loot.files.keys_view() {
+                if library.displaced.contains(key) { let _ = library.displaced.remove(key) }
+            }
+            continue
+        }
+        if host.world_dir.is_empty() || !v.starts_with("file/") { continue }
+        let name = v[5u64..v.len()].clone()
+        if !pack_filename(name) { continue }
+        function_pack(mut library, std.path.join(folder, name), mut host.plugin_log)
+    }
+    if !host.functions.packs.enabled.contains("vanilla") {
+        let remove: Vec<str> = []
+        for key in host.loot.files.keys_view() {
+            if reloadable_table(key) && !library.displaced.contains(key) { remove.push(key.clone()) }
+        }
+        for key in remove.view_of() { library.displaced.insert(key.clone(), .None) }
+    }
+    for key in library.displaced.keys_view() {
+        let .Some(replacement) = library.displaced.lookup(key) else { continue }
+        host.functions.displaced.insert(key.clone(), host.loot.files.lookup(key))
+        if replacement is .Some(raw) { host.loot.files.insert(key.clone(), raw.clone()) }
+        else { let _ = host.loot.files.remove(key) }
+    }
+    host.functions.bodies = move library.bodies
+    host.functions.tags = move library.tags
     host.functions.after_load = true
+}
+
+/// @derived net/minecraft/server/ReloadableServerRegistries
+priv fn reloadable_table(key: str) -> bool {
+    key.contains(":loot_table/") || key.contains(":predicate/") || key.contains(":item_modifier/")
 }
