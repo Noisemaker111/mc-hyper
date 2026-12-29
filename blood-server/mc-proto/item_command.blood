@@ -336,11 +336,12 @@ fn enchant_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host
         let line = joined(t, 0u64)
         return argument_failure(prefix, line[prefix.len()..line.len()].clone(), "argument.resource.not_found", [full_id(t[2]), "minecraft:enchantment"])
     }
-    let level = if t.len() == 3u64 { 1i64 } else { std.num.parse_i64(t[3]) catch { _ => return refused("parsing.int.invalid", [t[3].clone()]) } }
-    if level < 0i64 { return argument_failure("${joined(t[0u64..3u64], 0u64)} ", t[3], "argument.integer.low", ["0", t[3].clone()]) }
+    let level = if t.len() == 3u64 { 1i32 } else {
+        match command_integer(t, 3u64, 0, 2147483647) { .Ok(v) => v, .Err(why) => return why }
+    }
     host.command_value = .Some(0)
     let found = match entities_named(slots, t[1], asker, host) { .Ok(f) => f, .Err(why) => return why }
-    let max = ENCH_MAX_LEVEL[id.to_u64()].to_i64()
+    let max = ENCH_MAX_LEVEL[id.to_u64()].to_i32()
     if level > max { return refused("commands.enchant.failed.level", ["$level", "$max"]) }
     let one = found.len() == 1u64
     let changed = 0i32
@@ -359,12 +360,12 @@ fn enchant_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host
             if one { return refused("commands.enchant.failed.incompatible", [host.books.pack.shown(st)]) }
             continue
         }
-        enchant_with(mut st, [ItemEnchantment { id, level: level.to_i32() }])
+        enchant_with(mut st, [ItemEnchantment { id, level }])
         if write_entity_slot(p, 98u64, st, mut slots, mut host) == .Some(true) { changed += 1 }
     }
     if changed == 0 { return refused("commands.enchant.failed", []) }
     host.command_value = .Some(changed)
     let name = worded("enchantment.${enchantment_id_to_name(id).replace(":", ".")}", [])
-    let titled = if level == 1i64 && max == 1i64 { name.clone() } else { "$PHRASE_MARK$name$PHRASE_MARK${worded("enchantment.level.$level", [])}" }
+    let titled = if level == 1 && max == 1 { name.clone() } else { "$PHRASE_MARK$name$PHRASE_MARK${worded("enchantment.level.$level", [])}" }
     if one { worded("commands.enchant.success.single", [titled, found[0].name.clone()]) } else { worded("commands.enchant.success.multiple", [titled, "${found.len()}"]) }
 }
