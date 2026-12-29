@@ -347,8 +347,13 @@ priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
     if !down && !mob_is_wet(host, mi) { return }
     let mv = host.mobs.mobs.view_of_mut()
     mv.next_step[mi] = floor_f64_i32(mv.walked[mi].to_f64()).to_f32() + 1.0f32
-    if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    let quiet = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
     let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+    if down && !host.block_entities.sensors.is_empty() && mc_tick.mob_kind_name(kind) != "warden" {
+        let uuid = mob_uuid_words(host, host.mobs.mobs.view_of().id[mi])
+        audible_step(mut host, [x, y, z], mob_block(host, x, y - 0.2, z), uuid.view_of())
+    }
+    if quiet { return }
     if !down {
         play_named(mut slots, DIM_OVERWORLD, "entity.generic.swim", mob_sound_source(kind), x, y, z, 0.1f32, 1.0f32, 0)
         return
@@ -367,7 +372,7 @@ priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
 /// Footsteps of players, for the others: a sneaking one makes none.
 ///
 /// @derived net/minecraft/world/entity/Entity.move
-pub fn step_player_feet(mut slots: Vec<SessionSlot>, host: WorldHost) {
+pub fn step_player_feet(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
         step_pace(mut slots[i].conn)
@@ -391,6 +396,12 @@ pub fn step_player_feet(mut slots: Vec<SessionSlot>, host: WorldHost) {
         let ground: u32 = host.get_block_in_dim(dim, at) catch { _ => mc_world.AIR_STATE }
         if mc_world.is_air_state(ground) { continue }
         let (name, loud, pitch) = step_sound(ground)
+        host.swap_dim(dim)
+        if !host.block_entities.sensors.is_empty() {
+            let uuid = uuid_ints(slots[i].conn.uuid.view_of())
+            audible_step(mut host, [x, y, z], ground, uuid.view_of())
+        }
+        host.swap_dim(dim)
         let own: i32 = slots[i].conn.entity_id
         play_named(mut slots, dim, name, SOURCE_PLAYERS, x, y, z, loud * 0.15f32, pitch, own)
     }
