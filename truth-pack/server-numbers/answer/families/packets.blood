@@ -291,17 +291,86 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
     }
 }
 
-priv fn answer_to_server_packet(key: str, payload: [u8], mut host: WorldHost, mut out: std.bytes.Bytes) -> bool {
+priv fn answer_to_server_packet(key: str, packet_id: i32, payload: [u8], mut host: WorldHost, mut conn: ConnState, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    conn.tx.clear()
+    conn.phase = ConnPhase.Play
+    conn.game_mode = 1
+    conn.x = 10.5
+    conn.y = 64.0
+    conn.z = -5.25
+    let actions: Vec<ClientAction> = []
     match key {
+        "status/to-server/status_request" => {
+            let cfg = ServerConfig.default()
+            let .Ok(_) = try handle_status(mut conn, packet_id, payload, cfg, 0) else { return false }
+            if conn.tx.is_empty() { return false }
+            out.push_str("ok=true")
+            true
+        },
+        "status/to-server/ping_request" => {
+            let cfg = ServerConfig.default()
+            let .Ok(_) = try handle_status(mut conn, packet_id, payload, cfg, 0) else { return false }
+            let .Ok((_, from)) = try read_varint(conn.tx.view_of(), 0u64) else { return false }
+            let .Ok((rid, body)) = try read_varint(conn.tx.view_of(), from) else { return false }
+            if rid != 1 { return false }
+            let .Ok((t, _)) = try read_i64_be(conn.tx.view_of(), body) else { return false }
+            out.push_str("time=$t")
+            true
+        },
         "configuration/to-server/select_known_packs" => {
             let .Ok(has_core) = try client_selected_vanilla_core_pack(payload) else { return false }
             out.push_str("core=${if has_core { "true" } else { "false" }}")
             true
         },
+        "play/to-server/accept_teleportation" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            out.push_str("id=${conn.confirmed_teleport}")
+            true
+        },
+        "play/to-server/chat_command" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.ChatCommand { cmd } {
+                out.push_str("cmd=${cmd.replace(" ", "%20")}")
+                return true
+            }
+            false
+        },
+        "play/to-server/chat" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.ChatMessage { msg } {
+                out.push_str("msg=${msg.replace(" ", "%20")}")
+                return true
+            }
+            false
+        },
+        "play/to-server/client_command" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.PerformRespawn {
+                out.push_str("action=0")
+                return true
+            }
+            false
+        },
+        "play/to-server/container_button_click" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.ContainerButtonClick { window_id, button_id } {
+                out.push_str("window=$window_id button=$button_id")
+                return true
+            }
+            false
+        },
         "play/to-server/container_click" => {
             let .Ok((pkt, _)) = try decode_click_container(payload, mut host.books) else { return false }
             out.push_str("window=${pkt.window_id} state=${pkt.state_id} slot=${pkt.slot} button=${pkt.button} mode=${pkt.mode}")
             true
+        },
+        "play/to-server/container_close" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.ContainerClose { window_id } {
+                out.push_str("window=$window_id")
+                return true
+            }
+            false
         },
         "play/to-server/edit_book" => {
             let .Ok(pkt) = try decode_edit_book(payload) else { return false }
@@ -315,6 +384,68 @@ priv fn answer_to_server_packet(key: str, payload: [u8], mut host: WorldHost, mu
             out.push_str("entity=${pkt.entity_id} kind=$kind sneak=${if pkt.sneaking { "true" } else { "false" }}")
             true
         },
+        "play/to-server/move_player_pos" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            out.push_str("x=${asked_number(conn.x)} y=${asked_number(conn.y)} z=${asked_number(conn.z)} ground=${if conn.on_ground { "true" } else { "false" }}")
+            true
+        },
+        "play/to-server/move_player_pos_rot" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            out.push_str("x=${asked_number(conn.x)} y=${asked_number(conn.y)} z=${asked_number(conn.z)} yaw=${asked_number(conn.yaw.to_f64())} pitch=${asked_number(conn.pitch.to_f64())} ground=${if conn.on_ground { "true" } else { "false" }}")
+            true
+        },
+        "play/to-server/move_player_rot" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            out.push_str("yaw=${asked_number(conn.yaw.to_f64())} pitch=${asked_number(conn.pitch.to_f64())} ground=${if conn.on_ground { "true" } else { "false" }}")
+            true
+        },
+        "play/to-server/move_player_status_only" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            out.push_str("ground=${if conn.on_ground { "true" } else { "false" }}")
+            true
+        },
+        "play/to-server/place_recipe" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.PlaceRecipe { window_id, name, all } {
+                out.push_str("window=$window_id recipe=$name all=${if all { "true" } else { "false" }}")
+                return true
+            }
+            false
+        },
+        "play/to-server/player_abilities" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            out.push_str("flying=${if conn.flying { "true" } else { "false" }}")
+            true
+        },
+        "play/to-server/player_action" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.StartDig { pos, sequence } {
+                out.push_str("action=0 pos=${pos.x},${pos.y},${pos.z} face=${conn.clicked_face} seq=$sequence")
+                return true
+            }
+            false
+        },
+        "play/to-server/rename_item" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.RenameItem { name } {
+                out.push_str("name=$name")
+                return true
+            }
+            false
+        },
+        "play/to-server/select_trade" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.SelectTrade { slot } {
+                out.push_str("item=$slot")
+                return true
+            }
+            false
+        },
+        "play/to-server/set_carried_item" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            out.push_str("slot=${conn.held_slot}")
+            true
+        },
         "play/to-server/set_creative_mode_slot" => {
             let .Ok((slot, st)) = try decode_set_creative_mode_slot(payload, mut host.books) else { return false }
             let name: str = plain_name(item_name_1211(st.item_id))
@@ -325,6 +456,17 @@ priv fn answer_to_server_packet(key: str, payload: [u8], mut host: WorldHost, mu
             let .Ok(pkt) = try decode_sign_update(payload) else { return false }
             out.push_str("pos=${pkt.pos.x},${pkt.pos.y},${pkt.pos.z} front=${if pkt.is_front { "true" } else { "false" }} lines=${std.text.join(pkt.lines, "|")}")
             true
+        },
+        "play/to-server/use_item" => {
+            let .Ok(_) = try handle_play(mut conn, packet_id, payload, mut actions, mut host) else { return false }
+            if actions.len() == 1u64 && actions[0u64] is ClientAction.UseHeldItem { offhand } {
+                let .Ok((_, from)) = try read_varint(conn.tx.view_of(), 0u64) else { return false }
+                let .Ok((_, body)) = try read_varint(conn.tx.view_of(), from) else { return false }
+                let .Ok((seq, _)) = try read_varint(conn.tx.view_of(), body) else { return false }
+                out.push_str("hand=${if offhand { 1i32 } else { 0i32 }} seq=$seq yaw=${asked_number(conn.yaw.to_f64())} pitch=${asked_number(conn.pitch.to_f64())}")
+                return true
+            }
+            false
         },
         _ => false,
     }
@@ -341,7 +483,8 @@ fn Asking.route_packets(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     }
     let hex = asked_word(words, "wire")
     let raw = packet_unhex(hex)
-    let .Ok((_, body)) = try read_varint(raw.view_of(), 0u64) else { out.push_byte(63u8); return true }
-    if !answer_to_server_packet(key, raw.view_of()[body..raw.len()], mut host, mut out) { out.push_byte(63u8) }
+    let .Ok((pid, body)) = try read_varint(raw.view_of(), 0u64) else { out.push_byte(63u8); return true }
+    if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+    if !answer_to_server_packet(key, pid, raw.view_of()[body..raw.len()], mut host, mut slots[1u64].conn, mut out) { out.push_byte(63u8) }
     true
 }
