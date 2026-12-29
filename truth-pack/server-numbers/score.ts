@@ -11,9 +11,9 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, normalize, relative, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { stockFolder } from "../server/pack.ts";
 import { ROOT, things } from "./list.ts";
@@ -21,8 +21,14 @@ import { ROOT, things } from "./list.ts";
 const PRODUCT = "Hyper MC server against vanilla's own code";
 const HERE = import.meta.dir, RECORDED = join(HERE, "recorded");
 const sha = (...parts: (string | Buffer)[]) => { const h = createHash("sha256"); for (const p of parts) h.update(p); return h.digest("hex").slice(0, 20); };
-const args = process.argv.slice(2), json = args.includes("--json"), wanted = args.filter((a) => !a.startsWith("--"));
-const DIR = join(process.env.NUMBERS_CACHE ?? join(homedir(), ".cache/mc-hyper/server-numbers"), sha(ROOT));
+const args = process.argv.slice(2), json = args.includes("--json");
+const onlyIdx = args.indexOf("--only"), onlyList = onlyIdx >= 0 && args[onlyIdx + 1] ? args[onlyIdx + 1]!.split(",").filter(Boolean) : [];
+const wanted = args.filter((a, i) => !a.startsWith("--") && (onlyIdx < 0 || i !== onlyIdx + 1));
+// Shared content-addressed caches live outside checkout-path hashing so worktrees and branch switches reuse builds and family scores.
+const CACHE_ROOT = process.env.NUMBERS_CACHE ?? join(homedir(), ".cache/mc-hyper/server-numbers");
+const BIN_DIR = join(CACHE_ROOT, "bins");
+const SCORE_DIR = join(CACHE_ROOT, "family-scores");
+const WORK = join(CACHE_ROOT, "work", sha(ROOT));
 
 function run(cmd: string[], cwd: string, patience: number): Promise<{ code: number | null; text: string }> {
   return new Promise((done) => {
@@ -35,19 +41,134 @@ function run(cmd: string[], cwd: string, patience: number): Promise<{ code: numb
   });
 }
 
-/** The answering program over these sources, built in a copy of them that only this checkout uses. */
-async function build(): Promise<string> {
-  const listed = (cwd: string) => spawnSync("git", ["ls-files", "-co", "--exclude-standard", "-z", "--", "blood-*", "workspace.blood", "package.lock"], { cwd, encoding: "utf8", maxBuffer: 1 << 28 }).stdout
-    .split("\0").filter((f) => /\.(blood|c|h|lock)$/.test(f) && existsSync(join(cwd, f)));
-  const sources = new Map(listed(ROOT).map((f) => [f, readFileSync(join(ROOT, f))]));
+/** Reachable workspace package directories starting from `entryPkg`, parsed from `package.blood` and `workspace.blood`. */
+function reachablePackages(root: string, entryPkg: string): string[] {
+  const wsPath = join(root, "workspace.blood");
+  const members = new Map<string, string>();
+  if (existsSync(wsPath)) {
+    const wsText = readFileSync(wsPath, "utf8");
+    for (const m of wsText.matchAll(/"([^"]+)"/g)) {
+      const dir = m[1]!;
+      const pkgFile = join(root, dir, "package.blood");
+      if (!existsSync(pkgFile)) continue;
+      const nameMatch = /name:\s*"([^"]+)"/.exec(readFileSync(pkgFile, "utf8"));
+      if (nameMatch) members.set(nameMatch[1]!, dir);
+    }
+  }
+  const seen = new Set<string>(), queue = [normalize(entryPkg)];
+  while (queue.length) {
+    const rel = queue.pop()!;
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    const pkgFile = join(root, rel, "package.blood");
+    if (!existsSync(pkgFile)) continue;
+    const text = readFileSync(pkgFile, "utf8");
+    // Strip test_deps block so test-only dependencies don't pull extra packages into the build key.
+    const body = text.replace(/test_deps:\s*\[[\s\S]*?\]/g, "");
+    for (const m of body.matchAll(/Dep\s*\{([^}]+)\}/g)) {
+      const dep = m[1]!;
+      const pathMatch = /path:\s*"([^"]+)"/.exec(dep);
+      if (pathMatch) {
+        const target = normalize(relative(root, resolve(root, rel, pathMatch[1]!))).replaceAll("\\", "/");
+        if (!seen.has(target)) queue.push(target);
+      } else if (!/source:\s*\.Blood\b/.test(dep)) {
+        const nameMatch = /name:\s*"([^"]+)"/.exec(dep);
+        const memberDir = nameMatch ? members.get(nameMatch[1]!) : undefined;
+        if (memberDir && !seen.has(memberDir)) queue.push(memberDir);
+      }
+    }
+  }
+  return [...seen].sort();
+}
+
+function pruneLru(dir: string, keep: number, pattern: RegExp) {
+  try {
+    const entries = readdirSync(dir)
+      .filter((f) => pattern.test(f))
+      .map((f) => ({ f, mtime: statSync(join(dir, f)).mtimeMs }))
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const e of entries.slice(keep)) rmSync(join(dir, e.f), { force: true });
+  } catch { /* best-effort */ }
+}
+
+type BuildInfo = {
+  binary: string;
+  coreHash: string;
+  familyFiles: Map<string, { hash: string; text: string; prefixes: string[]; deps: Set<string> }>;
+  wildcardFiles: string[];
+};
+
+/** Build a static dependency + route-prefix map across `answer/families/*.blood` so editing one family observer only invalidates affected families. */
+function analyzeFamilyFiles(dir: string): { files: BuildInfo["familyFiles"]; wildcards: string[] } {
+  const names = readdirSync(dir).filter((f) => f.endsWith(".blood")).sort();
+  const files: BuildInfo["familyFiles"] = new Map();
+  const exportsByFile = new Map<string, Set<string>>();
+  for (const file of names) {
+    const text = readFileSync(join(dir, file), "utf8");
+    const routeName = `route_${file.slice(0, -6)}`;
+    // Any `thing.starts_with("...")` or `thing == "..."` literal in the file indicates which recorded kinds it can answer.
+    const prefixes = new Set<string>();
+    for (const m of text.matchAll(/thing\.starts_with\("([^"]+)"\)/g)) prefixes.add(m[1]!);
+    for (const m of text.matchAll(/thing\s*(?:==|!=)\s*"([^"]+)"/g)) prefixes.add(m[1]!);
+    files.set(file, { hash: sha(text), text, prefixes: [...prefixes].sort(), deps: new Set([file]) });
+    // Non-`priv` declarations (other than `Asking.route_<name>`) may be called by sibling family files.
+    const ex = new Set<string>();
+    for (const m of text.matchAll(/^(?:pub\s+)?(?:fn|struct|enum|const)\s+(?:[A-Za-z0-9_]+\.)?([A-Za-z_][A-Za-z0-9_]*)/gm)) {
+      const sym = m[1]!;
+      if (sym !== routeName) ex.add(sym);
+    }
+    exportsByFile.set(file, ex);
+  }
+  // Direct cross-file dependencies between family files.
+  for (const [file, info] of files) {
+    for (const [other, syms] of exportsByFile) {
+      if (other === file || !syms.size) continue;
+      for (const sym of syms) {
+        if (new RegExp(`\\b${sym}\\b`).test(info.text)) { info.deps.add(other); break; }
+      }
+    }
+  }
+  // Transitive closure.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const info of files.values()) {
+      for (const dep of [...info.deps]) {
+        for (const t of files.get(dep)?.deps ?? []) {
+          if (!info.deps.has(t)) { info.deps.add(t); changed = true; }
+        }
+      }
+    }
+  }
+  const wildcards = [...files.entries()].filter(([, info]) => info.prefixes.length === 0).map(([f]) => f);
+  return { files, wildcards };
+}
+
+/** The answering program over these sources, built in a shared content-addressed cache scoped to `blood-server/app`'s dependencies. */
+async function build(): Promise<BuildInfo> {
+  const pkgDirs = reachablePackages(ROOT, "blood-server/app");
+  const isBuildFile = (f: string) => /\.(blood|c|h|lock)$/.test(f) && !/_tests?\.blood$/.test(f);
+  const listed = (cwd: string, paths: string[]) => spawnSync("git", ["ls-files", "-co", "--exclude-standard", "-z", "--", ...paths], { cwd, encoding: "utf8", maxBuffer: 1 << 28 }).stdout
+    .split("\0").filter((f) => f && isBuildFile(f) && existsSync(join(cwd, f)));
+  const serverFiles = listed(ROOT, [...pkgDirs, "workspace.blood", "package.lock"]);
+  const sources = new Map(serverFiles.map((f) => [f, readFileSync(join(ROOT, f))]));
+  // Scope the build copy's workspace.blood to reachable packages so unrelated members don't need to exist or invalidate builds.
+  const wsRaw = sources.get("workspace.blood")?.toString("utf8");
+  if (wsRaw) {
+    const memberBlock = pkgDirs.map((d) => `        "${d}",`).join("\n");
+    sources.set("workspace.blood", Buffer.from(wsRaw.replace(/members:\s*\[[\s\S]*?\]/, `members: [\n${memberBlock}\n    ]`)));
+  }
   // main.blood is the program; every other file answers for some families.
   for (const f of readdirSync(join(HERE, "answer"))) if (f.endsWith(".blood")) sources.set(f === "main.blood" ? "blood-server/app/main.blood" : `blood-server/mc-proto/asked_${f}`, readFileSync(join(HERE, "answer", f)));
+  // Core hash covers all reachable server packages + shared answer/*.blood (independent of individual answer/families/*.blood).
+  const coreHash = sha(...[...sources].sort((a, b) => (a[0] < b[0] ? -1 : 1)).flatMap(([f, text]) => [f, "\0", text]));
   // Blood collects files but cannot enumerate their functions. Assemble the dispatcher in the scorer's build copy.
-  const dir = join(HERE, "answer/families");
+  const famDir = join(HERE, "answer/families");
+  const { files: familyFiles, wildcards: wildcardFiles } = analyzeFamilyFiles(famDir);
   const calls: string[] = [];
-  for (const file of readdirSync(dir).filter((f) => f.endsWith(".blood")).sort()) {
+  for (const file of [...familyFiles.keys()].sort()) {
     const name = file.slice(0, -6);
-    sources.set(`blood-server/mc-proto/asked_family_${file}`, readFileSync(join(dir, file)));
+    sources.set(`blood-server/mc-proto/asked_family_${file}`, readFileSync(join(famDir, file)));
     calls.push(`    if a.route_${name}(mut host, mut slots, jar, mut out, thing) { return true }`);
   }
   sources.set("blood-server/mc-proto/asked_dispatch.blood", Buffer.from(`namespace mc_proto
@@ -59,25 +180,35 @@ ${calls.join("\n")}
 `));
   const blood = [join(homedir(), ".blood/bin/blood"), Bun.which("blood")].find((f) => f && existsSync(f));
   if (!blood) throw new Error("no blood compiler in ~/.blood/bin or on PATH");
-  const key = sha(...[...sources].sort((a, b) => (a[0] < b[0] ? -1 : 1)).flatMap(([f, text]) => [f, "\0", text])), binary = join(DIR, key);
-  if (existsSync(binary)) return binary;
-  const src = join(DIR, "src");
+  const key = sha(...[...sources].sort((a, b) => (a[0] < b[0] ? -1 : 1)).flatMap(([f, text]) => [f, "\0", text]));
+  mkdirSync(BIN_DIR, { recursive: true });
+  const binary = join(BIN_DIR, key);
+  if (existsSync(binary)) {
+    try { const now = new Date(); utimesSync(binary, now, now); } catch { /* ignore */ }
+    return { binary, coreHash, familyFiles, wildcardFiles };
+  }
+  const src = join(WORK, "src");
   mkdirSync(src, { recursive: true });
   if (!existsSync(join(src, ".git"))) spawnSync("git", ["init", "-q", src]);
-  for (const f of listed(src)) if (!sources.has(f)) rmSync(join(src, f));
+  for (const f of listed(src, ["blood-*", "workspace.blood", "package.lock"])) if (!sources.has(f)) rmSync(join(src, f));
   for (const [f, text] of sources) {
     const at = join(src, f);
     if (existsSync(at) && readFileSync(at).equals(text)) continue;
     mkdirSync(dirname(at), { recursive: true });
     writeFileSync(at, text);
   }
-  const fetched = await run([blood, "pkg", "fetch"], src, 120_000);
-  if (fetched.code !== 0) throw new Error(`the server's Blood packages do not arrive:\n${fetched.text.slice(-2000)}`);
-  const part = `${binary}.part`, r = await run([blood, "--db", join(DIR, "db"), "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", part], join(src, "blood-server/app"), 290_000);
+  const pkgStampFile = join(src, ".pkg-fetched");
+  const pkgStamp = sha(sources.get("package.lock") ?? "", "\0", sources.get("workspace.blood") ?? "");
+  if (!existsSync(pkgStampFile) || readFileSync(pkgStampFile, "utf8") !== pkgStamp) {
+    const fetched = await run([blood, "pkg", "fetch"], src, 120_000);
+    if (fetched.code !== 0) throw new Error(`the server's Blood packages do not arrive:\n${fetched.text.slice(-2000)}`);
+    writeFileSync(pkgStampFile, pkgStamp);
+  }
+  const part = `${binary}.${process.pid}.part`, r = await run([blood, "--db", join(WORK, "db"), "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", part], join(src, "blood-server/app"), 290_000);
   if (r.code !== 0 || !existsSync(part)) throw new Error(`the server does not build with the answering program (${r.code ?? "out of time"}):\n${r.text.slice(-4000)}`);
-  for (const f of readdirSync(DIR)) if (/^[0-9a-f]{20}$/.test(f)) rmSync(join(DIR, f));
   renameSync(part, binary);
-  return binary;
+  pruneLru(BIN_DIR, 8, /^[0-9a-f]{20}$/);
+  return { binary, coreHash, familyFiles, wildcardFiles };
 }
 
 type Wrong = { scene: string; asked: string; vanilla: string; ours: string };
@@ -92,12 +223,34 @@ function same(ours: string | undefined, vanilla: string): boolean {
   return rest(ours) === rest(vanilla);
 }
 
+/** Per-family content key: server core + only the `answer/families/*.blood` files that can handle this family's question kinds. */
+function familyCacheKey(info: BuildInfo, family: string, askedText: string, askedGz: Buffer, saidGz: Buffer, jarSig: string): string {
+  const kinds = new Set<string>();
+  for (const line of askedText.split("\n")) {
+    if (line[0] !== "Q") continue;
+    const end = line.indexOf(" ", 2), qAsked = line.slice(2, end < 0 ? undefined : end);
+    for (const thing of qAsked.split(/\+(?=[\w-]+\/)/)) {
+      const slash = thing.indexOf("/");
+      kinds.add(slash >= 0 ? thing.slice(0, slash + 1) : thing);
+    }
+  }
+  const relevant = new Set<string>(info.wildcardFiles);
+  for (const [file, meta] of info.familyFiles) {
+    if (meta.prefixes.some((p) => { for (const k of kinds) if (k.startsWith(p) || p.startsWith(k)) return true; return false; })) {
+      for (const dep of meta.deps) relevant.add(dep);
+    }
+  }
+  const famHashes = [...relevant].sort().flatMap((f) => [f, "\0", info.familyFiles.get(f)!.hash, "\0"]);
+  return sha(info.coreHash, "\0", ...famHashes, family, "\0", askedGz, "\0", saidGz, "\0", jarSig);
+}
+
 /** One family: vanilla's answers beside ours, by the thing asked about. A server that stops half way gets the rest wrong. */
-async function judge(binary: string, jar: string, family: string, out: Map<string, Result>) {
+async function judge(info: BuildInfo, jar: string, family: string, out: Map<string, Result>) {
   const askedGz = readFileSync(join(RECORDED, `${family}.asked.gz`)), saidGz = readFileSync(join(RECORDED, `${family}.said.gz`));
-  const jarStat = statSync(jar), cacheDir = join(DIR, "family-scores");
-  const cacheKey = sha(binary.split(/[\\/]/).at(-1) ?? binary, "\0", family, "\0", askedGz, "\0", saidGz, "\0", `${jarStat.size}:${jarStat.mtimeMs}`);
-  const cacheFile = join(cacheDir, `${cacheKey}.json`);
+  const jarStat = statSync(jar), jarSig = `${jarStat.size}:${jarStat.mtimeMs}`;
+  const questions = gunzipSync(askedGz), askedText = questions.toString();
+  const cacheKey = familyCacheKey(info, family, askedText, askedGz, saidGz, jarSig);
+  const cacheFile = join(SCORE_DIR, `${cacheKey}.json`);
   const merge = (entries: [string, Result][]) => {
     for (const [thing, r] of entries) {
       let t = out.get(thing);
@@ -114,16 +267,15 @@ async function judge(binary: string, jar: string, family: string, out: Map<strin
       return;
     } catch { /* corrupt cache entry; recompute */ }
   }
-  const asked = join(DIR, `${family}.asked`), said = join(DIR, `${family}.ours`);
-  const questions = gunzipSync(askedGz);
+  const asked = join(WORK, `${family}.asked`), said = join(WORK, `${family}.ours`);
   writeFileSync(asked, questions);
   rmSync(said, { force: true });
-  const r = await run([binary, jar, asked, said], DIR, 120_000);
+  const r = await run([info.binary, jar, asked, said], WORK, 120_000);
   if (r.code !== 0) console.error(`${family}: our server gave no answers (${r.code ?? "out of time"}) ${r.text.slice(-400)}`);
   const ours = existsSync(said) ? readFileSync(said, "utf8").split("\n") : [], vanilla = gunzipSync(saidGz).toString().split("\n");
   const local = new Map<string, Result>();
   let scene = "", n = 0;
-  for (const line of questions.toString().split("\n")) {
+  for (const line of askedText.split("\n")) {
     if (line[0] === "S") scene = line.slice(2);
     if (line[0] !== "Q") continue;
     const end = line.indexOf(" ", 2), qAsked = line.slice(2, end < 0 ? undefined : end).replaceAll("~", " "); // a space of a name is written so
@@ -140,7 +292,7 @@ async function judge(binary: string, jar: string, family: string, out: Map<strin
   const entries = [...local.entries()];
   merge(entries);
   if (r.code === 0 && !process.env.NUMBERS_NO_CACHE) {
-    mkdirSync(cacheDir, { recursive: true });
+    mkdirSync(SCORE_DIR, { recursive: true });
     const tmp = `${cacheFile}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(entries));
     renameSync(tmp, cacheFile);
@@ -148,11 +300,19 @@ async function judge(binary: string, jar: string, family: string, out: Map<strin
 }
 
 async function main() {
-  mkdirSync(DIR, { recursive: true });
-  const from = performance.now(), [binary, stock] = await Promise.all([build(), stockFolder()]), jar = join(stock, "versions/1.21.1/server-1.21.1.jar"), built = performance.now();
+  mkdirSync(WORK, { recursive: true });
+  const from = performance.now(), [info, stock] = await Promise.all([build(), stockFolder()]), jar = join(stock, "versions/1.21.1/server-1.21.1.jar"), built = performance.now();
   const out = new Map<string, Result>();
-  const families = readdirSync(RECORDED).filter((f) => f.endsWith(".asked.gz")).map((f) => f.slice(0, -9));
-  await Promise.all(families.map((f) => judge(binary, jar, f, out)));
+  const allFamilies = readdirSync(RECORDED).filter((f) => f.endsWith(".asked.gz")).map((f) => f.slice(0, -9));
+  const filtered = !json && (onlyList.length > 0 || wanted.length > 0);
+  const families = !filtered ? allFamilies : allFamilies.filter((f) => {
+    if (onlyList.length > 0 && onlyList.some((o) => f === o || f.startsWith(o) || o.startsWith(f))) return true;
+    const text = gunzipSync(readFileSync(join(RECORDED, `${f}.asked.gz`))).toString();
+    if (onlyList.length > 0 && onlyList.some((o) => text.includes(`Q ${o}/`) || text.includes(`Q ${o}-`))) return true;
+    if (wanted.length > 0 && wanted.some((w) => text.includes(w))) return true;
+    return false;
+  });
+  await Promise.all(families.map((f) => judge(info, jar, f, out)));
   // What vanilla never did anything about proves nothing, however right we are.
   for (const [t, r] of out) if (!r.stirred) out.delete(t);
   const list = things(), names = new Set(list.map((t) => `${t.kind}/${t.name}`));
@@ -182,11 +342,13 @@ async function main() {
     for (const [kind, k] of kinds) if (k.asked) console.log(`${kind.padEnd(28)} ${String(k.right).padStart(5)} right of ${String(k.asked).padStart(5)} asked of ${String(k.all).padStart(5)}`);
   }
   // What the last run in this checkout had otherwise is what the change between touched.
-  const last = join(DIR, "last.json"), before: Record<string, boolean> = existsSync(last) ? JSON.parse(readFileSync(last, "utf8")) : {};
-  const gained = [...out.keys()].filter((t) => features[t] && before[t] === false), lost = [...out.keys()].filter((t) => !features[t] && before[t]);
-  if (gained.length) console.log(`\nright since the last run: ${gained.length}: ${gained.slice(0, 30).join(", ")}`);
-  if (lost.length) console.log(`\nWRONG since the last run: ${lost.length}: ${lost.slice(0, 30).join(", ")}`);
-  writeFileSync(last, JSON.stringify(features));
+  if (!filtered) {
+    const last = join(WORK, "last.json"), before: Record<string, boolean> = existsSync(last) ? JSON.parse(readFileSync(last, "utf8")) : {};
+    const gained = [...out.keys()].filter((t) => features[t] && before[t] === false), lost = [...out.keys()].filter((t) => !features[t] && before[t]);
+    if (gained.length) console.log(`\nright since the last run: ${gained.length}: ${gained.slice(0, 30).join(", ")}`);
+    if (lost.length) console.log(`\nWRONG since the last run: ${lost.length}: ${lost.slice(0, 30).join(", ")}`);
+    writeFileSync(last, JSON.stringify(features));
+  }
   let answers = 0, right = 0;
   for (const r of out.values()) { answers += r.right + r.wrong; right += r.right; }
   console.log(`\n${matched} of ${list.length} things match vanilla's own code; ${out.size} have been asked about, ${right} of ${answers} answers right  (built in ${((built - from) / 1000).toFixed(1)} s, asked in ${((performance.now() - built) / 1000).toFixed(1)} s)`);
