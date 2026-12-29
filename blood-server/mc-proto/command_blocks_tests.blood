@@ -1,0 +1,87 @@
+namespace mc_proto
+
+test "scheduled command blocks follow arrows, test previous success and cannot stop a server" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        host.command_blocks = true
+        host.world_age = 10i64
+        let slots: Vec<SessionSlot> = []
+        let pos = mc_world.BlockPos { x: 7, y: 130, z: 6 }
+        let at = pos
+        let primary = shape_with(block_named("command_block"), "facing", "east")
+        let chain = with_flag(shape_with(block_named("chain_command_block"), "facing", "east"), "conditional", true)
+        for line in ["setblock ~ ~1 ~ stone", "setblock ~ ~1 ~ glass", "execute run stop", "setblock ~ ~1 ~ diamond_block"] {
+            let state = if at == pos { primary } else { chain }
+            let _ = try host.set_block(at, state)
+            let i = host.block_entities.ensure_at(at, .CommandBlock)
+            let tags = command_block_tags(anvil.NbtCompound.new())
+            tags.set("Command", nbt_word(line))
+            tags.set("auto", nbt_flag(true))
+            host.block_entities.entries[i].named = move tags
+            command_installed(mut host, at, state)
+            at = step(at, EAST)
+        }
+        assert host.tick_sched.len() == 1u64
+        host.world_age += 1i64
+        let _ = step_world_block_ticks(mut slots, mut host)
+        let second = step(pos, EAST)
+        let third = step(second, EAST)
+        assert get_block_or_air(host, step(pos, UP)) == block_named("stone")
+        assert get_block_or_air(host, step(second, UP)) == block_named("glass")
+        assert command_success(host, pos) == 1 && command_success(host, second) == 1
+        assert command_success(host, third) == 0 && !host.stop_requested
+        assert get_block_or_air(host, step(step(third, EAST), UP)) == mc_world.AIR_STATE
+        assert host.functions.block_name.is_none()
+        let _ = edit_command_block(mut host, DIM_OVERWORLD, pos, "execute as @a run setblock ~ ~1 ~ sand", 1, 5u8)
+        host.world_age += 1i64
+        let _ = step_world_block_ticks(mut slots, mut host)
+        assert command_success(host, pos) == 0
+        assert get_block_or_air(host, step(pos, UP)) == block_named("stone")
+        host.release()
+    }
+}
+
+test "command edits check the current operator and game mode before switching to repeat" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        host.local_only = false
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = .Play
+        slots[0].conn.game_mode = 1
+        let pos = mc_world.BlockPos { x: 4, y: 129, z: 4 }
+        let old = shape_with(block_named("command_block"), "facing", "west")
+        let _ = try host.set_block(pos, old)
+        let buf = std.bytes.Bytes.new()
+        buf.push_u64_be(pack_block_pos_1211(pos.x, pos.y, pos.z))
+        write_string(mut buf, "setblock ~ ~1 ~ gold_block")
+        write_varint(mut buf, 1)
+        buf.push_byte(4u8)
+        let actions: Vec<ClientAction> = []
+        let decoded = try handle_play(mut slots[0].conn, C2S_SET_COMMAND_BLOCK, buf.view_of(), mut actions, mut host)
+        assert decoded is .Ok(_)
+        assert actions.len() == 1u64
+        host.command_blocks = true
+        dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+        assert get_block_or_air(host, pos) == old
+        host.local_only = true
+        host.command_blocks = false
+        dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+        assert get_block_or_air(host, pos) == old
+        host.command_blocks = true
+        slots[0].conn.game_mode = 0
+        dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+        assert get_block_or_air(host, pos) == old
+        slots[0].conn.game_mode = 1
+        dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+        assert get_block_or_air(host, pos) == shape_with(block_named("repeating_command_block"), "facing", "west")
+        assert host.tick_sched.len() == 1u64
+        host.world_age += 1i64
+        let _ = step_world_block_ticks(mut slots, mut host)
+        assert get_block_or_air(host, step(pos, UP)) == block_named("gold_block")
+        let at = host.block_entities.ensure_at(pos, .CommandBlock)
+        assert !host.block_entities.entries[at].named.contains("LastOutput")
+        assert command_success(host, pos) == 1 && host.tick_sched.len() == 1u64
+        host.release()
+    }
+}

@@ -13,15 +13,21 @@ fn send_biome_changes(mut slots: Vec<SessionSlot>, dim: u8, changes: [(mc_world.
             if vec_contains_chunk(slots[who].conn.sent_chunks.view_of(), changes[i].0) { seen.push(i) }
         }
         if seen.is_empty() { continue }
-        let out = std.bytes.Bytes.new()
-        write_varint(mut out, seen.len().to_i32())
-        for i in seen.view_of() {
-            write_i64_be(mut out, chunk_long(changes[i].0))
-            write_varint(mut out, changes[i].1.len().to_i32())
-            out.push_bytes(changes[i].1.view_of())
-        }
-        send_packet(mut slots[who].conn, S2C_CHUNKS_BIOMES, out.view_of())
+        let body = encode_biome_changes(changes, seen.view_of())
+        send_packet(mut slots[who].conn, S2C_CHUNKS_BIOMES, body.view_of())
     }
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundChunksBiomesPacket.write
+fn encode_biome_changes(changes: [(mc_world.ChunkPos, Vec<u8>)], seen: [u64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, seen.len().to_i32())
+    for i in seen {
+        write_i64_be(mut out, chunk_long(changes[i].0))
+        write_varint(mut out, changes[i].1.len().to_i32())
+        out.push_bytes(changes[i].1.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn biome_number(text: str) -> Option<u8> {
