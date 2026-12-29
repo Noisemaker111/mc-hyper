@@ -16,7 +16,7 @@ javac -proc:none -d "$work" -cp "$classes" truth-pack/server-numbers/ask/*.java 
   java -Djava.io.tmpdir="$work" -cp "$classes" Brains "$out/brains_1211.blood"
   java -Djava.io.tmpdir="$work" --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes" EntityLifecycle "$out/entity_lifecycle_1211.blood"
 )
-(cd blood-server/mc-proto && blood test -k registered && blood test -k "single entity tick")
+blood test mc_proto -k registered -k "single entity tick"
 bun truth-pack/server-numbers/score.ts --json
 ```
 
