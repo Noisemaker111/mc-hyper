@@ -220,7 +220,7 @@ priv fn behavior_built(action: str) -> bool {
         "RamTarget" | "PrepareRamNearestTarget" | "LongJumpToRandomPos" |
         "FinishedDigging" | "Searching" | "FeelingHappy" | "Digging" | "Scenting" | "Sniffing" |
         "SetWardenLookTarget" | "WardenAi" | "TryToSniff" | "GoToTargetLocation" | "Roar" | "SonicBoom" | "Emerging" |
-        "VillageBoundRandomStroll" | "RandomSitting" |
+        "VillageBoundRandomStroll" | "RandomSitting" | "Croak" |
         "RunOne" | "GateBehavior" | "SetEntityLookTargetSometimes" | "SetEntityLookTarget" | "SetLookAndInteract" | "InteractWith" |
         "StartAttacking" | "StopAttackingIfTargetInvalid" | "SetWalkTargetFromAttackTargetIfTargetOutOfReach" | "SetWalkTargetAwayFrom" |
         "SetWalkTargetFromLookTarget" | "RandomStroll" | "BabyFollowAdult" | "BecomePassive" | "EraseMemoryIf" | "UpdateActivityFromSchedule" | "SetWalkTargetFromBlockMemory" | "ValidateNearbyPoi" => true,
@@ -830,9 +830,16 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         "FinishedDigging" | "Searching" | "FeelingHappy" | "Digging" | "Scenting" | "Sniffing" => {
             if n.action == "Digging" && m.brain.kind == "warden" {
                 if m.brain.known.contains("dig_cooldown") || m.brain.known.contains("attack_target") { return false }
+            } else if n.action == "Scenting" || n.action == "Sniffing" {
+                if host.mobs.mobs.view_of().age[mi] < 0 { return false }
+                m.brain.pose_change = "sniffing"
             } else {
                 return false
             }
+        },
+        "Croak" => {
+            if mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 || mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0 { return false }
+            m.brain.pose_change = "croaking"
         },
         "Roar" => {
             if !m.brain.known.contains("roar_target") { return false }
@@ -1143,6 +1150,12 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             m.brain.pose_ticks = 0
         }
         shed_scute(mut slots, mut host, mi)
+    }
+    if kind == "sniffer" && m.brain.pose_change == "sniffing" {
+        let mv_s = host.mobs.mobs.view_of()
+        if mv_s.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
+            play_named(mut slots, DIM_OVERWORLD, "entity.sniffer.sniffing", SOURCE_NEUTRAL, mv_s.x[mi], mv_s.y[mi], mv_s.z[mi], 1.0f32, 1.0f32, 0)
+        }
     }
     if m.brain.bed_change != 0 { village_sleep(mut slots, mut host, mi, mut m.brain) }
     if m.brain.gift is .Some(to) {

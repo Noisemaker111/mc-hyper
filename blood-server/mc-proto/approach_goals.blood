@@ -79,6 +79,7 @@ priv const TURTLE_TRAVEL: u8 = 98u8
 priv const RABBIT_GARDEN: u8 = 99u8
 priv const STRIDER_LAVA: u8 = 100u8
 priv const PUFFER_PUFF: u8 = 101u8
+priv const FOX_PERCH: u8 = 102u8
 
 priv fn approach_goal(class: str) -> u8 {
     match class {
@@ -160,6 +161,7 @@ priv fn approach_goal(class: str) -> u8 {
         "Rabbit$$RaidGardenGoal" => RABBIT_GARDEN,
         "Strider$$StriderGoToLavaGoal" => STRIDER_LAVA,
         "Pufferfish$$PufferfishPuffGoal" => PUFFER_PUFF,
+        "Fox$$PerchAndSearchGoal" => FOX_PERCH,
         _ => raider_goal(class),
     }
 }
@@ -647,6 +649,18 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     if g.sort == PUFFER_PUFF {
         return false
     }
+    if g.sort == FOX_PERCH {
+        let mv = host.mobs.mobs.view_of()
+        if mv.hurt_by[mi] != 0 || mv.on_ground[mi] == 0u8 || m.target != 0 || has_tag(host, mi, "Sleeping") { return false }
+        if !g.running {
+            if next_float(mut dice) >= 0.02f32 { return false }
+            flag(mut host, mi, "Sitting", true)
+            let eid = mv.id[mi]
+            host.mech.looks.insert(eid, look_from_tags(mv.kind[mi], mob_tags(host, mi), mut host.books))
+            g.left = 20 + java_next_int(mut dice, 40)
+        }
+        return g.left > 0
+    }
     if g.sort == CLIMB_SNOW { return climbs_snow(host, mi) }
     if g.sort == BUCK {
         let rider = rider_id(slots, host, m.id)
@@ -872,6 +886,10 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         if sighted_again(slots, host, g.seen) is .Some(at) {
             look_at(mut m, at.x, at.y + at.eyes, at.z, 10.0f32, m.max_pitch)
         }
+        return
+    }
+    if g.sort == FOX_PERCH {
+        g.left -= 1
         return
     }
     if g.sort == MOVE_VILLAGE || g.sort == SHOULDER || g.sort == CAT_RELAX || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT || g.sort == PANDA_BREED || g.sort == PANDA_AVOID || g.sort == PANDA_LIE || g.sort == PANDA_SNEEZE || g.sort == BEE_HIVE || g.sort == BEE_FLOWER || g.sort == WITHER_IDLE || g.sort == TRIDENT || g.sort == DROWNED_BEACH || g.sort == DROWNED_SWIM_UP || g.sort == CAST_SPELL || g.sort == WOLOLO || g.sort == BLINDNESS_SPELL || g.sort == TRADE_PLAYER || g.sort == SWIM_PLAYER || g.sort == ENDERMAN_LEAVE || g.sort == FOX_FACEPLANT || g.sort == FOX_STALK || g.sort == FOX_POUNCE || g.sort == FOX_SLEEP || g.sort == SILVERFISH_WAKE || g.sort == BREAK_DOOR || g.sort == OPEN_DOOR || g.sort == MOVE_TARGET || g.sort == EVOKER_SPELL || g.sort == GUARDIAN_BEAM || g.sort == BLAZE_ATTACK || g.sort == GHAST_FIREBALL || g.sort == BOW_ATTACK || g.sort == ENDERMAN_FREEZE || g.sort == DOLPHIN_TREASURE || g.sort == DOLPHIN_PLAY || g.sort == BEE_POLLINATE || g.sort == BEE_HIVE_GO || g.sort == BEE_CROP || g.sort == TRADER_WANDER || g.sort == PANDA_SIT || g.sort == PANDA_ROLL || g.sort == FOX_ITEMS || g.sort == FOX_BERRIES || g.sort == CROSSBOW_ATTACK || g.sort == SHULKER_ATTACK || g.sort == SHULKER_PEEK || g.sort == VEX_CHARGE || g.sort == PHANTOM_ATTACK || g.sort == TURTLE_EGG || g.sort == TURTLE_WATER || g.sort == TURTLE_HOME || g.sort == TURTLE_TRAVEL || g.sort == RABBIT_GARDEN || g.sort == STRIDER_LAVA || g.sort == PUFFER_PUFF { return }
