@@ -82,7 +82,7 @@ fn Asking.answer_villager(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
         out.push_str(asked_list(said))
         return
     }
-    let known: Vec<str> = ["getPlayerReputation", "onReputationEventFrom", "updateSpecialPrices", "shouldRestock", "restock", "gossip", "setLastHurtByMob", "canBreed", "eatAndDigestFood", "increaseMerchantCareer", "rewardTradeXp"]
+    let known: Vec<str> = ["getPlayerReputation", "onReputationEventFrom", "updateSpecialPrices", "shouldRestock", "restock", "gossip", "setLastHurtByMob", "canBreed", "eatAndDigestFood", "increaseMerchantCareer", "rewardTradeXp", "spawnGolemIfNeeded"]
     if !known.contains(asks) {
         out.push_byte(63u8)
         return
@@ -91,6 +91,38 @@ fn Asking.answer_villager(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
     a.asked_ground(mut host, "")
     asked_scene(mut host, mut slots, seed)
     host.mobs.next_entity_id = 1001
+    if asks == "spawnGolemIfNeeded" {
+        let n_v: i32 = made_int(asked_word(words, "villagers")).to_i32()
+        let want: i32 = made_int(asked_word(words, "want")).to_i32()
+        let slept: bool = asked_word(words, "slept") == "true"
+        let mi0: u64 = 0u64
+        for vi_i in 0i32..n_v {
+            let v_eid: i32 = asked_helper(mut host, "villager", vi_i.to_f64(), 0.0)
+            if host.mobs.find_index_by_id(v_eid) is .Some(vi) {
+                if vi_i == 0 { mi0 = vi }
+                if slept {
+                    brain_remember(mut host, vi, "minecraft:last_slept", anvil.NbtTag.Long { v: 900i64 }, 0i64)
+                    brain_remember(mut host, vi, "minecraft:last_worked_at_poi", anvil.NbtTag.Long { v: 900i64 }, 0i64)
+                }
+            }
+        }
+        host.dice = JavaRandom.from_long(seed)
+        keep_dice(mut host, mi0, JavaRandom.from_long(seed))
+        let before_g = asked_state(host, mi0)
+        let known_g: Set<i32> = Set.new()
+        let mv_kg = host.mobs.mobs.view_of()
+        for i in 0u64..host.mobs.len() {
+            if mv_kg.alive[i] != mc_tick.MOB_GONE { let _ = known_g.insert(mv_kg.id[i]) }
+        }
+        villager_spawn_golem_if_needed(mut host, mi0, 1000i64, want)
+        let seen_g: Map<str, str> = Map.new<str, str>()
+        asked_difference(before_g, asked_state(host, mi0), mut seen_g)
+        let born_g = command_born(host, known_g)
+        if !born_g.is_empty() { seen_g.insert("came", born_g) }
+        asked_clear(mut host, mut slots)
+        asked_say(seen_g, mut out)
+        return
+    }
     let low: i64 = seed ^ -913320236i64
     let about: [i32; 4] = [0, 7, (low >> 32i64).to_i32(), ((low << 32i64) >> 32i64).to_i32()]
     let uuid: Vec<u8> = []

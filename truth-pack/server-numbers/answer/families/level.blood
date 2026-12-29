@@ -163,7 +163,11 @@ priv fn level_act(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, w
             if what == "gone" { level_set(mut host, 1, 0, 0, block_named("stone")) }
         },
         "tickBlock" => {
-            if !ready { level_set(mut host, 1, 1, 0, if first == "stone_button" { shape_with(block_named(first), "powered", "true") } else { block_named(first) }); return .Some("") }
+            if !ready {
+                let st = if first == "stone_button" { shape_with(block_named(first), "powered", "true") } else { block_named(first) }
+                if first != "fire" || fire_can_stand(host, scene_at(1, 1, 0)) { level_set(mut host, 1, 1, 0, st) }
+                return .Some("")
+            }
             run_tick(mut slots, mut host, ScheduledBlockTick { trigger_tick: host.world_age, priority: 0i8, seq: 0u64, pos: scene_at(1, 1, 0), kind: if first == "fire" { TICK_KIND_FIRE } else { TICK_KIND_BLOCK }, dim: DIM_OVERWORLD, what: mc_world.state_block_idx(block_named(level_part(what, "asked"))).to_u32() })
         },
         "tickFluid" => {
@@ -649,6 +653,7 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     for i in 1u64..slots.len() { sent.push_bytes(slots[i].conn.tx.view_of()) }
     let heard = asked_messages(sent.view_of(), mut seen)
     let blasts: Vec<str> = []
+    let block_evs: Vec<str> = []
     let at_b: u64 = 0u64
     let sv = sent.view_of()
     while at_b < sv.len() {
@@ -660,11 +665,22 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
             let ev: i32 = ((sv[body].to_u32() << 24u32) | (sv[body + 1u64].to_u32() << 16u32) | (sv[body + 2u64].to_u32() << 8u32) | sv[body + 3u64].to_u32()).to_i32()
             let data: i32 = ((sv[body + 12u64].to_u32() << 24u32) | (sv[body + 13u64].to_u32() << 16u32) | (sv[body + 14u64].to_u32() << 8u32) | sv[body + 15u64].to_u32()).to_i32()
             blasts.push("event:$ev,$data")
+        } else if id == S2C_BLOCK_EVENT && body + 10u64 <= end {
+            let packed: u64 = 0u64
+            for bi in 0u64..8u64 { packed = (packed << 8u64) | sv[body + bi].to_u64() }
+            let bx: i32 = (packed.to_i64() >> 38i64).to_i32()
+            let bz: i32 = ((packed.to_i64() << 26i64) >> 38i64).to_i32()
+            let by: i32 = ((packed.to_i64() << 52i64) >> 52i64).to_i32()
+            let act_id: u8 = sv[body + 8u64]
+            let act_param: u8 = sv[body + 9u64]
+            block_evs.push("block:${bx - ASKED_X},${by - ASKED_Y},${bz - ASKED_Z},$act_id,$act_param")
         }
         at_b = end
     }
     let sounds = std.text.join(blasts, "+")
     if !heard.is_empty() && !sounds.is_empty() { heard = "$sounds+$heard" } else if heard.is_empty() { heard = sounds.clone() }
+    let bev = std.text.join(block_evs, "+")
+    if !heard.is_empty() && !bev.is_empty() { heard = "$heard+$bev" } else if heard.is_empty() { heard = bev.clone() }
     if !heard.is_empty() { seen.insert("heard", heard.clone()) }
     let now = asked_wearing(slots[1].conn, mut host.books)
     level_body(slots[1].conn, mut now)
@@ -674,7 +690,19 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     if !waits.is_empty() { seen.insert("waits", waits.replace(" ", "+")) }
     let diff = std.bytes.Bytes.new()
     a.changes(mut host, mut diff, false)
-    if diff.len() > 0u64 { seen.insert("blocks", (std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }).replace(" ", "+")) }
+    if diff.len() > 0u64 {
+        let raw_blocks = (std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }).split(" ")
+        let kept_b: Vec<str> = []
+        for b in raw_blocks.view_of() {
+            if b.is_empty() { continue }
+            if name == "tickChunk" {
+                let bp = b.split(",")
+                if bp.len() >= 2u64 && (std.num.parse_i64(bp[1u64]) catch { _ => 0i64 }) < -12i64 { continue }
+            }
+            kept_b.push(b.clone())
+        }
+        if !kept_b.is_empty() { seen.insert("blocks", std.text.join(kept_b, "+")) }
+    }
     level_land(mut host, "plains")
     asked_say(seen, mut out)
     asked_clear(mut host, mut slots)
