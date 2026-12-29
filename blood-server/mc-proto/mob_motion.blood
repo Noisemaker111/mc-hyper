@@ -26,10 +26,15 @@ fn walking_speed(mut host: WorldHost, mi: u64) -> f64 {
         slow.own_speed[mi] = own.to_f32()
     }
     let mv = host.mobs.mobs.view_of()
-    if mv.speed_scale[mi] != 1.0f32 {
-        return mob_attribute(mut host, mi, ATTR_MOVEMENT_SPEED)
+    let base: f64 = if mv.speed_scale[mi] != 1.0f32 {
+        mob_attribute(mut host, mi, ATTR_MOVEMENT_SPEED)
+    } else {
+        mv.own_speed[mi].to_f64() * mv.speed_scale[mi].to_f64()
     }
-    mv.own_speed[mi].to_f64() * mv.speed_scale[mi].to_f64()
+    if mc_tick.mob_kind_name(mv.kind[mi]) == "zombified_piglin" && mv.age[mi] >= 0 && tag_said(host, mi, "AngerTime") > 0i64 {
+        return base + 0.05
+    }
+    base
 }
 
 /// The pace a mob settles at on plain ground, in blocks a tick, going `pace` times its own speed.
@@ -236,6 +241,13 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
         for axis in 0u64..3u64 { v[axis] += want[axis] * shrink * grip.to_f64() }
     }
     let way: [f64; 3] = v
+    if contact && host.mech.mob_exposure[mi].snow_stuck {
+        way[0u64] *= 0.8999999761581421
+        way[1u64] *= 1.5
+        way[2u64] *= 0.8999999761581421
+        v = [0.0, 0.0, 0.0]
+        host.mech.mob_exposure[mi].snow_stuck = false
+    }
     // A dragon (or vex during tick) goes through what is in its way.
     let ghost: bool = name == "ender_dragon" || (contact && host.mech.mob_exposure[mi].no_physics)
     let step_up: f64 = mc_world.kind_attribute(mc_tick.mob_kind_entity_type(kind), ATTR_STEP_HEIGHT) ?? 0.6
@@ -263,6 +275,22 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     if std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5 { v[2u64] = 0.0 }
     if got[1u64] != way[1u64] { v[1u64] = if lands { mc_rules.landing_speed(landing_surface(state_around(host.books.pack.facts, under)), way[1u64], false, true) } else { 0.0 } }
     if lands && state_around(host.books.pack.facts, under) & FACT_SLIME != 0u16 { step_on_slime(mut v, false) }
+    let in_snow_after: bool = is_block(mob_block(host, x + got[0u64], y + got[1u64] + 0.001, z + got[2u64]), "powder_snow")
+    if contact {
+        if in_snow_after {
+            host.mech.mob_exposure[mi].snow_stuck = true
+            host.mech.mob_exposure[mi].in_powder_snow = true
+            if snow_walk && host.mech.mob_exposure[mi].climbs_snow {
+                v[1u64] = 0.2
+            }
+        }
+        host.mech.mob_exposure[mi].climbs_snow = false
+        if name == "spider" || name == "cave_spider" {
+            let was_climbing = host.mech.mob_exposure[mi].spider_climbing
+            host.mech.mob_exposure[mi].spider_climbing = bumped
+            if was_climbing && bumped { v[1u64] = 0.2 }
+        }
+    }
     if goes != COASTS {
         let keep: f64 = if swimming { 0.9 } else if wet { 0.800000011920929 } else if lava { 0.5 } else if goes == HOVERS { 0.91f32.to_f64() } else { hold.to_f64() }
         v[0u64] *= keep
