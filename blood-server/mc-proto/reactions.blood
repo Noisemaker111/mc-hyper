@@ -510,13 +510,23 @@ pub fn comparator_output(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
 /// How full the slots at `pos` are, and how many there are.
 ///
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.getRedstoneSignalFromContainer
-priv fn fullness(host: WorldHost, pos: mc_world.BlockPos) -> (f64, u64) {
-    let .Some(at) = host.block_entities.get_index(pos) else { return (0.0, 27u64) }
-    let filled: f64 = 0.0
-    for held in host.block_entities.entries[at].slots.view_of() {
-        if !held.is_empty() { filled += held.count.to_f64() / std.num.min(held.limit(), 99).to_f64() }
+priv fn fullness(host: WorldHost, pos: mc_world.BlockPos) -> (f32, u64) {
+    let .Some(at) = host.block_entities.get_index(pos) else { return (0.0f32, 27u64) }
+    let slots = host.block_entities.entries[at].slots.view_of()
+    (slot_fill(slots), slots.len())
+}
+
+priv fn slot_fill(slots: [ItemStack]) -> f32 {
+    let filled = 0.0f32
+    for held in slots {
+        if !held.is_empty() { filled += held.count.to_f32() / std.num.min(held.limit(), 99).to_f32() }
     }
-    (filled, host.block_entities.entries[at].slots.len())
+    filled
+}
+
+priv fn container_signal(filled: f32, slots: u64) -> i32 {
+    if filled <= 0.0f32 || slots == 0u64 { return 0 }
+    std.f64.floor((filled / slots.to_i32().to_f32() * 14.0f32).to_f64()).to_i32() + 1
 }
 
 /// How far through its book a lectern lies open: 1 at the first page, 15 at the last.
@@ -548,6 +558,7 @@ priv fn crafter_signal(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getAnalogOutputSignal
 priv fn analog_signal(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> i32 {
+    if update_kind(state) == ACTS_DETECTOR { return detector_signal(host, pos, state) }
     if update_kind(state) == ACTS_LECTERN { return if is_on(state, "has_book") { lectern_signal(host, pos) } else { 0 } }
     if update_kind(state) == ACTS_COMMAND { return command_success(host, pos) }
     if update_kind(state) == ACTS_JUKEBOX {
@@ -572,7 +583,7 @@ priv fn analog_signal(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> i3
             filled += more
             slots += others
         }
-        return if filled <= 0.0 { 0 } else { std.f64.floor(filled / slots.to_i64().to_f64() * 14.0).to_i32() + 1 }
+        return container_signal(filled, slots)
     }
     let name: str = mc_world.state_name(state)
     match name {

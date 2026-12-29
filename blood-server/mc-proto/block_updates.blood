@@ -189,7 +189,20 @@ priv fn hear(mut host: WorldHost, pos: mc_world.BlockPos, block: u32, from: mc_w
         return
     }
     if update_kind(state) != 0u16 { neighbor_changed(mut host, pos, state, block, from) }
-    else if block_entity_kind_for_state(state) is .Some(.Crafter) { crafter_hears(mut host, pos, state) }
+    else if block_entity_kind_for_state(state) is .Some(kind) {
+        if kind == .Crafter { crafter_hears(mut host, pos, state) }
+        if kind == .Structure { power_structure(mut host, pos) }
+    }
+}
+
+/// @derived net/minecraft/world/level/block/StructureBlock.neighborChanged
+priv fn power_structure(mut host: WorldHost, pos: mc_world.BlockPos) {
+    let on = has_signal(host, pos)
+    let i = host.block_entities.ensure_at(pos, .Structure)
+    if tag_is_on(host.block_entities.entries[i].named, "powered") == on { return }
+    host.block_entities.entries[i].named.set("powered", nbt_flag(on))
+    host.block_entities.entries[i].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
 }
 
 /// @derived net/minecraft/world/level/Level.neighborChanged

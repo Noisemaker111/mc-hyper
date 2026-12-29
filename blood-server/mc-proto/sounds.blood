@@ -214,6 +214,7 @@ priv fn lid_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) -> boo
     let .Some(at) = lid_at(host.lids.view_of(), host.tick_sched.dim, pos) else { return true }
     host.lids[at].swings = true
     host.lids[at].recheck = host.lids[at].viewers > 0
+    if block_number(state) == BLOCK_ID_BARREL { barrel_state(mut host, pos, state, host.lids[at].recheck) }
     if host.lids[at].recheck { tick_later(mut host, pos, state, LID_RECHECK_TICKS, 0i8) }
     true
 }
@@ -247,13 +248,18 @@ pub fn swing_lids(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     host.lids = move kept
 }
 
+/// @derived net/minecraft/world/level/block/entity/BarrelBlockEntity.updateBlockState
+priv fn barrel_state(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, open: bool) {
+    if is_on(state, "open") != open { let _ = put_state(mut host, pos, with_flag(state, "open", open), 3u32) }
+}
+
 /// A barrel shows it in its state.
 ///
 /// @derived net/minecraft/world/level/block/entity/BarrelBlockEntity.updateBlockState
 priv fn open_barrel(mut host: WorldHost, lid: Lid) {
     host.swap_dim(lid.dim)
     let state: u32 = get_block_or_air(host, lid.pos)
-    if block_number(state) == BLOCK_ID_BARREL { let _ = put_state(mut host, lid.pos, with_flag(state, "open", lid.viewers > 0), 3u32) }
+    if block_number(state) == BLOCK_ID_BARREL { barrel_state(mut host, lid.pos, state, lid.viewers > 0) }
     host.swap_dim(lid.dim)
 }
 
