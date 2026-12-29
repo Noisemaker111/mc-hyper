@@ -74,7 +74,8 @@ public class Spawns {
             EntityType<?> t = h.value();
             String name = h.key().location().getPath();
             int pt = placementCode(SpawnPlacements.getPlacementType(t));
-            mobRows.add(name + "|" + pt + "|" + t.getWidth() + "|" + t.getHeight() + "|" + (t.fireImmune() ? 1 : 0) + "|" + t.getCategory().getName());
+            var bb = t.getSpawnAABB(0, 0, 0);
+            mobRows.add(name + "|" + pt + "|" + (float) bb.getXsize() + "|" + (float) bb.getYsize() + "|" + (t.fireImmune() ? 1 : 0) + "|" + t.getCategory().getName());
         }
 
         String[] blockTags = {
