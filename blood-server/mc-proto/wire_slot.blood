@@ -93,7 +93,7 @@ priv fn read_nested_stack(buf: [u8], pos: u64, mut books: BookStore, depth: i32)
     }
     let (add_c, p3) = read_varint(buf, p2)?
     let (rem_c, cur) = read_varint(buf, p3)?
-    if add_c < 0 || rem_c < 0 || add_c > 32 || rem_c > 32 {
+    if add_c < 0 || rem_c < 0 || add_c > 256 || rem_c > 256 {
         fail WireError.InvalidData
     }
     for _ in 0i32..add_c {
@@ -124,32 +124,54 @@ priv fn read_nested_stack(buf: [u8], pos: u64, mut books: BookStore, depth: i32)
             // Modpacks have data-driven enchantment registries whose numeric IDs differ from vanilla's table;
             // keep the raw wire bytes in extras so the pack's own codec resolves and saves them.
             if books.extras.measuring { extras.push((comp_id, buf[from..cur].to_vec())) }
-        } else if read_book_component(buf, np1, comp_id, mut books, mut data)? is .Some(end) {
-            cur = end
-        } else if read_data_component(buf, np1, comp_id, mut data)? is .Some(end) {
-            cur = end
-            if books.extras.measuring && comp_id == COMPONENT_POTION_CONTENTS && data.potion == 0 {
-                extras.push((comp_id, buf[from..cur].to_vec()))
-            }
-        } else if comp_id == COMPONENT_CHARGED_PROJECTILES || comp_id == COMPONENT_CONTAINER {
-            let (held, end) = read_wire_contents(buf, np1, mut books, depth + 1)?
-            if books.extras.measuring && held.is_empty() {
-                extras.push((comp_id, buf[from..end].to_vec()))
-            } else if comp_id == COMPONENT_CHARGED_PROJECTILES {
-                books.load_shots(mut data, move held)
-            } else {
-                inside = held
-            }
-            cur = end
-        } else if books.extras.end_of(buf, from, np1, comp_id) is .Some(end) {
-            extras.push((comp_id, buf[from..end].to_vec()))
-            cur = end
-        } else if books.extras.measuring {
-            fail WireError.InvalidData
         } else {
-            // Best-effort skip unknown scalar component if ever sent
-            let (_v, np2) = read_varint(buf, np1)?
-            cur = np2
+            let before = data
+            let parsed: Option<u64> = if books.extras.measuring {
+                let book_try = try read_book_component(buf, np1, comp_id, mut books, mut data)
+                if book_try is .Ok(book_opt) && book_opt is .Some(end) {
+                    .Some(end)
+                } else if book_try is .Ok(_) {
+                    let data_try = try read_data_component(buf, np1, comp_id, mut data)
+                    if data_try is .Ok(data_opt) && data_opt is .Some(end) {
+                        .Some(end)
+                    } else {
+                        data = before
+                        .None
+                    }
+                } else {
+                    data = before
+                    .None
+                }
+            } else if read_book_component(buf, np1, comp_id, mut books, mut data)? is .Some(end) {
+                .Some(end)
+            } else {
+                read_data_component(buf, np1, comp_id, mut data)?
+            }
+            if parsed is .Some(end) {
+                cur = end
+                if books.extras.measuring && comp_id == COMPONENT_POTION_CONTENTS && data.potion == 0 {
+                    extras.push((comp_id, buf[from..cur].to_vec()))
+                }
+            } else if comp_id == COMPONENT_CHARGED_PROJECTILES || comp_id == COMPONENT_CONTAINER {
+                let (held, end) = read_wire_contents(buf, np1, mut books, depth + 1)?
+                if books.extras.measuring && held.is_empty() {
+                    extras.push((comp_id, buf[from..end].to_vec()))
+                } else if comp_id == COMPONENT_CHARGED_PROJECTILES {
+                    books.load_shots(mut data, move held)
+                } else {
+                    inside = held
+                }
+                cur = end
+            } else if books.extras.end_of(buf, from, np1, comp_id) is .Some(end) {
+                extras.push((comp_id, buf[from..end].to_vec()))
+                cur = end
+            } else if books.extras.measuring {
+                fail WireError.InvalidData
+            } else {
+                // Best-effort skip unknown scalar component if ever sent
+                let (_v, np2) = read_varint(buf, np1)?
+                cur = np2
+            }
         }
     }
     for _ in 0i32..rem_c {
