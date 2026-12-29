@@ -1,0 +1,86 @@
+namespace mc_proto
+
+test "command functions expand before executing and only explicit returns reach the caller" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.username = "Alex"
+        slots[0].conn.hotbar[0] = ItemStack.empty()
+        let cfg = ServerConfig.default()
+        assert host.functions.define("demo:grant", ["# Do it once", "give @s bread", "\u{24}give @s $(what)", "return 9", "stop", "give @s diamond"])
+        let _ = execute_admin_command(.Some(0u64), "function demo:grant {}", cfg, mut slots, mut host)
+        assert host.command_value == .Some(0)
+        assert slots[0].conn.hotbar[0].is_empty()
+        let _ = execute_admin_command(.Some(0u64), "function demo:grant {what:apple}", cfg, mut slots, mut host)
+        assert host.command_value == .Some(9)
+        assert item_name_1211(slots[0].conn.hotbar[0].item_id) == "bread"
+        assert !host.stop_requested
+        assert host.functions.define("demo:failed", ["return fail", "return 5"])
+        let _ = execute_admin_command(.Some(0u64), "execute unless function demo:failed run return 17", cfg, mut slots, mut host)
+        assert host.command_value == .Some(17)
+        assert host.functions.define("demo:first", ["return 3"])
+        assert host.functions.define("demo:last", ["return 4"])
+        assert host.functions.define("#demo:numbers", ["demo:first", "demo:last"])
+        let _ = execute_admin_command(.Some(0u64), "function #demo:numbers", cfg, mut slots, mut host)
+        assert host.command_value == .Some(7)
+        assert host.functions.define("demo:redirect", ["return run function #demo:numbers", "return 11"])
+        let _ = execute_admin_command(.Some(0u64), "function demo:redirect", cfg, mut slots, mut host)
+        assert host.command_value == .Some(3)
+        assert host.functions.define("demo:loop", ["function demo:loop"])
+        let _ = execute_admin_command(.Some(0u64), "function demo:loop", cfg, mut slots, mut host)
+        assert host.functions.depth == 0u64
+        host.release()
+    }
+}
+
+test "scheduled functions retain tick order and replace or clear through level data" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let cfg = ServerConfig.default()
+        assert host.functions.define("demo:a", ["data merge storage demo:counter {ran:1}"])
+        assert host.functions.define("#demo:group", ["demo:a"])
+        for cmd in ["schedule function demo:a 1d", "schedule function demo:a 5 append", "schedule function demo:a 5 append", "schedule function #demo:group 2s"] {
+            let (reply, _) = run_command(asker_of(slots, .None, host), cmd, cfg, mut slots, mut host)
+            assert !is_refused(reply)
+        }
+        assert host.functions.pending.len() == 3u64
+        let data = anvil.NbtCompound.new()
+        host.functions.save_timers(mut data)
+        host.functions.read_timers(data)
+        assert host.functions.pending[0] == (5i64, "demo:a")
+        assert host.functions.pending[1] == (40i64, "#demo:group")
+        let _ = execute_admin_command(.None, "schedule clear demo:a", cfg, mut slots, mut host)
+        assert host.command_value == .Some(2)
+        host.world_age = 40i64
+        step_functions(mut slots, mut host, true)
+        assert host.functions.pending.is_empty()
+        let saved = host.storage.read("", "demo:counter") ?? anvil.NbtCompound.new()
+        assert pd_int(saved, "ran") == .Some(1i64)
+        host.release()
+    }
+}
+
+test "an enabled pack loads nested functions and ordered tags before the first tick" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("w/datapacks/demo/data/tasks/function/deep")?
+            std.sys.Fs.make_dir_all("w/datapacks/demo/data/minecraft/tags/function")?
+            std.sys.write_text("w/datapacks/demo/data/tasks/function/deep/open.mcfunction", "data merge storage tasks:seen {opened:1}\n")?
+            std.sys.write_text("w/datapacks/demo/data/minecraft/tags/function/load.json", "{\"values\":[{\"id\":\"tasks:absent\",\"required\":false},\"tasks:deep/open\"]}")?
+            let host = WorldHost.generate(0, 1u64)
+            host.world_dir = "w"
+            let slots: Vec<SessionSlot> = []
+            let data = read_snbt("{DataPacks:{Enabled:[\"vanilla\",\"file/demo\"]}}") ?? anvil.NbtCompound.new()
+            load_functions(mut host, data)
+            assert host.functions.bodies.contains("tasks:deep/open")
+            assert host.functions.tags.contains("#minecraft:load")
+            step_functions(mut slots, mut host, false)
+            let saved = host.storage.read("w", "tasks:seen") ?? anvil.NbtCompound.new()
+            assert pd_int(saved, "opened") == .Some(1i64)
+            host.release()
+        }
+    }
+}
