@@ -21,6 +21,8 @@ pub struct GcState {
     /// Non-zero: collect every `stress`th safepoint (`--gc-stress N`).
     pub stress: u64
     pub tick: u64
+    /// Explicit collection requested (`Runtime.gc()`), without inflating `since`/`live_bytes`.
+    pub requested: bool
     /// Host code is running: what it allocates or receives from Java stays rooted until it returns.
     pub native: bool
     /// Objects only host code can see. `scanned` marks how far their container children have been rooted.
@@ -49,6 +51,7 @@ pub fn GcState.new() -> GcState {
         most: 0u64,
         stress: 0u64,
         tick: 0u64,
+        requested: false,
         native: false,
         roots: [],
         scanned: 0u64,
@@ -624,6 +627,7 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
     let live_bytes = std.u64.saturating_sub(state.heap.gc.live_bytes + state.heap.gc.since, died)
     state.heap.gc.live_objects = live
     state.heap.gc.since = 0u64
+    state.heap.gc.requested = false
     state.heap.gc.live_bytes = live_bytes
     let spare = std.num.min(live_bytes * 4u64, std.u64.saturating_sub(state.heap.gc.most / 2u64, live_bytes))
     // Waiting for the heap to double must not take it past its limit, as HotSpot collects instead of passing `-Xmx`.
@@ -640,7 +644,7 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
 @inline
 pub fn gc_safepoint(mut state: VmState, stack_top: u64, locals_top: u64) {
     // Java's `System.gc()` makes one due, whether or not they are also forced.
-    let due = state.heap.gc.since >= state.heap.gc.budget
+    let due = state.heap.gc.requested || state.heap.gc.since >= state.heap.gc.budget
     if state.heap.gc.stress != 0u64 {
         state.heap.gc.tick += 1u64
         if state.heap.gc.tick >= state.heap.gc.stress {
