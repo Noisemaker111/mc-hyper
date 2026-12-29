@@ -60,7 +60,7 @@ Builders' notes on what works and what is missing (not checked) are in [scoreboa
 | [`blood-overworld/`](blood-overworld/README.md) | The overworld exactly as 1.21.1 generates it: biomes, ground, surface, caves, ores, trees and plants, ice, coral, sculk, lush and dripstone caves, springs, lakes, geodes, dungeons, fossils, mineshafts, swamp huts, desert pyramids, jungle temples, buried treasure, igloos, shipwrecks, ocean ruins, ruined portals, villages, pillager outposts, ancient cities, trail ruins and trial chambers; strongholds, monuments and mansions next |
 | [`blood-refract/`](blood-refract/README.md) | Other client versions on the same port |
 | [`agent/`](agent/README.md) + [`blood-dropin/`](blood-dropin/README.md) | The drop-in: one jar for an existing Java modpack that hands hot spots to Blood. Five locked recorded sessions on a 66-mod ATM10 server pass 30 of 30 with identical packets and saved records as plain Java, beating plain Java on server-thread, start-up, and whole-process CPU ([published score](https://github.com/Noisemaker111/mc-hyper/blob/dropin-score/score.json), [`agent/session`](agent/session/README.md)); on normal threads with 20 players among 1,300 creatures the whole server process uses 1.43x to 1.96x less CPU; on the client three parts of a frame (1.6x to 21x) and Sodium's chunk meshing (2.3x) run in a real 30-mod client with 0 mismatches ([which](agent/README.md#on-the-client)), with client FPS not yet measured |
-| `crates/`, `native/`, `blood-spikes/`, `blood-mc-proto/` | Stopped or reference only. Add no features here |
+| `crates/`, `native/` | Stopped or reference only. Add no features here |
 
 ## Real 1:1 verification standard
 
