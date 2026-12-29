@@ -61,7 +61,8 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     if !thing.starts_with("goal/") { return false }
     let asked: str = thing[5u64..thing.len()].clone()
     let parts = asked.split("~")
-    if parts.len() != 4u64 { return false }
+    let is_brain: bool = parts.len() >= 5u64 && parts[1u64] == "brain"
+    if !is_brain && parts.len() != 4u64 { return false }
     let words: Vec<str> = []
     while a.more() {
         let w: str = a.word()
@@ -90,7 +91,14 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         tags.set("EggLayTime", anvil.NbtTag.Int { v: 6000 })
         be_as_tagged(mut host, mi, move tags)
     }
-    if !keep_one_goal(mut host, mi, priority, parts[3u64]) {
+    let kept: bool = if is_brain {
+        let desc_parts: Vec<str> = []
+        for pi in 4u64..parts.len() { desc_parts.push(parts[pi].clone()) }
+        keep_one_behavior(mut host, mi, priority, parts[3u64], std.text.join(desc_parts, " "))
+    } else {
+        keep_one_goal(mut host, mi, priority, parts[3u64])
+    }
+    if !kept {
         asked_clear(mut host, mut slots)
         return false
     }
@@ -117,7 +125,20 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     let snow_before: Option<u32> = .None
     for is in flags.view_of() {
         match is {
-            "" | "stared" | "others-young" | "owner-hits" | "owner-hit" | "trades" | "patrol" | "leashed" | "raid" | "raid-won" | "raid-banner" => {},
+            "" | "stared" | "others-young" | "owner-hits" | "owner-hit" | "trades" | "patrol" | "leashed" | "raid" | "raid-won" | "raid-banner" | "raided" | "raided-won" | "asleep" | "by-job" | "novice" => {},
+            "hero" => {
+                for eff_id in 0i32..39i32 {
+                    if plain_name(effect_name(eff_id)) == "hero_of_the_village" {
+                        slots[1].conn.effects.push(ActiveEffect { id: eff_id, amplifier: 0, ticks: 1000 })
+                        break
+                    }
+                }
+            },
+            "offhand-gold" => {
+                let tags = mob_tags(host, mi)
+                set_gear(mut tags, 1u64, one_item("gold_ingot"))
+                be_as_tagged(mut host, mi, move tags)
+            },
             "air" => {
                 if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].air = 20 }
             },
@@ -168,7 +189,11 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
                     mv_home.home_reach[mi] = 3
                 }
             },
-            "target" => { set_mob_target(mut host, mi, asked_first(host, slots, words)) },
+            "target" => {
+                let first_eid: i32 = asked_first(host, slots, words)
+                set_mob_target(mut host, mi, first_eid)
+                if is_brain { brain_remember_entity(mut host, mi, "attack_target", first_eid) }
+            },
             "night" => { night = true },
             "young" => { make_young(mut host, mi) },
             "love" => {
@@ -223,15 +248,46 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         asked_clear(mut host, mut slots)
         return false
     }
+    let mem_raw: str = asked_word(words, "memory")
+    if !mem_raw.is_empty() {
+        let toks = mem_raw.split(",")
+        let ti: u64 = 0u64
+        while ti < toks.len() {
+            let tok: str = toks[ti]
+            let colon: u64 = tok.find(":") catch { NotFound => { ti += 1u64; continue } }
+            let mkey: str = tok[0u64..colon].clone()
+            let mval: str = tok[colon + 1u64..tok.len()].clone()
+            if mval == "first" {
+                brain_remember_entity(mut host, mi, mkey, asked_first(host, slots, words))
+                ti += 1u64
+            } else if mval == "yes" {
+                brain_remember_int(mut host, mi, mkey, 1i64)
+                ti += 1u64
+            } else if ti + 2u64 < toks.len() && !toks[ti + 1u64].contains(":") && !toks[ti + 2u64].contains(":") {
+                let dx: i32 = (std.num.parse_i64(mval) catch { _ => 0i64 }).to_i32()
+                let dy: i32 = (std.num.parse_i64(toks[ti + 1u64]) catch { _ => 0i64 }).to_i32()
+                let dz: i32 = (std.num.parse_i64(toks[ti + 2u64]) catch { _ => 0i64 }).to_i32()
+                brain_remember_pos(mut host, mi, mkey, ASKED_X + dx, ASKED_Y + dy, ASKED_Z + dz)
+                ti += 3u64
+            } else {
+                let n: i64 = std.num.parse_i64(mval) catch { _ => 0i64 }
+                brain_remember_int(mut host, mi, mkey, n)
+                ti += 1u64
+            }
+        }
+    }
     keep_dice(mut host, mi, JavaRandom.from_long(seed))
     host.dice = JavaRandom.from_long(seed)
+    host.chance = JavaRandom.from_long(seed)
     let before = asked_state(host, mi)
     // Vanilla shows it alight only once it has ticked.
     if asked_word(words, "is").split(",").contains("fire") { let _ = before.remove("told.0") }
     let held: str = asked_target(host, slots, mi)
     for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
     let ran: Vec<bool> = []
-    for _ in 0i32..40i32 {
+    for tick in 1i32..41i32 {
+        host.world_age = 240000i64 + tick.to_i64()
+        if is_brain { step_brain(mut slots, mut host, mi) }
         let mv_tick = host.mobs.mobs.view_of_mut()
         mv_tick.lived[mi] += 1u32
         if mv_tick.hurt_cooldown[mi] > 0u8 { mv_tick.hurt_cooldown[mi] -= 1u8 }
