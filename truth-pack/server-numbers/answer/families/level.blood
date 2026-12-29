@@ -425,6 +425,66 @@ priv fn level_ended(mut host: WorldHost, mut slots: Vec<SessionSlot>, what: str,
             }
             return .Some(yes_no(angry_at(host, mi, slots[1].conn.uuid.view_of())))
         },
+        "a_dead_one's_pearl_flies_on" => {
+            if !ready {
+                slots[1].conn.health = 0.0f32
+                slots[1].conn.is_dead = true
+                let pearl_id: i32 = mc_world.entity_number("ender_pearl") ?? -1
+                host.mech.arrows.push(ArrowEntity {
+                    entity_id: 1002,
+                    dim: DIM_OVERWORLD,
+                    owner: slots[1].conn.entity_id,
+                    x: ASKED_X.to_f64() + 2.5,
+                    y: ASKED_Y.to_f64(),
+                    z: ASKED_Z.to_f64() + 0.5,
+                    vx: 0.0, vy: 0.0, vz: 0.0,
+                    age_ticks: 0u16,
+                    active: true,
+                    thrown: pearl_id,
+                    item_id: item_id_1211("ender_pearl") ?? 0,
+                })
+                return .Some("")
+            }
+            step_arrows(mut slots, mut host)
+            let gone: bool = host.mech.arrows.is_empty() || !host.mech.arrows[0u64].active
+            return .Some(yes_no(gone))
+        },
+        "a_spectator_is_passed_over" => {
+            if !ready { slots[1].conn.game_mode = 3; return .Some("") }
+            return .Some(yes_no(skip_chunk_player(host, slots[1].conn)))
+        },
+        "whom_a_piglin_hates_dies" => {
+            if !ready {
+                let z: u64 = level_mob(mut host, "zombified_piglin", 2.0, 0.0)
+                set_mob_tag(mut host, z, "AngryAt", anvil.NbtTag.IntArray { items: uuid_ints(slots[1].conn.uuid.view_of()) })
+                set_mob_tag(mut host, z, "AngerTime", anvil.NbtTag.Int { v: 200 })
+                return .Some("")
+            }
+            neutral_player_died(mut host, mi, slots[1].conn)
+            return .Some("${pd_int(mob_tags(host, mi), "AngerTime") ?? 0i64}")
+        },
+        "a_sheep_eats_grass" => {
+            if !ready {
+                level_set(mut host, 2, -1, 0, block_named("grass_block"))
+                let _ = level_mob(mut host, "sheep", 2.0, 0.0)
+                return .Some("")
+            }
+            eat_grass(mut slots, mut host, mi)
+        },
+        "a_command_block_runs_before_an_operator" => {
+            let pos = scene_at(1, 0, 0)
+            if !ready {
+                level_set(mut host, 1, 0, 0, block_named("command_block"))
+                host.command_blocks = true
+                let ci = host.block_entities.ensure_at(pos, .CommandBlock)
+                let tags = command_block_tags(anvil.NbtCompound.new())
+                tags.set("Command", nbt_word("time set 5"))
+                host.block_entities.entries[ci].named = move tags
+                return .Some("")
+            }
+            let ok: bool = if host.block_entities.get_index(pos) is .Some(bi) { perform_block(mut slots, mut host, pos, bi) } else { false }
+            return .Some("${yes_no(ok)},${command_success(host, pos)}")
+        },
         "a_newcomer's_place_is_found" => {
             if !ready {
                 host.spawn_x = ASKED_X.to_f64()
@@ -532,10 +592,24 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
         let _ = known.insert(mv.id[i])
         if mv.alive[i] != mc_tick.MOB_GONE { before_mobs.push((mv.id[i], mc_tick.mob_kind_name(mv.kind[i]))) }
     }
+    let before_arrows: Vec<(i32, str)> = []
+    for arr in host.mech.arrows.view_of() {
+        if arr.active { before_arrows.push((arr.entity_id, shot_name(arr))) }
+    }
     let answer: Option<str> = if words.contains("asked=what") { level_words(mut host, mut slots, name) } else if ruled { level_ruled(mut host, mut slots, name, what, true) } else { level_act(mut host, mut slots, name, what, true) }
     let .Some(told) = answer else { level_land(mut host, "plains"); a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
     let seen: Map<str, str> = Map.new<str, str>()
     if !told.is_empty() { seen.insert("answer", told.clone()) }
+    if what == "a_command_block_runs_before_an_operator" {
+        let pos = scene_at(1, 0, 0)
+        if host.block_entities.get_index(pos) is .Some(bi) {
+            for e in host.block_entities.entries[bi].named.entries.view_of() {
+                if e.name == "Command" || e.name == "LastExecution" || e.name == "LastOutput" || e.name == "SuccessCount" {
+                    asked_flat_one("at:1,0,0.${e.name}", e.tag, mut seen)
+                }
+            }
+        }
+    }
     asked_difference(world, level_sky(host), mut seen)
     // How dark the sky is kept to be changes when it is counted again, not with the hour.
     if name == "updateSkyBrightness" && told != "0" { seen.insert("world.dim", told.clone()) }
@@ -549,6 +623,13 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
             if mv_after.id[i] == mid_id && mv_after.alive[i] != mc_tick.MOB_GONE { still = true; break }
         }
         if !still { went.push(mname.clone()) }
+    }
+    for (aid, aname) in before_arrows.view_of() {
+        let still: bool = false
+        for arr in host.mech.arrows.view_of() {
+            if arr.entity_id == aid && arr.active { still = true; break }
+        }
+        if !still { went.push(aname.clone()) }
     }
     if !went.is_empty() {
         went.sort()

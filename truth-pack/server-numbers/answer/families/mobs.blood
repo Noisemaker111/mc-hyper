@@ -849,7 +849,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     came.sort()
     if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
     send_world_notes(mut slots, mut host)
-    let heard: str = if ticking || asks == "performRangedAttack" || asks == "customServerAiStep" { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
+    let heard: str = if ticking || asks == "performRangedAttack" || asks == "customServerAiStep" || asks == "rideTick" { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
     if !heard.is_empty() { seen.insert("heard", heard) }
     if (asks == "interact" || asks == "mobInteract") && seen.contains("removed") { seen.insert("removed", "discarded") }
     if (asks == "interact" || asks == "mobInteract") && slots[1].conn.seated_on == eid { seen.insert("carries", "player") }
@@ -976,6 +976,8 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
         if mv.health[mi] != 1.0f32 { out.insert("told.9", asked_number(mv.health[mi].to_f64())) }
         if mv.alive[mi] == mc_tick.MOB_DYING { out.insert("told.6", "dying") }
         if mv.hurt_by[mi] >= 900000 { out.insert("hurt-by", "player") } else if mv.hurt_by[mi] != 0 && host.mobs.find_index_by_id(mv.hurt_by[mi]) is .Some(by) { out.insert("hurt-by", mc_tick.mob_kind_name(mv.kind[by])) }
+        let tgt: i32 = mob_target(host, mi)
+        if tgt >= 900000 { out.insert("target", "player") } else if tgt != 0 && host.mobs.find_index_by_id(tgt) is .Some(ti) { out.insert("target", mc_tick.mob_kind_name(mv.kind[ti])) }
     }
     out
 }
@@ -1153,6 +1155,7 @@ fn Asking.asked_ground(mut a: Asking, mut host: WorldHost, place: str) needs { s
             Shared.with_mutex(bucket.handle) { mut r => let _ = r.insert_chunk(move chunk) }
             bucket.release()
         } }
+        host.chunk_cache.clear()
     }
     for p in a.laid.keys_view() { let _ = try host.set_block(p, mc_world.AIR_STATE) }
     a.laid = Map.new<mc_world.BlockPos, u32>()
