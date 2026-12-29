@@ -117,7 +117,21 @@ priv fn asked_breaks(id: i32) -> str {
     std.text.join(said, " ")
 }
 
-fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+priv fn mace_snap(c: ConnState, mut books: BookStore) -> Map<str, str> {
+    let m = asked_wearing(c, mut books)
+    let saved = player_tags(c, anvil.NbtCompound.new(), mut books)
+    for k in ["FallDistance", "spawn_extra_particles_on_fall", "current_impulse_context_reset_grace_time", "ignore_fall_damage_from_current_explosion", "current_explosion_impact_pos"] {
+        if saved.get_view(k) is .Some(t) { asked_flat_one(k.clone(), t, mut m) }
+    }
+    for i in 0u64..3u64 { m.insert("Motion.$i", asked_number(c.speed[i])) }
+    m
+}
+
+priv fn bundle_fmt(s: ItemStack, extras: ItemExtras) -> str {
+    if s.is_empty() { "empty" } else { asked_stack(s, extras).replace("minecraft:", "") }
+}
+
+fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let cut: u64 = thing.find("/") catch { NotFound => return }
     let asks: str = thing[0u64..cut].clone()
     let name: str = thing[cut + 1u64..thing.len()].clone()
@@ -190,15 +204,139 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         } else { out.push_byte(63u8); return }
     } else if asks == "item-canAttackBlock" {
         seen.insert("answer", yes_no(may_attack_block(id, mode)))
+    } else if asks == "item-mineBlock" {
+        let bname = asked_word(words, "block")
+        let .Some(bstate) = mc_world.block_default_state("minecraft:$bname") else { out.push_byte(63u8); return }
+        slots[1].conn.game_mode = 0
+        slots[1].conn.held_slot = 0i16
+        for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
+        slots[1].conn.hotbar[0u64] = st
+        let before = asked_wearing(slots[1].conn, mut host.books)
+        let ok = mine_with(mut slots[1].conn, st, bstate, seed.to_u64().to_u32().to_i32(), host.books)
+        seen.insert("answer", yes_no(ok))
+        asked_difference(before, asked_wearing(slots[1].conn, mut host.books), mut seen)
+    } else if asks == "item-getAttackDamageBonus" {
+        let held_spec = asked_word(words, "held")
+        let weapon = if !held_spec.is_empty() { asked_item(held_spec) } else { st }
+        let fell = (std.num.parse_f64(asked_word(words, "fell")) catch { _ => 0.0 }).to_f32()
+        slots[1].conn.x = ASKED_X.to_f64() + 0.5
+        slots[1].conn.y = ASKED_Y.to_f64()
+        slots[1].conn.z = ASKED_Z.to_f64() + 0.5
+        slots[1].conn.fall_distance = fell
+        slots[1].conn.held_slot = 0i16
+        slots[1].conn.hotbar[0u64] = weapon
+        let ctx = LootContext {
+            rng: JavaRandom.from_long(seed),
+            tool: weapon,
+            weapon,
+            by_player: true,
+            direct: true,
+        }
+        let bonus = item_attack_bonus(slots[1].conn, host.loot, mut ctx)
+        seen.insert("answer", asked_number(bonus.to_f64()))
     } else if asks == "item-hurtEnemy" {
-        // It says it struck where a blow wears it.
-        seen.insert("answer", yes_no(attack_wear(st) > 0))
+        if name == "mace" {
+            let fell = (std.num.parse_f64(asked_word(words, "fell")) catch { _ => 0.0 }).to_f32()
+            let whom = asked_word(words, "whom")
+            slots[1].conn.x = ASKED_X.to_f64() + 0.5
+            slots[1].conn.y = ASKED_Y.to_f64()
+            slots[1].conn.z = ASKED_Z.to_f64() + 0.5
+            slots[1].conn.on_ground = fell == 0.0f32
+            slots[1].conn.fall_distance = fell
+            slots[1].conn.held_slot = 0i16
+            slots[1].conn.hotbar[0u64] = st
+            let target_eid: i32 = if whom == "player" {
+                slots[0].conn.x = ASKED_X.to_f64() + 0.5
+                slots[0].conn.y = ASKED_Y.to_f64()
+                slots[0].conn.z = ASKED_Z.to_f64() + 0.5
+                slots[0].conn.on_ground = true
+                slots[0].conn.entity_id
+            } else {
+                let tid = asked_helper(mut host, whom, 0.0, 0.0)
+                if host.mobs.find_index_by_id(tid) is .Some(mi) { let mv = host.mobs.mobs.view_of_mut(); mv.on_ground[mi] = 1u8 }
+                tid
+            }
+            let before = mace_snap(slots[1].conn, mut host.books)
+            slots[0].conn.tx.clear()
+            host.updates.notes.clear()
+            let ok = weapon_hit(mut slots, mut host, 1u64, target_eid)
+            seen.insert("answer", yes_no(ok))
+            asked_difference(before, mace_snap(slots[1].conn, mut host.books), mut seen)
+            send_world_notes(mut slots, mut host)
+            let heard = heard_at_block(slots[0].conn.tx.view_of())
+            if !heard.is_empty() { seen.insert("heard", heard) }
+            asked_clear(mut host, mut slots)
+        } else {
+            // It says it struck where a blow wears it.
+            seen.insert("answer", yes_no(attack_wear(st) > 0))
+        }
     } else if asks == "item-postHurtEnemy" {
         slots[1].conn.game_mode = 0
         slots[1].conn.held_slot = 0i16
+        for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
         slots[1].conn.hotbar[0u64] = st
-        wear_held(mut slots[1].conn, attack_wear(st), seed.to_u64().to_u32().to_i32(), host.books)
-        if slots[1].conn.hotbar[0u64].data.damage != 0 { seen.insert("Inventory.0.components.damage", "${slots[1].conn.hotbar[0u64].data.damage}") }
+        if name == "mace" {
+            let fell = (std.num.parse_f64(asked_word(words, "fell")) catch { _ => 0.0 }).to_f32()
+            slots[1].conn.fall_distance = fell
+            let before = asked_wearing(slots[1].conn, mut host.books)
+            spend_weapon(mut slots, 1u64, .None, 1001, mut host)
+            asked_difference(before, asked_wearing(slots[1].conn, mut host.books), mut seen)
+        } else {
+            wear_held(mut slots[1].conn, attack_wear(st), seed.to_u64().to_u32().to_i32(), host.books)
+            if slots[1].conn.hotbar[0u64].data.damage != 0 { seen.insert("Inventory.0.components.damage", "${slots[1].conn.hotbar[0u64].data.damage}") }
+        }
+    } else if asks == "item-overrideStackedOnOther" || asks == "item-overrideOtherStackedOnMe" {
+        let onto = asks == "item-overrideStackedOnOther"
+        let right = asked_word(words, "click") == "right"
+        let with = asked_word(words, "with")
+        if holds { st = pack_bundle(mut host.books, st, [stack_named("stone", 40)]) }
+        let other = if with == "nothing" || with.is_empty() { ItemStack.empty() } else if item_id_1211(with) is .Some(oid) { ItemStack { item_id: oid, count: std.num.min(30, item_max_stack(oid)) } } else { out.push_byte(63u8); return }
+        let slot = if onto { other } else { st }
+        let cursor = if onto { st } else { other }
+        for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
+        slots[1].conn.hotbar[0u64] = if onto { cursor } else { slot }
+        slots[1].conn.personal = JavaRandom.from_long(seed)
+        let before = asked_wearing(slots[1].conn, mut host.books)
+        slots[0].conn.tx.clear()
+        host.updates.notes.clear()
+        let ok = bundle_click(mut host, mut slots[1].conn, mut slot, mut cursor, mc_rules.MenuLayout { kind: 0, first: 1u64, slots: 1u64 }, 0u64, right)
+        slots[1].conn.hotbar[0u64] = if onto { cursor } else { slot }
+        seen.insert("answer", "${yes_no(ok)},slot:${bundle_fmt(slot, host.books.extras)},cursor:${bundle_fmt(cursor, host.books.extras)}")
+        asked_difference(before, asked_wearing(slots[1].conn, mut host.books), mut seen)
+        send_world_notes(mut slots, mut host)
+        let heard = heard_at_block(slots[0].conn.tx.view_of())
+        if !heard.is_empty() { seen.insert("heard", heard) }
+    } else if asks == "item-inventoryTick" {
+        for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
+        slots[1].conn.held_slot = 0i16
+        if name == "compass" {
+            let mid = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+            st.data.extra = with_tracker(mut host.books, 0, compass_target(dim_resource_name(DIM_OVERWORLD), mid))
+            slots[1].conn.hotbar[0u64] = st
+            let before = asked_wearing(slots[1].conn, mut host.books)
+            step_compasses(mut slots, mut host)
+            asked_difference(before, asked_wearing(slots[1].conn, mut host.books), mut seen)
+        } else if name == "filled_map" {
+            host.block_entities.maps = MapStore {}
+            st = host.block_entities.maps.chart(DIM_OVERWORLD, ASKED_X, ASKED_Z)
+            slots[1].conn.hotbar[0u64] = st
+            let before = asked_wearing(slots[1].conn, mut host.books)
+            send_held_maps(mut slots, host.block_entities.maps)
+            asked_difference(before, asked_wearing(slots[1].conn, mut host.books), mut seen)
+        } else { out.push_byte(63u8); return }
+    } else if asks == "item-onCraftedPostProcess" && name == "filled_map" {
+        for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
+        host.block_entities.maps = MapStore {}
+        st = host.block_entities.maps.chart(DIM_OVERWORLD, ASKED_X, ASKED_Z)
+        st.data.map_post = if asked_word(words, "does") == "lock" { MAP_POST_LOCK } else { MAP_POST_SCALE }
+        slots[1].conn.hotbar[0u64] = st
+        let before = asked_wearing(slots[1].conn, mut host.books)
+        host.block_entities.maps.finish(mut st)
+        slots[1].conn.hotbar[0u64] = st
+        asked_difference(before, asked_wearing(slots[1].conn, mut host.books), mut seen)
+        if host.block_entities.maps.maps.get_view(st.data.map_id - 1) is .Some(m) {
+            seen.insert("answer", "scale=${m.scale},locked=${yes_no(m.locked)}")
+        }
     } else if asks == "item-interactLivingEntity" {
         let target = asked_helper(mut host, asked_word(words, "whom"), 0.0, 1.5)
         let .Some(mi) = host.mobs.find_index_by_id(target) else { asked_clear(mut host, mut slots); out.push_byte(63u8); return }
@@ -278,7 +416,7 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
 }
 
 fn Asking.route_items(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
-    if thing.starts_with("item-asProjectile/") || thing.starts_with("item-releaseUsing/") || thing.starts_with("item-onUseTick/") || thing.starts_with("item-interactLivingEntity/") || thing.starts_with("item/") || thing.starts_with("item-use/") || thing.starts_with("item-getUseDuration/") || thing.starts_with("item-finishUsingItem/") || thing.starts_with("item-canAttackBlock/") || thing.starts_with("item-hurtEnemy/") || thing.starts_with("item-postHurtEnemy/") || thing.starts_with("item-onDestroyed/") || thing.starts_with("item-updateCustomBlockEntityTag/") {
+    if thing.starts_with("item-asProjectile/") || thing.starts_with("item-releaseUsing/") || thing.starts_with("item-onUseTick/") || thing.starts_with("item-interactLivingEntity/") || thing.starts_with("item/") || thing.starts_with("item-use/") || thing.starts_with("item-getUseDuration/") || thing.starts_with("item-finishUsingItem/") || thing.starts_with("item-canAttackBlock/") || thing.starts_with("item-hurtEnemy/") || thing.starts_with("item-postHurtEnemy/") || thing.starts_with("item-onDestroyed/") || thing.starts_with("item-updateCustomBlockEntityTag/") || thing.starts_with("item-mineBlock/") || thing.starts_with("item-getAttackDamageBonus/") || thing.starts_with("item-overrideStackedOnOther/") || thing.starts_with("item-overrideOtherStackedOnMe/") || thing.starts_with("item-inventoryTick/") || thing.starts_with("item-onCraftedPostProcess/") {
         if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
         let _ = host.know_advancements()
         a.answer_item(mut host, mut slots, mut out, thing)
@@ -296,6 +434,7 @@ priv fn water_use(id: i32) -> bool {
 /// Watch the returned bucket separately from the original stack. Item.use runs
 /// before the caller replaces an emptied hand with the returned stack.
 fn Asking.water_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, seed: i64, id: i32, words: Vec<str>, mut seen: Map<str, str>) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    host.tick_sched = BlockTickScheduler.new()
     let held = ItemStack { item_id: id, count: std.num.min(3, item_max_stack(id)) }
     slots[1].conn.x = ASKED_X.to_f64() + 0.5
     slots[1].conn.personal = JavaRandom.from_long(seed)

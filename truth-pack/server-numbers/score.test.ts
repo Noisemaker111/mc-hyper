@@ -1,8 +1,9 @@
 import { test, expect } from "bun:test";
 import { join } from "node:path";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
-import { analyzeFamilyFiles, familyCacheKey } from "./score";
+import { tmpdir } from "node:os";
+import { analyzeFamilyFiles, familyCacheKey, publishOnce } from "./score";
 
 test("touches invalidates when the player setup called by the dynamic body route changes", () => {
   const familyFiles = analyzeFamilyFiles(join(import.meta.dir, "answer/families"));
@@ -16,4 +17,30 @@ test("touches invalidates when the player setup called by the dynamic body route
   expect(key()).not.toBe(before);
   player.hash = saved;
   expect(key()).toBe(before);
+});
+
+test("two scorers share one compilation and a failure releases the store", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "number-build-"));
+  const binary = join(dir, "ready");
+  try {
+    await expect(publishOnce(dir, binary, async () => { throw new Error("build failed"); })).rejects.toThrow("build failed");
+    const code = `
+      import { publishOnce } from "./score.ts";
+      import { appendFileSync, writeFileSync } from "node:fs";
+      const work = process.env.PROOF_WORK;
+      await publishOnce(work, work + "/ready", async () => {
+        appendFileSync(work + "/calls", "compile");
+        await Bun.sleep(100);
+        writeFileSync(work + "/ready", "finished");
+      });
+    `;
+    const run = () => Bun.spawn([process.execPath, "-e", code], {
+      cwd: import.meta.dir, env: { ...process.env, PROOF_WORK: dir }, windowsHide: true,
+    }).exited;
+    expect(await Promise.all([run(), run()])).toEqual([0, 0]);
+    expect(readFileSync(join(dir, "calls"), "utf8")).toBe("compile");
+    expect(readFileSync(binary, "utf8")).toBe("finished");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
