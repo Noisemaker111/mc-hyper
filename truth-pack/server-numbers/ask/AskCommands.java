@@ -13,6 +13,8 @@ import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.*;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.storage.loot.LootTable;
 import net.minecraft.server.*;
 import net.minecraft.server.level.*;
 import net.minecraft.world.Difficulty;
@@ -381,6 +383,19 @@ final class AskCommands {
         for (String run : filled(way, tails)) ask(way, run);
     }
 
+    /** A valid table with no pools clears occupied slots when a count is given. A missing table cannot. */
+    static void emptyTables() throws Exception {
+        var data = Vanilla.server.reloadableRegistries();
+        var way = "loot replace block <targetPos> <slot> <count> loot <loot_table>";
+        for (var id : new TreeSet<>(data.getKeys(Registries.LOOT_TABLE))) {
+            var table = data.getLootTable(ResourceKey.create(Registries.LOOT_TABLE, id));
+            if (!((List<?>) Vanilla.get(LootTable.class, table, "pools")).isEmpty()) continue;
+            for (int n : List.of(1, 2)) {
+                AskCommands.ask(way + "+loot-table/" + id.getPath(), "loot replace block " + AskCommands.CHEST + " container.0 " + n + " loot " + id);
+            }
+        }
+    }
+
     /** Keeps how the world is, to put it back so. */
     static void start() throws Exception {
         rules = level.getGameRules().createTag(); border = new CompoundTag(); level.getWorldBorder().createSettings().write(border); packs = List.copyOf(server.getPackRepository().getSelectedIds());
@@ -404,7 +419,8 @@ final class AskCommands {
         undo();
         // Vanilla writes each command down in its log, which takes longer than the command.
         var quiet = org.apache.logging.log4j.Level.OFF; org.apache.logging.log4j.core.config.Configurator.setRootLevel(quiet);
-        walk(server.getCommands().getDispatcher().getRoot(), "", List.of());
+        if (!family.equals("commands-empty")) walk(server.getCommands().getDispatcher().getRoot(), "", List.of());
+        if (family.equals("commands-empty") || family.equals("commands") && only == null) emptyTables();
         org.apache.logging.log4j.core.config.Configurator.setRootLevel(org.apache.logging.log4j.Level.INFO);
         fails.removeAll(works);
         System.out.println("no value for: " + unknown);
