@@ -648,6 +648,64 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             asked_say(seen, mut out)
             return true
         }
+        if asks == "addAdditionalSaveData" || asks == "readAdditionalSaveData" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            a.asked_ground(mut host, asked_word(words, "in"))
+            asked_scene(mut host, mut slots, seed)
+            slots[1].conn.game_mode = 0
+            slots[1].conn.health = 20.0f32
+            slots[1].conn.food = 20
+            slots[1].conn.saturation = 5.0f32
+            slots[1].conn.exhaustion = 0.0f32
+            slots[1].conn.food_ticks = 0u32
+            slots[1].conn.absorption = 0.0f32
+            slots[1].conn.hurt_cooldown = 0u8
+            slots[1].conn.xp_level = 0
+            slots[1].conn.xp_total = 0
+            slots[1].conn.xp_progress = 0.0f32
+            slots[1].conn.score = 0
+            slots[1].conn.held_slot = 0u8
+            slots[1].conn.enchant_seed = 0
+            slots[1].conn.dimension = DIM_OVERWORLD
+            slots[1].conn.warnings = WardenWarnings {}
+            slots[1].conn.last_death = .None
+            slots[1].conn.respawn_pos = .None
+            slots[1].conn.effects.clear()
+            slots[1].conn.armor = [ItemStack.empty(), ItemStack.empty(), ItemStack.empty(), ItemStack.empty()]
+            if asked_word(words, "armour") == "1" {
+                let boots = asked_item("golden_boots")
+                if enchantment_name_to_id("feather_falling") is .Some(ff) { set_enchants(mut boots.data, [ItemEnchantment { id: ff, level: 4 }]) }
+                let chest = asked_item("diamond_chestplate")
+                if enchantment_name_to_id("protection") is .Some(pr) { set_enchants(mut chest.data, [ItemEnchantment { id: pr, level: 4 }]) }
+                slots[1].conn.armor = [asked_item("iron_helmet"), chest, asked_item("iron_leggings"), boots]
+            }
+            if asks == "readAdditionalSaveData" && slots[1].conn.enchant_seed == 0 {
+                let r = JavaRandom.from_long(77i64)
+                slots[1].conn.enchant_seed = next_bits(mut r, 32u64).to_u32().to_i32()
+            }
+            let saved = player_tags(slots[1].conn, anvil.NbtCompound.new(), mut host.books)
+            let seen: Map<str, str> = Map.new<str, str>()
+            asked_flat("", saved, mut seen)
+            for gone in ["Pos.0", "Pos.1", "Pos.2", "Rotation.0", "Rotation.1", "Fire", "Air", "FallDistance", "TicksFrozen"] {
+                let _ = seen.remove(gone)
+            }
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
+        if asks == "tick" {
+            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+            let in_kind: str = asked_word(words, "in")
+            a.asked_ground(mut host, in_kind)
+            asked_scene(mut host, mut slots, seed)
+            slots[1].conn.warden_ticks_since_warning = 0
+            player_tick(mut slots, 1u64, host)
+            let seen: Map<str, str> = Map.new<str, str>()
+            seen.insert("warden_spawn_tracker.ticks_since_last_warning", "${slots[1].conn.warden_ticks_since_warning}")
+            asked_clear(mut host, mut slots)
+            asked_say(seen, mut out)
+            return true
+        }
     }
     let .Some(kind) = mc_tick.parse_mob_kind(name) else { return false }
     let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
