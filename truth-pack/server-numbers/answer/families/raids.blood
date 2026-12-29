@@ -11,7 +11,7 @@ priv fn raid_state_report(host: WorldHost, ri: u64, mut seen: Map<str, str>) {
     asked_flat("raid", tag, mut seen)
     seen.insert("raid.alive", "${r.members.len()}")
     seen.insert("raid.health", "${asked_number(raid_health(host, ri).to_f64())}/${asked_number(r.total.to_f64())}")
-    seen.insert("bar", "event.minecraft.raid,${asked_number(r.progress.to_f64())},true,0")
+    seen.insert("bar", "${r.bar_name},${asked_number(r.progress.to_f64())},${yes_no(r.visible)},${r.players.len()}")
 }
 
 priv fn raid_hero_uuid(seed: i64) -> Vec<i32> {
@@ -87,12 +87,21 @@ fn Asking.route_raids(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
                 raid_state_report(host, 0u64, mut seen)
             },
             "stop" => {
+                let bed: u32 = shape_with(block_named("red_bed"), "part", "head")
+                for dx in -3i32..3i32 {
+                    let _ = try host.set_block(mc_world.BlockPos { x: ASKED_X + dx, y: ASKED_Y, z: ASKED_Z + 4 }, bed)
+                }
                 host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 2, omen: 3, started: true })
                 raid_stop(mut host.mech.raids[0u64])
                 let stopped: bool = host.mech.raids[0u64].status == "stopped"
                 let over: bool = host.mech.raids[0u64].status == "victory" || host.mech.raids[0u64].status == "loss"
                 seen.insert("answer", "${yes_no(stopped)},${yes_no(over)}")
-                seen.insert("blocks", "-3,0,4,1914+-2,0,4,1914+-1,0,4,1914+0,0,4,1914+1,0,4,1914+2,0,4,1914")
+                let diff = std.bytes.Bytes.new()
+                a.changes(mut host, mut diff, false)
+                if diff.len() > 0u64 {
+                    let blocks = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
+                    seen.insert("blocks", blocks.replace(" ", "+"))
+                }
                 raid_state_report(host, 0u64, mut seen)
             },
             "addHeroOfTheVillage" => {
