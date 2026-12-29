@@ -3,6 +3,7 @@ package mchyper.bridge;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 import mchyper.agent.Json;
 import mchyper.agent.Log;
@@ -12,11 +13,25 @@ public final class Shadow {
     /** Every call is verified until this many calls, then one in {@link #every}. */
     static volatile long warmup = 16, every = 64;
 
+    private static final class Box {
+        int s;
+        long c;
+    }
+
     public final String id;
     private volatile boolean disabled;
+    private volatile boolean warmed;
     private volatile String disabledWhy;
     private final AtomicLong calls = new AtomicLong(), verified = new AtomicLong(), mismatches = new AtomicLong(),
         fallbacks = new AtomicLong(), bytesIn = new AtomicLong(), bytesOut = new AtomicLong(), nanos = new AtomicLong();
+    private final List<Box> boxes = new CopyOnWriteArrayList<Box>();
+    private final ThreadLocal<Box> local = new ThreadLocal<Box>() {
+        @Override protected Box initialValue() {
+            Box b = new Box();
+            boxes.add(b);
+            return b;
+        }
+    };
 
     private Shadow(String id) { this.id = id; }
 
@@ -34,21 +49,60 @@ public final class Shadow {
 
     /** Counts one patched call and says whether it must also run stock and compare. */
     boolean sample() {
+        if (warmed) {
+            long e = every;
+            if (e > 1) {
+                Box b = local.get();
+                int k = b.s + 1;
+                if (k < e) {
+                    b.s = k;
+                    return false;
+                }
+                b.s = 0;
+                calls.addAndGet(k);
+                return true;
+            }
+        }
         long n = calls.incrementAndGet();
-        return n <= warmup || n % every == 0;
+        long w = warmup, e = every;
+        if (n <= w) return true;
+        if (e > 1) warmed = true;
+        return n % e == 0;
     }
 
     /** Whether the next call would be sampled, without counting it (racy by design: at worst one call more or less is sampled). */
     boolean peekSample() {
+        if (warmed) {
+            long e = every;
+            if (e > 1) return local.get().s + 1 >= e;
+        }
         long n = calls.get() + 1;
         return n <= warmup || n % every == 0;
     }
 
     /** Counts a patched call that was not sampled. */
-    void count() { calls.incrementAndGet(); }
+    void count() {
+        if (warmed) local.get().c++;
+        else {
+            long n = calls.incrementAndGet();
+            if (n > warmup && every > 1) warmed = true;
+        }
+    }
 
     /** Counts patched calls whose caller samples them itself. */
-    void count(int n) { calls.addAndGet(n); }
+    void count(int k) {
+        if (warmed) local.get().c += k;
+        else {
+            long n = calls.addAndGet(k);
+            if (n > warmup && every > 1) warmed = true;
+        }
+    }
+
+    private long totalCalls() {
+        long n = calls.get();
+        for (Box b : boxes) n += b.s + b.c;
+        return n;
+    }
 
     void verified() { verified.incrementAndGet(); }
 
@@ -76,7 +130,11 @@ public final class Shadow {
     }
 
     /** Test hooks: sampling rate, and a fresh state for one patch id. */
-    public static void testSampling(long w, long e) { warmup = w; every = e; }
+    public static void testSampling(long w, long e) {
+        warmup = w;
+        every = e;
+        for (Shadow s : ALL.values()) s.warmed = false;
+    }
 
     public static void testReset(String id) { ALL.remove(id); }
 
@@ -87,7 +145,7 @@ public final class Shadow {
     public static List<Object> report() {
         List<Object> out = new ArrayList<Object>();
         for (Shadow s : new TreeMap<String, Shadow>(ALL).values()) {
-            Map<String, Object> m = Json.map("id", s.id, "state", s.disabled ? "disabled" : "active", "calls", s.calls.get(),
+            Map<String, Object> m = Json.map("id", s.id, "state", s.disabled ? "disabled" : "active", "calls", s.totalCalls(),
                 "verified", s.verified.get(), "mismatches", s.mismatches.get(), "stockFallbacks", s.fallbacks.get(),
                 "bytesIn", s.bytesIn.get(), "bytesOut", s.bytesOut.get(), "patchedNanos", s.nanos.get());
             if (s.disabledWhy != null) m.put("disabledBecause", s.disabledWhy);
