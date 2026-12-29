@@ -205,7 +205,7 @@ jobs:
           if-no-files-found: warn
   publish:
     needs: [build, score]
-    if: always() && needs.score.result != 'skipped'
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.score.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -267,17 +267,20 @@ jobs:
           path: .runs/cached/machines.json
           key: atm10-answers-machines-none
           restore-keys: atm10-answers-machines-
-      - name: Merge cached unchanged shards beneath fresh artifacts
+      - id: merge
+        name: Merge cached unchanged shards beneath fresh artifacts
         run: |
           bun -e '
-          import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+          import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
           import { join } from "node:path";
           const parts = process.env.RUNNER_TEMP + "/parts";
           mkdirSync(parts, { recursive: true });
-          for (const name of ["blocks-0", "blocks-1", "blocks-2", "items-creatures-network", "dimensions-commands", "crafting-cooking", "recipes", "machines"]) {
+          const shards = ["blocks-0", "blocks-1", "blocks-2", "items-creatures-network", "dimensions-commands", "crafting-cooking", "recipes", "machines"];
+          const missing: string[] = [];
+          for (const name of shards) {
             if (existsSync(join(parts, `atm10-ours-${name}`, "ours.json"))) continue;
             const kept = join(".runs", "cached", `${name}.json`);
-            if (!existsSync(kept)) continue;
+            if (!existsSync(kept)) { missing.push(name); continue; }
             const data = JSON.parse(readFileSync(kept, "utf8"));
             const dir = join(parts, `00-cached-${name}`);
             mkdirSync(dir, { recursive: true });
@@ -285,11 +288,13 @@ jobs:
             writeFileSync(join(dir, "stops.json"), JSON.stringify(data.stops ?? []));
             console.log(`Reused cached shard ${name}: ${(data.ours ?? []).length} answers`);
           }
+          if (missing.length) console.log(`Incomplete shard set, skipping atm10-list publish; missing: ${missing.join(", ")}`);
+          appendFileSync(process.env.GITHUB_OUTPUT!, `complete=${missing.length === 0}\n`);
           '
       - name: Judge the parts together
         run: bun truth-pack/atm10/score.ts --join "$RUNNER_TEMP/parts" --out "$RUNNER_TEMP/out"
       - name: Publish trunk's score
-        if: github.ref_name == 'hyper-v1'
+        if: github.ref_name == 'hyper-v1' && steps.merge.outputs.complete == 'true'
         run: |
           cd "$RUNNER_TEMP/out"
           git init -q -b atm10-list . && git add . && git -c user.name=atm10 -c user.email=atm10@localhost commit -qm "ATM10 score at ${GITHUB_SHA::9}"
