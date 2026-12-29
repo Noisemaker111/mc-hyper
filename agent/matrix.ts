@@ -104,6 +104,7 @@ function logErrors(log: string): string[] {
         .replace(/^\[[^\]]*\]\s*/, "")
         .replace(/\[\d\d:\d\d:\d\d[^\]]*\]/g, "")
         .replace(/\d{2}:\d\d:\d\d/g, "")
+        .replace(/\b(Worker-Main|modloading-worker|Thread|pool-\d+-thread|ForkJoinPool[\w.-]*worker)-\d+/gi, "$1-*")
         .replace(/@[0-9a-f]{4,}/g, "@*")
         .replace(/\b\d{3,}\b/g, "#")
         .trim(),
@@ -112,19 +113,23 @@ function logErrors(log: string): string[] {
   return [...out].sort();
 }
 
-function countMismatches(manifest: any): number {
-  if (!manifest || typeof manifest !== "object") return 0;
+function collectMismatches(manifest: any): { total: number; details: string[] } {
+  if (!manifest || typeof manifest !== "object") return { total: 0, details: [] };
   let total = 0;
-  const walk = (v: any) => {
+  const details: string[] = [];
+  const walk = (v: any, path: string) => {
     if (!v || typeof v !== "object") return;
-    if (Array.isArray(v)) { for (const x of v) walk(x); return; }
+    if (Array.isArray(v)) { v.forEach((x, i) => walk(x, `${path}[${i}]`)); return; }
     for (const [k, val] of Object.entries(v)) {
-      if ((k === "mismatches" || k === "mismatch") && typeof val === "number") total += val;
-      else walk(val);
+      const next = path ? `${path}.${k}` : k;
+      if ((k === "mismatches" || k === "mismatch") && typeof val === "number") {
+        total += val;
+        if (val > 0) details.push(`${next}=${val}`);
+      } else walk(val, next);
     }
   };
-  walk(manifest);
-  return total;
+  walk(manifest, "");
+  return { total, details };
 }
 
 interface SideRun {
@@ -140,6 +145,7 @@ interface SideRun {
   notRunning: string | null;
   engineOff: string | null;
   mismatches: number;
+  mismatchDetails?: string[];
   errors: string[];
   error?: string;
 }
@@ -352,6 +358,7 @@ async function runOnce(name: string, spec: TargetSpec, base: PreparedBase, mode:
     const mfPath = join(dir, "mc-hyper", "manifest.json");
     const manifest = existsSync(mfPath) ? JSON.parse(readFileSync(mfPath, "utf8")) : null;
 
+    const mismatchInfo = collectMismatches(manifest);
     if (!started && !error) error = `server exited (code ${exitCode}) before Done`;
     return {
       modCount,
@@ -367,7 +374,8 @@ async function runOnce(name: string, spec: TargetSpec, base: PreparedBase, mode:
         startedFrom: startedMatch ? startedMatch[1].trim() : null,
         notRunning: notRunningMatch ? notRunningMatch[0].trim() : null,
         engineOff: engineOffMatch ? engineOffMatch[0].trim() : null,
-        mismatches: countMismatches(manifest),
+        mismatches: mismatchInfo.total,
+        ...(mismatchInfo.details.length && { mismatchDetails: mismatchInfo.details }),
         errors: logErrors(log),
         ...(error && { error }),
       },
@@ -508,7 +516,10 @@ if (cmd === "check") {
   if (dropin.engineOff) reasons.push(dropin.engineOff);
   if (!attached && !dropin.notRunning && !dropin.engineOff) reasons.push("did not self-attach from mods/ (no [mc-hyper] started from line)");
   if (newErrors.length) reasons.push(`${newErrors.length} new log error(s)`);
-  if (dropin.mismatches > 0) reasons.push(`${dropin.mismatches} shadow mismatch(es)`);
+  if (dropin.mismatches > 0) {
+    const detail = dropin.mismatchDetails?.length ? ` (${dropin.mismatchDetails.slice(0, 5).join(", ")})` : "";
+    reasons.push(`${dropin.mismatches} shadow mismatch(es)${detail}`);
+  }
 
   const result: CheckResult = {
     kind: "check",
