@@ -139,7 +139,6 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         }
     }
     let night = false
-    let snow_before: Option<u32> = .None
     for is in flags.view_of() {
         match is {
             "" | "others-young" | "owner-hits" | "owner-hit" => {},
@@ -246,7 +245,6 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
             },
             "snowed" => {
                 let origin = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
-                snow_before = .Some(get_block_or_air(host, origin))
                 let _ = try host.set_block(origin, block_named("powder_snow"))
             },
             "rain" => {
@@ -424,7 +422,8 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     host.world_age = 240000i64
     host.day_time = if night { 18000i64 } else { 1000i64 }
     if !known {
-        if snow_before is .Some(prev) { let _ = try host.set_block(mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, prev) }
+        let discard = std.bytes.Bytes.new()
+        a.changes(mut host, mut discard, false)
         asked_clear(mut host, mut slots)
         return false
     }
@@ -524,7 +523,12 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     seen.insert("looks", "${asked_number(std.f32.to_f64(head))},${asked_number(std.f32.to_f64(host.mobs.mobs.view_of().pitch[mi]))}")
     let heard: str = asked_heard(slots[0].conn.tx.view_of())
     if !heard.is_empty() { seen.insert("heard", heard) }
-    if snow_before is .Some(prev) { let _ = try host.set_block(mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, prev) }
+    let diff = std.bytes.Bytes.new()
+    a.changes(mut host, mut diff, false)
+    if diff.len() > 0u64 {
+        let blocks: str = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
+        seen.insert("blocks", blocks.replace(" ", "+"))
+    }
     asked_clear(mut host, mut slots)
     host.mech.minds = []
     asked_say(seen, mut out)
