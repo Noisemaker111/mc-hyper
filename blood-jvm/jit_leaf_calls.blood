@@ -15,6 +15,7 @@ priv fn jit_leaf_calls(leaf: u32) -> bool {
         || leaf == LEAF_CHECK_INDEX || leaf == LEAF_CHECK_FROM_TO || leaf == LEAF_CHECK_FROM_SIZE || leaf == LEAF_TABLE_SIZE_FOR
         || leaf == LEAF_CURRENT_THREAD || leaf == LEAF_ARRAYCOPY || leaf == LEAF_CAS_INT || leaf == LEAF_CAS_LONG || leaf == LEAF_CAS_REF || leaf == LEAF_COPY_BYTES
         || leaf == LEAF_GET_REF_ORDERED || leaf == LEAF_PUT_ORDERED || leaf == LEAF_GET_FIELD || leaf == LEAF_STRING_VALUE_OF
+        || leaf == LEAF_GET_BYTE || leaf == LEAF_GET_SHORT || (leaf >= LEAF_GET_BOOL && leaf <= LEAF_PUT_LONG_ABS)
 }
 
 /// Link the leaf call site at `site` for the operands below `sp`: the method it selects for an instance receiver
@@ -52,9 +53,36 @@ priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp
         return true
     }
     if leaf == LEAF_GET_REF_ORDERED || leaf == LEAF_PUT_ORDERED || leaf == LEAF_GET_FIELD {
-        // `int` and `long` writes share the leaf; only a reference's has a stub.
         if leaf == LEAF_PUT_ORDERED && !name.starts_with("putReference") { return false }
         jit_put_way(vm, site.cell, way, jit_stub(vm, if leaf == LEAF_PUT_ORDERED { STUB_PUT_REF } else { STUB_GET_REF }), key_class.to_u64())
+        return true
+    }
+    if leaf == LEAF_GET_BYTE || leaf == LEAF_GET_SHORT || (leaf >= LEAF_GET_BOOL && leaf <= LEAF_PUT_LONG_ABS) {
+        let stub = match leaf {
+            LEAF_GET_BYTE => STUB_GET_BYTE
+            LEAF_GET_BOOL => STUB_GET_BOOL
+            LEAF_GET_SHORT => STUB_GET_SHORT
+            LEAF_GET_CHAR => STUB_GET_CHAR
+            LEAF_GET_INT => STUB_GET_INT
+            LEAF_GET_LONG => STUB_GET_LONG
+            LEAF_PUT_BYTE => STUB_PUT_BYTE
+            LEAF_PUT_BOOL => STUB_PUT_BOOL
+            LEAF_PUT_SHORT => STUB_PUT_SHORT
+            LEAF_PUT_CHAR => STUB_PUT_CHAR
+            LEAF_PUT_INT => STUB_PUT_INT
+            LEAF_PUT_LONG => STUB_PUT_LONG
+            LEAF_GET_BYTE_ABS => STUB_GET_BYTE_ABS
+            LEAF_GET_SHORT_ABS => STUB_GET_SHORT_ABS
+            LEAF_GET_CHAR_ABS => STUB_GET_CHAR_ABS
+            LEAF_GET_INT_ABS => STUB_GET_INT_ABS
+            LEAF_GET_LONG_ABS => STUB_GET_LONG_ABS
+            LEAF_PUT_BYTE_ABS => STUB_PUT_BYTE_ABS
+            LEAF_PUT_SHORT_ABS => STUB_PUT_SHORT_ABS
+            LEAF_PUT_CHAR_ABS => STUB_PUT_CHAR_ABS
+            LEAF_PUT_INT_ABS => STUB_PUT_INT_ABS
+            _ => STUB_PUT_LONG_ABS
+        }
+        jit_put_way(vm, site.cell, way, jit_stub(vm, stub), key_class.to_u64())
         return true
     }
     let owner_name = vm.classes.view_of()[target.0.to_u64()].name.clone()
