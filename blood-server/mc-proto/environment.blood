@@ -264,13 +264,18 @@ pub fn player_lands_on(mut slots: Vec<SessionSlot>, si: u64, landed: f32, floor:
     }
     if honey {
         play_named(mut slots, dim, "block.honey_block.fall", SOURCE_PLAYERS, x, y, z, 0.5f32, 0.75f32, id)
-    } else if state != mc_world.AIR_STATE {
-        let (step, loud, pitch) = step_sound(state)
-        if !step.is_empty() {
-            let fall: str = if step == "block.vine.step" { "block.grass.fall" } else { step.replace(".step", ".fall") }
-            play_named(mut slots, dim, fall, SOURCE_PLAYERS, x, y, z, loud * 0.5f32, pitch * 0.75f32, id)
-        }
     }
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.playBlockFallSound
+pub fn player_fall_sound(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
+    let state: u32 = underfoot(host, slots[si].conn)
+    if state == mc_world.AIR_STATE { return }
+    let (step, loud, pitch) = step_sound(state)
+    if step.is_empty() { return }
+    let fall: str = if step == "block.vine.step" { "block.grass.fall" } else { step.replace(".step", ".fall") }
+    let (dim, x, y, z, id) = (slots[si].conn.dimension, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, slots[si].conn.entity_id)
+    play_named(mut slots, dim, fall, SOURCE_PLAYERS, x, y, z, loud * 0.5f32, pitch * 0.75f32, id)
 }
 
 /// One `Entity.baseTick` / `LivingEntity.baseTick` for a single player.
@@ -291,6 +296,9 @@ pub fn player_base_tick(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
 ///
 /// @derived net/minecraft/world/entity/player/Player.travel
 pub fn player_travel(mut conn: ConnState, vx: f64, vy: f64, vz: f64, xx: f64, yy: f64, zz: f64) -> (f64, f64, f64) {
+    let mvx: f64 = vx
+    let mvy: f64 = vy
+    let mvz: f64 = vz
     let speed: f64 = if conn.on_ground { 0.1 } else { 0.02 }
     let len_sq: f64 = xx * xx + yy * yy + zz * zz
     if len_sq > 1.0e-7 {
@@ -301,16 +309,16 @@ pub fn player_travel(mut conn: ConnState, vx: f64, vy: f64, vz: f64, xx: f64, yy
         let rad: f64 = conn.yaw.to_f64() * 0.017453292519943295
         let s: f64 = std.f64.sin(rad)
         let c: f64 = std.f64.cos(rad)
-        vx += rx * c - rz * s
-        vy += ry
-        vz += rz * c + rx * s
+        mvx += rx * c - rz * s
+        mvy += ry
+        mvz += rz * c + rx * s
     }
-    conn.x += vx
-    conn.y += vy
-    conn.z += vz
+    conn.x += mvx
+    conn.y += mvy
+    conn.z += mvz
     let drag: f64 = if conn.on_ground { 0.6 * 0.91 } else { 0.91 }
     conn.on_ground = false
-    (vx * drag, (vy - 0.08) * 0.9800000190734863, vz * drag)
+    (mvx * drag, (mvy - 0.08) * 0.9800000190734863, mvz * drag)
 }
 
 /// One `Player.aiStep` step.
