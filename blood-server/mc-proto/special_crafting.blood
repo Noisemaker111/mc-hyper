@@ -242,10 +242,12 @@ priv fn map_copy(items: [ItemStack]) -> Option<ItemStack> {
 /// @derived net/minecraft/world/item/crafting/BookCloningRecipe.assemble
 priv fn book_copy(items: [ItemStack]) -> Option<ItemStack> {
     let .Some((book, blanks)) = split_one(items, { s: ItemStack => named(s, "written_book") }) else { return .None }
-    if blanks.is_empty() || book.data.generation >= 2 { return .None }
+    if blanks.is_empty() { return .None }
     for b in blanks.view_of() {
         if !named(b, "writable_book") { return .None }
     }
+    // A copy of a copy still matches. Its assembly is empty, and the book stays in its cell.
+    if book.data.generation >= 2 { return .Some(ItemStack.empty()) }
     let out: ItemStack = book
     out.count = blanks.len().to_u32().to_i32()
     out.data.generation += 1
@@ -326,7 +328,7 @@ priv fn decorated_pot(grid: [ItemStack]) -> Option<ItemStack> {
 ///
 /// @derived net/minecraft/world/item/crafting/RecipeManager.getRecipeFor
 pub fn special_result(grid: [ItemStack], dim: u64) -> Option<ItemStack> {
-    if special_recipe(grid, dim) is .Some((_, made)) { .Some(made) } else { .None }
+    if special_recipe(grid, dim) is .Some((_, made)) && !made.is_empty() { .Some(made) } else { .None }
 }
 
 /// The coded recipe a grid is laid out for, and what it makes.

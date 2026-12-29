@@ -277,3 +277,50 @@ pub fn send_held_maps(mut slots: Vec<SessionSlot>, store: MapStore) {
         }
     }
 }
+
+/// Eight sheets around a map. The crafting table checks scale and exploration markers.
+/// @derived net/minecraft/world/item/crafting/MapExtendingRecipe.matches
+/// @derived net/minecraft/world/item/crafting/MapExtendingRecipe.assemble
+fn MapStore.extended(store: MapStore, grid: [ItemStack], extras: ItemExtras) -> Option<ItemStack> {
+    if grid.len() < 9u64 || grid[4].is_empty() || !named(grid[4], "filled_map") { return .None }
+    for i in 0u64..9u64 {
+        if i != 4u64 && (grid[i].is_empty() || !named(grid[i], "paper")) { return .None }
+    }
+    let .Some(map) = store.maps.get_view(grid[4].data.map_id - 1) else { return .None }
+    if map.scale >= MAP_MAX_SCALE { return .None }
+    if extras.at(grid[4].data.extra) is .Some(at) && extras.all[at].saved.get_view("minecraft:map_decorations") is .Some(.Compound { compound }) {
+        for e in compound.entries.view_of() {
+            if e.tag is .Compound { compound: icon } {
+                let kind = plain_name(pd_str(icon, "type"))
+                if kind == "mansion" || kind == "monument" { return .None }
+            }
+        }
+    }
+    let result = grid[4]
+    result.count = 1
+    result.data.map_post = MAP_POST_SCALE
+    .Some(result)
+}
+
+/// Allocate a fresh map only after the player actually takes a result. A shift click
+/// can make several maps from stacked ingredients, each with its own new id.
+/// @derived net/minecraft/world/inventory/ResultSlot.onTake
+priv fn take_extended_map(mut conn: ConnState, pkt: ClickContainerPacket, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if pkt.mode != 1 && !conn.carried.is_empty() { return }
+    while table_answers(conn, pkt.window_id) {
+        let made = conn.table_craft.made
+        if made.data.map_post != MAP_POST_SCALE { break }
+        if pkt.mode == 1 {
+            let free = false
+            for st in conn.hotbar.view_of() { if st.is_empty() { free = true; break } }
+            if !free { break }
+        }
+        host.block_entities.maps.finish(mut made)
+        if pkt.mode == 1 { let _ = take_to_inventory(mut conn.hotbar, made) } else { conn.carried = made }
+        let ingredients = conn.craft_grid.clone()
+        crafted_by(mut conn, "minecraft:map_extending", made, 1, ingredients.view_of(), host.books.recipes)
+        spend_table(mut conn, pkt.window_id)
+        ask_table_craft(mut conn, pkt.window_id, mut host)
+        if pkt.mode != 1 { break }
+    }
+}

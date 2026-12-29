@@ -96,10 +96,10 @@ pub const S2C_LEVEL_PARTICLES: i32 = 0x29
 pub const PARTICLE_DAMAGE_INDICATOR: i32 = 6
 pub const PARTICLE_SWEEP_ATTACK: i32 = 61
 
-/// Particles without data of their own, `count` of them spread `spread` wide sideways, to who is within 32 blocks.
+/// Particles with an optional block state, `count` of them spread `spread` wide sideways, to who is within 32 blocks.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.sendParticles
-pub fn send_particles(mut slots: Vec<SessionSlot>, dim: u8, kind: i32, x: f64, y: f64, z: f64, dx: f32, dy: f32, dz: f32, speed: f32, count: i32) {
+pub fn send_particles(mut slots: Vec<SessionSlot>, dim: u8, kind: i32, x: f64, y: f64, z: f64, dx: f32, dy: f32, dz: f32, speed: f32, count: i32, block: Option<u32> = .None) {
     let out = std.bytes.Bytes.with_capacity(56u64)
     out.push_byte(0u8)
     write_f64_be(mut out, x)
@@ -111,6 +111,7 @@ pub fn send_particles(mut slots: Vec<SessionSlot>, dim: u8, kind: i32, x: f64, y
     write_f32_be(mut out, speed)
     write_i32_be(mut out, count)
     write_varint(mut out, kind)
+    if block is .Some(state) { write_varint(mut out, state.to_i32()) }
     let pkt = std.bytes.Bytes.into_vec(move out)
     for i in 0u64..slots.len() {
         if in_earshot(slots, i, dim, x, y, z, 2.0f32) { send_packet(mut slots[i].conn, S2C_LEVEL_PARTICLES, pkt.view_of()) }

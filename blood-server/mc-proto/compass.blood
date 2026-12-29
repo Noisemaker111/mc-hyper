@@ -1,0 +1,92 @@
+namespace mc_proto
+
+/// @derived net/minecraft/core/component/DataComponents.LODESTONE_TRACKER
+const COMPASS_TRACKER: i32 = 44
+priv const TRACKER_KEY: str = "minecraft:lodestone_tracker"
+
+/// @derived net/minecraft/world/item/component/LodestoneTracker.STREAM_CODEC
+priv fn read_tracker(buf: [u8], at: u64) -> (anvil.NbtCompound, u64) fails { WireError } {
+    let (has, cur) = read_bool(buf, at)?
+    let tag = anvil.NbtCompound.new()
+    if has {
+        let (dim, start) = read_string(buf, cur)?
+        let (bits, end) = read_u64_be(buf, start)?
+        tag = compass_target(dim, unpack_block_pos_1211(bits))
+        cur = end
+    }
+    let (tracks, end) = read_bool(buf, cur)?
+    if !tracks { tag.push("tracked", nbt_flag(false)) }
+    (move tag, end)
+}
+
+/// @derived net/minecraft/core/GlobalPos.CODEC
+fn compass_target(dim: str, pos: mc_world.BlockPos) -> anvil.NbtCompound {
+    let target = anvil.NbtCompound.with_capacity(2u64)
+    target.push("dimension", nbt_word(dim))
+    target.push("pos", anvil.NbtTag.IntArray { items: [pos.x, pos.y, pos.z] })
+    let tag = anvil.NbtCompound.new()
+    tag.push("target", .Compound { compound: move target })
+    tag
+}
+
+priv fn tracker_target(tag: anvil.NbtCompound) -> Option<(str, mc_world.BlockPos)> {
+    let .Some(.Compound { compound: target }) = tag.get_view("target") else { return .None }
+    let .Some(.IntArray { items: p }) = target.get_view("pos") else { return .None }
+    if p.len() != 3u64 { return .None }
+    .Some((pd_str(target, "dimension"), mc_world.BlockPos { x: p[0], y: p[1], z: p[2] }))
+}
+
+/// @derived net/minecraft/world/item/component/LodestoneTracker.STREAM_CODEC
+fn with_tracker(mut books: BookStore, extra: i32, move tag: anvil.NbtCompound) -> i32 {
+    let wire = std.bytes.Bytes.with_capacity(40u64)
+    write_varint(mut wire, COMPASS_TRACKER)
+    if tracker_target(tag) is .Some((dim, pos)) {
+        write_bool(mut wire, true)
+        write_string(mut wire, dim)
+        wire.push_u64_be(pack_block_pos_1211(pos.x, pos.y, pos.z))
+    } else { write_bool(mut wire, false) }
+    write_bool(mut wire, (pd_int(tag, "tracked") ?? 1i64) != 0i64)
+    books.extras.filled(extra, .Compound { compound: move tag }, wire.view_of(), TRACKER_KEY)
+}
+
+/// A missing chunk tells us nothing about the stone. Recheck when the chunk is available.
+/// @derived net/minecraft/world/item/component/LodestoneTracker.tick
+fn check_compass(mut host: WorldHost, dim: u8, st: ItemStack) -> ItemStack {
+    let .Some(at) = host.books.extras.at(st.data.extra) else { return st }
+    if st.is_empty() || item_name_1211(st.item_id) != "compass" { return st }
+    let .Some(.Compound { compound: tag }) = host.books.extras.all[at].saved.get_view(TRACKER_KEY) else { return st }
+    if (pd_int(tag, "tracked") ?? 1i64) == 0i64 { return st }
+    let .Some((where, pos)) = tracker_target(tag) else { return st }
+    if where != dim_resource_name(dim) { return st }
+    let fits = if dim == DIM_OVERWORLD { pos.y >= -64 && pos.y < 320 } else { pos.y >= 0 && pos.y < 256 }
+    if fits && pos.x >= -30000000 && pos.x < 30000000 && pos.z >= -30000000 && pos.z < 30000000 {
+        let .Ok(state) = try host.get_block_in_dim(dim, pos) else { return st }
+        if is_block(state, "lodestone") { return st }
+    }
+    let out = st
+    out.data.extra = with_tracker(mut host.books, st.data.extra, anvil.NbtCompound.new())
+    out
+}
+
+/// @derived net/minecraft/world/item/CompassItem.inventoryTick
+fn step_compasses(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        let dim = slots[i].conn.dimension
+        for at in 0u64..slots[i].conn.hotbar.len() {
+            let st = slots[i].conn.hotbar[at]
+            if st.data.extra == 0 { continue }
+            let now = check_compass(mut host, dim, st)
+            if now.data.extra == st.data.extra { continue }
+            slots[i].conn.hotbar[at] = now
+            sync_hotbar_slot(mut slots[i].conn, at, host.books)
+        }
+        let off = slots[i].conn.offhand
+        if off.data.extra == 0 { continue }
+        let now = check_compass(mut host, dim, off)
+        if now.data.extra != off.data.extra {
+            slots[i].conn.offhand = now
+            sync_offhand(mut slots[i].conn, host.books)
+        }
+    }
+}

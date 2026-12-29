@@ -326,6 +326,7 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
         conn.walk_speed = (pd_float(may, "walkSpeed") ?? WALK_SPEED.to_f64()).to_f32()
     }
     conn.fall_distance = (pd_float(data, "FallDistance") ?? 0.0).to_f32()
+    conn.landing_particles = (pd_int(data, "spawn_extra_particles_on_fall") ?? 0i64) != 0i64
     conn.softens = (pd_int(data, "ignore_fall_damage_from_current_explosion") ?? 0i64) != 0i64
     conn.softens_for = (pd_int(data, "current_impulse_context_reset_grace_time") ?? 0i64).to_i32()
     conn.burst_at = .None
@@ -688,7 +689,7 @@ priv fn stamp_stock_tags(mut data: anvil.NbtCompound, conn: ConnState) {
         data.set("current_explosion_impact_pos", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_DOUBLE, [anvil.NbtTag.Double { v: at[0u64] }, anvil.NbtTag.Double { v: at[1u64] }, anvil.NbtTag.Double { v: at[2u64] }]) })
     } else if data.find_index("current_explosion_impact_pos") is .Some(i) { let _ = try data.entries.remove(i) }
     keep_or(mut data, "seenCredits", anvil.NbtTag.Byte { v: 0i8 })
-    keep_or(mut data, "spawn_extra_particles_on_fall", anvil.NbtTag.Byte { v: 0i8 })
+    data.set("spawn_extra_particles_on_fall", nbt_flag(conn.landing_particles))
     let brain = anvil.NbtCompound.with_capacity(1u64)
     brain.push("memories", anvil.NbtTag.Compound { compound: anvil.NbtCompound.with_capacity(0u64) })
     keep_or(mut data, "Brain", anvil.NbtTag.Compound { compound: move brain })

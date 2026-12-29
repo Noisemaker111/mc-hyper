@@ -1,0 +1,54 @@
+namespace mc_proto
+
+test "a mixed bundle reaches its weight limit and round trips through a slot and a save" {
+    let host = WorldHost.generate(0, 1u64)
+    let conn = empty_session_slot().conn
+    let cursor = stack_named("bundle", 1)
+    let slot = stack_named("stone", 40)
+    let layout = mc_rules.MenuLayout { kind: 0, first: 9u64, slots: 45u64 }
+    assert !bundle_click(mut host, mut conn, mut slot, mut cursor, layout, 1u64, false)
+    assert bundle_click(mut host, mut conn, mut slot, mut cursor, layout, 1u64, true)
+    assert slot.is_empty()
+    slot = stack_named("ender_pearl", 16)
+    assert bundle_click(mut host, mut conn, mut slot, mut cursor, layout, 1u64, true)
+    assert slot.count == 10
+    let bytes = std.bytes.Bytes.new()
+    write_wire_slot(mut bytes, cursor, host.books)
+    let decoded = try read_wire_slot_full(bytes.view_of(), 0u64, mut host.books)
+    assert decoded is .Ok(_)
+    if decoded is .Ok((st, end)) {
+        assert end == bytes.len()
+        let saved = saved_stack(st, host.books)
+        assert saved is .Compound { .. }
+        if saved is .Compound { compound } {
+            let bag = read_slot(compound, mut host.books)
+            let empty = ItemStack.empty()
+            assert bundle_click(mut host, mut conn, mut bag, mut empty, layout, 1u64, true)
+            assert item_name_1211(empty.item_id) == "ender_pearl" && empty.count == 6
+            let remaining = bundled(mut host.books, bag)
+            assert remaining.len() == 1u64 && remaining[0].count == 40
+        }
+    }
+    host.release()
+}
+
+test "right clicking a player slot fills the carried bundle and puts the stack back" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.carried = stack_named("bundle", 1)
+        let pearls = stack_named("ender_pearl", 11)
+        slots[0].conn.hotbar[0] = pearls
+        let pkt = ClickContainerPacket { window_id: 0u8, state_id: 0, slot: 36i16, button: 1i8, mode: 0 }
+        inventory_click(mut slots, 0u64, pkt, mut host)
+        assert slots[0].conn.hotbar[0].is_empty()
+        let contents = bundled(mut host.books, slots[0].conn.carried)
+        assert contents.len() == 1u64 && contents[0] == pearls
+        inventory_click(mut slots, 0u64, pkt, mut host)
+        assert slots[0].conn.hotbar[0] == pearls
+        assert slots[0].conn.carried == stack_named("bundle", 1)
+        host.release()
+    }
+}
