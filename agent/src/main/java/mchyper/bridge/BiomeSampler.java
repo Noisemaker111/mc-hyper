@@ -230,7 +230,16 @@ public final class BiomeSampler {
         try {
             Method[] gm = getters(sampler.getClass());
             Object[] fns = new Object[6];
-            for (int i = 0; i < 6; i++) fns[i] = gm[i].invoke(sampler);
+            boolean allFlatCached = true;
+            for (int i = 0; i < 6; i++) {
+                fns[i] = gm[i].invoke(sampler);
+                if (!fns[i].getClass().getName().endsWith("NoiseChunk$FlatCache")) allFlatCached = false;
+            }
+            if (allFlatCached) {
+                // NoiseChunk.cachedClimateSampler already pre-caches 2D flat arrays in Java; skip JNI + shadow overhead.
+                sampler.mchyper$compiled(UNUSABLE);
+                return UNUSABLE;
+            }
             TerrainGraph gAll = new TerrainGraph();
             Node[] roots = new Node[6];
             for (int i = 0; i < 6; i++) roots[i] = gAll.read(fns[i]);
