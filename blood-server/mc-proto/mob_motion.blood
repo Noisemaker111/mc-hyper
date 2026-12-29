@@ -241,8 +241,9 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     let body: Box = box_at(x, y, z, mob_width(kind) / 2.0, mob_height(kind))
     let got: [f64; 3] = if ghost { way } else { moved_among(host, DIM_OVERWORLD, body, way, grounded, step_up, snow_walk) }
     // Entity.move resets an extinguished counter to the negative fire immunity interval
-    // once the entity is outside fire and lava, including a zero-length move.
-    if contact && host.mech.mob_exposure[mi].lava_depth == 0.0 && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = false }
+    // once the entity is outside fire and lava, including a zero-length move (unless noPhysics).
+    if !ghost && contact && host.mech.mob_exposure[mi].lava_depth == 0.0 && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = false }
+    if ghost && name == "vex" && contact && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = true }
     // At rest nothing about it changes but the water it may come to stand in.
     if grounded && !steers && way[0u64] == 0.0 && way[2u64] == 0.0 && way[1u64] < 0.0 && got[1u64] == 0.0 && way[1u64] == RESTING_FALL {
         let about: u8 = water_about(host, x, y, z)
@@ -319,7 +320,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
             // A landing ends this fall before the next jump can start.
             host.mech.mob_exposure[mi].landed_distance = host.mech.mob_exposure[mi].fallen
             host.mech.mob_exposure[mi].fallen = 0.0f32
-        } else if !enters && !wet && got[1] < 0.0 && counts_fall(name) {
+        } else if !ghost && !enters && !wet && got[1] < 0.0 && counts_fall(name) {
             host.mech.mob_exposure[mi].fallen -= got[1].to_f32()
         }
         if enters || wet {
@@ -612,10 +613,17 @@ pub fn push_by_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
 /// Client-visible consequences of movement happen at the new position.
 /// @derived net/minecraft/world/entity/LivingEntity.aiStep
 pub fn move_active_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == mc_tick.MOB_LIVING && mc_tick.mob_kind_name(mv.kind[mi]) == "vex" && mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
+            host.mech.mob_exposure[mi].no_physics = true
+        }
+    }
     let moved = move_with_riders(mut host, slots.view_of())
     for mi in 0u64..host.mobs.len() {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { continue }
+        if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].no_physics = false }
         let kind = mc_tick.mob_kind_name(mv.kind[mi])
         water_hurts(mut slots, mut host, mi)
         if kind == "snow_golem" { snow_trail(mut slots, mut host, mi) }
