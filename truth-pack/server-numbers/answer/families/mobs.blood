@@ -139,6 +139,42 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         asked_say(seen, mut out)
         return true
     }
+    if asks == "playerTouch" {
+        let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+        a.asked_ground(mut host, asked_word(words, "in"))
+        asked_scene(mut host, mut slots, seed)
+        slots[1].conn.acts = true
+        slots[1].conn.orb_wait = 0u8
+        slots[1].conn.game_mode = 0
+        for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
+        let x = ASKED_X.to_f64() + 0.5
+        let y = ASKED_Y.to_f64()
+        let z = ASKED_Z.to_f64() + 0.5
+        slots[1].conn.x = x
+        slots[1].conn.y = y
+        slots[1].conn.z = z
+        let ok: bool = true
+        let said: str = ""
+        if name == "experience_orb" {
+            let o = ExperienceOrb { entity_id: 1001, dim: DIM_OVERWORLD, x, y, z, vx: 0.0, vy: 0.0, vz: 0.0, value: 0, count: 1 }
+            if touch_orb(mut slots, mut host, o) { said = "Count=0 removed=discarded" } else { said = "nothing" }
+        } else if name == "item" {
+            host.drops.items.clear()
+            host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, asked_item("diamond"), x, y, z)
+            if !host.drops.items.is_empty() { host.drops.items[0u64].pickup_delay = 0u16 }
+            step_item_drops(mut slots, mut host)
+            said = if host.drops.items.is_empty() { "removed=discarded" } else { "nothing" }
+        } else if name == "arrow" || name == "spectral_arrow" || name == "trident" {
+            let a_ent = ArrowEntity { entity_id: 1001, dim: DIM_OVERWORLD, x, y, z, vx: 0.0, vy: 0.0, vz: 0.0, age_ticks: 0u16, active: true, trident: name == "trident" }
+            said = if take_arrow(mut slots, mut host, a_ent) { "removed=discarded" } else { "nothing" }
+        } else {
+            ok = false
+        }
+        asked_clear(mut host, mut slots)
+        if !ok { return false }
+        out.push_str(said)
+        return true
+    }
     let .Some(kind) = mc_tick.parse_mob_kind(name) else { return false }
     let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
     a.asked_ground(mut host, asked_word(words, "in"))

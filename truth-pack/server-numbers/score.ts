@@ -239,12 +239,31 @@ ${calls.join("\n")}
 type Wrong = { scene: string; asked: string; vanilla: string; ours: string };
 type Result = { right: number; wrong: number; first: Wrong[]; stirred?: boolean };
 
+/** Vanilla's `AdvancementNode.children` is a `ReferenceOpenHashSet` keyed by identity hash, so sibling announcement order varies per JVM run; `/debug function` also stamps a wall-clock filename. */
+function normalizeOutput(line: string): string {
+  let out = line.replace(/debug-trace-\d{4}-\d{2}-\d{2}_\d{2}\.\d{2}\.\d{2}\.txt/g, "debug-trace-TIME.txt");
+  if (!out.includes("says:chat.type.advancement.")) return out;
+  return out.replace(/(^| )heard=([^ ]+)/g, (_m, lead: string, body: string) => {
+    const parts = body.split("+"), kept: string[] = [];
+    for (let i = 0; i < parts.length; ) {
+      if (!parts[i]!.startsWith("says:chat.type.advancement.")) { kept.push(parts[i++]!); continue; }
+      const run: string[] = [];
+      while (i < parts.length && parts[i]!.startsWith("says:chat.type.advancement.")) run.push(parts[i++]!);
+      run.sort();
+      kept.push(...run);
+    }
+    return `${lead}heard=${kept.join("+")}`;
+  });
+}
+
 /** Whether ours is vanilla's answer. What vanilla itself said otherwise each time it was asked is written `name=?`, and is not compared. */
 function same(ours: string | undefined, vanilla: string): boolean {
   if (ours === vanilla) return true;
+  if (ours === undefined || ours === "?") return false;
+  if (normalizeOutput(ours) === normalizeOutput(vanilla)) return true;
   const loose = [...vanilla.matchAll(/(?:^| )([^ =]+)=\?(?= |$)/g)].map((m) => m[1]!);
-  if (!loose.length || ours === undefined || ours === "?") return false;
-  const rest = (line: string) => line.split(" ").filter((w) => !loose.some((k) => w.startsWith(`${k}=`))).join(" ").replace(/^nothing$/, "");
+  if (!loose.length) return false;
+  const rest = (line: string) => normalizeOutput(line.split(" ").filter((w) => !loose.some((k) => w.startsWith(`${k}=`))).join(" ").replace(/^nothing$/, ""));
   return rest(ours) === rest(vanilla);
 }
 
