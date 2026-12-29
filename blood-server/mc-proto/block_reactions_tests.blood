@@ -112,3 +112,74 @@ test "a command block remembers power and checks its predecessor on the rising e
         host.release()
     }
 }
+
+test "a hopper takes only what fits and waits only after collecting the remainder" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let pos = mc_world.BlockPos { x: 6, y: 196, z: 6 }
+        let _ = put_state(mut host, pos, block_named("hopper"), SET_NOW)
+        let at = host.block_entities.ensure_at(pos, .Hopper)
+        for n in 0u64..5u64 { write_container_slot(mut host, at, n, stack_named("stone", if n == 4u64 { 63 } else { 64 })) }
+        let stone = stack_named("stone", 3)
+        let _ = host.drops.spawn(mut host.dice, mut host.mobs.next_entity_id, stone.item_id, 3, 6.5, 196.75, 6.5)
+        step_bodies_in_blocks(mut slots, mut host)
+        assert host.drops.items[0].count == 2
+        assert host.block_entities.entries[at].slots[4].count == 64
+        assert host.block_entities.entries[at].transfer_cooldown <= 0
+        write_container_slot(mut host, at, 1u64, stack_named("stone", 62))
+        step_bodies_in_blocks(mut slots, mut host)
+        assert host.drops.items.is_empty()
+        assert host.block_entities.entries[at].slots[1].count == 64
+        assert host.block_entities.entries[at].transfer_cooldown == HOPPER_TRANSFER_COOLDOWN
+        host.release()
+    }
+}
+
+test "a vibration crosses stone but wool blocks it and calibration filters steps" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let pos = mc_world.BlockPos { x: 6, y: 196, z: 6 }
+        let sensor = shape_with(block_named("calibrated_sculk_sensor"), "facing", "north")
+        let _ = put_state(mut host, pos, sensor, SET_NOW)
+        let at = host.block_entities.ensure_at(pos, .CalibratedSensor)
+        let between = step(pos, EAST)
+        let back = step(pos, SOUTH)
+        let source: [f64; 3] = [8.5, 196.5, 6.5]
+        let _ = put_state(mut host, between, block_named("white_wool"), SET_NOW)
+        audible_step(mut host, source, mc_world.STONE_STATE, [])
+        host.world_age += 1i64
+        assert !tick_sensor(mut host, at, pos, sensor)
+        let _ = put_state(mut host, between, mc_world.STONE_STATE, SET_NOW)
+        let _ = put_state(mut host, back, block_named("redstone_block"), SET_NOW)
+        audible_step(mut host, source, mc_world.STONE_STATE, [])
+        host.world_age += 1i64
+        assert !tick_sensor(mut host, at, pos, sensor)
+        let _ = put_state(mut host, back, mc_world.AIR_STATE, SET_NOW)
+        audible_step(mut host, source, mc_world.STONE_STATE, [])
+        assert !tick_sensor(mut host, at, pos, sensor)
+        host.world_age += 1i64
+        assert tick_sensor(mut host, at, pos, sensor)
+        assert get_block_or_air(host, pos) == sensor
+        host.world_age += 1i64
+        assert tick_sensor(mut host, at, pos, sensor)
+        assert number_prop(get_block_or_air(host, pos), "power") == 14
+        host.release()
+    }
+}
+
+test "a surface bubble column lifts a boat after sixty ticks of contact" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let pos = mc_world.BlockPos { x: 6, y: 196, z: 6 }
+        let _ = put_state(mut host, pos, with_flag(block_named("bubble_column"), "drag", false), SET_NOW)
+        let id = host.put_mob(mc_tick.parse_mob_kind("boat") ?? 0u8, 6.5, 196.8, 6.5, 3)
+        let mi = host.mobs.find_index_by_id(id) ?? host.mobs.len()
+        for _ in 0i32..60i32 { step_bodies_in_blocks(mut slots, mut host) }
+        assert bubble_time(host, mi) == 1
+        step_bodies_in_blocks(mut slots, mut host)
+        assert host.mobs.mobs.view_of().vy[mi] == 0.6
+        host.release()
+    }
+}

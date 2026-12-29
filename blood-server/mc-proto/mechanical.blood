@@ -111,6 +111,7 @@ pub struct PrimedTntEntity {
 
 /// Pre-allocated mechanical entity & scratch state (zero per-tick heap allocations in steady state).
 pub struct MechanicalState {
+    bubbles: Map<u64, BoatBubbles> = Map.new()
     /// Only boosted mounts need a timer. The entity id guards against a reused pool slot.
     pub boosts: Map<u64, MountBoost> = Map.new<u64, MountBoost>()
     pub minecarts: Vec<MinecartEntity>
@@ -497,40 +498,17 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
                 }
             }
         } else {
-            // Suck dropped ItemEntity resting directly above the hopper
-            let di: u64 = host.drops.items.len()
-            while di > 0u64 {
-                di -= 1u64
-                let d = host.drops.items[di]
-                if d.dimension != host.tick_sched.dim { continue }
-                let min_x: f64 = hpos.x.to_f64() - 0.1
-                let max_x: f64 = hpos.x.to_f64() + 1.1
-                let min_z: f64 = hpos.z.to_f64() - 0.1
-                let max_z: f64 = hpos.z.to_f64() + 1.1
-                let min_y: f64 = hpos.y.to_f64() + 0.4
-                let max_y: f64 = hpos.y.to_f64() + 2.0
-                if d.x >= min_x && d.x <= max_x && d.z >= min_z && d.z <= max_z && d.y >= min_y && d.y <= max_y {
-                    if insert_at_block(mut host, i, ItemStack { item_id: d.item_id, count: 1, data: d.data }, UP) {
-                        if d.count > 1 {
-                            host.drops.items[di].count -= 1
-                        } else {
-                            let rem = encode_remove_entity(d.entity_id)
-                            broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
-                            let last: u64 = host.drops.items.len() - 1u64
-                            if di != last {
-                                host.drops.items[di] = host.drops.items[last]
-                            }
-                            let _popped: DroppedItem = host.drops.items.pop() catch {
-                                NotFound { .. } => d,
-                            }
-                        }
-                        host.entities_dirty = true
-                        host.mark_chunk_dirty_save(hpos.chunk_pos())
-                        moved_any = true
-                        transfers += 1u64
-                        break
-                    }
+            // Item entities offer their whole stack. A partial transfer leaves
+            // the entity in place and does not start the normal cooldown.
+            let di = 0u64
+            while di < host.drops.items.len() {
+                if collect_drop(mut host, i, di) {
+                    remove_drop_at(mut slots, mut host, di)
+                    moved_any = true
+                    transfers += 1u64
+                    break
                 }
+                di += 1u64
             }
         }
 

@@ -238,13 +238,16 @@ priv fn block_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standin
     if b.mob is .Some(mi) {
         let eid: i32 = host.mobs.mobs.view_of().id[mi]
         scorch(mut slots, mut host, mi, eid, amount, harm)
+    } else if b.drop is .Some(i) {
+        host.drops.items[i].health -= amount.to_i32()
+        host.entities_dirty = true
     } else if b.player is .Some(si) {
         let _ = apply_damage_to_player(mut slots, si, amount, harm, 0, how)
     }
 }
 
-/// What one block does to one body in it, and it to the block. The harm players take from fire, cactus, berries, campfires and
-/// magma, and mobs from fire, cactus and magma, is `step_environment`'s, `step_burning`'s and `step_mob_environment`'s.
+/// What one block does to one body in it. Contact causes immediate harm here.
+/// Periodic burning, breathing and drowning are handled by the environment tick.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.entityInside
 /// @derived net/minecraft/world/level/block/BasePressurePlateBlock.entityInside
@@ -302,6 +305,10 @@ pub fn body_enters(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing
         }
     }
     match name {
+        "hopper" => if b.drop is .Some(di) { hopper_contact(mut host, pos, state, di) },
+        "fire" | "soul_fire" => touch_flame(mut slots, mut host, b, if name == "soul_fire" { 2.0f32 } else { 1.0f32 }),
+        "cactus" => block_hurts(mut slots, mut host, b, 1.0f32, DAMAGE_TYPE_CACTUS, "was pricked to death"),
+        "bubble_column" => bubbles_push(mut slots, mut host, b, pos, state),
         "water_cauldron" | "powder_snow_cauldron" | "lava_cauldron" => in_cauldron(mut slots, mut host, b, pos, state, name == "lava_cauldron"),
         "honey_block" => slide_down_honey(mut slots, mut host, b, pos),
         "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop" | "pitcher_crop" => if who == "ravager" && host.rules.is_on("mobGriefing") { break_block(mut host, pos, state, true) },
@@ -330,6 +337,7 @@ priv fn feels_bodies(state: u32) -> bool {
     let kind: u16 = update_kind(state)
     if kind == ACTS_PLATE || kind == ACTS_WEIGHTED || kind == ACTS_TRIPWIRE || kind == ACTS_BUTTON || kind == ACTS_DETECTOR || kind == ACTS_BIG_DRIPLEAF || kind == ACTS_FROGSPAWN { return true }
     match short_name(state) {
+        "fire" | "soul_fire" | "cactus" | "bubble_column" | "hopper" => true,
         "honey_block" | "water_cauldron" | "powder_snow_cauldron" | "lava_cauldron" | "cobweb" | "powder_snow" => true,
         "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop" | "pitcher_crop" | "lily_pad" | "wither_rose" | "sweet_berry_bush" | "campfire" | "soul_campfire" => true,
         _ => false,
@@ -360,6 +368,14 @@ pub fn body_in_blocks(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Stand
 pub fn step_bodies_in_blocks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     note_people(slots, mut host)
     for b in other_bodies(host) { body_in_blocks(mut slots, mut host, b) }
+    // Contacts use pool indices. Discard collected items only when every
+    // snapshot has been visited, so one pickup cannot shift another body.
+    let di = host.drops.items.len()
+    while di > 0u64 {
+        di -= 1u64
+        if host.drops.items[di].count == 0 { remove_drop_at(mut slots, mut host, di) }
+    }
+    step_boat_bubbles(mut slots, mut host)
     let mi: u64 = 0u64
     while mi < host.mobs.len() {
         if mob_body(host, mi) is .Some(b) {
@@ -367,6 +383,10 @@ pub fn step_bodies_in_blocks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             let body: Standing = b
             body.went_x = mv.vx[mi]
             body.went_z = mv.vz[mi]
+            if body.grounded && (body.went_x != 0.0 || body.went_z != 0.0) {
+                let pos = ground_of(body)
+                sculk_step(mut slots, mut host, body, pos, get_block_or_air(host, pos))
+            }
             body_in_blocks(mut slots, mut host, body)
         }
         mi += 1u64

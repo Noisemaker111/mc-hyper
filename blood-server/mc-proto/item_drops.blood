@@ -197,9 +197,12 @@ priv fn burns_up(mut host: WorldHost, drop: DroppedItem) -> bool {
     let cell = mc_world.BlockPos { x: floor_f64_i32(drop.x), y: floor_f64_i32(drop.y), z: floor_f64_i32(drop.z) }
     let at = try host.get_block_in_dim(drop.dimension, cell)
     let .Ok(state) = at else { return false }
-    if !mc_world.is_lava_state(state) && !mc_world.is_fire_state(state) { return false }
+    mc_world.is_lava_state(state) && !heat_resistant(drop)
+}
+
+priv fn heat_resistant(drop: DroppedItem) -> bool {
     let name: str = item_name_1211(drop.item_id)
-    !name.starts_with("netherite_") && name != "ancient_debris"
+    name.starts_with("netherite_") || name == "ancient_debris"
 }
 
 /// Whether a player's box, a block wider to each side and half a block taller, touches the item's.
@@ -227,6 +230,11 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let i: u64 = 0u64
     while i < host.drops.items.len() {
         let drop = host.drops.items[i]
+        if drop.health <= 0 {
+            remove_drop_at(mut slots, mut host, i)
+            let _ = item_destroyed(mut slots, mut host, drop)
+            continue
+        }
         drop.ticks += 1
         if drop.burning > 0 { drop.burning -= 1 }
         if drop.pickup_delay > 0u16 && drop.pickup_delay != NEVER_PICKED_UP {
