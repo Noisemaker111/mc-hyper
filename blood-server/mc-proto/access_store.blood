@@ -1,0 +1,64 @@
+namespace mc_proto
+
+/// Edit only the setting the operator asked for. Keep comments and other server or mod properties.
+/// @derived net/minecraft/server/dedicated/Settings.store
+fn write_setting(dir: str, key: str, value: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return true }
+    let path = std.path.join(dir, "server.properties")
+    let lines: Vec<str> = []
+    let exists = std.sys.Fs.exists(path) catch { _ => return false }
+    if exists {
+        let .Ok(bytes) = try std.sys.Fs.read(path) else { return false }
+        let text = std.text.from_utf8_slice(bytes.view_of()) catch { _ => return false }
+        for line in text.lines() { if !parse_properties(line).contains(key) { lines.push(line.clone()) } }
+    }
+    lines.push("$key=$value")
+    let text = std.text.join(lines, "\n")
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str("$text\n").view_of())).is_ok()
+}
+
+/// @derived net/minecraft/server/players/BanListEntry.DATE_FORMAT
+fn stored_ban_date(now: i64) -> str {
+    ban_date(now).replace(" at ", " ").replace(" UTC", " +0000")
+}
+
+/// @derived net/minecraft/server/players/BanListEntry.serialize
+fn ban_json(b: Ban, ip: bool) -> str {
+    let identity = if ip { "\"ip\":${json_string(b.who)}" } else { "\"uuid\":${json_string(b.who)},\"name\":${json_string(b.name)}" }
+    let end = if b.expires is .Some(until) { stored_ban_date(until) } else { "forever" }
+    "{$identity,\"created\":${json_string(b.created)},\"source\":${json_string(b.source)},\"expires\":${json_string(end)},\"reason\":${json_string(b.reason)}}"
+}
+
+/// @derived net/minecraft/server/players/StoredUserList.save
+fn save_access(dir: str, doors: Doors, file: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return true }
+    if !readable_access(std.path.join(dir, file), if file == "banned-ips.json" { "ip" } else { "uuid" }) { return false }
+    let rows: Vec<str> = []
+    if file == "whitelist.json" {
+        for id in doors.whitelist.view_of() {
+            let name = doors.names.lookup(id) ?? ""
+            rows.push("{\"uuid\":${json_string(id)},\"name\":${json_string(name)}}")
+        }
+    } else if file == "banned-ips.json" {
+        for ban in doors.ip_bans.view_of() { rows.push(ban_json(ban, true)) }
+    } else {
+        for ban in doors.bans.view_of() { rows.push(ban_json(ban, false)) }
+    }
+    let raw = "[\n${std.text.join(rows, ",\n")}\n]"
+    (try std.sys.Fs.write_atomic(std.path.join(dir, file), std.bytes.of_str(raw).view_of())).is_ok()
+}
+
+/// Check the source before replacing a list. A failed read must not become an empty list.
+/// @derived net/minecraft/server/players/StoredUserList.load
+fn readable_access(path: str, key: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { _ => return false }
+    if !exists { return true }
+    let .Ok(raw) = try std.sys.Fs.read(path) else { return false }
+    let rows = std.json.Cursor.new(raw.view_of())
+    loop {
+        let row = rows.next_elem() catch { _ => return false }
+        let .Some(entry) = row else { return true }
+        let value = entry.str_or(key, "") catch { _ => return false }
+        if value.is_empty() { return false }
+    }
+}

@@ -571,6 +571,7 @@ class Phase8Client {
         const tid = decodeVarInt(p.payload, 33)!;
         this.send(0x00, encodeVarInt(tid.value));
       } else if (p.id === 0x6c) {
+        if (cmd === "save-all" && p.payload.includes(Buffer.from("commands.save.success"))) return "commands.save.success";
         const txt = extractChatText(p.payload);
         if (txt) return txt;
       }

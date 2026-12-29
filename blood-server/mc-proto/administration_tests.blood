@@ -1,0 +1,72 @@
+namespace mc_proto
+
+test "administration saves access changes and enforces them at the next login" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("srv")?
+            std.sys.write_text("srv/server.properties", "# keep this\nlevel-name=world\nwhite-list=false\nplayer-idle-timeout=2\n")?
+            let cfg = ServerConfig.default()
+            let host = WorldHost.generate(0, 1u64)
+            host.admin_dir = "srv"
+            host.ops_file = "srv/ops.json"
+            host.operator_level = 2u8
+            host.enforce_whitelist = true
+            host.local_only = false
+            let slots: Vec<SessionSlot> = [empty_session_slot()]
+            slots[0].active = true
+            slots[0].conn.phase = ConnPhase.Play
+            slots[0].conn.username = "Rider"
+            slots[0].conn.uuid = offline_player_uuid("Rider")
+            slots[0].conn.peer = 0x0a000003u32
+            let id = account_id(slots[0].conn)
+            for cmd in ["whitelist add Rider", "whitelist on", "op Rider", "setidletimeout 5", "ban-ip 10.0.0.4"] {
+                let _ = execute_admin_command(.None, cmd, cfg, mut slots, mut host)
+                assert host.command_value.is_some()
+            }
+            assert !slots[0].conn.should_close
+            assert read_operators("srv")[0].level == 2u8
+            let _ = execute_admin_command(.None, "ban Rider reason with a \"quote\"", cfg, mut slots, mut host)
+            assert slots[0].conn.should_close
+            let saved = read_doors("srv", true)
+            assert saved.whitelist.contains(id) && saved.names.lookup(id) == .Some("Rider")
+            assert saved.bans.len() == 1u64 && saved.bans[0].source == "Server"
+            assert saved.bans[0].reason == "reason with a \"quote\""
+            assert login_refusal(saved, [], id, "10.0.0.3", 0u64, 20, 0i64).is_some()
+            slots[0].active = false
+            for cmd in ["pardon Rider", "deop Rider"] {
+                let _ = execute_admin_command(.None, cmd, cfg, mut slots, mut host)
+                assert host.command_value == .Some(1)
+            }
+            let after = read_doors("srv", true)
+            assert login_refusal(after, [], id, "10.0.0.3", 0u64, 20, 0i64).is_none()
+            assert login_refusal(after, [], id, "10.0.0.4", 0u64, 20, 0i64).is_some()
+            assert read_operators("srv").is_empty()
+            let _ = try std.sys.write_text("srv/whitelist.json", "[broken")
+            let (error, _) = execute_admin_command(.Some(0u64), "whitelist reload", cfg, mut slots, mut host)
+            assert is_refused(error) && host.sign.doors.whitelist.contains(id)
+            host.release()
+            let raw = std.sys.Fs.read("srv/server.properties")?
+            let text = std.text.from_utf8_lossy(raw.view_of())
+            assert text.contains("# keep this") && text.contains("level-name=world")
+            assert text.contains("white-list=true") && text.contains("player-idle-timeout=5")
+            assert !text.contains("white-list=false") && !text.contains("player-idle-timeout=2")
+        }
+    }
+}
+
+test "a timeout counts idle time and packet activity resets it" {
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    step_idle(mut slots, 1, 59_000_000_000u64)
+    assert !slots[0].conn.should_close
+    assert player_activity(C2S_USE_ITEM_ON) && !player_activity(C2S_CONFIRM_TELEPORT)
+    slots[0].conn.idle_ns = 0u64
+    step_idle(mut slots, 1, 2_000_000_000u64)
+    assert !slots[0].conn.should_close
+    step_idle(mut slots, 1, 58_000_000_000u64)
+    assert !slots[0].conn.should_close
+    step_idle(mut slots, 1, 1_000_000u64)
+    assert slots[0].conn.should_close
+    assert std.text.from_utf8_lossy(slots[0].conn.tx.view_of()).contains("multiplayer.disconnect.idling")
+}

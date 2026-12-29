@@ -65,11 +65,11 @@ function unpackBlockPos(buf: Buffer, off: number): { x: number; y: number; z: nu
   return { x, y, z };
 }
 
-function extractChatText(payload: Buffer): string {
-  const idx = payload.indexOf(Buffer.from("text", "utf8"));
-  if (idx < 0 || idx + 6 > payload.length) return "";
-  const len = payload.readUInt16BE(idx + 4);
-  return payload.subarray(idx + 6, idx + 6 + len).toString("utf8");
+function translationKey(payload: Buffer): string {
+  const idx = payload.indexOf(Buffer.from("translate", "utf8"));
+  if (idx < 0 || idx + 11 > payload.length) return "";
+  const len = payload.readUInt16BE(idx + 9);
+  return payload.subarray(idx + 11, idx + 11 + len).toString("utf8");
 }
 
 function skipNbtPayload(buf: Buffer, off: number, tagId: number): number {
@@ -451,10 +451,11 @@ async function main() {
 
       // 3. Test /save-all command on chunk (0,0) -> r.0.0.mca
       alice.send(0x04, encodeString("save-all"));
-      const saveChat = await alice.waitFor((p) => p.id === 0x6c, "/save-all reply");
-      const saveText = extractChatText(saveChat.payload);
-      if (!saveText.includes("Saved 1 dirty chunk(s)")) {
-        throw new Error(`unexpected /save-all reply: ${saveText}`);
+      const saving = await alice.waitFor((p) => p.id === 0x6c, "/save-all start");
+      const saved = await alice.waitFor((p) => p.id === 0x6c, "/save-all completion");
+      const saveText = translationKey(saved.payload);
+      if (translationKey(saving.payload) !== "commands.save.saving" || saveText !== "commands.save.success") {
+        throw new Error("unexpected /save-all replies " + translationKey(saving.payload) + ", " + saveText);
       }
 
       // 4. Select hotbar slot 2 (oak_planks=15) and place on top of (-1, 64, -1) -> (-1, 65, -1) in r.-1.-1.mca

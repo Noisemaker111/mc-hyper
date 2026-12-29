@@ -1,0 +1,214 @@
+namespace mc_proto
+
+struct Account {
+    id: str
+    name: str
+}
+
+/// Commands affecting a profile can undo a ban or remove access after the player has left.
+/// @derived net/minecraft/commands/arguments/GameProfileArgument.parse
+fn accounts(asker: Asker, t: [str], at: u64, slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<Vec<Account>,str> {
+    if profile_parse_error(t, at) is .Some(why) { return .Err(why) }
+    host.command_value = .Some(0)
+    let found: Vec<Account> = []
+    if players_picked(slots, t[at], asker, host) is .Ok(ids) {
+        for i in ids.view_of() { found.push(Account { id: account_id(slots[i].conn), name: slots[i].conn.username.clone() }) }
+        return .Ok(move found)
+    }
+    if t[at].starts_with("@") { return .Err(refused("argument.entity.notfound.player", [])) }
+    let lower = ascii_lower(t[at])
+    for ban in host.sign.doors.bans.view_of() {
+        if ascii_lower(ban.name) == lower { return .Ok([Account { id: ban.who.clone(), name: ban.name.clone() }]) }
+    }
+    for op in host.operators.view_of() {
+        if ascii_lower(op.name) == lower { return .Ok([Account { id: op.uuid.clone(), name: op.name.clone() }]) }
+    }
+    for id in host.sign.doors.names.keys_view() {
+        let name = host.sign.doors.names.lookup(id) ?? ""
+        if ascii_lower(name) == lower { return .Ok([Account { id: id.clone(), name }]) }
+    }
+    .Err(refused("argument.player.unknown", []))
+}
+
+priv fn ban_source(asker: Asker, slots: Vec<SessionSlot>) -> str {
+    if asker.who is .Some(si) { return slots[si].conn.username.clone() }
+    if asker.entity is .Some(p) { return reply_in_english(p.name) }
+    "Server"
+}
+
+priv fn ban_for(asker: Asker, t: [str], slots: Vec<SessionSlot>, who: Account, now: i64) -> Ban {
+    let reason = if t.len() > 2u64 { joined(t, 2u64) } else { "Banned by an operator." }
+    Ban { who: who.id.clone(), name: who.name.clone(), reason, source: ban_source(asker, slots), created: stored_ban_date(now), expires: .None }
+}
+
+priv fn alter_ban(mut bans: Vec<Ban>, entry: Ban, add: bool, now: i64) -> bool {
+    for i in 0u64..bans.len() {
+        if bans[i].who != entry.who { continue }
+        let active = standing(bans[i].expires, now)
+        if active == add { return false }
+        if add { bans[i] = entry.clone() } else { let _ = try bans.remove(i) }
+        return true
+    }
+    if add { bans.push(entry.clone()) }
+    add
+}
+
+/// @derived net/minecraft/server/commands/BanPlayerCommands.banPlayers
+/// @derived net/minecraft/server/commands/PardonCommand.pardonPlayers
+fn change_bans(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let add = t[0] == "ban"
+    if t.len() < 2u64 { return unfinished_command(joined(t, 0u64)) }
+    if !add && t.len() > 2u64 { return unknown_command(joined(t, 0u64)) }
+    let targets = match accounts(asker, t, 1u64, slots, mut host) { .Ok(list) => list, .Err(why) => return why }
+    let now = std.time.wall_ns() / 1_000_000_000i64
+    let doors = host.sign.doors.clone()
+    let reply = ""
+    let changed: Vec<str> = []
+    for who in targets.view_of() {
+        let entry = ban_for(asker, t, slots, who, now)
+        if !alter_ban(mut doors.bans, entry, add, now) { continue }
+        changed.push(who.id.clone())
+        reply = also(reply, if add { worded("commands.ban.success", [who.name.clone(), entry.reason.clone()]) } else { worded("commands.pardon.success", [who.name.clone()]) })
+    }
+    if changed.is_empty() { return refused(if add { "commands.ban.failed" } else { "commands.pardon.failed" }, []) }
+    if !save_access(host.admin_dir, doors, "banned-players.json") { return cannot("Could not save banned-players.json") }
+    host.sign.doors = move doors
+    if add {
+        for i in players_in_play(slots) {
+            if changed.contains(dashed_uuid(slots[i].conn.uuid.view_of())) { disconnect_play(mut slots[i].conn, "multiplayer.disconnect.banned", "") }
+        }
+    }
+    host.command_value = .Some(changed.len().to_i32())
+    reply
+}
+
+priv fn ipv4_text(text: str) -> bool {
+    let parts = text.split(".")
+    if parts.len() != 4u64 { return false }
+    for p in parts.view_of() {
+        if p.is_empty() || p.len() > 3u64 || p.len() > 1u64 && p.starts_with("0") { return false }
+        let .Some(v) = date_digits(p, 0u64, p.len()) else { return false }
+        if v > 255i64 { return false }
+    }
+    true
+}
+
+/// @derived net/minecraft/server/commands/BanIpCommands.banIp
+/// @derived net/minecraft/server/commands/PardonIpCommand.unban
+fn change_ip_bans(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if t.len() < 2u64 { return unfinished_command(joined(t, 0u64)) }
+    let add = t[0] == "ban-ip"
+    if !add && t.len() != 2u64 { return unknown_command(joined(t, 0u64)) }
+    host.command_value = .Some(0)
+    let address = t[1].clone()
+    if !ipv4_text(address) {
+        if !add { return refused("commands.pardonip.invalid", []) }
+        let name = ascii_lower(address)
+        let named: Option<u64> = for i in players_in_play(slots) {
+            if ascii_lower(slots[i].conn.username) == name { break .Some(i) }
+        } else { .None }
+        let .Some(i) = named else { return refused("commands.banip.invalid", []) }
+        address = player_address(slots[i].conn)
+    }
+    let now = std.time.wall_ns() / 1_000_000_000i64
+    let entry = ban_for(asker, t, slots, Account { id: address.clone(), name: address.clone() }, now)
+    let doors = host.sign.doors.clone()
+    if !alter_ban(mut doors.ip_bans, entry, add, now) { return refused(if add { "commands.banip.failed" } else { "commands.pardonip.failed" }, []) }
+    if !save_access(host.admin_dir, doors, "banned-ips.json") { return cannot("Could not save banned-ips.json") }
+    host.sign.doors = move doors
+    if !add { host.command_value = .Some(1); return worded("commands.pardonip.success", [address]) }
+    let names: Vec<str> = []
+    for i in players_in_play(slots) {
+        if player_address(slots[i].conn) != address { continue }
+        names.push(slots[i].conn.username.clone())
+        disconnect_play(mut slots[i].conn, "multiplayer.disconnect.ip_banned", "")
+    }
+    host.command_value = .Some(names.len().to_i32())
+    let reply = worded("commands.banip.success", [address, entry.reason])
+    if names.is_empty() { return reply }
+    also(reply, worded("commands.banip.info", ["${names.len()}", command_list(names.view_of())]))
+}
+
+/// @derived net/minecraft/server/commands/BanListCommands.showList
+fn list_bans(t: [str], mut host: WorldHost) -> str needs { std.sys.Clock } {
+    let kind = if t.len() > 1u64 { t[1].clone() } else { "" }
+    if t.len() > 2u64 || kind != "" && kind != "players" && kind != "ips" { return unknown_command(joined(t, 0u64)) }
+    let reply = ""
+    let n: i32 = 0
+    let now = std.time.wall_ns() / 1_000_000_000i64
+    for ip in [false,true] {
+        if ip && kind == "players" || !ip && kind == "ips" { continue }
+        let list = if ip { host.sign.doors.ip_bans.view_of() } else { host.sign.doors.bans.view_of() }
+        for ban in list {
+            if !standing(ban.expires, now) { continue }
+            n += 1
+            reply = also(reply, worded("commands.banlist.entry", [if ip || ban.name.is_empty() { ban.who.clone() } else { ban.name.clone() }, ban.source.clone(), ban.reason.clone()]))
+        }
+    }
+    host.command_value = .Some(n)
+    if n == 0 { worded("commands.banlist.none", []) } else { also(worded("commands.banlist.list", ["$n"]), reply) }
+}
+
+/// @derived net/minecraft/server/commands/WhitelistCommand.register
+fn whitelist_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs } {
+    let line = joined(t, 0u64)
+    if t.len() < 2u64 { return unfinished_command(line) }
+    let what = t[1]
+    if what == "add" || what == "remove" {
+        if t.len() == 2u64 { return unfinished_command(line) }
+        if t.len() != 3u64 { return unknown_command(line) }
+        let selected = match accounts(asker, t, 2u64, slots, mut host) { .Ok(ids) => ids, .Err(why) => return why }
+        let adding = what == "add"
+        let doors = host.sign.doors.clone()
+        let reply = ""
+        let n: i32 = 0
+        for who in selected.view_of() {
+            if doors.whitelist.contains(who.id) == adding { continue }
+            if adding {
+                doors.whitelist.push(who.id.clone())
+                doors.names.insert(who.id.clone(), who.name.clone())
+            } else {
+                let _ = doors.names.remove(who.id)
+                for i in 0u64..doors.whitelist.len() {
+                    if doors.whitelist[i] == who.id { let _ = try doors.whitelist.remove(i); break }
+                }
+            }
+            n += 1
+            reply = also(reply, worded("commands.whitelist.${what}.success", [who.name.clone()]))
+        }
+        if n == 0 { return refused("commands.whitelist.${what}.failed", []) }
+        if !save_access(host.admin_dir, doors, "whitelist.json") { return cannot("Could not save whitelist.json") }
+        host.sign.doors = move doors
+        if !adding { enforce_list(mut slots, host) }
+        host.command_value = .Some(n)
+        return reply
+    }
+    if t.len() != 2u64 { return unknown_command(line) }
+    host.command_value = .Some(0)
+    if what == "list" {
+        let names: Vec<str> = []
+        for id in host.sign.doors.whitelist.view_of() { names.push(host.sign.doors.names.lookup(id) ?? id.clone()) }
+        host.command_value = .Some(names.len().to_i32())
+        if names.is_empty() { return worded("commands.whitelist.none", []) }
+        return worded("commands.whitelist.list", ["${names.len()}", std.text.join(names, ", ")])
+    }
+    if what == "reload" {
+        if !host.admin_dir.is_empty() {
+            if !readable_access(std.path.join(host.admin_dir, "whitelist.json"), "uuid") { return cannot("Could not read whitelist.json") }
+            let loaded = read_doors(host.admin_dir, host.sign.doors.whitelist_on)
+            host.sign.doors.names = move loaded.names
+            host.sign.doors.whitelist = move loaded.whitelist
+        }
+        enforce_list(mut slots, host)
+        host.command_value = .Some(1)
+        return worded("commands.whitelist.reloaded", [])
+    }
+    if what != "on" && what != "off" { host.command_value = .None; return unknown_command(line) }
+    let on = what == "on"
+    if host.sign.doors.whitelist_on == on { return refused(if on { "commands.whitelist.alreadyOn" } else { "commands.whitelist.alreadyOff" }, []) }
+    if !write_setting(host.admin_dir, "white-list", if on { "true" } else { "false" }) { return cannot("Could not save server.properties") }
+    host.sign.doors.whitelist_on = on
+    if on { enforce_list(mut slots, host) }
+    host.command_value = .Some(1)
+    worded(if on { "commands.whitelist.enabled" } else { "commands.whitelist.disabled" }, [])
+}

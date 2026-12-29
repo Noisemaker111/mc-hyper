@@ -264,6 +264,7 @@ priv fn moved_before_teleport(mut conn: ConnState, now: i64, x: f64, y: f64, z: 
 }
 
 priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut actions: Vec<ClientAction>, mut host: WorldHost) fails { WireError } {
+    if player_activity(packet_id) { conn.idle_ns = 0u64 }
     if packet_id >= C2S_SET_PLAYER_POS && packet_id <= C2S_SET_PLAYER_ON_GROUND { conn.looks_about = true }
     if conn.lives_by_moves && packet_id >= C2S_SET_PLAYER_POS && packet_id <= C2S_SET_PLAYER_ON_GROUND { conn.moves_due = std.num.min(conn.moves_due + 1, MOVES_KEPT) }
     let windowed: bool = packet_id == C2S_CONTAINER_BUTTON_CLICK || packet_id == C2S_CONTAINER_CLICK || packet_id == C2S_CONTAINER_CLOSE
@@ -1346,6 +1347,7 @@ pub fn step_server_tick(
     let t0: u64 = std.perf.now_ns()
 
     for i in 0u64..slots.len() { slots[i].relay.tick() }
+    step_idle(mut slots, host.idle_minutes, interval_ns)
     host.border.elapse(interval_ns)
     host.load_spawn_chunks()
     load_kept_chunks(mut host)

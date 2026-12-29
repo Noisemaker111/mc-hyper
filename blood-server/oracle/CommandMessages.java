@@ -13,7 +13,7 @@ class CommandMessages {
             var all = JsonParser.parseReader(new InputStreamReader(in, StandardCharsets.UTF_8)).getAsJsonObject();
             for (var e : all.entrySet()) {
                 String k = e.getKey();
-                if (k.matches("commands[.](attribute|effect|random|title)[.].*|argument[.](block|range|gamemode|resource)[.].*|attribute[.]name[.].*"))
+                if (k.matches("commands[.](attribute|effect|random|title|ban|banip|banlist|deop|kick|list|op|pardon|pardonip|save|setidletimeout|transfer|whitelist)[.].*|argument[.](block|range|gamemode|resource|player)[.].*|attribute[.]name[.].*"))
                     lines.put(k, e.getValue().getAsString());
             }
         }
