@@ -288,6 +288,12 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     } else if packet_id == C2S_INTERACT {
         let pkt = decode_interact(payload)?
         actions.push(if pkt.entity_id >= PACK_ENTITY_IDS { ClientAction.PackPacket { packet_id, payload: payload.to_vec() } } else { ClientAction.InteractEntity { pkt } })
+    } else if conn.seated_on != 0 && packet_id == C2S_MOVE_VEHICLE {
+        ride_move(mut conn, mut host, payload)?
+        check_chunk_crossing(conn, mut actions)
+    } else if conn.seated_on != 0 && packet_id == C2S_PLAYER_INPUT {
+        let (flags, _) = read_u8(payload, 8u64)?
+        conn.sneaking = (flags & 2u8) != 0u8
     } else if conn.rides && (packet_id == C2S_PLAYER_INPUT || packet_id == C2S_MOVE_VEHICLE || packet_id == C2S_PADDLE_BOAT) {
         actions.push(ClientAction.PackPacket { packet_id, payload: payload.to_vec() })
     } else if packet_id == C2S_SIGN_UPDATE {
@@ -338,7 +344,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (y, p2) = read_f64_be(payload, p1)?
         let (z, p3) = read_f64_be(payload, p2)?
         let (on_ground, _p4) = read_bool(payload, p3)?
-        if conn.rides || moved_before_teleport(mut conn, host.world_age, x, y, z) || !take_move(mut conn, host, (x, y, z), (conn.yaw, conn.pitch), on_ground) { return }
+        if conn.rides || conn.seated_on != 0 || moved_before_teleport(mut conn, host.world_age, x, y, z) || !take_move(mut conn, host, (x, y, z), (conn.yaw, conn.pitch), on_ground) { return }
         check_chunk_crossing(conn, mut actions)
         actions.push(ClientAction.CheckPortal)
     } else if packet_id == C2S_SET_PLAYER_POS_ROT {
@@ -348,7 +354,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (yaw, p4) = read_f32_be(payload, p3)?
         let (pitch, p5) = read_f32_be(payload, p4)?
         let (on_ground, _p6) = read_bool(payload, p5)?
-        if conn.rides {
+        if conn.rides || conn.seated_on != 0 {
             conn.yaw = yaw
             conn.pitch = pitch
             return
@@ -858,7 +864,7 @@ pub fn dispatch_client_actions(
                 if use_spawn_egg(mut slots[actor_idx].conn, mut host).is_some() { continue }
                 if use_boat(mut slots, actor_idx, mut host).is_some() { continue }
                 if place_on_water(mut slots, actor_idx, mut host).is_some() { continue }
-                if use_bucket(mut slots, actor_idx, mut host).is_none() && !equip_held(mut slots[actor_idx].conn, host.books) && !start_draw(mut slots[actor_idx].conn) && !use_crossbow(mut slots, actor_idx, mut host) && !start_trident(mut slots[actor_idx].conn, host) && use_handheld(mut slots, actor_idx, host).is_none() {
+                if use_bucket(mut slots, actor_idx, mut host).is_none() && !equip_held(mut slots[actor_idx].conn, host.books) && use_in_hand(mut slots, actor_idx, mut host).is_none() {
                     if !start_consume(mut slots[actor_idx].conn) {
                         let _ = throw_held(mut slots, actor_idx, mut host)
                     }
@@ -1050,7 +1056,7 @@ priv fn think_and_move(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         start_strolls(mut host)
         step_minds(slots.view_of(), mut host)
         after_minds(mut slots, mut host)
-        let moved: u64 = move_mobs(mut host)
+        let moved: u64 = move_with_riders(mut host, slots.view_of())
         moved
     } else {
         0u64

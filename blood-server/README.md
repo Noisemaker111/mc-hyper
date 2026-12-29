@@ -74,6 +74,12 @@ Dispensers launch all twelve projectile items. Arrows keep their ammunition for 
 
 Snowballs, eggs, ender pearls, experience bottles, wind charges and thrown potions share a flight and collision pass. Throws use the current pose for eye height. Pearls and wind charges have separate cooldowns. These short-lived projectiles are not saved across a restart.
 
+Bows and crossbows use the ammunition in hand or inventory. A loaded crossbow keeps the projectile stacks through a save or a slot update. Rockets can boost gliding players and Eyes of Ender fly toward the nearest stronghold in a normal Overworld. Empty maps allocate a chart, bottles draw water, and using a filled bundle drops its contents.
+
+A fishing rod casts one hook per player, pulls caught items and bodies, and rolls the fishing loot table on a bite. Riders steer saddled pigs and striders with the matching stick. Mount movement uses the rider’s vehicle packets. Seat height is approximate and the fishing approach particles are still missing.
+
+A brush uncovers suspicious sand or gravel in ten strokes. Progress fades when interrupted and the find comes out on the side brushed first.
+
 Spyglasses stay raised for up to 1,200 ticks and sound when lowered. Goat horns play their selected instrument and share a cooldown across both hands. Knowledge books unlock their recipes together, and a written book opens in the hand holding it.
 
 Spectators can inspect a block’s menu without moving any items. Their click asks the block for a menu directly, so it cannot open an ender chest or trigger a normal block action.

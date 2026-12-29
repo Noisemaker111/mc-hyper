@@ -44,12 +44,24 @@ priv const DAMAGE_TYPE_CRAMMING: i32 = 4
 /// Moves every mob one tick and says how many went anywhere.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.travel
-pub fn move_mobs(mut host: WorldHost) -> u64 {
+pub fn move_mobs(mut host: WorldHost) -> u64 { move_with_riders(mut host, []) }
+
+priv fn move_with_riders(mut host: WorldHost, riders: [SessionSlot]) -> u64 {
     let went: u64 = 0u64
     for mi in 0u64..host.mobs.len() {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] == mc_tick.MOB_GONE || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 && mv.alive[mi] != mc_tick.MOB_DYING { continue }
         if host.chunk_index.lookup(falling_place(mv.x[mi], mv.y[mi], mv.z[mi]).chunk_pos()).is_none() { continue }
+        if mv.saddled[mi] != 0u8 && (for s in riders {
+            if s.active && s.conn.seated_on == mv.id[mi] && pilots(s.conn, mc_tick.mob_kind_name(mv.kind[mi])) { break true }
+        } else { false }) {
+            if mount_boost(host, mi) is .Some(boost) {
+                boost.left -= 1
+                if boost.left == 0 { let _ = host.mech.boosts.remove(mi) }
+                else { host.mech.boosts.insert(mi, boost) }
+            }
+            continue
+        }
         let (way_x, way_z): (f64, f64) = (mv.way_x[mi], mv.way_z[mi])
         let v = host.mobs.mobs.view_of_mut()
         if std.f64.abs(v.vx[mi]) < 0.003 { v.vx[mi] = 0.0 }

@@ -189,6 +189,26 @@ priv fn map_center(v: i32, size: i32) -> i32 {
     cell * size + size / 2 - 64
 }
 
+/// @derived net/minecraft/world/item/EmptyMapItem.use
+/// @derived net/minecraft/world/item/MapItem.create
+fn MapStore.chart(mut store: MapStore, dim: u8, x: i32, z: i32) -> ItemStack {
+    let pixels = Vec.with_capacity<u8>(MAP_PIXELS)
+    for _ in 0u64..MAP_PIXELS { pixels.push(0u8) }
+    let made = MapData { dimension: dim_resource_name(dim), x: map_center(x, 128), z: map_center(z, 128), colors: move pixels }
+    let stack = stack_named("filled_map", 1)
+    store.register_chart(mut stack, move made)
+    stack
+}
+
+/// @derived net/minecraft/world/item/MapItem.createNewSavedData
+priv fn MapStore.register_chart(mut store: MapStore, mut stack: ItemStack, move made: MapData) {
+    store.last_id += 1
+    let id = store.last_id
+    store.maps.insert(id, move made)
+    store.unsaved.push(id)
+    stack.data.map_id = id + 1
+}
+
 /// Makes the new map a locked or scaled result stands for and gives `stack` its id.
 ///
 /// @derived net/minecraft/world/item/MapItem.onCraftedPostProcess
@@ -228,11 +248,7 @@ pub fn MapStore.finish(mut store: MapStore, mut stack: ItemStack) {
             colors: move blank,
         }
     }
-    store.last_id += 1
-    let id: i32 = store.last_id
-    store.maps.insert(id, move made)
-    store.unsaved.push(id)
-    stack.data.map_id = id + 1
+    store.register_chart(mut stack, move made)
 }
 
 /// Sends each player the pixels of every map in their inventory, once per connection.
