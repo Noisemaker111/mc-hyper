@@ -84,7 +84,7 @@ priv fn packet_uuid_str(u: [u8]) -> str {
     "${s[0u64..8u64]}-${s[8u64..12u64]}-${s[12u64..16u64]}-${s[16u64..20u64]}-${s[20u64..32u64]}"
 }
 
-priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+priv fn answer_to_client_packet(key: str, words: Vec<str>, jar: str, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     match key {
         "status/to-client/status_response" => {
             packet_wire_out(0x00, status_payload("a", .None, .None).view_of(), mut out)
@@ -273,6 +273,46 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
             c.phase = ConnPhase.Play
             if !report_details(mut c, []) { return false }
             packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/player_look_at" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            turn_player(mut c, Facing { x: 0.0, y: 0.0, z: 0.0, entity: .Some(42), eyes: false })
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/move_vehicle" => {
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            c.phase = ConnPhase.Play
+            c.hotbar[0] = asked_item("carrot_on_a_stick")
+            let eid = host.put_mob(mc_tick.MOB_KIND_PIG, 0.0, 0.0, 0.0, 0)
+            let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
+            let mv = host.mobs.mobs.view_of_mut()
+            mv.saddled[mi] = 1u8
+            c.seated_on = eid
+            let body = std.bytes.Bytes.with_capacity(32u64)
+            write_f64_be(mut body, 100.0)
+            write_f64_be(mut body, 0.0)
+            write_f64_be(mut body, 0.0)
+            write_f32_be(mut body, 0.0f32)
+            write_f32_be(mut body, 0.0f32)
+            let .Ok(_) = try ride_move(mut c, mut host, body.view_of()) else { return false }
+            host.mobs.discard(mi)
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
+        "play/to-client/place_ghost_recipe" => {
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            let recipe = asked_word(words, "recipe")
+            let win = packet_parse_i32(words, "window").to_u8()
+            slots[1u64].conn.open_window_id = win
+            slots[1u64].conn.open_container_kind = CONTAINER_CRAFTING_TABLE
+            slots[1u64].conn.game_mode = 0
+            for i in 0u64..slots[1u64].conn.hotbar.len() { slots[1u64].conn.hotbar[i] = ItemStack.empty() }
+            for i in 0u64..slots[1u64].conn.craft_grid.len() { slots[1u64].conn.craft_grid[i] = ItemStack.empty() }
+            let _ = slots[1u64].conn.unlocked.known.insert(recipe.clone())
+            slots[1u64].conn.tx.clear()
+            recipe_clicked(mut slots, 1u64, win, recipe, false, mut host)
+            slots[1u64].conn.open_window_id = 0u8
+            packet_find_frame(slots[1u64].conn.tx.view_of(), S2C_PLACE_GHOST_RECIPE, mut out)
         },
         "play/to-client/server_links" => {
             packet_wire_out(0x7b, server_links([]).view_of(), mut out)
@@ -1259,7 +1299,7 @@ fn Asking.route_packets(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     while a.more() { words.push(a.word()) }
     let key: str = thing[7u64..thing.len()].clone().split("~")[0u64].clone()
     if key.contains("/to-client/") {
-        if !answer_to_client_packet(key, words, mut host, mut slots, mut out) { out.push_byte(63u8) }
+        if !answer_to_client_packet(key, words, jar, mut host, mut slots, mut out) { out.push_byte(63u8) }
         return true
     }
     let hex = asked_word(words, "wire")
