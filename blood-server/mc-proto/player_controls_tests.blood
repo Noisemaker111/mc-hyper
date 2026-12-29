@@ -101,3 +101,39 @@ test "section updates keep negative coordinates and a bundle rejects nested deli
     assert send_bundle(mut c, [PlayMessage { id: 85, body: [8u8] }])
     assert c.packets_out == 4u64
 }
+
+test "the structure editor saves and restores a block with its contents and rejects escaping paths" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+    provide { std.sys.MemFs } {
+        assert build_path("world","../oops").is_none()
+        assert build_path("world","demo:../../oops").is_none()
+        assert build_path("world","demo:/absolute").is_none()
+        assert !valid_build([1u8, 2u8])
+        let host = WorldHost.generate(0, 1u64)
+        host.world_dir = "w"
+        let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+        let at = mc_world.BlockPos { x: 5, y: 190, z: 5 }
+        let chest = block_named("chest")
+        let _ = try host.set_block(at, chest)
+        let i = host.block_entities.ensure_at(at, .Chest)
+        host.block_entities.entries[i].slots[0] = stack_named("diamond", 7)
+        let tag = anvil.NbtCompound.new()
+        tag.set("name", nbt_word("demo:shed"))
+        tag.set("mode", nbt_word("SAVE"))
+        tag.set("mirror", nbt_word("NONE"))
+        tag.set("rotation", nbt_word("NONE"))
+        tag.set("ignoreEntities", nbt_flag(true))
+        set_extent(mut tag,(1,1,1))
+        editor_action(mut c, mut host, at, mut tag, 1)
+        assert (try std.sys.Fs.read("w/generated/demo/structures/shed.nbt")) is .Ok(_)
+        host.groves[0].templates.clear()
+        tag.set("mode", nbt_word("LOAD"))
+        let dest = step(at, EAST)
+        editor_action(mut c, mut host, dest, mut tag, 2)
+        assert get_block_or_air(host,dest) == chest
+        let .Some(j) = host.block_entities.get_index(dest) else { assert false; host.release(); return }
+        assert host.block_entities.entries[j].slots[0].count == 7
+        host.release()
+    }
+    }
+}

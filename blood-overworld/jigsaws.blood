@@ -375,16 +375,7 @@ fn Land.lay_joined(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
     let s = Start { which, cx, cz, box, pieces: [Piece.new(0u8, box, 2u64)], doors: [], casts: [], placed: [Placed { part, at: base, turn, ground: 1 }], seams: [] }
     let reach = JIGSAWS[k + 7u64]
     let all = Box { x0: mx - reach, y0: std.num.max(my - reach, l.low + JIGSAWS[k + 8u64]), z0: mz - reach, x1: mx + reach, y1: std.num.min(my + reach + 1, l.high + 1 - JIGSAWS[k + 9u64]) - 1, z1: mz + reach }
-    let rooms: Vec<Room> = [Room { box: all, taken: [box] }]
-    // Those to build on, each with the room it is in, how deep it is and its haste: the hastiest first, else in their order.
-    let next: Vec<(u64, u64, i32, i32)> = [(0u64, 0u64, 0i32, 0i32)]
-    while next.len() > 0u64 {
-        let best: u64 = 0u64
-        for i in 1u64..next.len() { if next[i].3 > next[best].3 { best = i } }
-        let (piece, room, deep, _) = next[best]
-        let _ = try next.remove(best)
-        l.join_to(mut s, k, piece, room, deep, names, mut rooms, mut next, mut r)
-    }
+    l.join_children(mut s, box, all, JIGSAWS[k + 2u64], JIGSAWS[k + 5u64] == 1, names, mut r)
     s.measure()
     if STRUCTURE_ROOM[which] != 0u8 { s.box = Box { x0: s.box.x0 - 12, y0: s.box.y0 - 12, z0: s.box.z0 - 12, x1: s.box.x1 + 12, y1: s.box.y1 + 12, z1: s.box.z1 + 12 } }
     .Some(s)
@@ -410,7 +401,7 @@ priv fn room_wanted(joints: Vec<Joint>, box: Box, names: Vec<(u64, u64)>) -> i32
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement$Placer.tryPlacingChildren
 /// @derived net/minecraft/world/level/block/JigsawBlock.canAttach
-priv fn Land.join_to(mut l: Land, mut s: Start, k: u64, piece: u64, room: u64, deep: i32, names: Vec<(u64, u64)>, mut rooms: Vec<Room>, mut next: Vec<(u64, u64, i32, i32)>, mut r: worldgen.LegacyRandomSource) {
+priv fn Land.join_to(mut l: Land, mut s: Start, depth: i32, expand: bool, piece: u64, room: u64, deep: i32, names: Vec<(u64, u64)>, mut rooms: Vec<Room>, mut next: Vec<(u64, u64, i32, i32)>, mut r: worldgen.LegacyRandomSource) {
     let from = s.placed[piece]
     let box = s.pieces[piece].box
     let rigid: bool = is_rigid(from.part)
@@ -430,21 +421,21 @@ priv fn Land.join_to(mut l: Land, mut s: Start, k: u64, piece: u64, room: u64, d
             }
         } else { room }
         let tried: Vec<u64> = []
-        if deep != JIGSAWS[k + 2u64] {
+        if deep != depth {
             tried = pool_shuffled(pool, mut r)
         }
         let last = pool_shuffled(POOLS[pool * 4u64].to_i64().to_u64(), mut r)
         for t in 0u64..last.len() { tried.push(last[t]) }
         for t in 0u64..tried.len() {
             if PARTS[tried[t] * 5u64] == 0 { break }
-            let .Some((placed, own, seam_y)) = l.try_part(tried[t], j, to, from, box, k, names, rooms[its], mut r) else { continue }
+            let .Some((placed, own, seam_y)) = l.try_part(tried[t], j, to, from, box, expand, names, rooms[its], mut r) else { continue }
             rooms[its].taken.push(own)
             s.pieces.push(Piece.new(0u8, own, 2u64))
             s.placed.push(placed.0)
             let child: u64 = s.placed.len() - 1u64
             s.seams.push(Seam { piece, at: (to.0, seam_y - (j.at.1 - box.y0) + from.ground, to.2) })
             s.seams.push(Seam { piece: child, at: (j.at.0, seam_y - placed.1 + placed.0.ground, j.at.2) })
-            if deep + 1 <= JIGSAWS[k + 2u64] { next.push((child, its, deep + 1, j.haste)) }
+            if deep + 1 <= depth { next.push((child, its, deep + 1, j.haste)) }
             break
         }
     }
@@ -454,7 +445,7 @@ priv fn Land.join_to(mut l: Land, mut s: Start, k: u64, piece: u64, room: u64, d
 /// height of the ground at the seam.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement$Placer.tryPlacingChildren
-priv fn Land.try_part(mut l: Land, part: u64, j: Joint, to: (i32, i32, i32), from: Placed, box: Box, k: u64, names: Vec<(u64, u64)>, room: Room, mut r: worldgen.LegacyRandomSource) -> Option<((Placed, i32), Box, i32)> {
+priv fn Land.try_part(mut l: Land, part: u64, j: Joint, to: (i32, i32, i32), from: Placed, box: Box, expand: bool, names: Vec<(u64, u64)>, room: Room, mut r: worldgen.LegacyRandomSource) -> Option<((Placed, i32), Box, i32)> {
     let turns: Vec<worldgen.StructureRotation> = [TURNS[0], TURNS[1], TURNS[2], TURNS[3]]
     shuffle(mut turns, mut r)
     let both: bool = is_rigid(from.part) && is_rigid(part)
@@ -463,7 +454,7 @@ priv fn Land.try_part(mut l: Land, part: u64, j: Joint, to: (i32, i32, i32), fro
         let turn = turns[n]
         let joints = l.joints_of(part, (0i32, 0i32, 0i32), turn, mut r)
         let .Some(own) = l.part_box(part, (0i32, 0i32, 0i32), turn) else { continue }
-        let wanted: i32 = if JIGSAWS[k + 5u64] == 1 && own.y1 - own.y0 + 1 <= 16 { room_wanted(joints, own, names) } else { 0 }
+        let wanted: i32 = if expand && own.y1 - own.y0 + 1 <= 16 { room_wanted(joints, own, names) } else { 0 }
         for i in 0u64..joints.len() {
             let c = joints[i]
             if j.front != c.front ^ 1u8 || !j.rolls && j.top != c.top || j.target != c.name { continue }
@@ -671,4 +662,68 @@ fn Land.make_room(mut l: Land, cx: i32, cz: i32) -> bool {
         }
     }
     any
+}
+
+priv fn Land.join_children(mut l: Land, mut s: Start, box: Box, all: Box, depth: i32, expand: bool, names: Vec<(u64,u64)>, mut r: worldgen.LegacyRandomSource) {
+    let rooms: Vec<Room> = [Room { box: all, taken: [box] }]
+    // Those to build on, each with the room it is in, how deep it is and its haste: the hastiest first, else in their order.
+    let next: Vec<(u64, u64, i32, i32)> = [(0u64, 0u64, 0i32, 0i32)]
+    while next.len() > 0u64 {
+        let best: u64 = 0u64
+        for i in 1u64..next.len() { if next[i].3 > next[best].3 { best = i } }
+        let (piece, room, deep, _) = next[best]
+        let _ = try next.remove(best)
+        l.join_to(mut s, depth, expand, piece, room, deep, names, mut rooms, mut next, mut r)
+    }
+}
+
+/// A command or a jigsaw editor supplies the starting joint and height itself.
+/// @derived net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement.generateJigsaw
+pub fn Land.named_joint(mut l: Land, seed: i64, pool: u64, target: str, at: (i32,i32,i32), depth: i32) -> Option<Vec<(u64, (i32,i32,i32), worldgen.StructureRotation)>> {
+    if pool >= POOL_NAMES.len() || POOLS[pool * 4u64 + 2u64] <= 0 || depth < 0 || depth > 20 { return .None }
+    let cx = at.0 >> 4
+    let cz = at.2 >> 4
+    let r = large_feature_random(seed, cx, cz)
+    let turn = TURNS[r.next_int_bound(4u32).to_u64()]
+    let part = pool_pick(pool, mut r)
+    let joints = l.joints_of(part, at, turn, mut r)
+    let anchor = l.joints.word(target)
+    let joint = for j in joints.view_of() { if j.name == anchor { break j.at } } else { return .None }
+    let base = (at.0 - (joint.0 - at.0), at.1 - (joint.1 - at.1) - 1, at.2 - (joint.2 - at.2))
+    let .Some(box) = l.part_box(part, base, turn) else { return .None }
+    let s = Start { which: 0u64, cx, cz, box, pieces: [Piece.new(0u8, box, 2u64)], doors: [], casts: [], placed: [Placed { part, at: base, turn, ground: 1 }], seams: [] }
+    let x = (box.x1 + box.x0) / 2
+    let z = (box.z1 + box.z0) / 2
+    let all = Box { x0: x - 128, y0: std.num.max(at.1 - 128, l.low), z0: z - 128, x1: x + 128, y1: std.num.min(at.1 + 129, l.high + 1), z1: z + 128 }
+    let result: Vec<(u64, (i32,i32,i32), worldgen.StructureRotation)> = []
+    if depth > 0 {
+        l.join_children(mut s, box, all, depth, false, [], mut r)
+        for piece in s.placed.view_of() { result.push((piece.part, piece.at, piece.turn)) }
+    }
+    .Some(result)
+}
+
+/// Apply the pool's processors to the blocks requested by an editor or /place.
+/// @derived net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement.place
+pub fn Land.joint_blocks(mut l: Land, part: u64, at: (i32,i32,i32), turn: worldgen.StructureRotation, keep: bool, foot: i32) -> Option<Stood> {
+    let .Some(which) = l.part_template(part) else { return .None }
+    let .Some(box) = l.part_box(part, at, turn) else { return .None }
+    let s = part_setting(part, turn, box, false, foot)
+    let palette = l.palette_of(which, at)
+    let laid: Vec<Laid> = []
+    for i in 0u64..l.templates[which].palettes[palette].len() {
+        let c = l.templates[which].palettes[palette][i]
+        let p = s.turned(c.at)
+        let to = (at.0 + p.0, at.1 + p.1, at.2 + p.2)
+        let one = Laid { at: to, state: c.state, data: c.data, loot: .None, seed: 0i64 }
+        if keep && c.state >= JIGSAW && c.state <= JIGSAW + 11u16 || l.worn(which, s, c.at.1, mut one) { laid.push(one) }
+    }
+    if is_capped(s.steps) { l.change_few(mut laid, at, s.steps, foot) }
+    let build = Stood { size: l.templates[which].size, blocks: [], holds: [], mobs: l.templates[which].mobs.len() }
+    for cell in laid.view_of() {
+        let delta = (cell.at.0 - at.0, cell.at.1 - at.1, cell.at.2 - at.2)
+        build.blocks.push((delta, worldgen.rotate_mirror_state_1211(cell.state, turn, .None)))
+        if cell.data != 0u64 { build.holds.push((delta, l.templates[which].cut(cell.data))) }
+    }
+    .Some(build)
 }

@@ -160,7 +160,7 @@ fn Template.number(t: Template, compound: u64, name: str) -> i32 {
 /// A compound of a template by itself, with a root of no name.
 ///
 /// @derived net/minecraft/nbt/NbtIo.write
-priv fn Template.cut(t: Template, compound: u64) -> Vec<u8> {
+fn Template.cut(t: Template, compound: u64) -> Vec<u8> {
     let out: Vec<u8> = [10u8, 0u8, 0u8]
     for i in compound..past(t.raw.view_of(), 10u8, compound) { out.push(t.raw[i]) }
     out
@@ -677,4 +677,17 @@ pub fn Land.stood_at(mut l: Land, id: str, at: (i32, i32, i32), turn: worldgen.S
     if l.templates[i].palettes.is_empty() { return .None }
     let palette = if seeded { dice.next_int_bound(l.templates[i].palettes.len().to_u32()).to_u64() } else { l.palette_of(i, at) }
     l.stood(id, palette, turn, flip)
+}
+
+/// A build saved in the level overrides a template in the server archive.
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager
+pub fn Land.register_build(mut l: Land, id: str, move packed: Vec<u8>) {
+    let t = Template { id: id.clone(), packed: move packed, raw: [], size: (0i32,0i32,0i32), mobs: [], palettes: [] }
+    for i in 0u64..l.templates.len() {
+        if l.templates[i].id != id { continue }
+        l.templates[i] = move t
+        l.joints = Joints.new()
+        return
+    }
+    l.templates.push(move t)
 }

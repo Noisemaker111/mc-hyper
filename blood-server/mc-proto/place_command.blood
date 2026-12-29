@@ -15,6 +15,7 @@ fn load_place_templates(mut host: WorldHost) needs { std.sys.Fs } {
 fn place_command(asker: Asker, tokens: [str], mut host: WorldHost) -> str needs { std.sys.Fs } {
     if tokens.len() < 3u64 { return unfinished_command(std.text.join(tokens.to_vec(), " ")) }
     let kind = tokens[1]
+    if kind == "jigsaw" { return place_joint_command(asker, tokens, mut host) }
     if kind != "feature" && kind != "template" { return cannot("Unsupported placement kind") }
     let name = plain_name(tokens[2])
     let pos = mc_world.BlockPos { x: floor_f64_i32(asker.x), y: floor_f64_i32(asker.y), z: floor_f64_i32(asker.z) }
@@ -71,6 +72,10 @@ priv fn place_template(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, nam
         return refused("commands.place.template.invalid", [full_id(name)])
     }
     if build.mobs > 0u64 { return cannot("Cannot place a template containing entities yet") }
+    put_template(mut host, dim, pos, build, integrity, mut dice, false)
+}
+
+priv fn put_template(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, build: overworld.Stood, integrity: f64, mut dice: worldgen.LegacyRandomSource, joined: bool) -> str {
     let placed: Set<mc_world.BlockPos> = Set.new()
     // Check the entire target before making the first edit.
     for (offset, _) in build.blocks.view_of() {
@@ -92,6 +97,7 @@ priv fn place_template(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, nam
         if !placed.contains(at) { continue }
         let .Ok(nbt) = try anvil.decode_nbt(raw.view_of()) else { continue }
         let .Ok(state) = try host.get_block_in_dim(dim, at) else { continue }
+        if joined && nbt.value.contains("LootTable") { nbt.value.set("LootTableSeed", anvil.NbtTag.Long { v: command_sound_seed(mut host.dice) }) }
         let _ = install_block_data(nbt.value, state, dim, at, mut host)
     }
     host.swap_dim(dim)
@@ -125,4 +131,62 @@ priv fn fit_template_face(mut host: WorldHost, at: mc_world.BlockPos, side: u64,
     let other = get_block_or_air(host, near)
     let shaped = reshape(mut host, at, state, side, other)
     if shaped != state { let _ = put_state(mut host, at, shaped, SET_CLIENTS) }
+}
+
+/// @derived net/minecraft/server/commands/PlaceCommand.placeJigsaw
+priv fn place_joint_command(asker: Asker, words: [str], mut host: WorldHost) -> str needs { std.sys.Fs } {
+    if words.len() != 5u64 && words.len() != 8u64 { return unfinished_command(joined(words, 0u64)) }
+    let depth = std.num.parse_i64(words[4]) catch { _ => return refused("parsing.int.invalid", [words[4].clone()]) }
+    if depth < 1i64 || depth > 7i64 { return refused(if depth < 1i64 { "argument.integer.low" } else { "argument.integer.big" }, [if depth < 1i64 { "1" } else { "7" }, "$depth"]) }
+    let pos = mc_world.BlockPos { x: floor_f64_i32(asker.x), y: floor_f64_i32(asker.y), z: floor_f64_i32(asker.z) }
+    if words.len() == 8u64 {
+        let .Some(p) = block_argument(words[5u64..8u64], asker) else { return refused("argument.pos.missing.int", []) }
+        pos = p
+    }
+    host.command_value = .Some(0)
+    let .Some(pool) = overworld.pool_named(plain_name(words[2])) else { return refused("commands.place.jigsaw.invalid", [full_id(words[2])]) }
+    if outside_world(pos) { return refused("argument.pos.outofworld", []) }
+    if (try host.get_block_in_dim(asker.dim, pos)) is .Err(_) { return refused("argument.pos.unloaded", []) }
+    if !generate_joint(mut host, asker.dim, pos, pool, full_id(words[3]), depth.to_i32(), false) { return refused("commands.place.jigsaw.failed", []) }
+    host.command_value = .Some(1)
+    worded("commands.place.jigsaw.success", ["${pos.x}", "${pos.y}", "${pos.z}"])
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement.generateJigsaw
+fn generate_joint(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, pool: u64, target: str, depth: i32, keep: bool) -> bool needs { std.sys.Fs } {
+    load_place_templates(mut host)
+    host.swap_dim(dim)
+    lay_chunks(mut host, pos)
+    host.swap_dim(dim)
+    let pieces = host.groves[0].named_joint(host.seed.to_i64(), pool, target, (pos.x,pos.y,pos.z), depth)
+    let .Some(plan) = pieces else { return false }
+    for (part, at, turn) in plan.view_of() {
+        let here = mc_world.BlockPos { x:at.0, y:at.1, z:at.2 }
+        if !put_joint_part(mut host, dim, here, part, turn, keep, pos.y) { return false }
+    }
+    true
+}
+
+priv fn put_joint_part(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, part: u64, turn: worldgen.StructureRotation, keep: bool, foot: i32) -> bool {
+    let k = part * 5u64
+    let kind = overworld.PARTS[k]
+    if kind == 0 { return true }
+    let first = overworld.PARTS[k + 2u64].to_u64()
+    if kind == 3 {
+        for i in first..first + overworld.PARTS[k + 3u64].to_u64() {
+            if !put_joint_part(mut host, dim, pos, overworld.PART_LISTS[i].to_u64(), turn, keep, foot) { return false }
+        }
+        return true
+    }
+    host.swap_dim(dim)
+    if kind == 4 {
+        let placed = place_feature(mut host, overworld.PART_FEATURES[first], pos)
+        host.swap_dim(dim)
+        return placed.is_some()
+    }
+    lay_chunks(mut host, pos)
+    host.swap_dim(dim)
+    let .Some(build) = host.groves[0].joint_blocks(part, (pos.x,pos.y,pos.z), turn, keep, foot) else { return false }
+    let dice = worldgen.LegacyRandomSource.from_seed(0i64)
+    put_template(mut host, dim, pos, build, 1.0, mut dice, true).is_empty()
 }
