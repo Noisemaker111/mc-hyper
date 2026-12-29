@@ -231,6 +231,62 @@ priv fn asked_feat(mut host: WorldHost, mut slots: Vec<SessionSlot>, words: Vec<
             let left: i32 = asked_int(words, "left")
             .Some(Feat { trigger, item: Held { item: held }, counts: [("durability", (max_damage(held.item_id) - left).to_f64()), ("delta", (-left).to_f64())] })
         },
+        "hero_of_the_village" | "voluntary_exile" | "avoid_vibration" => .Some(Feat { trigger }),
+        "kill_mob_near_sculk_catalyst" => {
+            let far: f64 = if asked_word(words, "far").is_empty() { 2.0 } else { asked_int(words, "far").to_f64() }
+            let met: Seen = asked_seen(mut host, who, far)
+            let blow = asked_strike(mut host, slots[0u64].conn, asked_word(words, "by"), far, 5.0f32)
+            .Some(Feat { trigger, who: [("entity", [move met])], blow: move blow })
+        },
+        "slide_down_block" => {
+            let state: u32 = block_named(block)
+            .Some(Feat { trigger, about: mc_world.state_name(state), spot: .Some(Spot { x: here[0u64], y: here[1u64], z: here[2u64], dim: dim_resource_name(DIM_OVERWORLD), block: state }) })
+        },
+        "allay_drop_item_on_block" => {
+            let state: u32 = block_named(block)
+            let _ = try host.set_block(beside, state)
+            .Some(block_feat(mut host, trigger, DIM_OVERWORLD, beside, state, held))
+        },
+        "thrown_item_picked_up_by_entity" | "thrown_item_picked_up_by_player" => {
+            let met: Seen = asked_seen(mut host, who, 2.0)
+            .Some(Feat { trigger, item: held_item(held, host.books), who: [("entity", [move met])] })
+        },
+        "channeled_lightning" => {
+            let met: Seen = asked_seen(mut host, who, 2.0)
+            .Some(Feat { trigger, who: [("victims", [move met])] })
+        },
+        "lightning_strike" => {
+            let far: f64 = if asked_word(words, "far").is_empty() { 2.0 } else { asked_int(words, "far").to_f64() }
+            let bolt: Seen = see_thing(mut host, "lightning_bolt", DIM_OVERWORLD, here[0u64], here[1u64], here[2u64])
+            let bys: Seen = asked_seen(mut host, who, far)
+            .Some(Feat { trigger, who: [("lightning", [move bolt]), ("bystander", [move bys])] })
+        },
+        "cured_zombie_villager" => {
+            let z: Seen = asked_seen(mut host, "zombie_villager", 2.0)
+            let v: Seen = asked_seen(mut host, "villager", 2.0)
+            .Some(Feat { trigger, who: [("zombie", [move z]), ("villager", [move v])] })
+        },
+        "fall_after_explosion" => {
+            let up: f64 = asked_int(words, "up").to_f64()
+            let cause: Seen = asked_seen(mut host, asked_word(words, "by"), 1.0)
+            .Some(Feat { trigger, began: .Some(spot_at(mut host, DIM_OVERWORLD, here[0u64], here[1u64] - up, here[2u64])), who: [("cause", [move cause])] })
+        },
+        "ride_entity_in_lava" => {
+            let rides: str = asked_word(words, "rides")
+            if !rides.is_empty() {
+                let eid: i32 = asked_helper(mut host, rides, 0.0, 0.0)
+                if eid != 0 { slots[0u64].conn.seated_on = eid }
+            }
+            .Some(Feat { trigger, began: .Some(spot_at(mut host, DIM_OVERWORLD, here[0u64] + asked_int(words, "far").to_f64(), here[1u64], here[2u64])) })
+        },
+        "bee_nest_destroyed" => {
+            let state: u32 = block_named(block)
+            let tool: ItemStack = asked_item("diamond_axe")
+            if asked_word(words, "silk") == "1" {
+                if enchantment_name_to_id("silk_touch") is .Some(st) { set_enchants(mut tool.data, [ItemEnchantment { id: st, level: 1 }]) }
+            }
+            .Some(Feat { trigger, about: mc_world.state_name(state), item: held_item(tool, host.books), counts: [("num_bees_inside", asked_int(words, "bees").to_f64())] })
+        },
         "effects_changed" => {
             let names: Vec<str> = if asked_word(words, "effects") == "all" {
                 let all: Vec<str> = []
