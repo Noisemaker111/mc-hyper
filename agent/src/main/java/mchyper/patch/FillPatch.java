@@ -24,7 +24,7 @@ public final class FillPatch extends FamilyPatch {
         String why = "";
         for (String one : SHAPES.get(name)) {
             String[] p = one.split(" ");
-            if (why.isEmpty()) why = Hooks.pinned(loader, bytes, name, p[0], p[1], Arrays.asList(p[2].split(",")));
+            if (why.isEmpty()) why = Hooks.verified(loader, bytes, name, p[0], p[1], Arrays.asList(p[2].split(",")));
         }
         Terrain.writes(name, why);
         return new ZipSwap.Result(null, why.isEmpty() ? "checked: new chunks can be written whole; nothing to rewrite here" : "new chunks are written block by block: " + why);

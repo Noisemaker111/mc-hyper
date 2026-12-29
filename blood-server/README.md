@@ -62,7 +62,7 @@ The console and operators can speak and show things as on stock: `/say`, `/me`, 
 
 When an underwater plant loses its support, the shape change reports air. The server breaks the plant and restores the water. The client waits for the server to remove it. A bubble column without a source schedules a tick on a change from any side.
 
-Both ends share the rules for striking bells and keeping them on one wall when the other support breaks. Placing command blocks, structure blocks and jigsaws requires creative mode and permission level two or higher. A structure block remembers who placed it. Trial vaults preview the rewards, consume the matching key and eject one stack at a time. They remember the last 128 winners.
+Both ends share the rules for striking bells and keeping them on one wall when the other support breaks. Placing command blocks, structure blocks and jigsaws requires creative mode and permission level two or higher. Removing a command block clears its command and power state. Turning it keeps both. A structure block remembers who placed it. Trial vaults preview the rewards, consume the matching key and eject one stack at a time. They remember the last 128 winners.
 
 Dispensers launch all twelve projectile items. Arrows keep their ammunition for pickup, tipped and spectral arrows apply their effects on hit, and charges and rockets have their own launch positions and flight. The chunk writer replaces saved projectiles when they move or disappear.
 

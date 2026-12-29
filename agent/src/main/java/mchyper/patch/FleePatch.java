@@ -41,7 +41,7 @@ public final class FleePatch extends FamilyPatch implements Opcodes {
                     continue;
                 }
                 String[] p = one.split(" ");
-                String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
+                String why = Hooks.verified(loader, in, name, p[0], p[1], p[2]);
                 if (!why.isEmpty()) throw new Exception(why);
             }
             if (name.equals(GOAL)) how = goal(c);

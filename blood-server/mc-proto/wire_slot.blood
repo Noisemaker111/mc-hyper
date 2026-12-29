@@ -124,54 +124,32 @@ priv fn read_nested_stack(buf: [u8], pos: u64, mut books: BookStore, depth: i32)
             // Modpacks have data-driven enchantment registries whose numeric IDs differ from vanilla's table;
             // keep the raw wire bytes in extras so the pack's own codec resolves and saves them.
             if books.extras.measuring { extras.push((comp_id, buf[from..cur].to_vec())) }
-        } else {
-            let trial_data = data
-            let book_try = try read_book_component(buf, np1, comp_id, mut books, mut trial_data)
-            let parsed_end: Option<u64> = match book_try {
-                .Ok(.Some(end)) => { data = trial_data; .Some(end) },
-                .Ok(.None) => {
-                    let data_try = try read_data_component(buf, np1, comp_id, mut trial_data)
-                    match data_try {
-                        .Ok(.Some(end)) => {
-                            if books.extras.measuring && comp_id == COMPONENT_POTION_CONTENTS {
-                                extras.push((comp_id, buf[from..end].to_vec()))
-                            } else {
-                                data = trial_data
-                            }
-                            .Some(end)
-                        },
-                        .Ok(.None) => .None,
-                        .Err(e) => if books.extras.measuring { .None } else { fail e },
-                    }
-                },
-                .Err(e) => if books.extras.measuring { .None } else { fail e },
+        } else if read_book_component(buf, np1, comp_id, mut books, mut data)? is .Some(end) {
+            cur = end
+        } else if read_data_component(buf, np1, comp_id, mut data)? is .Some(end) {
+            cur = end
+            if books.extras.measuring && comp_id == COMPONENT_POTION_CONTENTS && data.potion == 0 {
+                extras.push((comp_id, buf[from..cur].to_vec()))
             }
-            if parsed_end is .Some(end) {
-                cur = end
-            } else if comp_id == COMPONENT_CHARGED_PROJECTILES {
-                let (shots, end) = read_wire_contents(buf, np1, mut books, depth + 1)?
-                if books.extras.measuring && shots.is_empty() {
-                    extras.push((comp_id, buf[from..end].to_vec()))
-                } else { books.load_shots(mut data, move shots) }
-                cur = end
-            } else if comp_id == COMPONENT_CONTAINER {
-                let (held, end) = read_wire_contents(buf, np1, mut books, depth + 1)?
-                if books.extras.measuring && held.is_empty() {
-                    extras.push((comp_id, buf[from..end].to_vec()))
-                } else {
-                    inside = held
-                }
-                cur = end
-            } else if books.extras.end_of(buf, from, np1, comp_id) is .Some(end) {
+        } else if comp_id == COMPONENT_CHARGED_PROJECTILES || comp_id == COMPONENT_CONTAINER {
+            let (held, end) = read_wire_contents(buf, np1, mut books, depth + 1)?
+            if books.extras.measuring && held.is_empty() {
                 extras.push((comp_id, buf[from..end].to_vec()))
-                cur = end
-            } else if books.extras.measuring {
-                fail WireError.InvalidData
+            } else if comp_id == COMPONENT_CHARGED_PROJECTILES {
+                books.load_shots(mut data, move held)
             } else {
-                // Best-effort skip unknown scalar component if ever sent
-                let (_v, np2) = read_varint(buf, np1)?
-                cur = np2
+                inside = held
             }
+            cur = end
+        } else if books.extras.end_of(buf, from, np1, comp_id) is .Some(end) {
+            extras.push((comp_id, buf[from..end].to_vec()))
+            cur = end
+        } else if books.extras.measuring {
+            fail WireError.InvalidData
+        } else {
+            // Best-effort skip unknown scalar component if ever sent
+            let (_v, np2) = read_varint(buf, np1)?
+            cur = np2
         }
     }
     for _ in 0i32..rem_c {

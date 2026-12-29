@@ -2,6 +2,18 @@
 /// Its boost starts on the server and is timed by the mount, even if the rider changes.
 namespace mc_proto
 
+pub struct MountBoost {
+    id: i32
+    left: i32
+    length: i32
+}
+
+priv fn mount_boost(host: WorldHost, mi: u64) -> Option<MountBoost> {
+    let .Some(boost) = host.mech.boosts.lookup(mi) else { return .None }
+    if boost.id == host.mobs.mobs.view_of().id[mi] { .Some(boost) } else { .None }
+}
+
+
 priv const S2C_SET_PASSENGERS: i32 = 95
 priv const S2C_MOVE_VEHICLE: i32 = 49
 
@@ -57,13 +69,11 @@ priv fn urge_mount(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, he
     if id != 0 && mob_with_id(host, id) is .Some(mi) {
         let mv = host.mobs.mobs.view_of()
         let kind = mc_tick.mob_kind_name(mv.kind[mi])
-        if mv.alive[mi] == mc_tick.MOB_LIVING && mv.saddled[mi] != 0u8 && steering_item(kind) == item_name_1211(held.item_id) && mv.boost_left[mi] == 0 {
+        if mv.alive[mi] == mc_tick.MOB_LIVING && mv.saddled[mi] != 0u8 && steering_item(kind) == item_name_1211(held.item_id) && mount_boost(host, mi).is_none() {
             let random = mob_dice(host, mi)
             let length = 140 + java_next_int(mut random, 841)
             keep_dice(mut host, mi, random)
-            let live = host.mobs.mobs.view_of_mut()
-            live.boost_left[mi] = length + 2
-            live.boost_length[mi] = length
+            host.mech.boosts.insert(mi, MountBoost { id, left: length + 2, length })
             let out = std.bytes.Bytes.new()
             write_varint(mut out, id)
             write_boost(mut out, kind, length)
@@ -163,8 +173,7 @@ test "only a matching stick boosts a saddled mount and a worn one becomes a rod"
         assert use_in_hand(mut slots, 0u64, mut host) == .Some("SUCCESS")
         assert slots[0].conn.hotbar[0].data.damage == (if kind == "pig" { 7 } else { 1 })
         assert use_in_hand(mut slots, 0u64, mut host) == .Some("PASS")
-        let live = host.mobs.mobs.view_of_mut()
-        live.boost_left[mi] = 0
+        let _ = host.mech.boosts.remove(mi)
         slots[0].conn.hotbar[0].data.damage = stack_max_damage(slots[0].conn.hotbar[0]) - 1
         assert use_in_hand(mut slots, 0u64, mut host) == .Some("SUCCESS")
         assert item_name_1211(slots[0].conn.hotbar[0].item_id) == "fishing_rod"

@@ -132,6 +132,25 @@ final class Hooks {
 
     static String pinned(ClassLoader loader, byte[] now, String cls, String name, String desc, String pin) { return pinned(loader, now, cls, name, desc, Collections.singleton(pin)); }
 
+    /**
+     * Version-neutral structural verification: accepts exact pinned hashes (plus known-hooks.txt), OR on another Minecraft
+     * version accepts the method when it exists with no unverified mixin/ASM modification relative to the game jar.
+     */
+    static String verified(ClassLoader loader, byte[] now, String cls, String name, String desc, Collection<String> pins) {
+        String why = pinned(loader, now, cls, name, desc, pins);
+        if (why.isEmpty()) return "";
+        ClassNode c = node(now);
+        MethodNode m = method(c, name, desc);
+        if (m == null || !Structural.hasNoMixin(c, m)) return why;
+        byte[] jar = original(loader, cls);
+        if (jar != null && !check(now, c, node(jar), name, desc, false).isEmpty()) return why;
+        return "";
+    }
+
+    static String verified(ClassLoader loader, byte[] now, String cls, String name, String desc, String pin) {
+        return verified(loader, now, cls, name, desc, Collections.singleton(pin));
+    }
+
     /** "" when a method runs as the jar it came in has it, plus accepted hooks, whatever version that jar is; else what is in the way. */
     static String shipped(ClassLoader loader, byte[] now, String cls, String name, String desc) {
         byte[] jar = original(loader, cls);

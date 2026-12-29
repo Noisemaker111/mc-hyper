@@ -13,7 +13,7 @@ fn Asking.route_holders(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     let at: mc_world.BlockPos = middle
     for up in 0i32..3i32 { if peek(host, DIM_OVERWORLD, off(middle, 0, up, 0)) == state { at = off(middle, 0, up, 0); break } }
     let kind: Option<BlockEntityKind> = block_entity_kind_for_state(state)
-    if ticks > 0i64 && !(kind is .Some(k) && (k == .Sign || k == .Crafter || k == .ShulkerBox || mc_world.kept_as_tags(block_entity_kind_id_str(k)))) { out.push_byte(63u8); return true }
+    if ticks > 0i64 && !(kind is .Some(k) && (k == .Sign || k == .Crafter || k == .ShulkerBox || k == .Furnace || k == .Smoker || k == .BlastFurnace || k == .Hopper || k == .BrewingStand || mc_world.kept_as_tags(block_entity_kind_id_str(k)))) { out.push_byte(63u8); return true }
     host.block_entities = BlockEntityStore.new()
     if holds.starts_with("{") && (holds != "{}" || kind.is_some()) {
         let .Some(tags) = read_snbt(holds) else { out.push_byte(63u8); return true }
@@ -53,18 +53,22 @@ fn Asking.answer_holder_ticks(mut a: Asking, mut host: WorldHost, mut slots: Vec
     host.dice = JavaRandom.from_long(seed)
     host.chance = JavaRandom.from_long(seed)
     for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+    for pos in a.laid.keys_view() {
+        if block_entity_kind_for_state(get_block_or_air(host, pos)) is .Some(pk) { let _ = host.block_entities.ensure_at(pos, pk) }
+    }
     let i: u64 = host.block_entities.ensure_at(at, kind)
-    let place: str = "at:${at.x - ASKED_X},${at.y - ASKED_Y},${at.z - ASKED_Z}"
-    let held: Map<str, str> = asked_kept(host, i, place)
+    let held: Map<str, str> = command_holders(mut host)
     let before = asked_wearing(slots[1].conn, mut host.books)
     let known: Set<i32> = Set.new()
     for m in 0u64..host.mobs.len() { let _ = known.insert(host.mobs.mobs.view_of().id[m]) }
     for n in 0i64..ticks {
         host.world_age = 1001i64 + n
-        step_kept_block(mut slots, mut host, i)
+        if kind == .Hopper { let _ = step_hopper_ticks(mut slots, mut host) }
+        else if kind == .Furnace || kind == .Smoker || kind == .BlastFurnace || kind == .BrewingStand { let _ = step_furnace_ticks(mut slots, mut host) }
+        else { step_kept_block(mut slots, mut host, i) }
     }
     let seen: Map<str, str> = Map.new()
-    asked_difference(held, asked_kept(host, i, place), mut seen)
+    asked_difference(held, command_holders(mut host), mut seen)
     let born = command_born(host, known)
     if !born.is_empty() { seen.insert("came", born.clone()) }
     host.updates.changed = []

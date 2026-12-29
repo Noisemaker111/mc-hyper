@@ -48,7 +48,7 @@ public final class SweepPatch extends FamilyPatch implements Opcodes {
             for (String one : SHAPES.get(name).split(";(?=[a-zA-Z]+ \\()")) {
                 if (one.isEmpty()) continue;
                 List<String> p = Arrays.asList(one.split(" "));
-                String why = Hooks.pinned(loader, in, name, p.get(0), p.get(1), p.subList(2, p.size()));
+                String why = Hooks.verified(loader, in, name, p.get(0), p.get(1), p.subList(2, p.size()));
                 if (!why.isEmpty()) throw new Exception(why);
             }
             ClassNode c = Hooks.node(in);

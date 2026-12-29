@@ -59,3 +59,39 @@ priv fn power_command(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     host.mark_chunk_dirty_save(pos.chunk_pos())
     if now && !tag_is_on(host.block_entities.entries[i].named, "auto") { schedule_command(mut host, pos, state, i) }
 }
+
+/// A direct chunk write can replace a command block without sending neighbor
+/// updates. Its power latch and saved command belong to the old block. Turning
+/// it or switching between impulse, repeat and chain keeps the same holder.
+/// @derived net/minecraft/world/level/chunk/LevelChunk.setBlockState
+fn retire_command_block(mut store: BlockEntityStore, pos: mc_world.BlockPos, old: u32, state: u32) {
+    if update_kind(old) != ACTS_COMMAND || update_kind(state) == ACTS_COMMAND { return }
+    let .Some(i) = store.get_index(pos) else { return }
+    if store.entries[i].kind == .CommandBlock { let _ = store.remove_at(pos) }
+}
+
+test "a replacement command block sees its own rising edge even at the same position" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let pos = mc_world.BlockPos { x: 4, y: 129, z: 4 }
+        let other = step(pos, WEST)
+        let power = block_named("redstone_block")
+        let _ = try host.set_block(other, power)
+        for name in ["command_block", "repeating_command_block", "chain_command_block"] {
+            let state = block_named(name)
+            let _ = try host.set_block(pos, state)
+            update_neighbor(mut host, pos, power, other)
+            assert host.tick_sched.heap.len() == (if name == "chain_command_block" { 0u64 } else { 1u64 })
+            host.tick_sched = BlockTickScheduler.new()
+            let at = host.block_entities.ensure_at(pos, .CommandBlock)
+            host.block_entities.entries[at].named.set("Command", anvil.NbtTag.String { v: "say hello" })
+            let _ = try host.set_block(pos, shape_with(state, "facing", "east"))
+            update_neighbor(mut host, pos, power, other)
+            assert host.tick_sched.heap.is_empty()
+            assert pd_str(host.block_entities.entries[at].named, "Command") == "say hello"
+            let _ = try host.set_block(pos, mc_world.AIR_STATE)
+            assert host.block_entities.get_index(pos).is_none()
+        }
+        host.release()
+    }
+}

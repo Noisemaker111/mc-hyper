@@ -69,7 +69,7 @@ public final class LandPatch extends FamilyPatch implements Opcodes {
             for (String one : SHAPES.get(name)) {
                 String[] p = one.split(" ");
                 if (name.equals(PLACE) && p[0].equals("placeWithContext") && p[2].equals(ShapeHash.ofMethod(in, OWN, p[1]))) continue; // where SidePatch put it
-                String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
+                String why = Hooks.verified(loader, in, name, p[0], p[1], p[2]);
                 if (!why.isEmpty()) throw new Exception(why);
             }
             if (part != null && !name.equals(REGION) && !name.equals(RULE) && !name.equals(SPREADER) && !name.equals(PLACE) && !name.equals(ORE)) { part.proved(name); return new ZipSwap.Result(in, "shape proved unchanged"); }
