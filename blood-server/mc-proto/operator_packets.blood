@@ -1,0 +1,105 @@
+/// A packet is decoded before it enters the action queue. Check permissions
+/// again at execution time, when earlier commands may already have taken effect.
+namespace mc_proto
+
+pub const C2S_BLOCK_ENTITY_TAG_QUERY: i32 = 1
+pub const C2S_CHANGE_DIFFICULTY: i32 = 2
+pub const C2S_ENTITY_TAG_QUERY: i32 = 21
+pub const C2S_LOCK_DIFFICULTY: i32 = 25
+pub const C2S_SET_COMMAND_BLOCK: i32 = 48
+pub const S2C_TAG_QUERY: i32 = 110
+
+pub enum OperatorAction {
+    BlockData { request: i32, pos: mc_world.BlockPos },
+    EntityData { request: i32, id: i32 },
+    Difficulty { value: u8 },
+    Lock { on: bool },
+    SetCommand { pos: mc_world.BlockPos, command: str, mode: i32, flags: u8 },
+}
+
+fn operator_packet(id: i32) -> bool {
+    id == C2S_BLOCK_ENTITY_TAG_QUERY || id == C2S_ENTITY_TAG_QUERY || id == C2S_CHANGE_DIFFICULTY || id == C2S_LOCK_DIFFICULTY || id == C2S_SET_COMMAND_BLOCK
+}
+
+/// @derived net/minecraft/network/protocol/game/ServerboundBlockEntityTagQueryPacket
+/// @derived net/minecraft/network/protocol/game/ServerboundEntityTagQueryPacket
+/// @derived net/minecraft/network/protocol/game/ServerboundSetCommandBlockPacket
+fn decode_operator_packet(id: i32, payload: [u8]) -> OperatorAction fails { WireError } {
+    if id == C2S_BLOCK_ENTITY_TAG_QUERY || id == C2S_ENTITY_TAG_QUERY {
+        let (request, at) = read_varint(payload, 0u64)?
+        if id == C2S_BLOCK_ENTITY_TAG_QUERY {
+            let (p, end) = read_u64_be(payload, at)?
+            if end != payload.len() { fail WireError.InvalidLength }
+            return .BlockData { request, pos: unpack_block_pos_1211(p) }
+        }
+        let (entity, end) = read_varint(payload, at)?
+        if end != payload.len() { fail WireError.InvalidLength }
+        return .EntityData { request, id: entity }
+    }
+    if id == C2S_SET_COMMAND_BLOCK {
+        let (p, first) = read_u64_be(payload, 0u64)?
+        let (command, second) = read_string(payload, first)?
+        let (mode, third) = read_varint(payload, second)?
+        let (flags, end) = read_u8(payload, third)?
+        if end != payload.len() || mode < 0 || mode > 2 { fail WireError.InvalidData }
+        return .SetCommand { pos: unpack_block_pos_1211(p), command, mode, flags }
+    }
+    if payload.len() != 1u64 { fail WireError.InvalidLength }
+    if id == C2S_CHANGE_DIFFICULTY && payload[0] < 4u8 { return .Difficulty { value: payload[0] } }
+    if id == C2S_LOCK_DIFFICULTY { return .Lock { on: payload[0] != 0u8 } }
+    fail WireError.InvalidData
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundTagQueryPacket.write
+fn encode_tag_query(request: i32, data: Option<anvil.NbtCompound>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, request)
+    if data is .Some(tag) { network_compound(tag.clone(), mut out) } else { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleBlockEntityTagQuery
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleEntityTagQuery
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleChangeDifficulty
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleLockDifficulty
+fn operator_action(mut slots: Vec<SessionSlot>, who: u64, action: OperatorAction, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let dim = slots[who].conn.dimension
+    let allowed = host.permission_level(slots[who].conn) >= 2u8
+    if action is .SetCommand { pos, command, mode, flags } {
+        if !host.command_blocks { tell_answer(mut slots[who].conn, worded("advMode.notEnabled", [])); return }
+        if !allowed || slots[who].conn.game_mode != 1 { tell_answer(mut slots[who].conn, worded("advMode.notAllowed", [])); return }
+        if edit_command_block(mut host, dim, pos, command, mode, flags) {
+            show_command_block(mut slots[who].conn, mut host, pos)
+            if !command.is_empty() { tell_answer(mut slots[who].conn, worded("advMode.setCommand.success", [command.clone()])) }
+        }
+        return
+    }
+    if !allowed { return }
+    if action is .Difficulty { value } {
+        if host.rules.difficulty_locked { return }
+        host.rules.difficulty = value
+        difficulty_changed(mut slots, host)
+    } else if action is .Lock { on } {
+        host.rules.difficulty_locked = on
+        difficulty_changed(mut slots, host)
+    } else if action is .BlockData { request, pos } {
+        let data = tile_data(dim, pos, mut host)
+        if data is .Some(tag) {
+            let stripped = anvil.NbtCompound.new()
+            for e in tag.entries.view_of() {
+                if e.name != "id" && e.name != "x" && e.name != "y" && e.name != "z" { stripped.push(e.name.clone(), e.tag.clone()) }
+            }
+            data = .Some(move stripped)
+        }
+        let body = encode_tag_query(request, data)
+        send_packet(mut slots[who].conn, S2C_TAG_QUERY, body.view_of())
+    } else if action is .EntityData { request, id } {
+        let all = everything(slots, host)
+        let .Some(p) = picked_by_id(all.view_of(), slots, id) else { return }
+        if p.dim != dim { return }
+        let .Some(tag) = entity_data(p, slots, mut host) else { return }
+        if tag.find_index("id") is .Some(at) { let _ = try tag.entries.remove(at) }
+        let body = encode_tag_query(request, .Some(tag))
+        send_packet(mut slots[who].conn, S2C_TAG_QUERY, body.view_of())
+    }
+}

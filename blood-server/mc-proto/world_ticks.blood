@@ -636,7 +636,7 @@ priv fn saved_fluid(name: str) -> u32 {
 /// Runs one due tick in the dimension swapped in, if what asked for it still stands there.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.tickBlock
-priv fn run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, t: ScheduledBlockTick) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+priv fn run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, t: ScheduledBlockTick) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let state: u32 = get_block_or_air(host, t.pos)
     if t.kind == TICK_KIND_FLUID {
         let f: Fluid = fluid_of(state)
@@ -646,7 +646,8 @@ priv fn run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, t: ScheduledB
     } else if t.kind == TICK_KIND_PACK {
         pack_tick_due(mut host, t.pos, t.what)
     } else if mc_world.state_block_idx(state).to_u32() == t.what {
-        if update_kind(state) == ACTS_DISPENSER { dispense(mut slots, mut host, t.pos, state) }
+        if update_kind(state) == ACTS_COMMAND { tick_command_block(mut slots, mut host, t.pos, state) }
+        else if update_kind(state) == ACTS_DISPENSER { dispense(mut slots, mut host, t.pos, state) }
         else if block_entity_kind_for_state(state) is .Some(.Crafter) { crafter_tick(mut host, t.pos, state) }
         else { block_tick(mut host, t.pos, state) }
     }
@@ -676,7 +677,7 @@ pub fn WorldHost.swap_dim(mut host: WorldHost, dim: u8) {
 /// Runs every tick due at `host.world_age`, blocks before fluids, each in its own dimension.
 ///
 /// @derived net/minecraft/world/ticks/LevelTicks.tick
-pub fn step_world_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn step_world_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     host.updates.in_tick = true
     wake_ticks(slots.view_of(), mut host)
     start_saved(slots.view_of(), mut host)
