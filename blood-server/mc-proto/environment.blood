@@ -273,6 +273,60 @@ pub fn player_lands_on(mut slots: Vec<SessionSlot>, si: u64, landed: f32, floor:
     }
 }
 
+/// One `Entity.baseTick` / `LivingEntity.baseTick` for a single player.
+///
+/// @derived net/minecraft/world/entity/player/Player.baseTick
+pub fn player_base_tick(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
+    if si >= slots.len() || !slots[si].active || slots[si].conn.is_dead { return }
+    let body: u16 = inside(host, slots[si].conn)
+    if (body & FACT_WATER) != 0u16 { slots[si].conn.fire_ticks = 0 }
+    else if slots[si].conn.fire_ticks > 0 { slots[si].conn.fire_ticks -= 1 }
+    let eye_y: f64 = slots[si].conn.y + (if slots[si].conn.sneaking { 1.27 } else { 1.62 })
+    let under: bool = eyes_in_water(host, slots[si].conn, eye_y)
+    breathe(mut slots, si, under, host.rules.is_on("drowningDamage"))
+    step_effects(mut slots)
+}
+
+/// One `LivingEntity.travel` step for a player with input `(xx, yy, zz)` and velocity `(vx, vy, vz)`.
+///
+/// @derived net/minecraft/world/entity/player/Player.travel
+pub fn player_travel(mut conn: ConnState, vx: f64, vy: f64, vz: f64, xx: f64, yy: f64, zz: f64) -> (f64, f64, f64) {
+    let speed: f64 = if conn.on_ground { 0.1 } else { 0.02 }
+    let len_sq: f64 = xx * xx + yy * yy + zz * zz
+    if len_sq > 1.0e-7 {
+        let scale: f64 = speed / (if len_sq > 1.0 { std.f64.sqrt(len_sq) } else { 1.0 })
+        let rx: f64 = xx * scale
+        let ry: f64 = yy * scale
+        let rz: f64 = zz * scale
+        let rad: f64 = conn.yaw.to_f64() * 0.017453292519943295
+        let s: f64 = std.f64.sin(rad)
+        let c: f64 = std.f64.cos(rad)
+        vx += rx * c - rz * s
+        vy += ry
+        vz += rz * c + rx * s
+    }
+    conn.x += vx
+    conn.y += vy
+    conn.z += vz
+    let drag: f64 = if conn.on_ground { 0.6 * 0.91 } else { 0.91 }
+    conn.on_ground = false
+    (vx * drag, (vy - 0.08) * 0.9800000190734863, vz * drag)
+}
+
+/// One `Player.aiStep` step.
+///
+/// @derived net/minecraft/world/entity/player/Player.aiStep
+pub fn player_ai_step(mut conn: ConnState, vx: f64, vy: f64, vz: f64) -> (f64, f64, f64) {
+    player_travel(mut conn, vx, vy, vz, 0.0, 0.0, 0.0)
+}
+
+/// One `ServerPlayer.rideTick` step.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.rideTick
+pub fn player_ride_tick(mut conn: ConnState) {
+    conn.warden_ticks_since_warning += 1
+}
+
 /// One tick of the world acting on every player.
 ///
 /// @derived net/minecraft/world/entity/Entity.baseTick
