@@ -54,6 +54,8 @@ Commands answer with stock's own message keys, so a client words them in its lan
 
 Use `/datapack` to list, enable, disable and order folder or zip packs. The selection is saved with the world. `/reload` picks up new file packs and rebuilds command functions, ordered function tags, loot tables, predicates and item modifiers while keeping scheduled calls. Live reload does not rebuild the other registries.
 
+Operators can time server ticks with `/debug start` and `/debug stop`. The `/debug function` command runs the function once and saves the commands, feedback and results under `debug`. Traces over 16 MiB report a failure. The `/perf start` command records ten seconds of tick, mob and plugin timings in a ZIP under `debug/profiling`. Use `/perf stop` to finish early. The `/jfr start` and `/jfr stop` commands record Minecraft server tick times under `debug`. The JDK's `jfr print` reads these files. They contain server tick events only.
+
 Enabled packs supply command functions and ordered tags. Load and tick tags run at world spawn. Functions accept macro arguments directly or from block, entity and storage data. `/return` can stop a function with a number, a failure or the result of another command. `/schedule` saves pending calls in the world's level data and supports replacing, appending and clearing them. Functions currently use permission level 2 and at most 32 nested calls.
 
 `/execute summon` runs the following command as the new entity. `/execute if function` and `unless function` test an explicit result.

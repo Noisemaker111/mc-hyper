@@ -84,12 +84,15 @@ priv fn put_template(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, build
         if (try host.get_block_in_dim(dim, at)) is .Err(_) { return refused("argument.pos.unloaded", []) }
         if integrity >= 1.0 || dice.next_float() <= integrity.to_f32() { let _ = placed.insert(at) }
     }
+    // SinglePoolElement uses UPDATE_KNOWN_SHAPE. In particular, a village wall
+    // keeps the connections in its palette even when the surrounding floor differs.
+    let flags = if joined { SET_CLIENTS | SET_KNOWN_SHAPE } else { SET_CLIENTS }
     host.swap_dim(dim)
     for (offset, state) in build.blocks.view_of() {
         let at = off(pos, offset.0, offset.1, offset.2)
         if !placed.contains(at) { continue }
         let _ = host.block_entities.remove_at(at)
-        let _ = put_state(mut host, at, state.to_u32(), SET_CLIENTS)
+        let _ = put_state(mut host, at, state.to_u32(), flags)
     }
     host.swap_dim(dim)
     for (offset, raw) in build.holds.view_of() {
@@ -100,6 +103,7 @@ priv fn put_template(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, build
         if joined && nbt.value.contains("LootTable") { nbt.value.set("LootTableSeed", anvil.NbtTag.Long { v: command_sound_seed(mut host.dice) }) }
         let _ = install_block_data(nbt.value, state, dim, at, mut host)
     }
+    if joined { return "" }
     host.swap_dim(dim)
     for (offset, _) in build.blocks.view_of() {
         let at = off(pos, offset.0, offset.1, offset.2)
