@@ -49,14 +49,38 @@ pub fn entity_known(name: str, release: i32) -> bool {
     release.to_i64() >= first.to_i64()
 }
 
+/// Take one column of the generated tables, including an empty last field.
+/// The separator is always one ASCII byte.
+priv fn kind_column(row: str, sep: str, field: u64) -> str {
+    let start = 0u64
+    for _i in 0u64..field {
+        let next = row.find_from(sep, start) catch { NotFound => return "" }
+        start = next + 1u64
+    }
+    let end = row.find_from(sep, start) catch { NotFound => row.len() }
+    row[start..end].clone()
+}
+
+/// A key must start a row. A suffix like "cat" cannot match "ocelot_cat".
+priv fn kind_values(rows: str, name: str) -> Option<str> {
+    if name.contains("|") { return .None }
+    let prefix = "$name="
+    let start = if rows.starts_with(prefix) { 0u64 } else {
+        let sep = rows.find("|$prefix") catch { NotFound => return .None }
+        sep + 1u64
+    }
+    let at = start + prefix.len()
+    let end = rows.find_from("|", at) catch { NotFound => rows.len() }
+    .Some(rows[at..end].clone())
+}
+
 /// Column `field` of kind `id`: name, nature, width, height, range, interval, data, attributes and
 /// values, eyes and looks, in that order; empty for a kind that has none.
 ///
 /// @derived net/minecraft/world/entity/EntityType
 pub fn entity_field(id: i32, field: u64) -> str {
     let .Some(row) = entity_row(id) else { return "" }
-    let parts = row.split(" ")
-    if field < parts.len() { parts[field].clone() } else { "" }
+    kind_column(row, " ", field)
 }
 
 /// Whether kind `id` is of `nature`: `l` living, `m` a mob, `u` undead, `f` floats, `i` fireproof.
@@ -156,7 +180,7 @@ pub fn kind_told_every(id: i32) -> i32 { if kind_row(id) is .Some(at) { KIND_TOL
 /// @derived net/minecraft/world/entity/EntityType.getCategory
 pub fn kind_group(id: i32) -> str {
     let .Some(at) = kind_row(id) else { return if entity_is(id, "a") { "creature" } else { "misc" } }
-    KIND_GROUP_NAMES_1211.split(" ")[KIND_GROUPS_1211[at].to_u64()].clone()
+    kind_column(KIND_GROUP_NAMES_1211, " ", KIND_GROUPS_1211[at].to_u64())
 }
 
 /// What attribute number `attribute` is for kind `id` to begin with; none when it has no such attribute.
@@ -224,26 +248,24 @@ pub fn kind_voice(id: i32, what: u64) -> str {
         let asks: [str; 3] = ["hurt", "death", "ambient"]
         return "entity.${entity_field(id, 0u64)}.${asks[what]}"
     }
-    let said = KIND_VOICES_1211.split("|")[at].split(" ")
-    if what < said.len() { said[what].clone() } else { "" }
+    kind_column(kind_column(KIND_VOICES_1211, "|", at), " ", what)
 }
 
 /// What one of a kind is saved with when nothing has happened to it yet, as SNBT; nothing beyond what everything is for a mod's.
 ///
 /// @derived net/minecraft/world/entity/Entity.addAdditionalSaveData
-pub fn kind_saved(id: i32) -> str { if kind_row(id) is .Some(at) { KIND_SAVED_1211.split("|")[at].clone() } else { "{}" } }
+pub fn kind_saved(id: i32) -> str { if kind_row(id) is .Some(at) { kind_column(KIND_SAVED_1211, "|", at) } else { "{}" } }
 
 /// The same once it has read tags that leave all of it out.
 ///
 /// @derived net/minecraft/world/entity/Entity.readAdditionalSaveData
-pub fn kind_read(id: i32) -> str { if kind_row(id) is .Some(at) { KIND_READ_1211.split("|")[at].clone() } else { "{}" } }
+pub fn kind_read(id: i32) -> str { if kind_row(id) is .Some(at) { kind_column(KIND_READ_1211, "|", at) } else { "{}" } }
 
 /// Which wolf, fox, rabbit, frog and villager is born in `biome`; a mod's biome bears the common ones.
 ///
 /// @derived net/minecraft/world/entity/animal/WolfVariants.getSpawnVariant
 pub fn biome_kinds(biome: str) -> Vec<str> {
-    let start: str = "$biome="
-    for row in BIOME_KINDS_1211.split("|").view_of() { if row.starts_with(start) { return row[start.len()..row.len()].clone().split(" ") } }
+    if kind_values(BIOME_KINDS_1211, biome) is .Some(values) { return values.split(" ") }
     ["pale", "red", "brown", "temperate", "plains"]
 }
 
@@ -251,12 +273,12 @@ pub fn biome_kinds(biome: str) -> Vec<str> {
 ///
 /// @derived net/minecraft/world/entity/animal/Animal.isFood
 pub fn kind_eats(id: i32, item: str) -> bool {
-    let start: str = "${entity_field(id, 0u64)}="
-    for row in ANIMAL_FOODS_1211.split("|") {
-        if !row.starts_with(start) { continue }
-        let foods: str = row[start.len()..row.len()].clone()
-        for food in foods.split(" ") { if food == item { return true } }
-        return false
+    let .Some(foods) = kind_values(ANIMAL_FOODS_1211, entity_field(id, 0u64)) else { return false }
+    let start = 0u64
+    while start <= foods.len() {
+        let end = foods.find_from(" ", start) catch { NotFound => foods.len() }
+        if foods[start..end] == item { return true }
+        start = end + 1u64
     }
     false
 }
