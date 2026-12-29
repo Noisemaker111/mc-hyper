@@ -1,5 +1,6 @@
-// Evaluates Climate.Sampler.sample(qx, qy, qz) in Blood (terrain.blood probe) by lazily batching each 4x4x4 quart section (64 points) in one SIMD call.
-// Every sampler's six density functions are proved bit-exact against the game's compute() at 512 random points before use; any unknown or differing function stays stock.
+// Evaluates Climate.Sampler.sample(qx, qy, qz) in Blood (terrain.blood probe).
+// 2D climate functions (and 2D + YClampedGradient, like Overworld depth) are evaluated ONCE per 4x4 chunk column (16 points instead of 1,536).
+// Any general 3D function is lazily batched per 4x4x4 quart section (64 points). Every sampler is proved bit-exact at 64 random points and shadow-verified 1-in-64.
 package mchyper.bridge;
 
 import java.lang.invoke.*;
@@ -14,41 +15,65 @@ public final class BiomeSampler {
     public static final String ID = "worldgen-chunks.biome-sampler";
     private static final Shadow SHADOW = Shadow.of(ID);
     private static final Object UNUSABLE = new Object();
-    private static final int CAP = 64;
+    private static final int CAP2 = 16, CAP3 = 64;
+    private static final int KIND_2D = 0, KIND_2D_YGRAD = 1, KIND_3D = 2;
     private static final String[] FIELDS = {"temperature", "humidity", "continentalness", "erosion", "depth", "weirdness"};
 
     private BiomeSampler() {}
 
     private static final class Compiled {
-        final Program p;
-        final int r0, r1, r2, r3, r4, r5;
+        final Program p2, p3;
+        final int[] kind;      // KIND_2D, KIND_2D_YGRAD, or KIND_3D for each of the 6 fields
+        final int[] reg;       // register base in p2 (for 2D / 2D_YGRAD) or p3 (for 3D)
+        final double[][] yg;   // [i] = {fromY, toY, fromValue, toValue} when kind[i] == KIND_2D_YGRAD
         final MethodHandle makeTarget;
 
-        Compiled(Program p, int[] r, MethodHandle makeTarget) {
-            this.p = p;
-            this.r0 = r[0]; this.r1 = r[1]; this.r2 = r[2]; this.r3 = r[3]; this.r4 = r[4]; this.r5 = r[5];
+        Compiled(Program p2, Program p3, int[] kind, int[] reg, double[][] yg, MethodHandle makeTarget) {
+            this.p2 = p2;
+            this.p3 = p3;
+            this.kind = kind;
+            this.reg = reg;
+            this.yg = yg;
             this.makeTarget = makeTarget;
         }
     }
 
     private static final class Scratch {
         Compiled compiled;
-        int sx, sy, sz;
-        boolean valid;
-        int lastSx = Integer.MIN_VALUE, lastSy, lastSz;
-        final Object[] points = new Object[CAP];
-        Mem m, w;
-        final Mem g = Mem.of(new int[]{CAP, 0, 0, 0, 4, 8, 0, 0});
+        int sx2, sz2;
+        boolean valid2;
+        int sx3, sy3, sz3;
+        boolean valid3;
+        int lastSx = Integer.MIN_VALUE, lastSz;
+        final double[] v2 = new double[6 * CAP2];
+        final long[] q2 = new long[6 * CAP2];
+        final long[] q3 = new long[6 * CAP3];
+        final long[] vals = new long[6];
+        Mem m2, w2, m3, w3;
+        final Mem g2 = Mem.of(new int[]{CAP2, 0, 0, 0, 4, 8, 0, 0});
+        final Mem g3 = Mem.of(new int[]{CAP3, 0, 0, 0, 4, 8, 0, 0});
 
-        void ensure(Program p) {
-            if (m == null || m.n < p.doubles) m = new Mem(Math.max(p.doubles, 2048), 8);
-            if (w == null || w.n < p.ints) w = new Mem(Math.max(p.ints, 512), 4);
+        void ensure2(Program p) {
+            if (m2 == null || m2.n < p.doubles) m2 = new Mem(Math.max(p.doubles, 512), 8);
+            if (w2 == null || w2.n < p.ints) w2 = new Mem(Math.max(p.ints, 128), 4);
+        }
+
+        void ensure3(Program p) {
+            if (m3 == null || m3.n < p.doubles) m3 = new Mem(Math.max(p.doubles, 2048), 8);
+            if (w3 == null || w3.n < p.ints) w3 = new Mem(Math.max(p.ints, 512), 4);
         }
     }
 
     private static final ThreadLocal<Scratch> SCRATCH = new ThreadLocal<Scratch>() {
         @Override protected Scratch initialValue() { return new Scratch(); }
     };
+
+    private static double clampedMap(double v, double[] k) {
+        double t = (v - k[0]) / (k[1] - k[0]);
+        return t < 0.0 ? k[2] : t > 1.0 ? k[3] : k[2] + t * (k[3] - k[2]);
+    }
+
+    private static long quantize(double d) { return (long) ((float) d * 10000.0F); }
 
     /** Returns the TargetPoint for (qx, qy, qz), or null when the game's own sample() must run. */
     public static Object sample(ClimateSampler sampler, int qx, int qy, int qz) {
@@ -57,30 +82,52 @@ public final class BiomeSampler {
         if (c == null) c = compile(sampler);
         if (c == UNUSABLE) return null;
         Compiled comp = (Compiled) c;
-        int sx = qx >> 2, sy = qy >> 2, sz = qz >> 2;
+        int sx = qx >> 2, sz = qz >> 2;
         Scratch sc = SCRATCH.get();
-        if (sc.valid && sc.compiled == comp && sc.sx == sx && sc.sy == sy && sc.sz == sz) {
-            Object got = sc.points[((qx & 3) << 4) | ((qy & 3) << 2) | (qz & 3)];
-            return finish(sampler, qx, qy, qz, got);
+        if (sc.compiled != comp) {
+            sc.compiled = comp;
+            sc.valid2 = sc.valid3 = false;
+            sc.lastSx = sx;
+            sc.lastSz = sz;
+            return null;
         }
-        if (sc.compiled == comp && sc.lastSx == sx && sc.lastSy == sy && sc.lastSz == sz) {
-            if (!fill(comp, sc, sx, sy, sz)) {
+        if (comp.p2 != null && (!sc.valid2 || sc.sx2 != sx || sc.sz2 != sz)) {
+            if (sc.lastSx != sx || sc.lastSz != sz) {
+                // First call in a new chunk column: let stock answer so isolated single-point queries never pay for 16 points.
+                sc.lastSx = sx;
+                sc.lastSz = sz;
+                sc.valid2 = sc.valid3 = false;
+                return null;
+            }
+            if (!fill2(comp, sc, sx, sz)) {
                 SHADOW.fallback();
                 return null;
             }
-            Object got = sc.points[((qx & 3) << 4) | ((qy & 3) << 2) | (qz & 3)];
-            return finish(sampler, qx, qy, qz, got);
         }
-        // First call in a section: let stock answer so isolated single-point queries never pay for 64 points.
-        sc.compiled = comp;
-        sc.lastSx = sx;
-        sc.lastSy = sy;
-        sc.lastSz = sz;
-        sc.valid = false;
-        return null;
-    }
-
-    private static Object finish(ClimateSampler sampler, int qx, int qy, int qz, Object got) {
+        int sy = qy >> 2;
+        if (comp.p3 != null && (!sc.valid3 || sc.sx3 != sx || sc.sy3 != sy || sc.sz3 != sz)) {
+            if (!fill3(comp, sc, sx, sy, sz)) {
+                SHADOW.fallback();
+                return null;
+            }
+        }
+        int idx2 = ((qx & 3) << 2) | (qz & 3);
+        int idx3 = ((qx & 3) << 4) | ((qy & 3) << 2) | (qz & 3);
+        double by = qy << 2;
+        long[] vals = sc.vals;
+        for (int i = 0; i < 6; i++) {
+            int k = comp.kind[i];
+            if (k == KIND_2D) vals[i] = sc.q2[i * CAP2 + idx2];
+            else if (k == KIND_2D_YGRAD) vals[i] = quantize(sc.v2[i * CAP2 + idx2] + clampedMap(by, comp.yg[i]));
+            else vals[i] = sc.q3[i * CAP3 + idx3];
+        }
+        Object got;
+        try {
+            got = comp.makeTarget.invokeExact(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]);
+        } catch (Throwable t) {
+            SHADOW.fallback();
+            return null;
+        }
         if (!SHADOW.sample()) return got;
         Object want = sampler.mchyper$stock(qx, qy, qz);
         SHADOW.verified();
@@ -91,10 +138,43 @@ public final class BiomeSampler {
         return want;
     }
 
-    private static boolean fill(Compiled comp, Scratch sc, int sx, int sy, int sz) {
-        Program p = comp.p;
-        sc.ensure(p);
-        Mem m = sc.m, w = sc.w, g = sc.g;
+    private static boolean fill2(Compiled comp, Scratch sc, int sx, int sz) {
+        Program p = comp.p2;
+        sc.ensure2(p);
+        Mem m = sc.m2, w = sc.w2, g = sc.g2;
+        int bx = sx << 4, bz = sz << 4;
+        for (int dx = 0, idx = 0; dx < 4; dx++) {
+            double x = bx + (dx << 2);
+            for (int dz = 0; dz < 4; dz++, idx++) {
+                m.b.putDouble(idx * 8, x);
+                m.b.putDouble((CAP2 + idx) * 8, 0.0);
+                m.b.putDouble((2 * CAP2 + idx) * 8, bz + (dz << 2));
+            }
+        }
+        long ok = TerrainNative.probe(g.at, g.n, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n,
+            p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n, p.sp.at, p.sp.n, p.sf.at, p.sf.n,
+            CAP2, m.at, m.n, w.at, w.n);
+        if (ok == 0) return false;
+        for (int f = 0; f < 6; f++) {
+            int k = comp.kind[f];
+            if (k == KIND_3D) continue;
+            int r = comp.reg[f], base = f * CAP2;
+            if (k == KIND_2D) {
+                for (int i = 0; i < CAP2; i++) sc.q2[base + i] = quantize(m.b.getDouble((r + i) * 8));
+            } else {
+                for (int i = 0; i < CAP2; i++) sc.v2[base + i] = m.b.getDouble((r + i) * 8);
+            }
+        }
+        sc.sx2 = sx;
+        sc.sz2 = sz;
+        sc.valid2 = true;
+        return true;
+    }
+
+    private static boolean fill3(Compiled comp, Scratch sc, int sx, int sy, int sz) {
+        Program p = comp.p3;
+        sc.ensure3(p);
+        Mem m = sc.m3, w = sc.w3, g = sc.g3;
         int bx = sx << 4, by = sy << 4, bz = sz << 4;
         for (int dx = 0, idx = 0; dx < 4; dx++) {
             double x = bx + (dx << 2);
@@ -102,34 +182,24 @@ public final class BiomeSampler {
                 double y = by + (dy << 2);
                 for (int dz = 0; dz < 4; dz++, idx++) {
                     m.b.putDouble(idx * 8, x);
-                    m.b.putDouble((CAP + idx) * 8, y);
-                    m.b.putDouble((2 * CAP + idx) * 8, bz + (dz << 2));
+                    m.b.putDouble((CAP3 + idx) * 8, y);
+                    m.b.putDouble((2 * CAP3 + idx) * 8, bz + (dz << 2));
                 }
             }
         }
         long ok = TerrainNative.probe(g.at, g.n, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n,
             p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n, p.sp.at, p.sp.n, p.sf.at, p.sf.n,
-            CAP, m.at, m.n, w.at, w.n);
+            CAP3, m.at, m.n, w.at, w.n);
         if (ok == 0) return false;
-        try {
-            MethodHandle mk = comp.makeTarget;
-            int r0 = comp.r0, r1 = comp.r1, r2 = comp.r2, r3 = comp.r3, r4 = comp.r4, r5 = comp.r5;
-            for (int i = 0; i < CAP; i++) {
-                long t = (long) ((float) m.b.getDouble((r0 + i) * 8) * 10000.0F);
-                long h = (long) ((float) m.b.getDouble((r1 + i) * 8) * 10000.0F);
-                long c = (long) ((float) m.b.getDouble((r2 + i) * 8) * 10000.0F);
-                long e = (long) ((float) m.b.getDouble((r3 + i) * 8) * 10000.0F);
-                long d = (long) ((float) m.b.getDouble((r4 + i) * 8) * 10000.0F);
-                long wd = (long) ((float) m.b.getDouble((r5 + i) * 8) * 10000.0F);
-                sc.points[i] = mk.invokeExact(t, h, c, e, d, wd);
-            }
-        } catch (Throwable t) {
-            return false;
+        for (int f = 0; f < 6; f++) {
+            if (comp.kind[f] != KIND_3D) continue;
+            int r = comp.reg[f], base = f * CAP3;
+            for (int i = 0; i < CAP3; i++) sc.q3[base + i] = quantize(m.b.getDouble((r + i) * 8));
         }
-        sc.sx = sx;
-        sc.sy = sy;
-        sc.sz = sz;
-        sc.valid = true;
+        sc.sx3 = sx;
+        sc.sy3 = sy;
+        sc.sz3 = sz;
+        sc.valid3 = true;
         return true;
     }
 
@@ -137,21 +207,53 @@ public final class BiomeSampler {
         Object existing = sampler.mchyper$compiled();
         if (existing != null) return existing;
         try {
-            TerrainGraph g = new TerrainGraph();
-            Node[] roots = new Node[6];
             Class<?> sc = sampler.getClass();
-            for (int i = 0; i < 6; i++) roots[i] = g.read(sc.getMethod(FIELDS[i]).invoke(sampler));
-            g.prove();
-            Program p = g.flat(CAP);
-            int[] regs = new int[6];
-            for (int i = 0; i < 6; i++) regs[i] = p.result[roots[i].id];
+            Object[] fns = new Object[6];
+            for (int i = 0; i < 6; i++) fns[i] = sc.getMethod(FIELDS[i]).invoke(sampler);
+            TerrainGraph gAll = new TerrainGraph();
+            Node[] roots = new Node[6];
+            for (int i = 0; i < 6; i++) roots[i] = gAll.read(fns[i]);
+            gAll.proveRoots(roots, 64);
+
+            TerrainGraph g2 = new TerrainGraph(), g3 = new TerrainGraph();
+            int[] kind = new int[6];
+            Node[] r2 = new Node[6], r3 = new Node[6];
+            double[][] yg = new double[6][];
+            int n2 = 0, n3 = 0;
+            for (int i = 0; i < 6; i++) {
+                Node r = roots[i];
+                if (!r.y) {
+                    kind[i] = KIND_2D;
+                    r2[i] = g2.read(fns[i]);
+                    n2++;
+                } else if (r.op == TerrainGraph.ADD && r.in.length == 2 && !r.in[0].y && r.in[1].op == TerrainGraph.YGRAD) {
+                    kind[i] = KIND_2D_YGRAD;
+                    r2[i] = g2.read(r.in[0].stock);
+                    yg[i] = r.in[1].k;
+                    n2++;
+                } else if (r.op == TerrainGraph.ADD && r.in.length == 2 && !r.in[1].y && r.in[0].op == TerrainGraph.YGRAD) {
+                    kind[i] = KIND_2D_YGRAD;
+                    r2[i] = g2.read(r.in[1].stock);
+                    yg[i] = r.in[0].k;
+                    n2++;
+                } else {
+                    kind[i] = KIND_3D;
+                    r3[i] = g3.read(fns[i]);
+                    n3++;
+                }
+            }
+            Program p2 = n2 > 0 ? g2.flat(CAP2) : null;
+            Program p3 = n3 > 0 ? g3.flat(CAP3) : null;
+            int[] reg = new int[6];
+            for (int i = 0; i < 6; i++) reg[i] = kind[i] == KIND_3D ? p3.result[r3[i].id] : p2.result[r2[i].id];
+
             Class<?> target = Class.forName("net.minecraft.world.level.biome.Climate$TargetPoint", false, sampler.getClass().getClassLoader());
             Constructor<?> ctor = target.getDeclaredConstructor(long.class, long.class, long.class, long.class, long.class, long.class);
             MethodHandle mk = MethodHandles.publicLookup().unreflectConstructor(ctor)
                 .asType(MethodType.methodType(Object.class, long.class, long.class, long.class, long.class, long.class, long.class));
-            Compiled comp = new Compiled(p, regs, mk);
+            Compiled comp = new Compiled(p2, p3, kind, reg, yg, mk);
             sampler.mchyper$compiled(comp);
-            Log.info(ID + ": compiled 6 climate density functions (" + p.nodeCount + " nodes, " + p.instructions + " ops), proved bit-exact at 512 points");
+            Log.info(ID + ": compiled 6 climate density functions (" + n2 + " 2D@16/chunk, " + n3 + " 3D@64/section), proved bit-exact at 64 points");
             return comp;
         } catch (Unsupported u) {
             Log.info(ID + " stays stock: " + u.getMessage());

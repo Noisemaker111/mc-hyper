@@ -730,8 +730,12 @@ final class TerrainGraph {
     }
 
     /** Runs every node natively and through the game's compute() at 512 points; any bit that differs stops the graph from being used. */
-    void prove() throws Exception {
-        final int n = 512;
+    void prove() throws Exception { prove(nodes, 512); }
+
+    /** Proves only the given root nodes at `n` random points (much faster at start-up for multi-root graphs like Climate.Sampler). */
+    void proveRoots(Node[] roots, int n) throws Exception { prove(Arrays.asList(roots), n); }
+
+    private void prove(List<Node> check, int n) throws Exception {
         Program p = flat(n);
         Mem m = new Mem(p.doubles, 8), w = new Mem(p.ints, 4), g = Mem.of(new int[]{n, 0, 0, 0, 4, 8, 0, 0});
         Random rnd = new Random(20261225);
@@ -751,7 +755,7 @@ final class TerrainGraph {
         Object[] ctx = new Object[n];
         for (int i = 0; i < n; i++) ctx[i] = point.newInstance(at[i][0], at[i][1], at[i][2]);
         // a sum, a product or the like is read wrong everywhere or nowhere, and the game works out all that is under it again at each point
-        for (Node node : nodes) for (int i = 0; i < (node.op >= ADD && node.op <= SQUEEZE ? n / 8 : n); i++) {
+        for (Node node : check) for (int i = 0; i < (check == nodes && node.op >= ADD && node.op <= SQUEEZE ? n / 8 : n); i++) {
             double want = (Double) compute.invoke(node.stock, ctx[i]), got = m.b.getDouble((p.result[node.id] + i) * 8);
             if (Double.doubleToRawLongBits(want) != Double.doubleToRawLongBits(got))
                 throw new Unsupported(node.stock.getClass().getName() + " (op " + node.op + ") at " + Arrays.toString(at[i]) + ": game " + want + ", Blood " + got);
