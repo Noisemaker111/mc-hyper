@@ -365,6 +365,7 @@ public class Leaves {
     static void kinds() throws Exception {
         Object[] all = {true, false, 1L, -1L, 1L << 40, 7, (short) 7, (byte) 7, 'c', 1.5, 1.5f, Double.NaN, 0.0, -0.0, "seven", "s\u00e9ven", String.class, int.class, Leaves.class, List.of(1), null, true, 7, 1L, "seven", String.class};
         for (Object a : all) {
+            if (a != null) see(a.getClass().getName());
             if (a != null && !(a instanceof Class)) see(a.hashCode());
             if (a instanceof Class) see(a.hashCode() == System.identityHashCode(a) ? 1 : 0);
             for (Object b : all) { see(a != null && a.equals(b) ? 1 : 0); see(Objects.equals(a, b) ? 1 : 0); }
@@ -379,6 +380,10 @@ public class Leaves {
             try { see(o.orElseThrow(IllegalStateException::new).toString()); } catch (IllegalStateException e) { see("state"); }
         }
         see(java.util.Optional.empty() == java.util.Optional.ofNullable(null) ? 1 : 0);
+        Object[] arrs = {new int[1], new long[1], new byte[1], new char[1], new short[1], new float[1], new double[1], new String[1], new Object[1], "abc", "\u00e9", 7, Leaves.class, null};
+        for (int n = 0; n < 3; n++) for (Object a : arrs) {
+            try { see(a.getClass().getName()); } catch (NullPointerException e) { see("npe"); }
+        }
         try { java.util.Optional.of(null); } catch (NullPointerException e) { see("null"); }
         for (int i = 0; i < 5; i++) for (var f : Leaves.class.getFields()) {
             see(f.getName()); see(f.getType() == int.class ? 1 : 0);

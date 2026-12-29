@@ -15,6 +15,7 @@ priv fn jit_leaf_calls(leaf: u32) -> bool {
         || leaf == LEAF_CHECK_INDEX || leaf == LEAF_CHECK_FROM_TO || leaf == LEAF_CHECK_FROM_SIZE || leaf == LEAF_TABLE_SIZE_FOR
         || leaf == LEAF_CURRENT_THREAD || leaf == LEAF_ARRAYCOPY || leaf == LEAF_CAS_INT || leaf == LEAF_CAS_LONG || leaf == LEAF_CAS_REF || leaf == LEAF_COPY_BYTES
         || leaf == LEAF_GET_REF_ORDERED || leaf == LEAF_PUT_ORDERED || leaf == LEAF_GET_FIELD || leaf == LEAF_STRING_VALUE_OF
+        || leaf == LEAF_GET_CLASS
         || leaf == LEAF_GET_BYTE || leaf == LEAF_GET_SHORT || (leaf >= LEAF_GET_BOOL && leaf <= LEAF_PUT_LONG_ABS)
 }
 
@@ -30,6 +31,32 @@ priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp
         return jit_set_cell(site.cell, 0u64, jit_stub(vm, STUB_THREAD))
     }
     if leaf == LEAF_ARRAYCOPY { return jit_set_cell(site.cell, 0u64, jit_stub(vm, STUB_ARRAYCOPY)) }
+    if leaf == LEAF_GET_CLASS {
+        // Only keyed virtual/interface sites (`invokevirtual`/`invokeinterface`) check the receiver's class word.
+        if op != 0xb6u8 && op != 0xb9u8 { return false }
+        let .Ref { id } = vm.state.eval_stack.view_of()[sp - site.argc] else { return false }
+        if id == 0u32 { return false }
+        let key_class: u32 = match vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] {
+            .Instance { idx: ri } => jit_instance_key(vm.state.heap.instances.view_of()[ri.to_u64()].class_id)
+            .StringObj { idx: si } => if vm.state.heap.str_info(si).ascii { (JIT_TEXT << 24u32) | JIT_VM_STRING } else { jit_instance_key(JIT_VM_STRING) }
+            .BoxedInt { .. } | .BoxedShort { .. } | .BoxedByte { .. } | .BoxedChar { .. } | .BoxedBool { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .ClassObj { .. } => jit_instance_key(jit_object_class(vm.state.heap, id))
+            .RefArray { idx: ai } => (JIT_REFS << 24u32) | (JIT_ARRAY_CLASS + vm.state.heap.ref_array_classes.view_of()[ai.to_u64()])
+            .IntArray { .. } => (JIT_INTS << 24u32) | (JIT_PRIMITIVES + JIT_INTS)
+            .LongArray { .. } => (JIT_LONGS << 24u32) | (JIT_PRIMITIVES + JIT_LONGS)
+            .FloatArray { .. } => (JIT_FLOATS << 24u32) | (JIT_PRIMITIVES + JIT_FLOATS)
+            .DoubleArray { .. } => (JIT_DOUBLES << 24u32) | (JIT_PRIMITIVES + JIT_DOUBLES)
+            .ByteArray { .. } => (JIT_BYTES << 24u32) | (JIT_PRIMITIVES + JIT_BYTES)
+            .CharArray { .. } => (JIT_CHARS << 24u32) | (JIT_PRIMITIVES + JIT_CHARS)
+            .ShortArray { .. } => (JIT_SHORTS << 24u32) | (JIT_PRIMITIVES + JIT_SHORTS)
+            _ => return false
+        }
+        let way = jit_free_way(vm, site, op, key_class)
+        if way > CALL_WAYS { return false }
+        let cname = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), id)
+        let mirror = vm.state.heap.alloc_class_obj(move cname)
+        jit_put_way(vm, site.cell, way, jit_stub(vm, STUB_GET_CLASS), key_class.to_u64() | (mirror.to_u64() << 32u64))
+        return true
+    }
     let .MemberRef { owner, name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else { return false }
     let key = "$name$descriptor"
     let receiver_class: u32 = 0u32
