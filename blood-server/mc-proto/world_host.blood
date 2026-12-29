@@ -22,6 +22,8 @@ pub struct ServerConfig {
     pub max_players: i32
     pub chunk_radius: i32
     pub seed: u64
+    pub zoom_seed: i64 = 0i64
+    pub biome_names: Vec<str> = []
     pub world_dir: str
     pub mods_dir: str
     pub aot_cache_dir: str
@@ -137,6 +139,8 @@ pub linear struct WorldHost {
     pub end_boss: EndBossState
     pub chunk_radius: i32
     pub seed: u64
+    pub zoom_seed: i64 = 0i64
+    pub biome_names: Vec<str> = []
     pub spawn_x: f64
     pub spawn_y: f64
     pub spawn_z: f64
@@ -443,6 +447,8 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         end_boss: EndBossState.new(),
         chunk_radius,
         seed,
+        zoom_seed: overworld.zoom_seed(seed.cast_signed()),
+        biome_names: mc_world.BIOME_IDS_1211.split(" "),
         spawn_x: 0.5,
         spawn_y: (spawn_surface_y + 1i32).to_f64(),
         spawn_z: 0.5,
@@ -822,6 +828,8 @@ pub fn WorldHost.load_or_generate(
         end_boss: EndBossState.new(),
         chunk_radius,
         seed: effective_seed.to_u64(),
+        zoom_seed: overworld.zoom_seed(effective_seed),
+        biome_names: mc_world.BIOME_IDS_1211.split(" "),
         spawn_x: spawn_block_x.to_f64() + 0.5,
         spawn_y: spawn_y_f,
         spawn_z: spawn_block_z.to_f64() + 0.5,
@@ -1239,28 +1247,14 @@ pub fn WorldHost.surface_y_in_dim(host: WorldHost, dim: u8, wx: i32, wz: i32) ->
 
 /// Reads the current block state at `pos` from its DPOR-verified `RegionBucket`.
 pub fn WorldHost.get_block(host: WorldHost, pos: mc_world.BlockPos) -> u32 fails { mc_world.WorldError } {
-    let .Some(bucket) = host.regions.share_bucket(pos.region_pos()) else {
-        fail .ChunkNotFound
-    }
-    let res: Result<u32, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
-        try r.get_block(pos)
-    }
-    bucket.release()
-    res?
+    host.regions.get_block(pos)?
 }
 
 /// The registry id of the biome cell at `pos` in the dimension swapped in.
 ///
 /// @derived net/minecraft/world/level/LevelReader.getNoiseBiome
 pub fn WorldHost.biome_id(host: WorldHost, pos: mc_world.BlockPos) -> u16 fails { mc_world.WorldError } {
-    let .Some(bucket) = host.regions.share_bucket(pos.region_pos()) else {
-        fail .ChunkNotFound
-    }
-    let res: Result<u16, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
-        try r.biome_id(pos)
-    }
-    bucket.release()
-    res?
+    host.regions.biome_id(pos)?
 }
 
 /// Mutates a block inside its DPOR-verified `RegionBucket`, marks that chunk's wire cache dirty,

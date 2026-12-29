@@ -368,13 +368,37 @@ priv fn vine_holds(host: WorldHost, at: mc_world.BlockPos, way: u64) -> bool {
     sturdy(host, state, opposite(way)) || fact(host, state, FACT_FULL)
 }
 
+priv fn box_same_region(pos: mc_world.BlockPos, radius: i32) -> bool {
+    let rp = pos.region_pos()
+    mc_world.BlockPos { x: pos.x - radius, y: pos.y, z: pos.z - radius }.region_pos() == rp
+        && mc_world.BlockPos { x: pos.x + radius, y: pos.y, z: pos.z + radius }.region_pos() == rp
+}
+
 /// Whether fewer than five vines are about already.
 ///
 /// @derived net/minecraft/world/level/block/VineBlock.canSpread
 priv fn vine_has_room(host: WorldHost, pos: mc_world.BlockPos, vine: u32) -> bool {
     let left: i32 = 5
+    if box_same_region(pos, 4) {
+        if host.regions.share_bucket(pos.region_pos()) is .Some(bucket) {
+            let room: bool = Shared.with_mutex(bucket.handle) { mut r =>
+                let rem: i32 = 5
+                for dy in -1i32..=1i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
+                    let st: u32 = r.get_block(off(pos, dx, dy, dz)) catch { _ => mc_world.AIR_STATE }
+                    if st != 0u32 && same_kind(st, vine) {
+                        rem -= 1
+                        if rem <= 0 { return false }
+                    }
+                } } }
+                true
+            }
+            bucket.release()
+            return room
+        }
+    }
     for dy in -1i32..=1i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
-        if same_kind(get_block_or_air(host, off(pos, dx, dy, dz)), vine) {
+        let st: u32 = get_block_or_air(host, off(pos, dx, dy, dz))
+        if st != 0u32 && same_kind(st, vine) {
             left -= 1
             if left <= 0 { return false }
         }
@@ -494,12 +518,34 @@ priv fn mushroom_lives(mut host: WorldHost, pos: mc_world.BlockPos) -> bool need
 priv fn spread_mushroom(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) needs { std.sys.Fs } {
     if java_next_int(mut host.dice, 25) != 0 { return }
     let left: i32 = 5
-    for dy in -1i32..=1i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
-        if same_kind(get_block_or_air(host, off(pos, dx, dy, dz)), state) {
-            left -= 1
-            if left <= 0 { return }
+    let has_room: bool = true
+    if box_same_region(pos, 4) {
+        if host.regions.share_bucket(pos.region_pos()) is .Some(bucket) {
+            has_room = Shared.with_mutex(bucket.handle) { mut r =>
+                let rem: i32 = 5
+                for dy in -1i32..=1i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
+                    let st: u32 = r.get_block(off(pos, dx, dy, dz)) catch { _ => mc_world.AIR_STATE }
+                    if st != 0u32 && same_kind(st, state) {
+                        rem -= 1
+                        if rem <= 0 { return false }
+                    }
+                } } }
+                true
+            }
+            bucket.release()
+            if !has_room { return }
+        } else {
+            return
         }
-    } } }
+    } else {
+        for dy in -1i32..=1i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
+            let st: u32 = get_block_or_air(host, off(pos, dx, dy, dz))
+            if st != 0u32 && same_kind(st, state) {
+                left -= 1
+                if left <= 0 { return }
+            }
+        } } }
+    }
     let from: mc_world.BlockPos = pos
     let at: mc_world.BlockPos = mushroom_steps(mut host, from)
     for _ in 0u32..4u32 {
@@ -526,13 +572,38 @@ priv fn rust(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, name: str)
     let .Some(age) = copper_age(name) else { return }
     let older: i32 = 0
     let same: i32 = 0
-    for dy in -4i32..=4i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
-        let far: i32 = abs_i32(dx) + abs_i32(dy) + abs_i32(dz)
-        if far == 0 || far > 4 { continue }
-        let .Some(there) = copper_age(short_name(get_block_or_air(host, off(pos, dx, dy, dz)))) else { continue }
-        if there < age { return }
-        if there > age { older += 1 } else { same += 1 }
-    } } }
+    if box_same_region(pos, 4) {
+        if host.regions.share_bucket(pos.region_pos()) is .Some(bucket) {
+            let (ok, o, s): (bool, i32, i32) = Shared.with_mutex(bucket.handle) { mut r =>
+                let oo: i32 = 0
+                let ss: i32 = 0
+                for dy in -4i32..=4i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
+                    let far: i32 = abs_i32(dx) + abs_i32(dy) + abs_i32(dz)
+                    if far == 0 || far > 4 { continue }
+                    let st: u32 = r.get_block(off(pos, dx, dy, dz)) catch { _ => mc_world.AIR_STATE }
+                    if st == 0u32 { continue }
+                    let .Some(there) = copper_age(short_name(st)) else { continue }
+                    if there < age { return (false, 0, 0) }
+                    if there > age { oo += 1 } else { ss += 1 }
+                } } }
+                (true, oo, ss)
+            }
+            bucket.release()
+            if !ok { return }
+            older = o
+            same = s
+        }
+    } else {
+        for dy in -4i32..=4i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
+            let far: i32 = abs_i32(dx) + abs_i32(dy) + abs_i32(dz)
+            if far == 0 || far > 4 { continue }
+            let st: u32 = get_block_or_air(host, off(pos, dx, dy, dz))
+            if st == 0u32 { continue }
+            let .Some(there) = copper_age(short_name(st)) else { continue }
+            if there < age { return }
+            if there > age { older += 1 } else { same += 1 }
+        } } }
+    }
     let share: f32 = (older + 1).to_f32() / (older + same + 1).to_f32()
     if next_float(mut host.dice) >= share * share * (if age == 0 { 0.75f32 } else { 1.0f32 }) { return }
     let next: str = if age == 0 { if name == "copper_block" { "exposed_copper" } else { "exposed_${name}" } } else if age == 1 { "weathered_${name[8u64..name.len()].clone()}" } else { "oxidized_${name[10u64..name.len()].clone()}" }
@@ -552,9 +623,22 @@ priv fn soak_farmland(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let wet: u32 = state - mc_world.FARMLAND_MIN_STATE
     let near: bool = rained_on(host, step(pos, UP))
     if !near {
-        for dy in 0i32..=1i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
-            if !near && fluid_of(get_block_or_air(host, off(pos, dx, dy, dz))).kind == FLUID_WATER { near = true }
-        } } }
+        if box_same_region(pos, 4) {
+            if host.regions.share_bucket(pos.region_pos()) is .Some(bucket) {
+                near = Shared.with_mutex(bucket.handle) { mut r =>
+                    for dy in 0i32..=1i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
+                        let st: u32 = r.get_block(off(pos, dx, dy, dz)) catch { _ => mc_world.AIR_STATE }
+                        if st != 0u32 && fluid_of(st).kind == FLUID_WATER { return true }
+                    } } }
+                    false
+                }
+                bucket.release()
+            }
+        } else {
+            for dy in 0i32..=1i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
+                if !near && fluid_of(get_block_or_air(host, off(pos, dx, dy, dz))).kind == FLUID_WATER { near = true }
+            } } }
+        }
     }
     if near {
         if wet < 7u32 { let _ = put_state(mut host, pos, mc_world.FARMLAND_MAX_STATE, SET_CLIENTS) }

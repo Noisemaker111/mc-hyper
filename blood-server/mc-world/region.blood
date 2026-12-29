@@ -591,6 +591,34 @@ pub fn WorldRegions.add_region(mut w: WorldRegions, move r: Region) {
     w.buckets.push_linear(move RegionBucket.new(move r))
 }
 
+/// Reads a block state directly from `rp`'s mutex without cloning or releasing the bucket handle.
+pub fn WorldRegions.get_block(w: WorldRegions, pos: BlockPos) -> u32 fails { WorldError } {
+    let target: u64 = pos.region_pos().canonical_key()
+    for i in 0u64..w.buckets.len() {
+        if w.buckets[i].key == target {
+            let res: Result<u32, WorldError> = Shared.with_mutex(w.buckets[i].handle) { mut r =>
+                try r.get_block(pos)
+            }
+            return res?
+        }
+    }
+    fail .ChunkNotFound
+}
+
+/// Reads the biome registry id directly from `rp`'s mutex without cloning or releasing the bucket handle.
+pub fn WorldRegions.biome_id(w: WorldRegions, pos: BlockPos) -> u16 fails { WorldError } {
+    let target: u64 = pos.region_pos().canonical_key()
+    for i in 0u64..w.buckets.len() {
+        if w.buckets[i].key == target {
+            let res: Result<u16, WorldError> = Shared.with_mutex(w.buckets[i].handle) { mut r =>
+                try r.biome_id(pos)
+            }
+            return res?
+        }
+    }
+    fail .ChunkNotFound
+}
+
 /// Returns a cloned linear `RegionBucket` handle for `rp`, if loaded.
 pub fn WorldRegions.share_bucket(w: WorldRegions, rp: RegionPos) -> Option<RegionBucket> {
     let target: u64 = rp.canonical_key()

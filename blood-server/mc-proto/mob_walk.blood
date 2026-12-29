@@ -45,8 +45,16 @@ priv fn age_scale(host: WorldHost, mi: u64) -> f64 { if host.mobs.mobs.view_of()
 /// @derived net/minecraft/world/entity/ai/navigation/WaterBoundPathNavigation
 priv fn water_navigation(kind: u8) -> bool {
     let mine = "${mc_tick.mob_kind_name(kind)} "
-    for row in CONTROLS_1211.split("|") {
-        if row.starts_with(mine) { return row.ends_with(",WaterBoundPathNavigation") }
+    let mlen: u64 = mine.len()
+    let n: u64 = CONTROLS_1211.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end: u64 = pos
+        while end < n && CONTROLS_1211.byte(end) != 124u8 { end += 1u64 }
+        if end - pos >= mlen && bytes_eq_slice(CONTROLS_1211, pos, mine) {
+            return CONTROLS_1211[pos..end].ends_with(",WaterBoundPathNavigation")
+        }
+        pos = end + 1u64
     }
     false
 }
@@ -62,9 +70,15 @@ pub fn walker_of(mut host: WorldHost, mi: u64) -> Option<mc_rules.Walker> {
     let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
     let grounded: bool = mv.on_ground[mi] != 0u8
     let wet: bool = mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
-    for row in walkers_1211().split("|") {
-        if !row.starts_with(mine) { continue }
-        let told = row[mine.len()..row.len()].clone().split(",")
+    let wdata: str = walkers_1211()
+    let wn: u64 = wdata.len()
+    let wpos: u64 = 0u64
+    let mlen: u64 = mine.len()
+    while wpos < wn {
+        let wend: u64 = wpos
+        while wend < wn && wdata.byte(wend) != 124u8 { wend += 1u64 }
+        if wend - wpos < mlen || !bytes_eq_slice(wdata, wpos, mine) { wpos = wend + 1u64; continue }
+        let told = wdata[wpos + mlen..wend].clone().split(",")
         let costs: [f32; 26] = mc_rules.path_costs()
         for i in 3u64..told.len() {
             let pair = told[i].split(":")

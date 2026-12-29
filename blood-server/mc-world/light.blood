@@ -71,6 +71,8 @@ pub struct LightVolume {
     sky: Vec<u8>
     block: Vec<u8>
     queue: Vec<u32>
+    touched: Vec<bool>
+    top_touched: u64
 }
 
 /// A volume of air for sections `base_section..top_section`.
@@ -86,6 +88,8 @@ pub fn LightVolume.new(base_section: i32, top_section: i32) -> LightVolume {
         sky: Vec.filled<u8>(cells, 0u8),
         block: Vec.filled<u8>(cells, 0u8),
         queue: [],
+        touched: Vec.filled<bool>(sections, false),
+        top_touched: 0u64,
     }
 }
 
@@ -96,6 +100,8 @@ pub fn LightVolume.set_section(mut v: LightVolume, dx: u64, dz: u64, section_y: 
     if section_y < v.base_section { return }
     let s: u64 = (section_y - v.base_section).to_i64().to_u64()
     if s >= v.sections { return }
+    v.touched[s] = true
+    if s + 1u64 > v.top_touched { v.top_touched = s + 1u64 }
     let origin: u64 = s * 16u64 * LIGHT_AREA + dz * 16u64 * LIGHT_SPAN + dx * 16u64
     for y in 0u64..16u64 {
         for z in 0u64..16u64 {
@@ -185,7 +191,13 @@ pub fn LightVolume.run(mut v: LightVolume, p: LightProps, has_sky: bool) {
             let above: u64 = 0u64
             while y > 0u64 {
                 let i: u64 = (y - 1u64) * LIGHT_AREA + c
-                let here: u64 = p.table[v.states[i].to_u64()]
+                let st: u32 = v.states[i]
+                if st == 0u32 && above == 0u64 {
+                    v.sky[i] = 15u8
+                    y -= 1u64
+                    continue
+                }
+                let here: u64 = p.table[st.to_u64()]
                 if (here >> 4u32) & 15u64 != 0u64 || mc_rules.closes(above, here, 0u32) { break }
                 v.sky[i] = 15u8
                 above = here
@@ -212,15 +224,21 @@ pub fn LightVolume.run(mut v: LightVolume, p: LightProps, has_sky: bool) {
         spread(mut v.sky, v.states.view_of(), p.table.view_of(), mut v.queue, height)
     }
     v.queue.clear()
-    for y in 0u64..height {
-        for z in 0u64..LIGHT_SPAN {
-            for x in 0u64..LIGHT_SPAN {
-                let i: u64 = y * LIGHT_AREA + z * LIGHT_SPAN + x
-                let emits: u8 = (p.table[v.states[i].to_u64()] & 15u64).to_u8()
-                if emits > 0u8 {
-                    v.block[i] = emits
-                    v.queue.push(queued(x, y, z))
-                }
+    for s in 0u64..v.sections {
+        if !v.touched[s] { continue }
+        let base_i: u64 = s * 16u64 * LIGHT_AREA
+        let end_i: u64 = base_i + 16u64 * LIGHT_AREA
+        for i in base_i..end_i {
+            let st: u32 = v.states[i]
+            if st == 0u32 { continue }
+            let emits: u8 = (p.table[st.to_u64()] & 15u64).to_u8()
+            if emits > 0u8 {
+                v.block[i] = emits
+                let y: u64 = i / LIGHT_AREA
+                let rem: u64 = i - y * LIGHT_AREA
+                let z: u64 = rem / LIGHT_SPAN
+                let x: u64 = rem - z * LIGHT_SPAN
+                v.queue.push(queued(x, y, z))
             }
         }
     }
