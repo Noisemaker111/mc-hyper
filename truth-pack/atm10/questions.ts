@@ -150,6 +150,12 @@ export class Stopped extends Error {
 }
 
 const clear = [`fill -2 ${Y - 1} -2 62 ${Y + 2} 62 minecraft:air`, "kill @e[type=!minecraft:player]"];
+// Blocks whose genuine mod behavior respawns at the same cell on destroy or overwrites neighboring cells: ask them alone, last.
+const ISOLATE_LAST = new Set([
+  "block/draconicevolution:chaos_crystal",
+  "block/draconicevolution:chaos_crystal_part",
+  "block/draconicevolution:comet_spawner",
+]);
 
 /**
  * Asks every question and hands each thing's answers to `said` as they come. `shift` moves the stage, so that a second
@@ -175,9 +181,12 @@ export async function ask(rcon: Rcon, all: Family[], shift: number, said: (thing
     const from = performance.now();
     let n = 0;
     const questions = family.questions.filter((q) => !skip.has(q.thing));
-    const single = questions.filter((q) => alone.has(q.thing)), rest = questions.filter((q) => !alone.has(q.thing));
+    const single = questions.filter((q) => alone.has(q.thing) && !ISOLATE_LAST.has(q.thing));
+    const tail = questions.filter((q) => ISOLATE_LAST.has(q.thing));
+    const rest = questions.filter((q) => !alone.has(q.thing) && !ISOLATE_LAST.has(q.thing));
     const batches = single.map((q) => [q]);
     for (let first = 0; first < rest.length; first += family.batch) batches.push(rest.slice(first, first + family.batch));
+    for (const q of tail) batches.push([q]);
     for (const [at_, batch] of batches.entries()) {
       stage = batch.map((q) => q.thing);
       if (family.direct) {
