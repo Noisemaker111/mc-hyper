@@ -1,0 +1,127 @@
+/// Scheduled commands run from world spawn, in the order their timers expire.
+namespace mc_proto
+
+/// @derived net/minecraft/world/level/timers/TimerQueue.schedule
+fn Functions.enqueue(mut f: Functions, tick: i64, id: str) {
+    let i = 0u64
+    while i < f.pending.len() && f.pending[i].0 <= tick {
+        if f.pending[i].0 == tick && f.pending[i].1 == id { return }
+        i += 1u64
+    }
+    f.timers_changed = true
+    if i == f.pending.len() { f.pending.push((tick, id.clone())) }
+    else { let _ = try f.pending.insert(i, (tick, id.clone())) }
+}
+
+fn Functions.cancel(mut f: Functions, id: str) -> i32 {
+    let n = f.pending.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if f.pending[i].1 == id { let _ = try f.pending.remove(i) }
+    }
+    if n != f.pending.len() { f.timers_changed = true }
+    (n - f.pending.len()).to_i64().to_i32()
+}
+
+/// @derived net/minecraft/server/commands/ScheduleCommand.schedule
+priv fn schedule_function(words: [str], mut host: WorldHost) -> str {
+    if words.len() < 3u64 { return unfinished_command(std.text.join(words.to_vec(), " ")) }
+    let id = function_id(words[2])
+    if words[1] == "clear" {
+        let removed = host.functions.cancel(words[2])
+        host.command_value = .Some(removed)
+        if removed == 0 { return refused("commands.schedule.cleared.failure", [words[2].clone()]) }
+        return worded("commands.schedule.cleared.success", ["$removed", words[2].clone()])
+    }
+    if words[1] != "function" || words.len() < 4u64 { return unknown_command(std.text.join(words.to_vec(), " ")) }
+    let .Some(delay) = parse_time_argument(words[3]) else {
+        let prefix = std.text.join(words[0u64..4u64].to_vec(), " ")
+        let rest = if words.len() == 4u64 { "" } else { " ${std.text.join(words[4u64..words.len()].to_vec(), " ")}" }
+        if words[3].starts_with("-") && parse_time_argument(words[3][1u64..words[3].len()].clone()) is .Some(ticks) {
+            return argument_failure(prefix, rest, "argument.time.tick_count_too_low", ["0", "-$ticks"])
+        }
+        return argument_failure(std.text.join(words[0u64..3u64].to_vec(), " "), " ${words[3]}$rest", "parsing.float.expected", [])
+    }
+    host.command_value = .Some(0)
+    if host.functions.resolve(id) is .Err(why) { return why }
+    if delay == 0 { return refused("commands.schedule.same_tick", []) }
+    if words.len() > 4u64 && words[4] != "append" && words[4] != "replace" { return unknown_command(std.text.join(words.to_vec(), " ")) }
+    if words.len() <= 4u64 || words[4] == "replace" { let _ = host.functions.cancel(id) }
+    let tick = host.world_age + delay.to_i64()
+    host.functions.enqueue(tick, id)
+    host.command_value = .Some((tick % 2147483647i64).to_i32())
+    let tag = id.starts_with("#")
+    let name = if tag { id[1u64..id.len()].clone() } else { id.clone() }
+    worded(if tag { "commands.schedule.created.tag" } else { "commands.schedule.created.function" }, [name, "$delay", "$tick"])
+}
+
+/// @derived net/minecraft/world/level/timers/TimerQueue.store
+fn Functions.save_timers(f: Functions, mut data: anvil.NbtCompound) {
+    if !f.timers_changed { return }
+    let all: Vec<anvil.NbtTag> = []
+    for event in list_of(data, "ScheduledEvents").view_of() {
+        if event is .Compound { compound } {
+            let kind = pd_str(compound_at(compound, "Callback"), "Type")
+            if kind == "minecraft:function" || kind == "minecraft:function_tag" { continue }
+        }
+        all.push(event.clone())
+    }
+    for (time, id) in f.pending.view_of() {
+        let tag = id.starts_with("#")
+        let callback = anvil.NbtCompound.new()
+        callback.push("Type", anvil.NbtTag.String { v: if tag { "minecraft:function_tag" } else { "minecraft:function" } })
+        callback.push("Name", anvil.NbtTag.String { v: if tag { id[1u64..id.len()].clone() } else { id.clone() } })
+        let event = anvil.NbtCompound.new()
+        event.push("Name", anvil.NbtTag.String { v: id.clone() })
+        event.push("TriggerTime", anvil.NbtTag.Long { v: time })
+        event.push("Callback", anvil.NbtTag.Compound { compound: move callback })
+        all.push(anvil.NbtTag.Compound { compound: move event })
+    }
+    data.set("ScheduledEvents", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move all) })
+}
+
+/// @derived net/minecraft/world/level/timers/TimerQueue.loadEvent
+fn Functions.read_timers(mut f: Functions, data: anvil.NbtCompound) {
+    f.pending.clear()
+    for event in list_of(data, "ScheduledEvents").view_of() {
+        let .Compound { compound } = event else { continue }
+        let callback = compound_at(compound, "Callback")
+        let kind = pd_str(callback, "Type")
+        let name = pd_str(callback, "Name")
+        let .Some(time) = pd_int(compound, "TriggerTime") else { continue }
+        if kind == "minecraft:function" { f.enqueue(time, name) }
+        if kind == "minecraft:function_tag" { f.enqueue(time, "#$name") }
+    }
+    f.timers_changed = false
+}
+
+/// @derived net/minecraft/server/ServerFunctionManager.tick
+/// @derived net/minecraft/world/level/timers/TimerQueue.tick
+fn step_functions(mut slots: Vec<SessionSlot>, mut host: WorldHost, timers: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let jobs: Vec<str> = []
+    if timers {
+        while !host.functions.pending.is_empty() && host.functions.pending[0].0 <= host.world_age {
+            let .Ok((_, name)) = try host.functions.pending.remove(0u64) else { break }
+            host.functions.timers_changed = true
+            jobs.push(move name)
+        }
+    } else {
+        if host.functions.after_load {
+            host.functions.after_load = false
+            if host.functions.tags.contains("#minecraft:load") { jobs.push("#minecraft:load") }
+        }
+        if host.functions.tags.contains("#minecraft:tick") { jobs.push("#minecraft:tick") }
+    }
+    if jobs.is_empty() { return }
+    let cfg = ServerConfig.default()
+    cfg.max_players = host.max_players
+    cfg.simulation_distance = host.functions.simulation_distance
+    let source = asker_of(slots, .None, host)
+    for name in jobs.view_of() {
+        let .Ok(ids) = host.functions.resolve(name) else { continue }
+        for id in ids.view_of() {
+            let _ = call_function(source, id, .None, cfg, mut slots, mut host)
+        }
+    }
+}
