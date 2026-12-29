@@ -88,7 +88,7 @@ fn Asking.route_raids(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         }
         if !supported { return false }
         let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 1i64 }
-        a.asked_ground(mut host, "")
+        a.asked_floor(mut host)
         asked_scene(mut host, mut slots, seed)
         slots[0].active = false
         slots[1].conn.x = ASKED_X.to_f64() + 0.5
@@ -221,12 +221,24 @@ fn Asking.route_raids(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
                 let wave: i32 = (std.num.parse_i64(asked_word(words, "wave")) catch { _ => 2i64 }).to_i32()
                 let already: bool = asked_word(words, "already-here") == "true"
                 host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 2, omen: 1, started: true, dice: JavaRandom.from_long(7i64) })
-                let eid: i32 = asked_helper(mut host, who, if already { 2.0 } else { 0.0 }, 0.0)
+                let known = raid_known_ids(host)
+                let eid: i32 = if already {
+                    asked_helper(mut host, who, 2.0, 0.0)
+                } else if mc_tick.parse_mob_kind(who) is .Some(kind) {
+                    host.put_mob(kind, 0.0, 0.0, 0.0, 0)
+                } else { 0 }
+                if already && eid != 0 { let _ = known.insert(eid) }
                 if host.mobs.find_index_by_id(eid) is .Some(mi) {
+                    if !already {
+                        let mv_j = host.mobs.mobs.view_of_mut()
+                        mv_j.on_ground[mi] = 0u8
+                    }
                     let before = asked_state(host, mi)
                     raid_join_at(mut host, 0u64, mi, wave, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, already)
                     asked_difference(before, asked_state(host, mi), mut seen)
                 }
+                let born = command_born(host, known)
+                if !born.is_empty() { seen.insert("came", born) }
                 raid_state_report(host, 0u64, mut seen)
             },
             "tick" => {
@@ -272,9 +284,14 @@ fn Asking.route_raids(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
                 host.mech.raids.push(VillageRaid { id: 1, center: mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }, groups: 0, omen: 1, started: false, dice: JavaRandom.from_long(7i64) })
                 if how == "stopped" { raid_stop(mut host.mech.raids[0u64]) }
                 if how == "ruled-out" && level_rule(host.rules, "disableRaids") is .Some(ri_r) { host.rules.values[ri_r] = "true" }
-                step_raids(mut slots, mut host)
+                let removed: Vec<VillageRaid> = step_raids(mut slots, mut host)
                 seen.insert("answer", "${host.mech.raids.len()}")
-                if !host.mech.raids.is_empty() { raid_state_report(host, 0u64, mut seen) }
+                if !host.mech.raids.is_empty() {
+                    raid_state_report(host, 0u64, mut seen)
+                } else if !removed.is_empty() {
+                    host.mech.raids.push(removed[0u64])
+                    raid_state_report(host, 0u64, mut seen)
+                }
             },
             _ => {},
         }
