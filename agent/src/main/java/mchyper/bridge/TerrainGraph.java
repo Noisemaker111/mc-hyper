@@ -588,7 +588,7 @@ final class TerrainGraph {
     private static int at(int reg, int[] base, int cap) { return base[reg >> 16] + (reg & 0xffff) * cap; }
 
     /** Every node at the same points, no caches or laziness: what {@link #prove} compares. */
-    private Program flat(int cap) {
+    Program flat(int cap) {
         flatten = true;
         Scope s = new Scope(null);
         int[] r = new int[nodes.size()];

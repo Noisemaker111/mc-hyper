@@ -109,7 +109,9 @@ public final class Terrain {
     /** The blocks in the loop's order, to read and change; {@link #put} hands changes back to Blood. */
     public byte[] ids() {
         if (ids == null) {
-            ids = new byte[blocks];
+            byte[] reuse = room.idsBuf;
+            if (reuse == null || reuse.length != blocks) room.idsBuf = reuse = new byte[blocks];
+            ids = reuse;
             ByteBuffer d = room.b.duplicate();
             d.position(room.ids);
             d.get(ids);
@@ -267,6 +269,7 @@ public final class Terrain {
         /** The buffer's address, and its first one a cache line starts at; where in it the last chunk's blocks are. */
         long at0, at;
         int ids;
+        byte[] idsBuf;
         Mem centre, status, q, g, columns, levels, keep, have;
         int slots;
         final LongSet asked = new LongSet();

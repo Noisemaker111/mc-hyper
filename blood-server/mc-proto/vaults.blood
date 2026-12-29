@@ -1,0 +1,269 @@
+/// A trial vault remembers its winners and works through the queued rewards from the end.
+/// @derived net/minecraft/world/level/block/entity/vault/VaultServerData
+namespace mc_proto
+
+priv const TRIAL_REWARD: str = "minecraft:chests/trial_chambers/reward"
+
+priv struct Vault {
+    config: anvil.NbtCompound
+    components: anvil.NbtCompound
+    winners: Vec<anvil.NbtTag>
+    pending: Vec<anvil.NbtTag>
+    total: i32
+    resumes: i64
+    players: Vec<anvil.NbtTag>
+    display: anvil.NbtCompound
+    range: f64
+}
+
+priv fn read_vault(tags: anvil.NbtCompound) -> Vault {
+    let config = tag_compound(tags, "config")
+    let server = tag_compound(tags, "server_data")
+    let shared = tag_compound(tags, "shared_data")
+    Vault {
+        config: move config, components: tag_compound(tags, "components"), winners: mc_world.list_in(server, "rewarded_players"), pending: mc_world.list_in(server, "items_to_eject"),
+        total: mc_world.compound_int_or(server, "total_ejections_needed", 0), resumes: pd_int(server, "state_updating_resumes_at") ?? 0i64,
+        players: mc_world.list_in(shared, "connected_players"), display: tag_compound(shared, "display_item"),
+        range: pd_float(shared, "connected_particles_range") ?? 4.5,
+    }
+}
+
+/// @derived net/minecraft/world/level/block/entity/vault/VaultConfig
+priv fn vault_loot(v: Vault) -> str {
+    let name = pd_str(v.config, "loot_table")
+    if name.is_empty() { TRIAL_REWARD } else { full_id(name) }
+}
+
+priv fn vault_key(v: Vault) -> anvil.NbtCompound {
+    let key = tag_compound(v.config, "key_item")
+    if key.is_empty() {
+        key.push("id", anvil.NbtTag.String { v: "minecraft:trial_key" })
+        key.push("count", anvil.NbtTag.Int { v: 1 })
+    } else { key.set("id", anvil.NbtTag.String { v: full_id(pd_str(key, "id")) }) }
+    move key
+}
+
+/// @derived net/minecraft/world/level/block/entity/vault/VaultBlockEntity.saveAdditional
+priv fn save_vault(v: Vault) -> anvil.NbtCompound {
+    let config = anvil.NbtCompound.new()
+    let server = anvil.NbtCompound.new()
+    let shared = anvil.NbtCompound.new()
+    let table = vault_loot(v)
+    if table != TRIAL_REWARD { config.push("loot_table", anvil.NbtTag.String { v: table }) }
+    let show = pd_str(v.config, "override_loot_table_to_display")
+    if !show.is_empty() { config.push("override_loot_table_to_display", anvil.NbtTag.String { v: full_id(show) }) }
+    for (key, normal) in [("activation_range", 4.0f64), ("deactivation_range", 4.5f64)] {
+        let range = pd_float(v.config, key) ?? normal
+        if range != normal { config.push(key.clone(), anvil.NbtTag.Double { v: range }) }
+    }
+    config.push("key_item", anvil.NbtTag.Compound { compound: vault_key(v) })
+    if !v.winners.is_empty() { server.push("rewarded_players", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_INT_ARRAY, v.winners.clone()) }) }
+    if !v.pending.is_empty() { server.push("items_to_eject", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, v.pending.clone()) }) }
+    if v.total != 0 { server.push("total_ejections_needed", anvil.NbtTag.Int { v: v.total }) }
+    if v.resumes != 0i64 { server.push("state_updating_resumes_at", anvil.NbtTag.Long { v: v.resumes }) }
+    if !v.players.is_empty() { shared.push("connected_players", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_INT_ARRAY, v.players.clone()) }) }
+    if !v.display.is_empty() { shared.push("display_item", anvil.NbtTag.Compound { compound: v.display.clone() }) }
+    if v.range != 4.5 { shared.push("connected_particles_range", anvil.NbtTag.Double { v: v.range }) }
+    let tags = anvil.NbtCompound.new()
+    if !v.components.is_empty() { tags.push("components", anvil.NbtTag.Compound { compound: v.components.clone() }) }
+    tags.push("config", anvil.NbtTag.Compound { compound: move config })
+    tags.push("server_data", anvil.NbtTag.Compound { compound: move server })
+    tags.push("shared_data", anvil.NbtTag.Compound { compound: move shared })
+    move tags
+}
+
+/// VaultServerData.set takes its pending list and its resume time when loaded.
+/// @derived net/minecraft/world/level/block/entity/vault/VaultServerData.set
+priv fn vault_tags(tags: anvil.NbtCompound) -> anvil.NbtCompound {
+    let v = read_vault(tags)
+    v.total = 0
+    save_vault(v)
+}
+
+/// @derived net/minecraft/world/level/block/entity/vault/VaultSharedData.updateConnectedPlayersWithinRange
+priv fn vault_near(mut v: Vault, slots: Vec<SessionSlot>, host: WorldHost, pos: mc_world.BlockPos, active: bool) {
+    let reach = if active { pd_float(v.config, "deactivation_range") ?? 4.5 } else { pd_float(v.config, "activation_range") ?? 4.0 }
+    let center = [pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5]
+    v.players.clear()
+    for s in slots.view_of() {
+        if !s.active || s.conn.phase != ConnPhase.Play || s.conn.dimension != host.tick_sched.dim || s.conn.is_dead || s.conn.game_mode == 3 { continue }
+        if far_apart(center, [s.conn.x, s.conn.y, s.conn.z]) > reach * reach { continue }
+        let id = anvil.NbtTag.IntArray { items: uuid_ints(s.conn.uuid.view_of()) }
+        if !v.winners.contains(id) { v.players.push(move id) }
+    }
+}
+
+/// The display uses the level's random source, but winning uses the table's own sequence.
+/// @derived net/minecraft/world/level/block/entity/vault/VaultBlockEntity$Server.getRandomDisplayItemFromLootTable
+priv fn vault_display(mut v: Vault, mut host: WorldHost, pos: mc_world.BlockPos) {
+    v.display = anvil.NbtCompound.new()
+    if vault_loot(v) == "minecraft:empty" || read_slot(vault_key(v), mut host.books).is_empty() { return }
+    let override_table = pd_str(v.config, "override_loot_table_to_display")
+    let table = if override_table.is_empty() { vault_loot(v) } else { full_id(override_table) }
+    let ctx = LootContext { rng: host.dice, supplied_random: true }
+    let dim_at = host.tick_sched.dim
+    host.swap_dim(dim_at)
+    ctx.seen_from = block_spot(mut host, dim_at, pos)
+    host.swap_dim(dim_at)
+    let stacks = host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx)
+    host.dice = ctx.rng
+    if stacks.is_empty() { return }
+    let at = java_next_int(mut host.dice, stacks.len().to_i64().to_i32()).to_u64()
+    if stack_tag(stacks[at], host.books) is .Compound { compound } { v.display = compound.clone() }
+}
+
+priv fn display_next(mut v: Vault) {
+    v.display = anvil.NbtCompound.new()
+    if !v.pending.is_empty() && v.pending[v.pending.len() - 1u64] is .Compound { compound } { v.display = compound.clone() }
+}
+
+/// @derived net/minecraft/world/level/block/entity/vault/VaultState.onTransition
+priv fn vault_change(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, next: str) {
+    let old = shape_prop(state, "vault_state")
+    if next == old { return }
+    let _ = put_state(mut host, pos, shape_with(state, "vault_state", next), 3u32)
+    if old == "ejecting" { block_sound(mut host, pos, sound_id("block.vault.close_shutter"), 1.0f32, 1.0f32, 0) }
+    if next == "active" || next == "inactive" {
+        note_level_event(mut host, if next == "active" { 3015 } else { 3016 }, pos, if is_on(state, "ominous") { 1 } else { 0 })
+    } else {
+        block_sound(mut host, pos, sound_id(if next == "unlocking" { "block.vault.insert_item" } else { "block.vault.open_shutter" }), 1.0f32, 1.0f32, 0)
+    }
+}
+
+/// @derived net/minecraft/world/level/block/entity/vault/VaultBlockEntity$Server.tryInsertKey
+priv fn vault_offer(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, pos: mc_world.BlockPos, state: u32, held: ItemStack) {
+    let i = host.block_entities.ensure_at(pos, .Vault)
+    let v = read_vault(host.block_entities.entries[i].named)
+    let key = read_slot(vault_key(v), mut host.books)
+    let table = vault_loot(v)
+    if key.is_empty() || table == "minecraft:empty" { return }
+    let id = anvil.NbtTag.IntArray { items: uuid_ints(slots[si].conn.uuid.view_of()) }
+    let valid = same_item(key, held) && held.count >= key.count
+    if !valid || v.winners.contains(id) {
+        if host.world_age >= host.block_entities.entries[i].busy.vault_rejected + 15i64 {
+            host.block_entities.entries[i].busy.vault_rejected = host.world_age
+            let sound = if valid { "block.vault.reject_rewarded_player" } else { "block.vault.insert_item_fail" }
+            block_sound(mut host, pos, sound_id(sound), 1.0f32, 1.0f32, 0)
+        }
+        return
+    }
+    let luck = attribute_value(player_changes(slots[si].conn), ATTR_LUCK, 0.0)
+    let ctx = LootContext { rng: host.dice, luck: luck.to_f32() }
+    let dim_at = host.tick_sched.dim
+    host.swap_dim(dim_at)
+    ctx.this.push(see_player(slots[si].conn, mut host))
+    ctx.seen_from = block_spot(mut host, dim_at, pos)
+    host.swap_dim(dim_at)
+    let stacks = host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx)
+    if ctx.rng.named is .None { host.dice = ctx.rng }
+    if stacks.is_empty() { return }
+    used(mut slots[si].conn, held)
+    if slots[si].conn.game_mode != 1 {
+        let hand = slots[si].conn.held_slot.to_u64()
+        slots[si].conn.hotbar[hand].count -= key.count
+        if slots[si].conn.hotbar[hand].count <= 0 { slots[si].conn.hotbar[hand] = ItemStack.empty() }
+        sync_hotbar_slot(mut slots[si].conn, hand, host.books)
+    }
+    v.pending.clear()
+    for stack in stacks.view_of() { v.pending.push(stack_tag(stack, host.books)) }
+    v.total = v.pending.len().to_i64().to_i32()
+    display_next(mut v)
+    v.resumes = host.world_age + 14i64
+    v.winners.push(move id)
+    if v.winners.len() > 128u64 {
+        let kept: Vec<anvil.NbtTag> = []
+        for j in 1u64..v.winners.len() { kept.push(v.winners[j].clone()) }
+        v.winners = move kept
+    }
+    vault_near(mut v, slots, host, pos, true)
+    host.block_entities.entries[i].named = save_vault(v)
+    host.block_entities.entries[i].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    vault_change(mut host, pos, state, "unlocking")
+    show_vault(mut slots, mut host, pos)
+}
+
+/// Called with the vault dimension active. The packet writer does its own dimension lookup.
+priv fn show_vault(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world.BlockPos) {
+    let dim = host.tick_sched.dim
+    host.swap_dim(dim)
+    tell_block_entity(mut slots, mut host, dim, pos)
+    host.swap_dim(dim)
+}
+
+/// @derived net/minecraft/world/level/block/entity/vault/VaultState.tickAndGetNext
+/// @derived net/minecraft/world/level/block/entity/vault/VaultBlockEntity$Server.tick
+priv fn vault_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64, pos: mc_world.BlockPos, state: u32) -> bool {
+    let now = host.world_age
+    let old = shape_prop(state, "vault_state")
+    let cycle = old == "active" && now % 20i64 == 0i64
+    let v = read_vault(host.block_entities.entries[i].named)
+    if !cycle && now < v.resumes { return false }
+    if cycle { vault_display(mut v, mut host, pos) }
+    let next = old.clone()
+    if now >= v.resumes {
+        v.resumes = now + 20i64
+        if old == "unlocking" { next = "ejecting" }
+        else if old == "ejecting" && !v.pending.is_empty() {
+            let progress = if v.total <= 1 { 1.0f32 } else { 1.0f32 - (v.pending.len().to_f32() - 1.0f32) / (v.total - 1).to_f32() }
+            let item = v.pending.pop() catch { _ => anvil.NbtTag.End }
+            if item is .Compound { compound } {
+                let stack = read_slot(compound, mut host.books)
+                eject_stack(mut host, stack, [pos.x.to_f64() + 0.5, pos.y.to_f64() + 1.2, pos.z.to_f64() + 0.5], [0, 1, 0], 2.0)
+                note_level_event(mut host, 3017, pos, 0)
+                block_sound(mut host, pos, sound_id("block.vault.eject_item"), 1.0f32, 0.8f32 + 0.4f32 * progress, 0)
+            }
+            display_next(mut v)
+        } else {
+            if old == "ejecting" { v.total = 0 }
+            vault_near(mut v, slots, host, pos, old != "inactive")
+            next = if v.players.is_empty() { "inactive" } else { "active" }
+            if next == "inactive" { v.display = anvil.NbtCompound.new() }
+            else if next != old && v.display.is_empty() { vault_display(mut v, mut host, pos) }
+        }
+    }
+    let tags = save_vault(v)
+    let changed = tag_compound(tags, "shared_data") != tag_compound(host.block_entities.entries[i].named, "shared_data")
+    host.block_entities.entries[i].named = move tags
+    vault_change(mut host, pos, state, next)
+    if changed { show_vault(mut slots, mut host, pos) }
+    true
+}
+
+test "vault previews, takes a key once, ejects its reward and remembers the winner" {
+    let host = WorldHost.generate(0, 3u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.game_mode = 0
+    slots[0].conn.x = 8.5
+    slots[0].conn.y = 200.0
+    slots[0].conn.z = 10.5
+    slots[0].conn.hotbar[0] = stack_named("trial_key", 2)
+    let pos = mc_world.BlockPos { x: 8, y: 200, z: 8 }
+    let _ = try host.set_block(pos, block_named("vault"))
+    let i = host.block_entities.ensure_at(pos, .Vault)
+    host.loot.files.insert(table_file(TRIAL_REWARD), std.bytes.of_str(r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#))
+    host.world_age = 1i64
+    let start = get_block_or_air(host, pos)
+    let _ = vault_tick(mut slots, mut host, i, pos, start)
+    let active = get_block_or_air(host, pos)
+    assert mc_rules.vault_accepts_click(active)
+    let held = slots[0].conn.hotbar[0]
+    vault_offer(mut slots, 0u64, mut host, pos, active, held)
+    assert slots[0].conn.hotbar[0].count == 1
+    assert shape_prop(get_block_or_air(host, pos), "vault_state") == "unlocking"
+    for t in [15i64, 35i64, 55i64] {
+        host.world_age = t
+        let state = get_block_or_air(host, pos)
+        let _ = vault_tick(mut slots, mut host, i, pos, state)
+    }
+    assert host.drops.items.len() == 1u64
+    assert host.drops.items[0].vy > 0.165 && host.drops.items[0].vy < 0.235
+    assert host.drops.items[0].pickup_delay == 0u16
+    assert item_name_1211(host.drops.items[0].item_id) == "diamond"
+    assert shape_prop(get_block_or_air(host, pos), "vault_state") == "inactive"
+    vault_offer(mut slots, 0u64, mut host, pos, active, held)
+    assert slots[0].conn.hotbar[0].count == 1
+    host.release()
+}

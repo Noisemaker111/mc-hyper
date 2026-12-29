@@ -15,42 +15,32 @@ final class HyperPlaced {
         @Override protected Boolean computeValue(Class<?> c) { return RepeatingPlacement.class.isAssignableFrom(c) && Goals.plain(c, RepeatingPlacement.class, "getPositions", PlacementContext.class, RandomSource.class, BlockPos.class); }
     };
 
-    private final PlacementContext in;
-    private final RandomSource random;
-    private final PlacementModifier[] rules;
-    private final ConfiguredFeature<?, ?> feature;
-    private boolean placed;
-
-    private HyperPlaced(PlacementContext in, RandomSource random, List<PlacementModifier> rules, ConfiguredFeature<?, ?> feature) {
-        this.in = in;
-        this.random = random;
-        this.rules = rules.toArray(new PlacementModifier[0]);
-        this.feature = feature;
-    }
+    private HyperPlaced() {}
 
     /** -1 when the game does it, else whether anything was placed. */
     static int place(PlacedFeature f, PlacementContext in, RandomSource random, BlockPos p) {
         if (!Lands.PLACED.on()) return -1;
         Lands.PLACED.count();
-        HyperPlaced h = new HyperPlaced(in, random, f.placement(), f.feature().value());
-        h.from(0, p);
-        return h.placed ? 1 : 0;
+        List<PlacementModifier> rules = f.placement();
+        return from(in, random, rules, rules.size(), f.feature().value(), 0, p) ? 1 : 0;
     }
 
-    private void from(int i, BlockPos p) {
-        for (; i < rules.length; i++) {
-            PlacementModifier r = rules[i];
+    private static boolean from(PlacementContext in, RandomSource random, List<PlacementModifier> rules, int len, ConfiguredFeature<?, ?> feature, int i, BlockPos p) {
+        for (; i < len; i++) {
+            PlacementModifier r = rules.get(i);
             if (r instanceof PlacementFilter) {
-                if (!((PlacementFilter) r).shouldPlace(in, random, p)) return;
+                if (!((PlacementFilter) r).shouldPlace(in, random, p)) return false;
             } else if (REPEATS.get(r.getClass())) {
-                for (int n = ((RepeatingPlacement) r).count(random, p); n > 0; n--) from(i + 1, p);
-                return;
+                boolean any = false;
+                for (int n = ((RepeatingPlacement) r).count(random, p); n > 0; n--) if (from(in, random, rules, len, feature, i + 1, p)) any = true;
+                return any;
             } else {
                 final int next = i + 1;
-                try (Stream<BlockPos> all = r.getPositions(in, random, p)) { if (all != null) all.sequential().forEach(q -> from(next, q)); }
-                return;
+                final boolean[] any = { false };
+                try (Stream<BlockPos> all = r.getPositions(in, random, p)) { if (all != null) all.sequential().forEach(q -> { if (from(in, random, rules, len, feature, next, q)) any[0] = true; }); }
+                return any[0];
             }
         }
-        if (feature.place(in.getLevel(), in.generator(), random, p)) placed = true;
+        return feature.place(in.getLevel(), in.generator(), random, p);
     }
 }

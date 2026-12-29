@@ -23,6 +23,9 @@ public final class NbtStreams {
     private static final ThreadLocal<NbtIn.Names> NAMES = new ThreadLocal<NbtIn.Names>() {
         @Override protected NbtIn.Names initialValue() { return new NbtIn.Names(); }
     };
+    private static final ThreadLocal<NbtIn> IN = new ThreadLocal<NbtIn>() {
+        @Override protected NbtIn initialValue() { return new NbtIn(null, 0, NAMES.get()); }
+    };
     private static final Field INNER = open(FilterInputStream.class, "in", "reading NBT stays on the stream");
     /** Whether a stream class has the shape of a plain read-ahead buffer: an InputStream of its own with one source, a byte[] and two ints. */
     private static final ClassValue<Boolean> BUFFERS = new ClassValue<Boolean>() {
@@ -74,7 +77,11 @@ public final class NbtStreams {
         if (chunk == null) return in;
         byte[] content = chunk.whole();
         if (content == null) return in;
-        if (!LOAD.sample()) return new NbtIn(content, chunk.size(), NAMES.get());
+        if (!LOAD.sample()) {
+            NbtIn held = IN.get();
+            if (!held.busy) { held.reset(content, chunk.size()); return held; }
+            return new NbtIn(content, chunk.size(), NAMES.get());
+        }
         return new NbtCheckedIn(content, chunk.size(), NAMES.get(), in, LOAD);
     }
 
@@ -85,7 +92,9 @@ public final class NbtStreams {
             if (!((NbtCheckedIn) used).differed) LOAD.verified();
             return;
         }
-        int left = ((NbtIn) used).at;
+        NbtIn mem = (NbtIn) used;
+        int left = mem.at;
+        mem.release();
         DataInputStream stream = (DataInputStream) real;
         while (left > 0) {
             int k = stream.skipBytes(left);

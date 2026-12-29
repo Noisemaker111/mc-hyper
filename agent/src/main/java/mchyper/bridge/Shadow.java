@@ -15,15 +15,14 @@ public final class Shadow {
 
     private static final class Box {
         int s;
-        long c;
+        long c, verified, fallbacks, bytesIn, bytesOut, nanos;
     }
 
     public final String id;
     private volatile boolean disabled;
     private volatile boolean warmed;
     private volatile String disabledWhy;
-    private final AtomicLong calls = new AtomicLong(), verified = new AtomicLong(), mismatches = new AtomicLong(),
-        fallbacks = new AtomicLong(), bytesIn = new AtomicLong(), bytesOut = new AtomicLong(), nanos = new AtomicLong();
+    private final AtomicLong calls = new AtomicLong(), mismatches = new AtomicLong();
     private final List<Box> boxes = new CopyOnWriteArrayList<Box>();
     private final ThreadLocal<Box> local = new ThreadLocal<Box>() {
         @Override protected Box initialValue() {
@@ -104,11 +103,16 @@ public final class Shadow {
         return n;
     }
 
-    void verified() { verified.incrementAndGet(); }
+    void verified() { local.get().verified++; }
 
-    void fallback() { fallbacks.incrementAndGet(); }
+    void fallback() { local.get().fallbacks++; }
 
-    void work(long in, long out, long ns) { bytesIn.addAndGet(in); bytesOut.addAndGet(out); nanos.addAndGet(ns); }
+    void work(long in, long out, long ns) {
+        Box b = local.get();
+        b.bytesIn += in;
+        b.bytesOut += out;
+        b.nanos += ns;
+    }
 
     /** Stock and patched disagreed: the patch is off for the rest of this run, and the call that saw it returns the stock result. */
     void mismatch(String detail) {
@@ -145,9 +149,11 @@ public final class Shadow {
     public static List<Object> report() {
         List<Object> out = new ArrayList<Object>();
         for (Shadow s : new TreeMap<String, Shadow>(ALL).values()) {
-            Map<String, Object> m = Json.map("id", s.id, "state", s.disabled ? "disabled" : "active", "calls", s.totalCalls(),
-                "verified", s.verified.get(), "mismatches", s.mismatches.get(), "stockFallbacks", s.fallbacks.get(),
-                "bytesIn", s.bytesIn.get(), "bytesOut", s.bytesOut.get(), "patchedNanos", s.nanos.get());
+            long c = s.calls.get(), v = 0, f = 0, bi = 0, bo = 0, ns = 0;
+            for (Box b : s.boxes) { c += b.s + b.c; v += b.verified; f += b.fallbacks; bi += b.bytesIn; bo += b.bytesOut; ns += b.nanos; }
+            Map<String, Object> m = Json.map("id", s.id, "state", s.disabled ? "disabled" : "active", "calls", c,
+                "verified", v, "mismatches", s.mismatches.get(), "stockFallbacks", f,
+                "bytesIn", bi, "bytesOut", bo, "patchedNanos", ns);
             if (s.disabledWhy != null) m.put("disabledBecause", s.disabledWhy);
             out.add(m);
         }
