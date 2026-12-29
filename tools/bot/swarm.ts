@@ -29,7 +29,7 @@ const { values: a } = parseArgs({
   },
 });
 
-export interface Plan { groups: { cx: number; cz: number }[]; flyY: number; speed: number; radii: number[]; steps?: { warmup: number; measure: number } }
+export interface Plan { groups: { cx: number; cz: number }[]; flyY: number; speed: number; radii: number[]; steps?: { warmup: number; measure: number }; away?: boolean }
 const plan: Plan = a.plan ? await Bun.file(a.plan).json() : { groups: [{ cx: 0, cz: 0 }], flyY: 300, speed: 0.5, radii: [32] };
 const count = Number(a.count);
 const out = a.out!;
@@ -106,8 +106,11 @@ emit({
 const received = () => bots.reduce((t, b) => ({ chunks: t.chunks + b.stats.chunks, packets: t.packets + b.stats.packetsIn }), { chunks: 0, packets: 0 });
 function step() {
   if (!moving || !plan.steps) return;
+  const last = plan.steps.warmup + plan.steps.measure, waiting = () => bots.reduce((n, b) => n + b.waiting, 0);
+  const tell = () => emit({ event: "step", steps, ...received(), waiting: waiting() });
+  if (plan.away && steps === last) { if (waiting() === 0) { tell(); moving = false; } return; } // all have flown; the land they flew to is still being made
   advance(++steps);
-  if (steps === plan.steps.warmup || steps === plan.steps.warmup + plan.steps.measure) emit({ event: "step", steps, ...received(), waiting: bots.reduce((n, b) => n + b.waiting, 0) });
+  if (steps === plan.steps.warmup || (steps === last && !plan.away)) tell();
 }
 if (plan.steps) {
   const settle = setInterval(() => { // nobody moves until everyone has the chunks around them
@@ -158,9 +161,9 @@ function advance(t: number) {
     const b = bots[i];
     if (!b.spawned || b.closed || parked.has(b.o.name)) continue;
     const p = path(i);
-    const th = p.theta0 + p.w * t;
-    const x = p.g.cx + p.r * Math.cos(th), z = p.g.cz + p.r * Math.sin(th);
-    const yaw = (Math.atan2(Math.sin(th) * p.w, Math.cos(th) * p.w) * 180) / Math.PI;
+    const th = plan.away ? p.theta0 : p.theta0 + p.w * t, r = plan.away ? p.r + plan.speed * t : p.r;
+    const x = p.g.cx + r * Math.cos(th), z = p.g.cz + r * Math.sin(th);
+    const yaw = plan.away ? (Math.atan2(-Math.cos(th), Math.sin(th)) * 180) / Math.PI : (Math.atan2(Math.sin(th) * p.w, Math.cos(th) * p.w) * 180) / Math.PI;
     b.moveTo(x, plan.flyY, z, yaw);
   }
 }
