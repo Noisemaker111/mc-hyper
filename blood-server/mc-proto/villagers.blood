@@ -4,10 +4,6 @@
 /// @derived net/minecraft/world/entity/npc/Villager
 namespace mc_proto
 
-/// How far an unemployed villager looks for a workstation, and how often one of them does.
-priv const JOB_REACH: i32 = 16
-priv const JOB_REACH_UP: i32 = 4
-priv const JOB_EVERY_TICKS: i64 = 100i64
 priv const RISE_TICKS: i32 = 40
 
 /// @derived net/minecraft/world/item/trading/MerchantOffer
@@ -261,7 +257,8 @@ priv fn level_ends_at(level: i32) -> i32 {
 pub fn reward_trade(mut host: WorldHost, villager_eid: i32, mut v: VillagerTradeState, earned: i32) {
     v.xp += earned
     v.thanks = true
-    let value: i32 = 3 + (mech_next_u64(mut host.mech) >> 62u64).to_u32().to_i32()
+    let .Some(villager) = host.mobs.find_index_by_id(villager_eid) else { return }
+    let value: i32 = 3 + mob_roll(mut host, villager, 4)
     if v.xp >= level_ends_at(v.level) {
         v.rising = RISE_TICKS
         value += 5
@@ -304,70 +301,10 @@ priv fn job_of_block(name: str) -> i32 {
     place_of(VILLAGER_JOBS_1211, job)
 }
 
-/// The nearest workstation around a villager that no other has.
-///
-/// @derived net/minecraft/world/entity/ai/behavior/AcquirePoi.create
-priv fn find_job(host: WorldHost, x: f64, y: f64, z: f64, taken: Set<mc_world.BlockPos>) -> Option<(i32, mc_world.BlockPos)> {
-    let (cx, cy, cz): (i32, i32, i32) = (floor_f64_i32(x), floor_f64_i32(y), floor_f64_i32(z))
-    let best: Option<(i32, mc_world.BlockPos)> = .None
-    let near: i32 = 2147483647
-    for dy in -JOB_REACH_UP..=JOB_REACH_UP {
-        for dz in -JOB_REACH..=JOB_REACH {
-            for dx in -JOB_REACH..=JOB_REACH {
-                let far: i32 = dx * dx + dy * dy + dz * dz
-                if far >= near { continue }
-                let pos = mc_world.BlockPos { x: cx + dx, y: cy + dy, z: cz + dz }
-                let state: u32 = get_block_or_air(host, pos)
-                if state == mc_world.AIR_STATE { continue }
-                let job: i32 = job_of_block(mc_world.state_name(state))
-                if job == 0 || taken.contains(pos) { continue }
-                near = far
-                best = .Some((job, pos))
-            }
-        }
-    }
-    best
-}
-
-/// Unemployed villagers take the jobs of the workstations around them, as those a village is built
-/// with do in stock. Stock lets one look 48 blocks and walk there first.
-///
-/// @derived net/minecraft/world/entity/ai/behavior/AssignProfessionFromJobSite.create
-priv fn give_jobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
-    let idle: Vec<i32> = []
-    let taken: Set<mc_world.BlockPos> = Set.new<mc_world.BlockPos>()
-    let mv = host.mobs.mobs.view_of()
-    for mi in 0u64..host.mobs.len() {
-        if mv.alive[mi] == 0u8 || mv.kind[mi] != mc_tick.MOB_KIND_VILLAGER { continue }
-        let job: i32 = 0
-        if host.mech.villagers.get_view(mv.id[mi]) is .Some(v) {
-            job = v.job
-            if v.site is .Some(p) { let _ = taken.insert(p) }
-        }
-        if job == 0 && mv.no_ai[mi] & mc_tick.STILL_AT_ALL == 0u8 { idle.push(mv.id[mi]) }
-    }
-    if idle.is_empty() { return }
-    // One a turn: a look around is ten thousand blocks.
-    let eid: i32 = idle[(host.world_age / JOB_EVERY_TICKS).to_u64() % idle.len()]
-    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return }
-    let at = host.mobs.mobs.view_of()
-    let .Some((job, site)) = find_job(host, at.x[mi], at.y[mi], at.z[mi], taken) else { return }
-    let v: VillagerTradeState = host.mech.villagers.remove(eid) ?? VillagerTradeState.new()
-    v.job = job
-    v.site = .Some(site)
-    v.trades.clear()
-    host.mech.villagers.insert(eid, move v)
-    host.entities_dirty = true
-    show_villager(mut slots, host, mi)
-    let event = encode_entity_event(eid, 14u8)
-    broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, event.view_of())
-}
-
 /// Thanks after a trade, and the level a villager has earned once nobody is trading with it.
 ///
 /// @derived net/minecraft/world/entity/npc/Villager.customServerAiStep
 pub fn step_villagers(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
-    if host.world_age % JOB_EVERY_TICKS == 0i64 { give_jobs(mut slots, mut host) }
     step_villager_stock(mut slots, mut host)
     for i in 0u64..slots.len() {
         let eid: i32 = slots[i].conn.last_merchant
@@ -386,9 +323,9 @@ pub fn step_villagers(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let risen: bool = v.rising == 1 && !trading
         if v.rising > 0 && !trading { v.rising -= 1 }
         if risen {
-            v.level += 1
-            let r = world_random(mut host.mech)
-            add_offers(mut v, mut r)
+            let r = mob_dice(host, mi)
+            villager_promote(mut v, mut r)
+            keep_dice(mut host, mi, r)
         }
         if v.rising == 0 && !trading { slots[i].conn.last_merchant = 0 }
         host.mech.villagers.insert(eid, move v)

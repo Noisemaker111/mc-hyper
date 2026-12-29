@@ -175,6 +175,7 @@ priv fn drop_by_player(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64
         let at: u64 = host.drops.items.len() - 1u64
         // Two seconds before anyone can take it.
         host.drops.items[at].pickup_delay = 40u16
+        if !scattered { host.drops.items[at].thrower = gossip_about(slots[si].conn.uuid.view_of()) }
         let (vx, vy, vz): (f64, f64, f64) = if scattered {
             let fast: f64 = next_float(mut host.dice).to_f64() * 0.5
             let way: f64 = next_float(mut host.dice).to_f64() * 6.2831854820251465
@@ -283,10 +284,8 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
                         }
                         continue
                     }
-                    let (added, _touched) = hotbar_add_stack(mut slots[si].conn.hotbar, stack)
+                    let added = pick_up_stack(mut slots, mut host, si, drop)
                     if added > 0 {
-                        show_pickup(mut slots, si, drop.entity_id, added)
-                        count_item(mut slots[si].conn, "picked_up", drop.item_id, added)
                         sync_inventory(mut slots[si].conn, host)
                         // What did not fit stays on the ground.
                         drop.count -= added

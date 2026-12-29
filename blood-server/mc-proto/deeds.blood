@@ -23,6 +23,10 @@ pub struct Suffered {
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.trackStartFallingPosition
 pub struct Journeys {
+    pub raid_omen: Option<mc_world.BlockPos> = .None
+    pub impulse_at: Option<[f64; 3]> = .None
+    pub impulse_cause: Vec<Seen> = []
+    pub rode_into_lava: Option<[f64; 3]> = .None
     pub fell_from: Option<[f64; 3]> = .None
     pub rose_from: Option<[f64; 3]> = .None
     pub rose_at: i64 = 0i64
@@ -143,11 +147,27 @@ priv fn watch_player(mut conn: ConnState, mut host: WorldHost) {
         let item: Held = held_item(if conn.using_offhand { conn.offhand } else { held_stack(conn) }, host.books)
         did(mut conn, Feat { trigger: "using_item", item: move item })
     }
+    // @derived net/minecraft/server/level/ServerPlayer.trackEnteredOrExitedLavaOnVehicle
+    if conn.seated_on != 0 && mob_with_id(host, conn.seated_on) is .Some(mi) && mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0 {
+        if conn.journeys.rode_into_lava is .Some(from) {
+            did(mut conn, Feat { trigger: "ride_entity_in_lava", began: spot_of(mut host, dim, from) })
+        } else { conn.journeys.rode_into_lava = .Some(here) }
+    } else { conn.journeys.rode_into_lava = .None }
     if conn.fall_distance > 0.0f32 {
-        if conn.journeys.fell_from.is_none() { conn.journeys.fell_from = .Some(here) }
+        if conn.journeys.fell_from.is_none() {
+            conn.journeys.fell_from = .Some(here)
+            if conn.journeys.impulse_at is .Some(impact) && impact[1] <= here[1] {
+                did(mut conn, Feat { trigger: "fall_after_explosion", began: spot_of(mut host, dim, impact),
+                    who: [("cause", conn.journeys.impulse_cause.clone())] })
+            }
+        }
     } else if conn.journeys.fell_from is .Some(from) {
         conn.journeys.fell_from = .None
         if !conn.is_dead { did(mut conn, Feat { trigger: "fall_from_height", began: spot_of(mut host, dim, from) }) }
+    }
+    if conn.on_ground && conn.speed[1] <= 0.0 {
+        conn.journeys.impulse_at = .None
+        conn.journeys.impulse_cause.clear()
     }
     if effect_level(conn, EFFECT_LEVITATION) == 0 { conn.journeys.rose_from = .None } else {
         if conn.journeys.rose_from.is_none() {

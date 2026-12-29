@@ -32,40 +32,6 @@ priv fn raid_home_block(state: u32) -> bool {
     short_name(state).ends_with("_bed") && shape_prop(state, "part") == "head"
 }
 
-/// PoiManager.getRandom with Occupancy.ANY also sees unclaimed beds. Reject palettes
-/// without any bed head before walking the section's block indices.
-priv fn home_points(host: WorldHost, center: mc_world.BlockPos, radius: i32) -> Vec<mc_world.BlockPos> {
-    let out: Vec<mc_world.BlockPos> = []
-    let low = mc_world.BlockPos { x: center.x - radius, y: center.y - radius, z: center.z - radius }
-    let high = mc_world.BlockPos { x: center.x + radius, y: center.y + radius, z: center.z + radius }
-    for rx in low.region_pos().rx..=high.region_pos().rx {
-        for rz in low.region_pos().rz..=high.region_pos().rz {
-            let .Some(bucket) = host.regions.share_bucket(mc_world.RegionPos { rx, rz }) else { continue }
-            Shared.with_mutex(bucket.handle) { mut r =>
-                for chunk in r.chunks.view_of() {
-                    if chunk.pos.x < low.x >> 4 || chunk.pos.x > high.x >> 4 || chunk.pos.z < low.z >> 4 || chunk.pos.z > high.z >> 4 { continue }
-                    for s in chunk.sections.view_of() {
-                        let sy = s.section_y.to_i32() * 16
-                        if s.non_air_count == 0u16 || sy > high.y || sy + 15 < low.y { continue }
-                        if s.blocks.mode is .SingleValue && !raid_home_block(s.blocks.single_state) { continue }
-                        let skip = !s.blocks.palette.is_empty()
-                        for state in s.blocks.palette.view_of() { if raid_home_block(state) { skip = false; break } }
-                        if skip { continue }
-                        for j in 0u64..4096u64 {
-                            if !raid_home_block(s.blocks.get(j)) { continue }
-                            let i = j.to_i64().to_i32()
-                            let p = mc_world.BlockPos { x: chunk.pos.x * 16 + (i & 15), y: sy + (i >> 8), z: chunk.pos.z * 16 + ((i >> 4) & 15) }
-                            if far_squared(center, p) <= (radius * radius).to_i64() { out.push(p) }
-                        }
-                    }
-                }
-            }
-            bucket.release()
-        }
-    }
-    out
-}
-
 priv fn patrol_point(host: WorldHost, mi: u64) -> Option<mc_world.BlockPos> {
     let tags = mob_tags(host, mi)
     if tags.get_view("patrol_target") is .Some(.IntArray { items }) && items.len() == 3u64 {

@@ -400,12 +400,17 @@ pub fn step_player_feet(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         slots[i].conn.walked += (far * 0.6).to_f32()
         if slots[i].conn.walked <= slots[i].conn.next_step { continue }
         slots[i].conn.next_step = floor_f64_i32(slots[i].conn.walked.to_f64()).to_f32() + 1.0f32
-        if slots[i].conn.sneaking { continue }
         let y: f64 = slots[i].conn.y
         let dim: u8 = slots[i].conn.dimension
         let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y - 0.2), z: floor_f64_i32(z) }
         let ground: u32 = host.get_block_in_dim(dim, at) catch { _ => mc_world.AIR_STATE }
         if mc_world.is_air_state(ground) { continue }
+        if slots[i].conn.sneaking {
+            host.swap_dim(dim)
+            if avoided_step(host, [x, y, z], ground) { did(mut slots[i].conn, Feat { trigger: "avoid_vibration" }) }
+            host.swap_dim(dim)
+            continue
+        }
         let (name, loud, pitch) = step_sound(ground)
         host.swap_dim(dim)
         if !host.block_entities.sensors.is_empty() {

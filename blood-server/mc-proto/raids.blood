@@ -55,6 +55,9 @@ pub struct VillageRaid {
     pub center: mc_world.BlockPos
     pub groups: i32 = 0
     pub waves: i32 = 5
+    pub dice: JavaRandom = JavaRandom.new(0)
+    pub spawn: Option<mc_world.BlockPos> = .None
+    pub celebration: i32 = 0
     pub omen: i32 = 0
     pub active: bool = true
     pub started: bool = false
@@ -236,11 +239,24 @@ pub fn raid_update_raiders(mut host: WorldHost, ri: u64) {
 priv fn load_raids(mut host: WorldHost) -> bool needs { std.sys.Fs } {
     if host.world_dir.is_empty() { return true }
     let path = std.path.join(saved_dir(host.world_dir), "raids.dat")
-    let .Some(data) = saved_data(path) else { return !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }) }
-    for entry in map_list(data, "Raids").view_of() {
-        let .Compound { compound } = entry else { continue }
-        host.mech.raids.push(raid_load(compound))
+    let .Some(data) = saved_data(path) else {
+        if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true } { return false }
+        host.mech.raid_store = .Some(anvil.NbtCompound.new())
+        return true
     }
+    let .Some(.List { list }) = data.get_view("Raids") else { return false }
+    let raids: Vec<VillageRaid> = []
+    for entry in list.items.view_of() {
+        let .Compound { compound } = entry else { return false }
+        if !compound.contains("Id") || !compound.contains("Status") { return false }
+        let raid = raid_load(compound)
+        raid.dice = world_random(mut host.mech)
+        raids.push(move raid)
+    }
+    host.mech.raids = move raids
+    host.mech.raid_next = map_int(data, "NextAvailableID")
+    host.mech.raid_clock = map_int(data, "Tick")
+    host.mech.raid_store = .Some(move data)
     reconnect_raiders(mut host, 0u64)
     true
 }
@@ -254,4 +270,94 @@ priv fn reconnect_raiders(mut host: WorldHost, first: u64) {
         let wave = tag_said(host, mi, "Wave").to_i32()
         raid_add_wave_mob(mut host, ri, mi, wave, false)
     }
+}
+
+/// @derived net/minecraft/world/entity/raid/Raids.createOrExtendRaid
+pub fn start_raid(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, at: mc_world.BlockPos, amplifier: i32) -> Option<u64> {
+    if si >= slots.len() || slots[si].conn.game_mode == 3 || slots[si].conn.dimension != DIM_OVERWORLD || host.rules.is_on("disableRaids") { return .None }
+    let homes = home_points(host, at, 64)
+    let center = at
+    if !homes.is_empty() {
+        let (x,y,z): (f64,f64,f64) = (0.0,0.0,0.0)
+        for point in homes.view_of() { x += point.x.to_f64(); y += point.y.to_f64(); z += point.z.to_f64() }
+        let n = homes.len().to_f64()
+        center = mc_world.BlockPos { x: floor_f64_i32(x / n), y: floor_f64_i32(y / n), z: floor_f64_i32(z / n) }
+    }
+    let ri = if nearby_raid(host, center, 9216) is .Some(existing) { existing } else {
+        let id = host.mech.raid_next
+        for raid in host.mech.raids.view_of() { id = std.num.max(id, raid.id) }
+        host.mech.raid_next = id + 1
+        let dice = world_random(mut host.mech)
+        host.mech.raids.push(VillageRaid { id: id + 1, center, dice, waves: raid_num_groups(host.rules.difficulty) })
+        host.mech.raids.len() - 1u64
+    }
+    host.mech.raid_dirty = true
+    if (!host.mech.raids[ri].started || host.mech.raids[ri].omen < raid_max_omen()) && amplifier >= 0 {
+        raid_absorb(mut host.mech.raids[ri], amplifier)
+        if host.mech.raids[ri].groups == 0 {
+            count(mut slots[si].conn, "raid_trigger", 1)
+            did(mut slots[si].conn, Feat { trigger: "voluntary_exile" })
+        }
+    }
+    .Some(ri)
+}
+
+/// Bad omen changes on entering the village. Raid omen remembers the entry
+/// position even if its bearer walks away before the effect ends.
+/// @derived net/minecraft/world/effect/BadOmenMobEffect.applyEffectTick
+/// @derived net/minecraft/world/effect/RaidOmenMobEffect.applyEffectTick
+priv fn step_omens(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.is_dead { continue }
+        if effect_level(slots[si].conn, 34) > 0 {
+            if slots[si].conn.journeys.raid_omen is .Some(at) {
+                for e in slots[si].conn.effects.view_of() {
+                    if e.id == 34 && e.ticks == 1 {
+                        let _ = start_raid(mut slots, mut host, si, at, e.amplifier)
+                        slots[si].conn.journeys.raid_omen = .None
+                        break
+                    }
+                }
+            }
+            continue
+        }
+        slots[si].conn.journeys.raid_omen = .None
+        let level = effect_level(slots[si].conn, 30)
+        if level == 0 || slots[si].conn.dimension != DIM_OVERWORLD || slots[si].conn.game_mode == 3 || host.rules.difficulty == 0u8 { continue }
+        let at = falling_place(slots[si].conn.x, slots[si].conn.y, slots[si].conn.z)
+        if home_points(host, at, 32).is_empty() { continue }
+        if nearby_raid(host, at, 9216) is .Some(ri) && host.mech.raids[ri].omen >= raid_max_omen() { continue }
+        slots[si].conn.journeys.raid_omen = .Some(at)
+        remove_effect(mut slots[si].conn, 30)
+        apply_effect(mut slots, si, ActiveEffect { id: 34, amplifier: level - 1, ticks: 600 })
+    }
+}
+
+/// @derived net/minecraft/world/entity/raid/Raids.save
+priv fn save_raids(mut host: WorldHost) -> bool needs { std.sys.Fs } {
+    if !host.mech.raid_dirty || host.world_dir.is_empty() || host.world_read_only { return true }
+    let .Some(original) = host.mech.raid_store else { return false }
+    let data = original.clone()
+    let old = map_list(data, "Raids")
+    let records: Vec<anvil.NbtTag> = []
+    for raid in host.mech.raids.view_of() {
+        let record = anvil.NbtCompound.new()
+        for tag in old.view_of() {
+            if tag is .Compound { compound } && map_int(compound, "Id") == raid.id {
+                record = compound.clone()
+                break
+            }
+        }
+        for field in raid_save(raid).entries.view_of() { record.set(field.name.clone(), field.tag.clone()) }
+        records.push(.Compound { compound: move record })
+    }
+    data.set("NextAvailableID", .Int { v: host.mech.raid_next })
+    data.set("Tick", .Int { v: host.mech.raid_clock })
+    data.set("Raids", .List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move records) })
+    let dir = saved_dir(host.world_dir)
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return false }
+    if !write_saved(std.path.join(dir, "raids.dat"), data.clone()) { return false }
+    host.mech.raid_store = .Some(move data)
+    host.mech.raid_dirty = false
+    true
 }
