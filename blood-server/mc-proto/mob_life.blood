@@ -333,6 +333,7 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         }
         if up != shown || starts { show_aggressive(mut slots, host, mi, eid, up) }
         mob_footfall(mut slots, mut host, mi)
+        if !lifeless { before_goals(mut slots, mut host, mi) }
     }
 }
 
@@ -344,7 +345,7 @@ priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
     let seen = host.mobs.mobs.view_of()
     if seen.walked[mi] <= seen.next_step[mi] { return }
     let down: bool = seen.on_ground[mi] != 0u8
-    if !down && !mob_is_wet(host, mi) { return }
+    if !down { return }
     let mv = host.mobs.mobs.view_of_mut()
     mv.next_step[mi] = floor_f64_i32(mv.walked[mi].to_f64()).to_f32() + 1.0f32
     let quiet = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
@@ -354,10 +355,6 @@ priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         audible_step(mut host, [x, y, z], mob_block(host, x, y - 0.2, z), uuid.view_of())
     }
     if quiet { return }
-    if !down {
-        play_named(mut slots, DIM_OVERWORLD, "entity.generic.swim", mob_sound_source(kind), x, y, z, 0.1f32, 1.0f32, 0)
-        return
-    }
     if mob_step(kind) is .Some((name, loud)) {
         if name.is_empty() { return }
         play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), x, y, z, loud, 1.0f32, 0)

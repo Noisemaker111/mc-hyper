@@ -46,6 +46,13 @@ priv const DAMAGE_TYPE_CRAMMING: i32 = 4
 /// @derived net/minecraft/world/entity/LivingEntity.travel
 pub fn move_mobs(mut host: WorldHost) -> u64 { move_with_riders(mut host, []) }
 
+priv fn clamp_mob_velocity(mut host: WorldHost, mi: u64) {
+    let v = host.mobs.mobs.view_of_mut()
+    if std.f64.abs(v.vx[mi]) < 0.003 { v.vx[mi] = 0.0 }
+    if std.f64.abs(v.vy[mi]) < 0.003 { v.vy[mi] = 0.0 }
+    if std.f64.abs(v.vz[mi]) < 0.003 { v.vz[mi] = 0.0 }
+}
+
 priv fn move_with_riders(mut host: WorldHost, riders: [SessionSlot]) -> u64 {
     let went: u64 = 0u64
     for mi in 0u64..host.mobs.len() {
@@ -64,10 +71,8 @@ priv fn move_with_riders(mut host: WorldHost, riders: [SessionSlot]) -> u64 {
             continue
         }
         let (way_x, way_z): (f64, f64) = (mv.way_x[mi], mv.way_z[mi])
-        let v = host.mobs.mobs.view_of_mut()
-        if std.f64.abs(v.vx[mi]) < 0.003 { v.vx[mi] = 0.0 }
-        if std.f64.abs(v.vy[mi]) < 0.003 { v.vy[mi] = 0.0 }
-        if std.f64.abs(v.vz[mi]) < 0.003 { v.vz[mi] = 0.0 }
+        let thinking: bool = mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi]
+        if !thinking { clamp_mob_velocity(mut host, mi) }
         let push: [f64; 3] = [0.0, 0.0, 0.0]
         let pace: f32 = 0.0f32
         if way_x != 0.0 || way_z != 0.0 {
@@ -80,6 +85,11 @@ priv fn move_with_riders(mut host: WorldHost, riders: [SessionSlot]) -> u64 {
             pace = speed
         }
         if mob_travel(mut host, mi, push, pace) { went += 1u64 }
+        if thinking {
+            let mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
+            habits(mut host, mut mind, mi)
+            host.mech.minds[mi] = mind
+        }
     }
     move_passengers(mut host)
     turn_bodies(mut host)
@@ -131,8 +141,8 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     let feet: mc_world.BlockPos = falling_place(x, y, z)
     let steers: bool = mv.way_x[mi] != 0.0 || mv.way_z[mi] != 0.0
     let grounded: bool = mv.on_ground[mi] != 0u8
-    // One that has just come into the world has not felt the water yet.
-    let wet: bool = (if mv.lived[mi] == 1u32 { water_about(host, x, y, z) } else { mv.wall_flags[mi] }) & mc_tick.WALL_FLAG_IN_WATER != 0u8
+    // Only the environment pass samples contact. A travel or aiStep call on its own uses the last sample.
+    let wet: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
     let inside: u32 = peek(host, DIM_OVERWORLD, feet)
     let lava: bool = !wet && mv.lived[mi] > 0u32 && mc_world.is_lava_state(inside)
     let under: u32 = peek(host, DIM_OVERWORLD, falling_place(x, y - 0.500001, z))
@@ -214,7 +224,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     flags |= water_about(host, nx, ny, nz)
     let mv_set = host.mobs.mobs.view_of_mut()
     // Through the air counts as well; the step is heard once it is down.
-    mv_set.walked[mi] += (0.6 * std.f64.sqrt(got[0u64] * got[0u64] + got[2u64] * got[2u64])).to_f32()
+    mv_set.walked[mi] += 0.6f32 * std.f64.sqrt(got[0u64] * got[0u64] + got[2u64] * got[2u64]).to_f32()
     mv_set.x[mi] = nx
     mv_set.y[mi] = ny
     mv_set.z[mi] = nz
@@ -225,6 +235,28 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     mv_set.wall_flags[mi] = flags
     let moves: bool = got[0u64] != 0.0 || got[1u64] != 0.0 || got[2u64] != 0.0
     mv_set.moved[mi] = if moves { 1u8 } else { 0u8 }
+    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv_set.id[mi] {
+        let enters: bool = !wet && flags & mc_tick.WALL_FLAG_IN_WATER != 0u8 && mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
+        if enters || wet {
+            let e = host.mech.mob_exposure[mi]
+            e.doused = false
+            e.fallen = if got[1u64] < 0.0 { (0.0 - got[1u64]).to_f32() } else { 0.0f32 }
+            if enters {
+                e.splash_pitch = splash_pitch(mut host, mi)
+            }
+            let strokes = host.mobs.mobs.view_of_mut()
+            if strokes.walked[mi] > strokes.next_step[mi] && !lands && mob_step(kind) != .Some(("", 0.0f32)) {
+                strokes.next_step[mi] = floor_f64_i32(strokes.walked[mi].to_f64()).to_f32() + 1.0f32
+                e.stroke_pitch = water_pitch(mut host, mi, 1.0f32)
+            }
+            if enters && e.fire_ticks > 0 {
+                e.quench_pitch = water_pitch(mut host, mi, 1.6f32)
+                e.fire_ticks = 0
+            }
+            e.water_motion = way
+            host.mech.mob_exposure[mi] = e
+        }
+    }
     if !moves { return false }
     let ev = host.mobs.entities.view_of_mut()
     ev.x[mi] = nx

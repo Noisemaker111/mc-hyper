@@ -13,6 +13,9 @@ priv const AIM_UNIVERSAL_ANGER: u8 = 3u8
 pub struct Aim {
     pub sort: u8 = 0u8
     pub priority: i32 = 0
+    /// Distinguish registrations that share a selector and a superclass.
+    pub variant: u8 = 0u8
+    pub angry_only: bool = false
     /// The class it looks for, as `whom_is` reads it.
     pub whom: u8 = 0u8
     /// One look in this many, on a full tick.
@@ -41,28 +44,49 @@ priv const WHOM_ENDERMITE: u8 = 8u8
 priv const WHOM_AXOLOTL: u8 = 9u8
 priv const WHOM_PIGLIN: u8 = 10u8
 priv const WHOM_ENEMY: u8 = 11u8
+priv const WHOM_RABBIT: u8 = 12u8
+priv const WHOM_WOLF_PREY: u8 = 13u8
+priv const WHOM_GUARDIAN_PREY: u8 = 14u8
+
+/// A stable discriminator for registered subclasses, kept separately from their common selector rules.
+priv fn target_variant(class: str) -> u8 {
+    match class {
+        "NearestAttackableTargetGoal" => 1u8,
+        "HurtByTargetGoal" => 2u8,
+        "ResetUniversalAngerTargetGoal" => 3u8,
+        "NonTameRandomTargetGoal" => 4u8,
+        "Spider$$SpiderTargetGoal" => 5u8,
+        "Llama$$LlamaAttackWolfGoal" => 6u8,
+        "Llama$$LlamaHurtByTargetGoal" => 7u8,
+        "Panda$$PandaHurtByTargetGoal" => 8u8,
+        "PolarBear$$PolarBearHurtByTargetGoal" => 9u8,
+        "Bee$$BeeHurtByOtherGoal" => 10u8,
+        "Bee$$BeeBecomeAngryTargetGoal" => 11u8,
+        "Shulker$$ShulkerNearestAttackGoal" => 12u8,
+        "Shulker$$ShulkerDefenseAttackGoal" => 13u8,
+        "PolarBear$$PolarBearAttackPlayersGoal" => 14u8,
+        "NearestAttackableWitchTargetGoal" => 15u8,
+        _ => 0u8,
+    }
+}
 
 /// The target goal a row of `goals_1211` registers, when it is one built here.
 ///
 /// @derived net/minecraft/world/entity/Mob.registerGoals
 pub fn aim_of(kind: str, priority: i32, class: str, told: str) -> Option<Aim> {
     let words = told.split(",")
-    let sort: u8 = match class {
-        "NearestAttackableTargetGoal" => AIM_NEAREST,
-        "HurtByTargetGoal" => AIM_HURT_BY,
-        "ResetUniversalAngerTargetGoal" => return .Some(Aim { sort: AIM_UNIVERSAL_ANGER, priority }),
-        _ => return .None,
-    }
+    let variant: u8 = target_variant(class)
+    if variant == 0u8 { return .None }
+    let sort: u8 = if class == "ResetUniversalAngerTargetGoal" {
+        return .Some(Aim { sort: AIM_UNIVERSAL_ANGER, priority, variant })
+    } else if class.ends_with("HurtByTargetGoal") || class.ends_with("HurtByOtherGoal") { AIM_HURT_BY } else { AIM_NEAREST }
     if words.len() < 5u64 { return .None }
-    let aim = Aim { sort, priority, must_see: words[0u64] == "1", unseen_memory: aim_number(words[2u64]) }
+    let aim = Aim { sort, priority, variant, must_see: words[0u64] == "1", unseen_memory: aim_number(words[2u64]) }
     if sort == AIM_HURT_BY {
         aim.alerts = words[3u64] == "1"
         aim.spares_raiders = words[4u64] == "Raider"
         return .Some(aim)
     }
-    // A goal that asks whether its mob is angry, or has a test of its own that is not built, is left out.
-    if kind == "enderman" || kind == "wolf" || kind == "zombified_piglin" || kind == "polar_bear" || kind == "bee" { return .None }
-    if kind == "iron_golem" && words[3u64] == "Player" { return .None }
     aim.whom = match words[3u64] {
         "Player" => WHOM_PLAYER,
         "AbstractVillager" => WHOM_VILLAGER,
@@ -72,14 +96,16 @@ pub fn aim_of(kind: str, priority: i32, class: str, told: str) -> Option<Aim> {
         "Wolf" => WHOM_WOLF,
         "Fox" => WHOM_FOX,
         "Chicken" => WHOM_CHICKEN,
+        "Rabbit" => WHOM_RABBIT,
+        "Animal" => if kind == "wolf" { WHOM_WOLF_PREY } else { return .None },
+        "LivingEntity" => if kind == "shulker" { WHOM_ENEMY } else if kind == "guardian" || kind == "elder_guardian" { WHOM_GUARDIAN_PREY } else { return .None },
         "Endermite" => WHOM_ENDERMITE,
         "Axolotl" => WHOM_AXOLOTL,
         "AbstractPiglin" => WHOM_PIGLIN,
         "Mob" => if kind == "iron_golem" || kind == "snow_golem" { WHOM_ENEMY } else { return .None },
         _ => return .None,
     }
-    // Guardians and drowned choose by tests of their own.
-    if kind == "guardian" || kind == "elder_guardian" || kind == "drowned" && aim.whom == WHOM_PLAYER { return .None }
+    aim.angry_only = aim.whom == WHOM_PLAYER && (kind == "wolf" || kind == "zombified_piglin" || kind == "bee" || kind == "iron_golem" || kind == "polar_bear" && class == "NearestAttackableTargetGoal")
     // The goal keeps its interval already halved for a selector that runs every other tick.
     aim.interval = aim_number(words[4u64])
     .Some(aim)
@@ -94,7 +120,7 @@ pub fn aim_seeks_players(aim: Aim) -> bool { aim.sort == AIM_NEAREST && aim.whom
 ///
 /// @derived net/minecraft/world/entity/ai/goal/WrappedGoal.getGoal
 pub fn aim_is(aim: Aim, class: str) -> bool {
-    class == match aim.sort { AIM_NEAREST => "NearestAttackableTargetGoal", AIM_HURT_BY => "HurtByTargetGoal", _ => "ResetUniversalAngerTargetGoal" }
+    aim.variant != 0u8 && target_variant(class) == aim.variant
 }
 
 /// Whether a mob of kind `other` is of the class a goal looks for.
@@ -109,6 +135,9 @@ priv fn whom_is(whom: u8, other: str, id: i32) -> bool {
         WHOM_WOLF => other == "wolf",
         WHOM_FOX => other == "fox",
         WHOM_CHICKEN => other == "chicken",
+        WHOM_RABBIT => other == "rabbit",
+        WHOM_WOLF_PREY => other == "sheep" || other == "rabbit" || other == "fox",
+        WHOM_GUARDIAN_PREY => other == "squid" || other == "glow_squid" || other == "axolotl",
         WHOM_ENDERMITE => other == "endermite",
         WHOM_AXOLOTL => other == "axolotl",
         WHOM_PIGLIN => other == "piglin" || other == "piglin_brute",
@@ -130,7 +159,12 @@ pub fn mob_target(host: WorldHost, mi: u64) -> i32 {
 ///
 /// @derived net/minecraft/world/entity/Mob.setTarget
 pub fn set_mob_target(mut host: WorldHost, mi: u64, eid: i32) {
-    if mi < host.mech.minds.len() { host.mech.minds[mi].target = eid }
+    if mi >= host.mech.minds.len() { return }
+    host.mech.minds[mi].target = eid
+    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "enderman" {
+        host.mech.minds[mi].creepy = eid != 0
+        host.mech.minds[mi].changed_pose = true
+    }
 }
 
 /// Whether the mob may go for this one at all: a player in creative or out of the game never, anyone at all not on peaceful.
@@ -169,16 +203,21 @@ priv fn nearest_prey(slots: [SessionSlot], mut host: WorldHost, aim: Aim, mi: u6
     let head: [f64; 3] = [mv.x[mi], mv.y[mi] + eyes, mv.z[mi]]
     let best: i32 = 0
     let least: f64 = -1.0
-    if aim.whom == WHOM_PLAYER {
+    let kind_name: str = mc_tick.mob_kind_name(mv.kind[mi])
+    if aim_is(aim, "Llama$$LlamaAttackWolfGoal") { reach *= 0.25 }
+    if aim.whom == WHOM_PLAYER || aim.whom == WHOM_GUARDIAN_PREY {
         for si in 0u64..slots.len() {
             let .Some(s) = sighted_player(slots, si) else { continue }
             if !may_attack(slots, host, s.id) { continue }
+            if aim.angry_only && !angry_at(host, mi, slots[si].conn.uuid.view_of()) { continue }
+            if kind_name == "drowned" && overworld_sky_light_for_time(host.day_time) >= 12u8 && !mc_world.is_water_state(mob_block(host, s.x, s.y, s.z)) { continue }
+            if aim.whom == WHOM_GUARDIAN_PREY && far_apart([mv.x[mi], mv.y[mi], mv.z[mi]], [s.x, s.y, s.z]) <= 9.0 { continue }
             let away: f64 = far_apart(head, [s.x, s.y, s.z])
             if least >= 0.0 && away >= least || !aim_reaches(host, mi, eyes, s, reach, true) { continue }
             least = away
             best = s.id
         }
-        return best
+        if aim.whom == WHOM_PLAYER { return best }
     }
     for other in 0u64..host.mobs.len() {
         if other == mi || std.f64.abs(mv.x[other] - head[0u64]) > reach + 2.0 || std.f64.abs(mv.z[other] - head[2u64]) > reach + 2.0 || std.f64.abs(mv.y[other] - mv.y[mi]) > 7.0 { continue }
@@ -186,7 +225,9 @@ priv fn nearest_prey(slots: [SessionSlot], mut host: WorldHost, aim: Aim, mi: u6
         if !whom_is(aim.whom, mc_tick.mob_kind_name(kind), mc_tick.mob_kind_entity_type(kind)) { continue }
         // @derived net/minecraft/world/entity/animal/Turtle.BABY_ON_LAND_SELECTOR
         if aim.whom == WHOM_TURTLE && (mv.age[other] >= 0 || mob_is_wet(host, other)) { continue }
+        if aim.whom == WHOM_WOLF && aim_is(aim, "Llama$$LlamaAttackWolfGoal") && mob_tags(host, other).contains("Owner") { continue }
         let .Some(s) = sighted_mob(host, other) else { continue }
+        if aim.whom == WHOM_GUARDIAN_PREY && far_apart([mv.x[mi], mv.y[mi], mv.z[mi]], [s.x, s.y, s.z]) <= 9.0 { continue }
         let away: f64 = far_apart(head, [s.x, s.y, s.z])
         if least >= 0.0 && away >= least || !aim_reaches(host, mi, eyes, s, reach, true) { continue }
         least = away
@@ -209,9 +250,22 @@ priv fn held_against(slots: [SessionSlot], host: WorldHost, mi: u64) -> Option<(
 /// @derived net/minecraft/world/entity/ai/goal/target/HurtByTargetGoal.canUse
 priv fn aim_begins(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut dice: JavaRandom, mi: u64, eyes: f64) -> bool {
     if aim.sort == AIM_NEAREST {
+        let mv = host.mobs.mobs.view_of()
+        if aim_is(aim, "NonTameRandomTargetGoal") && mob_tags(host, mi).contains("Owner") { return false }
+        if aim_is(aim, "Bee$$BeeBecomeAngryTargetGoal") && (tag_said(host, mi, "AngerTime") <= 0i64 || has_tag(host, mi, "HasStung")) { return false }
+        if aim_is(aim, "Shulker$$ShulkerNearestAttackGoal") && host.rules.difficulty == DIFFICULTY_PEACEFUL { return false }
+        if aim_is(aim, "Shulker$$ShulkerDefenseAttackGoal") && host.scores.team_of(mob_uuid(host, mv.id[mi])).is_none() { return false }
+        if aim_is(aim, "Spider$$SpiderTargetGoal") && overworld_sky_light_for_time(host.day_time) >= 12u8 && floor_f64_i32(mv.y[mi]) >= host.surface_y_at(floor_f64_i32(mv.x[mi]), floor_f64_i32(mv.z[mi])) { return false }
+        if aim_is(aim, "PolarBear$$PolarBearAttackPlayersGoal") && mv.age[mi] < 0 { return false }
         if aim.interval > 0 && java_next_int(mut dice, aim.interval) != 0 { return false }
-        // @derived net/minecraft/world/entity/monster/Spider$SpiderTargetGoal.canUse
         aim.found = nearest_prey(slots, mut host, aim, mi, eyes)
+        if aim.found != 0 && aim_is(aim, "PolarBear$$PolarBearAttackPlayersGoal") {
+            let bears = host.mobs.mobs.view_of()
+            for i in 0u64..host.mobs.len() {
+                if bears.kind[i] == bears.kind[mi] && bears.age[i] < 0 && std.f64.abs(bears.x[i] - bears.x[mi]) < 9.0 && std.f64.abs(bears.z[i] - bears.z[mi]) < 9.0 && std.f64.abs(bears.y[i] - bears.y[mi]) < 5.0 { return true }
+            }
+            return false
+        }
         return aim.found != 0
     }
     if aim.sort == AIM_HURT_BY {
@@ -244,6 +298,7 @@ priv fn alert_others(mut host: WorldHost, mi: u64, on: i32) {
 /// @derived net/minecraft/world/entity/ai/goal/target/TargetGoal.canContinueToUse
 priv fn aim_goes_on(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut m: Mind, mi: u64) -> bool {
     if aim.sort == AIM_UNIVERSAL_ANGER { return false }
+    if aim_is(aim, "Bee$$BeeHurtByOtherGoal") && tag_said(host, mi, "AngerTime") == 0i64 { return false }
     let on: i32 = if m.target != 0 { m.target } else { aim.found }
     if on == 0 || !may_attack(slots, host, on) { return false }
     let .Some(s) = sighted_again(slots, host, on) else { return false }
@@ -308,4 +363,56 @@ pub fn run_aims(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut dice
         aim.unseen = 0
         m.aims[at] = aim
     }
+}
+
+/// @derived net/minecraft/world/entity/NeutralMob.isAngryAt
+priv fn angry_at(host: WorldHost, mi: u64, uuid: [u8]) -> bool {
+    let tags = mob_tags(host, mi)
+    if (pd_int(tags, "AngerTime") ?? 0i64) <= 0i64 { return false }
+    if tags.get_view("AngryAt") is .Some(.IntArray { items }) { return items.view_of() == uuid_ints(uuid).view_of() }
+    host.rules.is_on("universalAnger")
+}
+
+/// The anger target survives a save and is identified by UUID, independently of the current entity id.
+/// @derived net/minecraft/world/entity/NeutralMob.updatePersistentAnger
+fn update_anger(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64) {
+    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    let tags = mob_tags(host, mi)
+    let original: i32 = (pd_int(tags, "AngerTime") ?? 0i64).to_i32()
+    let left: i32 = original
+    let player = false
+    let changed = false
+    if m.target != 0 && sighted_again(slots, host, m.target).is_some() {
+        let words: Vec<i32> = []
+        for s in slots {
+            if s.conn.entity_id == m.target {
+                player = true
+                words = uuid_ints(s.conn.uuid.view_of())
+                break
+            }
+        }
+        if !player { words = mob_uuid_words(host, m.target) }
+        let same: bool = if tags.get_view("AngryAt") is .Some(.IntArray { items }) { items.view_of() == words.view_of() } else { false }
+        if !same {
+            changed = true
+            tags.set("AngryAt", anvil.NbtTag.IntArray { items: move words })
+            left = 400 + mob_roll(mut host, mi, 381)
+        }
+    } else if tags.get_view("AngryAt") is .Some(.IntArray { items }) {
+        let mv = host.mobs.mobs.view_of()
+        for other in 0u64..host.mobs.len() {
+            if mv.alive[other] == mc_tick.MOB_LIVING && mob_uuid_words(host, mv.id[other]).view_of() == items.view_of() { left = 0; break }
+        }
+    }
+    if left > 0 && (!player || mc_tick.mob_kind_name(kind) == "bee") { left -= 1 }
+    if left == original && !changed { return }
+    if left <= 0 {
+        m.target = 0
+        forget_tag(mut host, mi, "AngryAt")
+        tags = mob_tags(host, mi)
+    }
+    tags.set("AngerTime", anvil.NbtTag.Int { v: left })
+    host.mech.looks.insert(m.id, look_from_tags(kind, tags, mut host.books))
+    host.preserved_entity_nbt.insert(m.id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+    m.relook = true
 }
