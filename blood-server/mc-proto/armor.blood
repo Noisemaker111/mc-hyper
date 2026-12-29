@@ -232,23 +232,6 @@ pub fn armor_click(mut conn: ConnState, pkt: ClickContainerPacket) -> bool {
     true
 }
 
-/// `/damage <player> <amount> [type]`; only `minecraft:mob_attack` is told apart from the default.
-///
-/// @derived net/minecraft/server/commands/DamageCommand.damage
-pub fn damage_command(tokens: [str], mut slots: Vec<SessionSlot>) -> str {
-    if tokens.len() < 3u64 { return "Usage: /damage <player> <amount> [type]" }
-    let .Some(target) = find_player_slot_by_name(slots.view_of(), tokens[1]) else { return "No entity was found" }
-    let amount: f64 = std.num.parse_f64(tokens[2]) catch {
-        std.Malformed { .. } => return "Expected a number",
-    }
-    let kind: i32 = if tokens.len() >= 4u64 && tokens[3] == "minecraft:mob_attack" { DAMAGE_TYPE_MOB_ATTACK } else { DAMAGE_TYPE_GENERIC }
-    let health: f32 = slots[target].conn.health
-    let died: bool = apply_damage_to_player(mut slots, target, amount.to_f32(), kind, 0, "died")
-    // A blow held for the mods or plugins has not landed yet.
-    if !died && slots[target].conn.health >= health && slots[target].conn.held_damage.is_empty() { return "Target is invulnerable to the given damage type" }
-    "Applied ${java_float(amount)} damage to ${slots[target].conn.username}"
-}
-
 test "a mod's armour is worn, protects and wears by what the mod says of it" {
     let w = WornFacts { slot: 1u64, defence: 9i32, toughness: 2.5f32, lasts: 1800i32, sound: 1828i32 }
     let piece = ItemStack { item_id: 5000i32, count: 1i32, data: ItemData { worn: w.packed() } }

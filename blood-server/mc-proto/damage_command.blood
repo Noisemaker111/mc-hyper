@@ -1,0 +1,91 @@
+namespace mc_proto
+
+/// @derived net/minecraft/commands/arguments/EntityArgument.getEntity
+fn one_entity(asker: Asker, token: str, slots: Vec<SessionSlot>, host: WorldHost) -> Result<Picked, str> {
+    let found = match entities_named(slots, token, asker, host) { .Ok(all) => all, .Err(why) => return .Err(why) }
+    if found.len() != 1u64 { return .Err(refused("argument.entity.toomany", [])) }
+    .Ok(found[0].clone())
+}
+
+fn Picked.eid(p: Picked, slots: Vec<SessionSlot>) -> i32 {
+    if p.player_slot() is .Some(si) { slots[si].conn.entity_id } else { p.id }
+}
+
+/// The entity which delivered a blow and the one responsible can differ.
+/// A source position supplies the direction of the push, never kill credit.
+/// @derived net/minecraft/server/commands/DamageCommand.register
+/// @derived net/minecraft/server/commands/DamageCommand.damage
+fn damage_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let line = joined(t, 0u64)
+    if t.len() < 3u64 { return unfinished_command(line) }
+    if many_holders(t[1]) { return argument_failure("", line, "argument.entity.toomany", []) }
+    let damage = std.num.parse_f64(t[2]) catch { _ => return argument_failure(joined(t[0u64..2u64], 0u64), " ${joined(t, 2u64)}", "parsing.float.invalid", [t[2].clone()]) }
+    if damage < 0.0 || damage > 3.4028234663852886e38 { return argument_failure(joined(t[0u64..2u64], 0u64), " ${joined(t, 2u64)}", if damage < 0.0 { "argument.float.low" } else { "argument.float.big" }, [if damage < 0.0 { "0.0" } else { "3.4028235E38" }, java_float(damage)]) }
+    let source = DAMAGE_TYPE_GENERIC
+    if t.len() > 3u64 {
+        let name = plain_name(t[3])
+        let types = vanilla_1_21_1_damage_type_ids()
+        source = -1
+        for i in 0u64..types.len() { if types[i] == name { source = i.to_i32(); break } }
+        if source < 0 { return argument_failure(joined(t[0u64..4u64], 0u64), if t.len() == 4u64 { "" } else { " ${joined(t, 4u64)}" }, "argument.resource.not_found", [name, "damage_type"]) }
+    }
+    if t.len() > 4u64 && !(t.len() == 8u64 && t[4] == "at" || t[4] == "by" && (t.len() == 6u64 || t.len() == 8u64 && t[6] == "from")) { return unknown_command(line) }
+    host.command_value = .Some(0)
+    let victim = match one_entity(asker, t[1], slots, host) { .Ok(p) => p, .Err(why) => return why }
+    let cause = 0
+    let direct = 0
+    let killer: Option<u64> = .None
+    let dx = 0.0
+    let dz = 0.0
+    if t.len() > 4u64 && t[4] == "at" {
+        let .Some((x, _, z)) = place_argument(t[5u64..8u64], asker) else { host.command_value = .None; return unknown_command(line) }
+        dx = x - victim.x
+        dz = z - victim.z
+    } else if t.len() > 4u64 {
+        let by = match one_entity(asker, t[5], slots, host) { .Ok(p) => p, .Err(why) => return why }
+        direct = by.eid(slots)
+        dx = by.x - victim.x
+        dz = by.z - victim.z
+        let owner = if t.len() == 6u64 { by.clone() } else {
+            match one_entity(asker, t[7], slots, host) { .Ok(p) => p, .Err(why) => return why }
+        }
+        cause = owner.eid(slots)
+        killer = owner.player_slot()
+    }
+    let applied = false
+    let knock = !mc_world.harm_is(source, mc_world.HARM_NO_KNOCKBACK_1211)
+    if victim.player_slot() is .Some(si) {
+        let previous = slots[si].conn.health
+        let wait = slots[si].conn.hurt_cooldown
+        let pending = slots[si].conn.held_damage.len()
+        let died = apply_damage_to_player(mut slots, si, damage.to_f32(), source, cause, "died")
+        applied = died || slots[si].conn.health < previous || slots[si].conn.hurt_cooldown > wait || slots[si].conn.held_damage.len() > pending
+        if knock && wait == 0u8 && slots[si].conn.hurt_cooldown > 0u8 { shove(mut slots[si].conn, HIT_LIFT, dx, dz) }
+    } else if victim.among is .Mobs && host.mobs.find_index_by_id(victim.id) is .Some(mi) {
+        let (kx, kz): (f64, f64) = if knock && (dx != 0.0 || dz != 0.0) { knock_from(mut host.chance, dx, dz) } else { (0.0, 0.0) }
+        let hit = MobHit { target_eid: victim.id, dmg: damage.to_f32(), source, cause_eid: cause, direct_eid: direct, kb_x: kx, kb_y: if knock { HIT_LIFT } else { 0.0 }, kb_z: kz }
+        if host.mob_hits_heard {
+            host.held_mob_hits.push(hit)
+            applied = true
+        } else {
+            applied = strike_mob(mut slots, mut host, mi, hit, killer, true).is_some()
+        }
+    } else if victim.among is .Drops {
+        for i in 0u64..host.drops.items.len() {
+            let drop = host.drops.items[i]
+            if drop.entity_id != victim.id { continue }
+            if mc_world.harm_is(source, mc_world.HARM_IS_FIRE_1211) && heat_resistant(drop) { break }
+            host.drops.items[i].health -= damage.to_i32()
+            host.entities_dirty = true
+            if host.drops.items[i].health <= 0 {
+                remove_drop_at(mut slots, mut host, i)
+                let _ = item_destroyed(mut slots, mut host, drop)
+            }
+            applied = true
+            break
+        }
+    }
+    if !applied { return refused("commands.damage.invulnerable", []) }
+    host.command_value = .Some(1)
+    worded("commands.damage.success", [java_float(damage), victim.name])
+}
