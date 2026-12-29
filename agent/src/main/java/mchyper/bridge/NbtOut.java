@@ -79,6 +79,10 @@ class NbtOut implements DataOutput {
         int p = take(2 + (int) bytes);
         b[p++] = (byte) (bytes >>> 8);
         b[p++] = (byte) bytes;
+        if (bytes == length) {
+            for (int i = 0; i < length; i++) b[p++] = (byte) s.charAt(i);
+            return;
+        }
         for (int i = 0; i < length; i++) {
             char c = s.charAt(i);
             if (c < 0x80 && c != 0) {

@@ -10,6 +10,7 @@ import mchyper.agent.Log;
 
 public final class ClimateTree {
     static final String ID = "worldgen-chunks.climate-search";
+    private static final Shadow SHADOW = Shadow.of(ID);
     /** Every value below this in size keeps the kernel's double arithmetic exact (and stock's long arithmetic unwrapped). */
     private static final long LIMIT = 1L << 24;
     private static final Object UNUSABLE = new Object();
@@ -18,6 +19,8 @@ public final class ClimateTree {
     /** The game's own distance lambdas, seen where they are made, and the method each one calls. */
     private static volatile Object[] metrics = new Object[0];
     private static volatile String[] refs = new String[0];
+    private static volatile Object lastMetric;
+    private static volatile String lastRef;
     private static final Set<String> SQUARES = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
     private ClimateTree() {}
@@ -27,6 +30,7 @@ public final class ClimateTree {
         long boundsAt, nextAt;
         ClimateNode[] nodes;
         String metric;
+        volatile Object metricObj;
         int otherLeaf;
     }
 
@@ -35,6 +39,7 @@ public final class ClimateTree {
 
     /** Patched code passes every distance lambda it creates on a node method through here. */
     public static Object canon(Object metric, String method) {
+        if (metric == lastMetric) return metric;
         Object[] seen = metrics;
         for (int i = 0; i < seen.length; i++) if (seen[i] == metric) return metric;
         register(metric, method);
@@ -50,16 +55,19 @@ public final class ClimateTree {
         r[r.length - 1] = method;
         refs = r;
         metrics = m;
+        lastRef = method;
+        lastMetric = metric;
     }
 
     private static String refOf(Object metric) {
+        if (metric == lastMetric) return lastRef;
         Object[] seen = metrics;
         for (int i = 0; i < seen.length; i++) if (seen[i] == metric) return refs[i];
         return null;
     }
 
     public static boolean ready(Object metric) {
-        return NativeLib.loaded() && !Shadow.of(ID).disabled() && refOf(metric) != null;
+        return NativeLib.loaded() && !SHADOW.disabled() && (metric == lastMetric || refOf(metric) != null);
     }
 
     public static Object find(ClimateHolder tree, Object root, long[] q, Object hint, Object metric) {
@@ -67,8 +75,14 @@ public final class ClimateTree {
         if (f == null) f = flatten(tree, root);
         if (f == UNUSABLE || q.length != 7) return null;
         Flat flat = (Flat) f;
-        if (!flat.metric.equals(refOf(metric))) return null;
-        for (int i = 0; i < 7; i++) if (q[i] >= LIMIT || q[i] <= -LIMIT) return null;
+        if (flat.metricObj != metric) {
+            if (!flat.metric.equals(refOf(metric))) return null;
+            flat.metricObj = metric;
+        }
+        long q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3], q4 = q[4], q5 = q[5], q6 = q[6];
+        if (q0 >= LIMIT || q0 <= -LIMIT || q1 >= LIMIT || q1 <= -LIMIT || q2 >= LIMIT || q2 <= -LIMIT
+            || q3 >= LIMIT || q3 <= -LIMIT || q4 >= LIMIT || q4 <= -LIMIT || q5 >= LIMIT || q5 <= -LIMIT
+            || q6 >= LIMIT || q6 <= -LIMIT) return null;
         int at = -1;
         if (hint != null) {
             if (!(hint instanceof ClimateNode)) return null;
@@ -76,18 +90,17 @@ public final class ClimateTree {
             if (at >= flat.nodes.length || flat.nodes[at] != hint) return null;
         }
         long leaf = ClimateTreeNative.search(flat.boundsAt, flat.nodes.length * 16L, flat.nextAt, flat.nodes.length,
-            q[0], q[1], q[2], q[3], q[4], q[5], q[6], at);
+            q0, q1, q2, q3, q4, q5, q6, at);
         if (leaf <= 0) return null;     // 0 is the root, never a leaf to answer with, and what a trap in Blood returns
         return flat.nodes[fault ? flat.otherLeaf : (int) leaf];
     }
 
-    public static boolean sample() { return Shadow.of(ID).sample(); }
+    public static boolean sample() { return SHADOW.sample(); }
 
     /** A sampled call ran stock too: stock's leaf wins, and a difference turns the patch off. */
     public static Object check(Object ours, Object stock) {
-        Shadow s = Shadow.of(ID);
-        s.verified();
-        if (ours != stock) s.mismatch("the search chose another leaf than stock");
+        SHADOW.verified();
+        if (ours != stock) SHADOW.mismatch("the search chose another leaf than stock");
         return stock;
     }
 

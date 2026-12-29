@@ -11,8 +11,52 @@ import javax.management.ObjectName;
 final class Compiler {
     private Compiler() {}
 
-    /** What reads and changes classes. The bridge is not here: the game calls it all day. */
-    private static final String[] LOADING = {"mchyper/shaded/*.*", "mchyper/patch/*.*", "mchyper/agent/*.*", "mchyper/discovery/*.*", "org/objectweb/asm/*.*", "org/spongepowered/asm/*.*"};
+    /** What reads and changes classes, runs once at setup, or only checks 1-in-64 shadow samples. Hot bridge and Hyper* paths stay on C2. */
+    private static final String[] LOADING = {
+        "mchyper/shaded/*.*",
+        "mchyper/patch/*.*",
+        "mchyper/agent/*.*",
+        "mchyper/discovery/*.*",
+        "org/objectweb/asm/*.*",
+        "org/spongepowered/asm/*.*",
+        "com/llamalad7/mixinextras/*.*",
+        "net/neoforged/fml/loading/*.*",
+        "net/neoforged/jarjar/*.*",
+        "net/fabricmc/loader/impl/discovery/*.*",
+        "net/fabricmc/loader/impl/launch/*.*",
+        "net/fabricmc/loader/impl/transformer/*.*",
+        "mchyper/bridge/TerrainGraph*.*",
+        "mchyper/bridge/Warm*.*",
+        "mchyper/bridge/Pages*.*",
+        "mchyper/bridge/GameClasses*.*",
+        "mchyper/bridge/Bridge*.*",
+        "mchyper/bridge/NativeLib*.*",
+        "mchyper/bridge/Rules*.*",
+        "mchyper/bridge/Lanes*.*",
+        "mchyper/bridge/Side*.*",
+        "mchyper/bridge/TrackOps*.*",
+        "mchyper/bridge/NbtChecked*.*",
+        "mchyper/bridge/Shadow.report",
+        "mchyper/bridge/Shadow.mismatch",
+        "mchyper/bridge/ClimateTree.flatten",
+        "mchyper/bridge/ClimateTree.walk",
+        "mchyper/bridge/Surfaces.noise",
+        "mchyper/bridge/Surfaces.shape",
+        "mchyper/bridge/Surfaces.own",
+        "mchyper/bridge/Terrain.probe",
+        "mchyper/bridge/Terrain.compile",
+        "mchyper/bridge/Terrain.check",
+        "mchyper/bridge/*.matchesStock",
+        "mchyper/bridge/*.inflatesTo",
+        "net/minecraft/*Hyper*.sampled",
+        "net/minecraft/*Hyper*.verify",
+        "net/minecraft/*HyperFill.check",
+        "net/minecraft/*HyperNear.same",
+        "net/minecraft/*HyperPack.same",
+        "net/minecraft/*HyperSave.same",
+        "net/minecraft/*HyperRecipes.same",
+        "net/minecraft/*HyperLongs.same"
+    };
 
     /** On a thread of its own: Java's management classes take a moment to load, and nothing waits for this. */
     static void start() {

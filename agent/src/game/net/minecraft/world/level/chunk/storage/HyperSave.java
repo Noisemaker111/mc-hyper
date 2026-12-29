@@ -87,21 +87,25 @@ public final class HyperSave {
 
     @SuppressWarnings("unchecked") private static PalettedContainer<Object> cast(Object of) { return (PalettedContainer<Object>) of; }
 
+    private static final ThreadLocal<ArrayList<Object>> KINDS = ThreadLocal.withInitial(ArrayList::new);
+
     private static Tag write(Made m, PalettedContainer<Object> of) {
-        ArrayList<Object> kinds = new ArrayList<>();
+        ArrayList<Object> kinds = KINDS.get();
+        kinds.clear();
         long[] words = HyperPack.pack(of, m.ids, m.how, kinds);
-        if (words == null) return null;
+        if (words == null) { kinds.clear(); return null; }
         ArrayList<Tag> palette = new ArrayList<>(kinds.size());
         byte type = 0;
         for (int i = 0; i < kinds.size(); i++) {
             Object kind = kinds.get(i), tag = m.tags.get(kind);
             if (tag == null) m.tags.put(kind, tag = keep(m, kind));
-            if (tag == NOT) return null;
+            if (tag == NOT) { kinds.clear(); return null; }
             byte is = tag instanceof Kept ? COMPOUND : STRING;
-            if (i > 0 && is != type) return null; // the game wraps the tags of a mixed list
+            if (i > 0 && is != type) { kinds.clear(); return null; } // the game wraps the tags of a mixed list
             type = is;
             palette.add(fresh(tag));
         }
+        kinds.clear();
         CompoundTag t = new CompoundTag();
         t.put("palette", new ListTag(palette, type));
         if (words.length != 0) t.put("data", new LongArrayTag(words));
