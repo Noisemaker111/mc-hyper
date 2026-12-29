@@ -599,6 +599,26 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         set_gear(mut tags, 0u64, one_item("diamond_sword"))
         be_as_tagged(mut host, mi, move tags)
     }
+    let asked_ranged: i32 = 0
+    if asks == "performRangedAttack" {
+        match name {
+            "skeleton" | "stray" | "wither_skeleton" | "bogged" | "illusioner" => {
+                let tags = mob_tags(host, mi)
+                set_gear(mut tags, 0u64, one_item("bow"))
+                be_as_tagged(mut host, mi, move tags)
+            },
+            _ => {},
+        }
+        let whom: str = asked_word(words, "whom")
+        if whom == "player" {
+            slots[1].conn.x = ASKED_X.to_f64() + 0.5
+            slots[1].conn.y = ASKED_Y.to_f64()
+            slots[1].conn.z = ASKED_Z.to_f64() + 8.5
+            asked_ranged = slots[1].conn.entity_id
+        } else if !whom.is_empty() {
+            asked_ranged = asked_helper(mut host, whom, 0.0, 8.0)
+        }
+    }
     let asked_mate: u64 = 0u64
     if asks == "getBreedOffspring" {
         let mate_eid: i32 = asked_helper(mut host, name, 1.0, 0.0)
@@ -767,6 +787,24 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             let _offset: f64 = vehicle_attachment_y(name)
             ""
         },
+        "performRangedAttack" => {
+            let had_r: Set<i32> = Set.new()
+            for i in 0u64..host.mobs.len() { if host.mobs.mobs.view_of().alive[i] != mc_tick.MOB_GONE { had_r.insert(host.mobs.mobs.view_of().id[i]) } }
+            let arrows_before: u64 = host.mech.arrows.len()
+            mob_ranged_attack(mut slots, mut host, mi, asked_ranged, 1.0f32)
+            for ai in arrows_before..host.mech.arrows.len() {
+                let arr = host.mech.arrows[ai]
+                let where = "${asked_number(arr.x - ASKED_X.to_f64() - 0.5)},${asked_number(arr.y - ASKED_Y.to_f64())},${asked_number(arr.z - ASKED_Z.to_f64() - 0.5)}"
+                born.push("${shot_name(arr)}@$where~${asked_number(arr.vx)},${asked_number(arr.vy)},${asked_number(arr.vz)}")
+            }
+            let mv_r = host.mobs.mobs.view_of()
+            for ni in 0u64..host.mobs.len() {
+                if mv_r.alive[ni] == mc_tick.MOB_GONE || had_r.contains(mv_r.id[ni]) { continue }
+                let where = "${asked_number(mv_r.x[ni] - ASKED_X.to_f64() - 0.5)},${asked_number(mv_r.y[ni] - ASKED_Y.to_f64())},${asked_number(mv_r.z[ni] - ASKED_Z.to_f64() - 0.5)}"
+                born.push("${mc_tick.mob_kind_name(mv_r.kind[ni])}@$where~${asked_number(mv_r.vx[ni])},${asked_number(mv_r.vy[ni])},${asked_number(mv_r.vz[ni])}")
+            }
+            ""
+        },
         "getBreedOffspring" => {
             if breed_offspring(mut host, mi, asked_mate) is .Some(ci) {
                 let ctags = mob_tags(host, ci)
@@ -826,7 +864,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     came.sort()
     if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
     send_world_notes(mut slots, mut host)
-    let heard: str = if ticking { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
+    let heard: str = if ticking || asks == "performRangedAttack" { heard_at_block_with_blast(slots[0].conn.tx.view_of()) } else { asked_heard(slots[0].conn.tx.view_of()) }
     if !heard.is_empty() { seen.insert("heard", heard) }
     if (asks == "interact" || asks == "mobInteract") && seen.contains("removed") { seen.insert("removed", "discarded") }
     asked_clear(mut host, mut slots)
@@ -889,6 +927,7 @@ fn asked_clear(mut host: WorldHost, mut slots: Vec<SessionSlot>) {
     host.mech.villagers = Map.new<i32, VillagerTradeState>()
     host.mech.looks = Map.new<i32, EntityLook>()
     host.mech.orbs = []
+    host.mech.arrows.clear()
     host.updates.notes.clear()
     host.drops = ItemDropPool.new()
     slots.clear()
@@ -1022,6 +1061,15 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
             if !names.is_empty() { said = names.split(" ")[v.to_i64().to_u64()].clone() }
         }
         out.insert("told.$index", said)
+    }
+    if vname == "cat" || vname == "wolf" || vname == "parrot" {
+        let tags = mob_tags(host, mi)
+        let sit_bit: u8 = if mi < host.mech.minds.len() {
+            if host.mech.minds[mi].sitting { 1u8 } else { 0u8 }
+        } else if tag_is_on(tags, "Sitting") { 1u8 } else { 0u8 }
+        let tame_bit: u8 = if tags.contains("Owner") || tag_is_on(tags, "Tame") { 4u8 } else { 0u8 }
+        let tflags: u8 = sit_bit | tame_bit
+        if tflags != 0u8 { out.insert("told.17", "$tflags") } else { let _ = out.remove("told.17") }
     }
 }
 
