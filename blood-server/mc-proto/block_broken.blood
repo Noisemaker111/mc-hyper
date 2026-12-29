@@ -169,8 +169,12 @@ priv fn body_name(host: WorldHost, b: Standing) -> str { if b.mob is .Some(mi) {
 /// @derived net/minecraft/world/level/block/RedStoneOreBlock.stepOn
 /// @derived net/minecraft/world/level/block/TurtleEggBlock.stepOn
 pub fn trodden_on(mut host: WorldHost, b: Standing, pos: mc_world.BlockPos, state: u32) {
+    step_on_ground(mut host, b, pos, state, false)
+}
+
+fn step_on_ground(mut host: WorldHost, b: Standing, pos: mc_world.BlockPos, state: u32, careful: bool) {
     match short_name(state) {
-        "redstone_ore" | "deepslate_redstone_ore" => ore_glows(mut host, pos, state),
+        "redstone_ore" | "deepslate_redstone_ore" => if !careful { ore_glows(mut host, pos, state) },
         "turtle_egg" => if breaks_eggs(host, b, body_name(host, b)) && java_next_int(mut host.dice, 100) == 0 { egg_breaks(mut host, pos, state) },
         _ => {},
     }
@@ -214,7 +218,7 @@ pub fn step_ground_under_players(mut slots: Vec<SessionSlot>, mut host: WorldHos
         if landed <= 0.0f32 && !walks { continue }
         host.swap_dim(b.dim)
         let pos: mc_world.BlockPos = ground_of(b)
-        if walks { trodden_on(mut host, b, pos, get_block_or_air(host, pos)) }
+        if walks { step_on_ground(mut host, b, pos, get_block_or_air(host, pos), slots[si].conn.sneaking) }
         if landed > 0.0f32 { fallen_on(mut host, b, pos, get_block_or_air(host, pos), landed) }
         host.swap_dim(b.dim)
     }

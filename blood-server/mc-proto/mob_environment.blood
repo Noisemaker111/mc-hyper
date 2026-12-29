@@ -143,9 +143,13 @@ priv fn catches_sun(mut host: WorldHost, mi: u64, eid: i32, kind: u8, x: f64, y:
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.calculateFallDamage
 pub fn mob_fall_damage(kind: u8, fallen: f32, ground: u16) -> i32 {
+    mob_impact(kind, fallen, landing_surface(ground), false)
+}
+
+priv fn mob_impact(kind: u8, fallen: f32, surface: mc_rules.Landing, careful: bool) -> i32 {
     let id: i32 = mc_tick.mob_kind_entity_type(kind)
     if mc_world.kind_is_proof(id, DAMAGE_TYPE_FALL) { return 0 }
-    let (distance, hardness) = mc_rules.landing_impact(landing_surface(ground), fallen, false)
+    let (distance, hardness) = mc_rules.landing_impact(surface, fallen, careful)
     let safe: f32 = (mc_world.kind_attribute(id, ATTR_SAFE_FALL) ?? 3.0).to_f32()
     let past: f64 = ((distance - safe) * hardness).to_f64() * (mc_world.kind_attribute(id, ATTR_FALL_DAMAGE) ?? 1.0)
     let whole: i32 = 0 - floor_f64_i32(0.0 - past)
@@ -257,7 +261,7 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if flame && !wet { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_IN_FIRE) }
         if beat && !lava { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_ON_FIRE) }
         if (facts & FACT_CACTUS) != 0u16 { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_CACTUS) }
-        if grounded && (ground & FACT_MAGMA) != 0u16 { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_HOT_FLOOR) }
+        if grounded && (ground & FACT_MAGMA) != 0u16 && mob_body(host, mi) is .Some(b) { step_on_magma(mut slots, mut host, b, false) }
         // Java counts a tick off a blow's wait after the tick's own blows have landed.
         let after = host.mobs.mobs.view_of_mut()
         if after.hurt_cooldown[mi] > cooling { after.hurt_cooldown[mi] -= 1u8 }

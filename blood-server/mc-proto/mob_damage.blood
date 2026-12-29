@@ -178,6 +178,14 @@ pub fn knocked(mut host: WorldHost, mi: u64, kx: f64, lift: f64, kz: f64) -> [f6
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.causeFallDamage
 pub fn mob_lands(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, fallen: f32, ground: u16) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let state = mob_block(host, mv.x[mi], mv.y[mi] - 0.2, mv.z[mi])
+    mob_lands_on(mut slots, mut host, mi, fallen, ground, state, false)
+}
+
+/// @derived net/minecraft/world/level/block/SlimeBlock.fallOn
+/// @derived net/minecraft/world/level/block/PowderSnowBlock.fallOn
+fn mob_lands_on(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, fallen: f32, ground: u16, state: u32, careful: bool) -> bool {
     mob_tramples(mut host, mi, fallen)
     let mv = host.mobs.mobs.view_of()
     if mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 {
@@ -188,6 +196,15 @@ pub fn mob_lands(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, fall
     let silent: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
     let name: str = mc_tick.mob_kind_name(kind)
     let source: i32 = mob_sound_source(kind)
+    if is_block(state, "powder_snow") {
+        if !silent && fallen >= 4.0f32 {
+            let sound = mc_world.kind_voice(mc_tick.mob_kind_entity_type(kind), if fallen >= 7.0f32 { 4u64 } else { 3u64 })
+            if !sound.is_empty() { play_named(mut slots, DIM_OVERWORLD, sound, source, x, y, z, 1.0f32, 1.0f32, 0) }
+        }
+        return false
+    }
+    let honey = is_block(state, "honey_block")
+    if honey { hit_honey(mut slots, DIM_OVERWORLD, eid, x, y, z, source, silent, 0) }
     let steed: bool = match name {
         "horse" | "donkey" | "mule" | "skeleton_horse" | "zombie_horse" | "camel" => true,
         _ => false,
@@ -195,14 +212,16 @@ pub fn mob_lands(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, fall
     let llama: bool = name == "llama" || name == "trader_llama"
     if steed && fallen > 1.0f32 && !silent { play_named(mut slots, DIM_OVERWORLD, "entity.horse.land", source, x, y, z, 0.4f32, 1.0f32, 0) }
     if name == "breeze" && fallen > 3.0f32 && !silent { play_named(mut slots, DIM_OVERWORLD, "entity.breeze.land", source, x, y, z, 1.0f32, 1.0f32, 0) }
-    let taken: i32 = mob_fall_damage(kind, fallen, ground)
+    let surface = landing_on(state, ground)
+    let taken: i32 = mob_impact(kind, fallen, surface, careful)
     if taken <= 0 { return false }
     if !steed && !llama {
         let own: str = mc_world.kind_voice(mc_tick.mob_kind_entity_type(kind), if taken > 4 { 4u64 } else { 3u64 })
         if !silent && !own.is_empty() { play_named(mut slots, DIM_OVERWORLD, own, source, x, y, z, 1.0f32, 1.0f32, 0) }
         if !silent { block_thuds(mut slots, host, x, y, z, source) }
     }
-    if !llama || fallen >= 6.0f32 { hurt_mob(mut slots, mut host, mi, eid, taken.to_f32(), 0.0, 0.0, 0.0, DAMAGE_TYPE_FALL, 0, 0, .None) }
+    if !llama || fallen >= 6.0f32 { hurt_mob(mut slots, mut host, mi, eid, taken.to_f32(), 0.0, 0.0, 0.0, if surface == .Spike { DAMAGE_TYPE_STALAGMITE } else { DAMAGE_TYPE_FALL }, 0, 0, .None) }
+    if honey && !silent { play_named(mut slots, DIM_OVERWORLD, "block.honey_block.fall", source, x, y, z, 0.5f32, 0.75f32, 0) }
     if (steed || llama) && !silent { block_thuds(mut slots, host, x, y, z, source) }
     true
 }
