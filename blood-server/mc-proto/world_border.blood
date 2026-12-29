@@ -1,0 +1,198 @@
+/// One border shared by the three levels. Moving borders interpolate in real
+/// milliseconds, independently of the number of ticks the server runs.
+namespace mc_proto
+
+const BORDER_MAX: f64 = 59999968.0
+const BORDER_EDGE: f64 = 29999984.0
+
+pub struct WorldBorder {
+    pub x: f64 = 0.0
+    pub z: f64 = 0.0
+    pub size: f64 = BORDER_MAX
+    pub target: f64 = BORDER_MAX
+    pub remaining: i64 = 0i64
+    pub damage: f64 = 0.2
+    pub buffer: f64 = 5.0
+    pub warning: i32 = 5
+    pub seconds: i32 = 15
+    fraction: u64 = 0u64
+    changed: bool = false
+}
+
+/// @derived net/minecraft/world/level/border/WorldBorder$MovingBorderExtent.getSize
+fn WorldBorder.elapse(mut b: WorldBorder, ns: u64) {
+    if b.remaining <= 0i64 { return }
+    let ms = ((ns + b.fraction) / 1000000u64).to_i64()
+    b.fraction = (ns + b.fraction) % 1000000u64
+    if ms >= b.remaining { b.size = b.target; b.remaining = 0i64 }
+    else {
+        b.size += (b.target - b.size) * ms.to_f64() / b.remaining.to_f64()
+        b.remaining -= ms
+    }
+    b.changed = true
+}
+
+/// @derived net/minecraft/world/level/border/WorldBorder.getDistanceToBorder
+fn WorldBorder.distance(b: WorldBorder, x: f64, z: f64) -> f64 {
+    let field = b.size * 0.5 - std.num.max(std.f64.abs(x - b.x), std.f64.abs(z - b.z))
+    std.num.min(field, BORDER_EDGE - std.num.max(std.f64.abs(x), std.f64.abs(z)))
+}
+
+/// The collision shape covers the blocks beyond the border. Travel back in from
+/// outside is possible, and moving parallel to a touched edge is unaffected.
+/// @derived net/minecraft/world/level/border/WorldBorder$StaticBorderExtent.updateBox
+priv fn within_border(b: WorldBorder, body: Box, by: [f64; 3]) -> [f64; 3] {
+    let delta = by
+    for axis in [0u64, 2u64] {
+        if by[axis] == 0.0 { continue }
+        let center = if axis == 0u64 { b.x } else { b.z }
+        let low = std.num.max(0.0 - BORDER_EDGE, (center - b.size * 0.5).floor())
+        let high = std.num.min(BORDER_EDGE, 0.0 - (0.0 - center - b.size * 0.5).floor())
+        if body.lo[axis] >= low && body.hi[axis] <= high {
+            delta[axis] = std.num.clamp(by[axis], low - body.lo[axis], high - body.hi[axis])
+        }
+    }
+    delta
+}
+
+/// @derived net/minecraft/world/level/border/WorldBorder$Settings.read
+fn WorldBorder.read(data: anvil.NbtCompound) -> WorldBorder {
+    let size = pd_float(data, "BorderSize") ?? BORDER_MAX
+    let time = std.num.max(0i64, pd_int(data, "BorderSizeLerpTime") ?? 0i64)
+    WorldBorder {
+        x: pd_float(data, "BorderCenterX") ?? 0.0, z: pd_float(data, "BorderCenterZ") ?? 0.0, size,
+        target: if time > 0i64 { pd_float(data, "BorderSizeLerpTarget") ?? size } else { size }, remaining: time,
+        damage: pd_float(data, "BorderDamagePerBlock") ?? 0.2, buffer: pd_float(data, "BorderSafeZone") ?? 5.0,
+        warning: (pd_float(data, "BorderWarningBlocks") ?? 5.0).to_i32(), seconds: (pd_float(data, "BorderWarningTime") ?? 15.0).to_i32(),
+    }
+}
+
+/// @derived net/minecraft/world/level/border/WorldBorder$Settings.write
+fn WorldBorder.save(b: WorldBorder, mut data: anvil.NbtCompound) {
+    data.set("BorderCenterX", anvil.NbtTag.Double { v: b.x })
+    data.set("BorderCenterZ", anvil.NbtTag.Double { v: b.z })
+    data.set("BorderSize", anvil.NbtTag.Double { v: b.size })
+    data.set("BorderSizeLerpTarget", anvil.NbtTag.Double { v: b.target })
+    data.set("BorderSizeLerpTime", anvil.NbtTag.Long { v: b.remaining })
+    data.set("BorderDamagePerBlock", anvil.NbtTag.Double { v: b.damage })
+    data.set("BorderSafeZone", anvil.NbtTag.Double { v: b.buffer })
+    data.set("BorderWarningBlocks", anvil.NbtTag.Double { v: b.warning.to_f64() })
+    data.set("BorderWarningTime", anvil.NbtTag.Double { v: b.seconds.to_f64() })
+}
+
+/// @derived net/minecraft/network/VarLong.write
+fn write_varlong(mut buf: std.bytes.Bytes, value: i64) {
+    let v = value.to_u64()
+    while v >= 128u64 {
+        buf.push_byte((v & 127u64).to_u8() | 128u8)
+        v >>= 7u64
+    }
+    buf.push_byte(v.to_u8())
+}
+
+priv fn hundredths(v: f64) -> str {
+    let n = (std.f64.abs(v) * 100.0 + 0.5).to_u64()
+    let tail = "${100u64 + n % 100u64}"
+    "${if v < 0.0 { "-" } else { "" }}${n / 100u64}.${tail[1u64..3u64]}"
+}
+
+priv fn border_number(n: f64) -> str {
+    if std.f64.abs(n) < 10000000.0 { return java_float(n) }
+    let exponent = 0i32
+    let mantissa = n
+    while std.f64.abs(mantissa) >= 10.0 && exponent < 309 { mantissa /= 10.0; exponent += 1 }
+    "${java_float(mantissa)}E$exponent"
+}
+
+/// @derived net/minecraft/server/commands/WorldBorderCommand
+priv fn border_command(asker: Asker, words: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let line = std.text.join(words.to_vec(), " ")
+    if words.len() < 2u64 { return unfinished_command(line) }
+    let action = words[1]
+    let b = host.border
+    let out = std.bytes.Bytes.new()
+    let message = ""
+    let packet = 0i32
+    let result = 0i32
+    if action == "get" && words.len() == 2u64 {
+        let size = (b.size + 0.5).to_i32()
+        host.command_value = .Some(size)
+        return worded("commands.worldborder.get", ["$size"])
+    } else if (action == "add" || action == "set") && (words.len() == 3u64 || words.len() == 4u64) {
+        let .Ok(n) = try std.num.parse_f64(words[2]) else { return unknown_command(line) }
+        if !(n >= 0.0 - BORDER_MAX && n <= BORDER_MAX) {
+            let low = n < 0.0
+            return argument_failure("worldborder $action ", joined(words, 2u64), if low { "argument.double.low" } else { "argument.double.big" }, [if low { "-5.9999968E7" } else { "5.9999968E7" }, border_number(n)])
+        }
+        let seconds = if words.len() == 4u64 {
+            let t = std.num.parse_i64(words[3]) catch { _ => return unknown_command(line) }
+            if t < 0i64 || t > 2147483647i64 { return unknown_command(line) }
+            t
+        } else { 0i64 }
+        host.command_value = .Some(0)
+        let target = if action == "set" { n } else { b.size + n }
+        if target == b.size { return refused("commands.worldborder.set.failed.nochange", []) }
+        if target < 1.0 { return refused("commands.worldborder.set.failed.small", []) }
+        if target > BORDER_MAX { return refused("commands.worldborder.set.failed.big", ["5.9999968E7"]) }
+        let time = seconds * 1000i64 + (if action == "add" { b.remaining } else { 0i64 })
+        result = (target - b.size).to_i32()
+        b.remaining = time
+        b.fraction = 0u64
+        b.target = target
+        if time > 0i64 {
+            let way = if target < b.size { "shrink" } else { "grow" }
+            message = worded("commands.worldborder.set.$way", [tick_decimal(target), "${time / 1000i64}"])
+            packet = 0x4e
+            write_f64_be(mut out, b.size)
+            write_f64_be(mut out, target)
+            write_varlong(mut out, time)
+        } else {
+            b.size = target
+            message = worded("commands.worldborder.set.immediate", [tick_decimal(target)])
+            packet = 0x4f
+            write_f64_be(mut out, target)
+        }
+    } else if action == "center" && words.len() == 4u64 {
+        let (.Some(cx), .Some(cz)) = (coordinate(words[2], asker.x, true), coordinate(words[3], asker.z, true)) else { return unknown_command(line) }
+        let x = cx.to_f32().to_f64()
+        let z = cz.to_f32().to_f64()
+        host.command_value = .Some(0)
+        if x == b.x && z == b.z { return refused("commands.worldborder.center.failed", []) }
+        if !(std.f64.abs(x) <= BORDER_EDGE && std.f64.abs(z) <= BORDER_EDGE) { return refused("commands.worldborder.set.failed.far", ["2.9999984E7"]) }
+        b.x = x
+        b.z = z
+        packet = 0x4d
+        write_f64_be(mut out, x)
+        write_f64_be(mut out, z)
+        message = worded("commands.worldborder.center.success", [hundredths(x), hundredths(z)])
+    } else if (action == "warning" || action == "damage") && words.len() == 4u64 {
+        let key = words[2]
+        let base = "commands.worldborder.$action.$key"
+        if action == "warning" {
+            let n = std.num.parse_i64(words[3]) catch { _ => return unknown_command(line) }
+            if n < 0i64 { return argument_failure("worldborder warning $key ", words[3], "argument.integer.low", ["0", "$n"]) }
+            if n > 2147483647i64 || key != "time" && key != "distance" { return unknown_command(line) }
+            host.command_value = .Some(0)
+            result = n.to_i32()
+            if result == (if key == "time" { b.seconds } else { b.warning }) { return refused("$base.failed", []) }
+            if key == "time" { b.seconds = result; packet = 0x50 } else { b.warning = result; packet = 0x51 }
+            write_varint(mut out, result)
+            message = worded("$base.success", ["$n"])
+        } else {
+            let .Ok(n) = try std.num.parse_f64(words[3]) else { return unknown_command(line) }
+            if n < 0.0 { return argument_failure("worldborder damage $key ", words[3], "argument.float.low", ["0.0", java_float(n)]) }
+            if !(n <= 3.4028234663852886e38) || key != "amount" && key != "buffer" { return unknown_command(line) }
+            let value = n.to_f32().to_f64()
+            host.command_value = .Some(0)
+            if value == (if key == "amount" { b.damage } else { b.buffer }) { return refused("$base.failed", []) }
+            if key == "amount" { b.damage = value } else { b.buffer = value }
+            result = std.num.min(value, 2147483647.0).to_i32()
+            message = worded("$base.success", [hundredths(value)])
+        }
+    } else { return unknown_command(line) }
+    b.changed = true
+    host.border = b
+    if packet != 0 { broadcast_to_all_play(mut slots, packet, out.view_of()) }
+    host.command_value = .Some(result)
+    message
+}

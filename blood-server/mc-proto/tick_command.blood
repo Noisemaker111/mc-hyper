@@ -5,6 +5,11 @@ namespace mc_proto
 
 /// @derived net/minecraft/world/TickRateManager
 pub struct TickRate {
+    pub hz: f32 = 20.0f32
+    pub sprint: i32 = 0
+    was_frozen: bool = false
+    work: [u64; 100] = [0u64; 100]
+    average: f64 = 0.0
     pub frozen: bool
     /// Ticks still to run while frozen.
     pub steps: i32
@@ -25,7 +30,7 @@ pub fn TickRate.next(mut rate: TickRate) -> bool {
 /// @derived net/minecraft/network/protocol/game/ClientboundTickingStatePacket.write
 pub fn encode_ticking_state(rate: TickRate) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(5u64)
-    write_f32_be(mut out, 20.0f32)
+    write_f32_be(mut out, rate.hz)
     write_bool(mut out, rate.frozen)
     std.bytes.Bytes.into_vec(move out)
 }
@@ -37,30 +42,94 @@ pub fn encode_ticking_step(rate: TickRate) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// `/tick freeze|unfreeze|step [ticks]|step stop`. Another rate and sprinting are not offered.
-///
+/// Sprinting skips the wait between ticks. Freeze is restored when the sprint ends.
+/// @derived net/minecraft/server/ServerTickRateManager.finishTickSprint
+fn finish_sprint(mut rate: TickRate, mut slots: Vec<SessionSlot>) {
+    rate.sprint = 0
+    rate.frozen = rate.was_frozen
+    broadcast_to_all_play(mut slots, S2C_TICKING_STATE, encode_ticking_state(rate).view_of())
+}
+
+fn TickRate.period(rate: TickRate) -> u64 { (1000000000.0 / rate.hz.to_f64()).to_u64() }
+
+priv fn tick_decimal(n: f64) -> str {
+    let value = (n * 10.0 + 0.5).to_u64()
+    "${value / 10u64}.${value % 10u64}"
+}
+
+/// @derived net/minecraft/server/commands/TickCommand.tickQuery
+priv fn tick_query(rate: TickRate) -> str {
+    let samples = rate.work.to_vec()
+    samples.sort()
+    let average = tick_decimal(rate.average / 1000000.0)
+    let hz = tick_decimal(rate.hz.to_f64())
+    let sprinting = rate.sprint > 0
+    let state = if sprinting { "sprinting" } else if rate.frozen { "frozen" } else if rate.average > rate.period().to_f64() { "lagging" } else { "running" }
+    let status = worded("commands.tick.status.$state", [])
+    let speed = if sprinting { worded("commands.tick.query.rate.sprinting", [hz, average]) } else {
+        worded("commands.tick.query.rate.running", [hz, average, tick_decimal(rate.period().to_f64() / 1000000.0)])
+    }
+    let values: Vec<str> = []
+    for i in [50u64, 95u64, 99u64] { values.push(tick_decimal(samples[i].to_f64() / 1000000.0)) }
+    values.push("${samples.len()}")
+    also(also(status, speed), worded("commands.tick.query.percentiles", values.view_of()))
+}
+
 /// @derived net/minecraft/server/commands/TickCommand.register
 pub fn tick_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
-    let what: str = if tokens.len() > 1u64 { tokens[1u64].clone() } else { "" }
-    if what == "freeze" || what == "unfreeze" {
+    let what = if tokens.len() > 1u64 { tokens[1].clone() } else { "" }
+    if what == "query" && tokens.len() == 2u64 {
+        host.command_value = .Some(host.tick_rate.hz.to_i32())
+        return tick_query(host.tick_rate)
+    }
+    if what == "rate" && tokens.len() == 3u64 {
+        let .Ok(hz) = try std.num.parse_f64(tokens[2]) else { return argument_failure("tick rate ", tokens[2], "parsing.float.expected", []) }
+        if !(hz >= 1.0 && hz <= 10000.0) {
+            let low = hz < 1.0
+            return argument_failure("tick rate ", tokens[2], if low { "argument.float.low" } else { "argument.float.big" }, [if low { "1.0" } else { "10000.0" }, java_float(hz)])
+        }
+        host.tick_rate.hz = hz.to_f32()
+        host.command_value = .Some(hz.to_i32())
+        broadcast_to_all_play(mut slots, S2C_TICKING_STATE, encode_ticking_state(host.tick_rate).view_of())
+        return worded("commands.tick.rate.success", [tick_decimal(hz)])
+    }
+    if (what == "freeze" || what == "unfreeze") && tokens.len() == 2u64 {
+        if host.tick_rate.sprint > 0 { finish_sprint(mut host.tick_rate, mut slots) }
         host.tick_rate.frozen = what == "freeze"
-        if host.tick_rate.steps > 0i32 {
-            host.tick_rate.steps = 0i32
+        host.command_value = .Some(if host.tick_rate.frozen { 1 } else { 0 })
+        if host.tick_rate.steps > 0 {
+            host.tick_rate.steps = 0
             broadcast_to_all_play(mut slots, S2C_TICKING_STEP, encode_ticking_step(host.tick_rate).view_of())
         }
         broadcast_to_all_play(mut slots, S2C_TICKING_STATE, encode_ticking_state(host.tick_rate).view_of())
-        return if host.tick_rate.frozen { worded("commands.tick.status.frozen", []) } else { worded("commands.tick.status.running", []) }
+        return worded(if host.tick_rate.frozen { "commands.tick.status.frozen" } else { "commands.tick.status.running" }, [])
     }
-    if what != "step" { return "Usage: /tick <freeze|unfreeze|step [ticks]|step stop>" }
-    if tokens.len() > 2u64 && tokens[2u64] == "stop" {
-        if host.tick_rate.steps == 0i32 { return worded("commands.tick.step.stop.fail", []) }
-        host.tick_rate.steps = 0i32
-        broadcast_to_all_play(mut slots, S2C_TICKING_STEP, encode_ticking_step(host.tick_rate).view_of())
-        return worded("commands.tick.step.stop.success", [])
+    if what != "step" && what != "sprint" || tokens.len() > 3u64 { return unknown_command(std.text.join(tokens.to_vec(), " ")) }
+    if what == "sprint" && tokens.len() < 3u64 { return unfinished_command("tick sprint") }
+    let given = if tokens.len() == 3u64 { tokens[2].clone() } else { "1" }
+    if given == "stop" {
+        let active = if what == "step" { host.tick_rate.steps > 0 } else { host.tick_rate.sprint > 0 }
+        host.command_value = .Some(if active { 1 } else { 0 })
+        if !active { return worded("commands.tick.$what.stop.fail", []) }
+        if what == "sprint" { finish_sprint(mut host.tick_rate, mut slots) }
+        else {
+            host.tick_rate.steps = 0
+            broadcast_to_all_play(mut slots, S2C_TICKING_STEP, encode_ticking_step(host.tick_rate).view_of())
+        }
+        return worded("commands.tick.$what.stop.success", [])
     }
-    let given: str = if tokens.len() > 2u64 { tokens[2u64].clone() } else { "1" }
-    let .Some(ticks) = parse_time_argument(given) else { return "Invalid time '$given'" }
-    if !host.tick_rate.frozen { return worded("commands.tick.step.fail", []) }
+    let .Some(ticks) = parse_time_argument(given) else { return argument_failure("tick $what ", given, "parsing.float.expected", []) }
+    if ticks == 0 { return argument_failure("tick $what $given", "", "argument.time.tick_count_too_low", ["1", "0"]) }
+    host.command_value = .Some(1)
+    if what == "sprint" {
+        let replacing = host.tick_rate.sprint > 0
+        if !replacing { host.tick_rate.was_frozen = host.tick_rate.frozen }
+        host.tick_rate.sprint = ticks
+        host.tick_rate.frozen = false
+        broadcast_to_all_play(mut slots, S2C_TICKING_STATE, encode_ticking_state(host.tick_rate).view_of())
+        return worded(if replacing { "commands.tick.sprint.stop.success" } else { "commands.tick.status.sprinting" }, [])
+    }
+    if !host.tick_rate.frozen { host.command_value = .Some(0); return worded("commands.tick.step.fail", []) }
     host.tick_rate.steps = ticks
     broadcast_to_all_play(mut slots, S2C_TICKING_STEP, encode_ticking_step(host.tick_rate).view_of())
     worded("commands.tick.step.success", ["$ticks"])
