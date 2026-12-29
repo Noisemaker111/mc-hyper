@@ -67,6 +67,18 @@ priv const PANDA_SIT: u8 = 86u8
 priv const PANDA_ROLL: u8 = 87u8
 priv const FOX_ITEMS: u8 = 88u8
 priv const FOX_BERRIES: u8 = 89u8
+priv const CROSSBOW_ATTACK: u8 = 90u8
+priv const SHULKER_ATTACK: u8 = 91u8
+priv const SHULKER_PEEK: u8 = 92u8
+priv const VEX_CHARGE: u8 = 93u8
+priv const PHANTOM_ATTACK: u8 = 94u8
+priv const TURTLE_EGG: u8 = 95u8
+priv const TURTLE_WATER: u8 = 96u8
+priv const TURTLE_HOME: u8 = 97u8
+priv const TURTLE_TRAVEL: u8 = 98u8
+priv const RABBIT_GARDEN: u8 = 99u8
+priv const STRIDER_LAVA: u8 = 100u8
+priv const PUFFER_PUFF: u8 = 101u8
 
 priv fn approach_goal(class: str) -> u8 {
     match class {
@@ -136,6 +148,18 @@ priv fn approach_goal(class: str) -> u8 {
         "Panda$$PandaRollGoal" => PANDA_ROLL,
         "Fox$$FoxSearchForItemsGoal" => FOX_ITEMS,
         "Fox$$FoxEatBerriesGoal" => FOX_BERRIES,
+        "RangedCrossbowAttackGoal" => CROSSBOW_ATTACK,
+        "Shulker$$ShulkerAttackGoal" => SHULKER_ATTACK,
+        "Shulker$$ShulkerPeekGoal" => SHULKER_PEEK,
+        "Vex$$VexChargeAttackGoal" => VEX_CHARGE,
+        "Phantom$$PhantomAttackStrategyGoal" | "Phantom$$PhantomSweepAttackGoal" => PHANTOM_ATTACK,
+        "Turtle$$TurtleLayEggGoal" => TURTLE_EGG,
+        "Turtle$$TurtleGoToWaterGoal" => TURTLE_WATER,
+        "Turtle$$TurtleGoHomeGoal" => TURTLE_HOME,
+        "Turtle$$TurtleTravelGoal" => TURTLE_TRAVEL,
+        "Rabbit$$RaidGardenGoal" => RABBIT_GARDEN,
+        "Strider$$StriderGoToLavaGoal" => STRIDER_LAVA,
+        "Pufferfish$$PufferfishPuffGoal" => PUFFER_PUFF,
         _ => raider_goal(class),
     }
 }
@@ -587,6 +611,41 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     if g.sort == FOX_BERRIES {
         return false
     }
+    if g.sort == CROSSBOW_ATTACK {
+        if m.target == 0 || sighted_again(slots, host, m.target).is_none() { return false }
+        return is_crossbow(read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books))
+    }
+    if g.sort == SHULKER_ATTACK {
+        return host.rules.difficulty != DIFFICULTY_PEACEFUL && m.target != 0 && sighted_again(slots, host, m.target).is_some()
+    }
+    if g.sort == SHULKER_PEEK {
+        if m.target != 0 { return false }
+        return false
+    }
+    if g.sort == VEX_CHARGE || g.sort == PHANTOM_ATTACK {
+        return m.target != 0 && sighted_again(slots, host, m.target).is_some()
+    }
+    if g.sort == TURTLE_EGG {
+        return has_tag(host, mi, "HasEgg")
+    }
+    if g.sort == TURTLE_WATER {
+        if host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || has_tag(host, mi, "HasEgg") { return false }
+        return water_near(host, mi, 5).is_some()
+    }
+    if g.sort == TURTLE_HOME || g.sort == TURTLE_TRAVEL {
+        return false
+    }
+    if g.sort == RABBIT_GARDEN {
+        if !host.rules.is_on("mobGriefing") { return false }
+        return false
+    }
+    if g.sort == STRIDER_LAVA {
+        if mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0 { return false }
+        return false
+    }
+    if g.sort == PUFFER_PUFF {
+        return false
+    }
     if g.sort == CLIMB_SNOW { return climbs_snow(host, mi) }
     if g.sort == BUCK {
         let rider = rider_id(slots, host, m.id)
@@ -814,7 +873,7 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         }
         return
     }
-    if g.sort == MOVE_VILLAGE || g.sort == SHOULDER || g.sort == CAT_RELAX || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT || g.sort == PANDA_BREED || g.sort == PANDA_AVOID || g.sort == PANDA_LIE || g.sort == PANDA_SNEEZE || g.sort == BEE_HIVE || g.sort == BEE_FLOWER || g.sort == WITHER_IDLE || g.sort == TRIDENT || g.sort == DROWNED_BEACH || g.sort == DROWNED_SWIM_UP || g.sort == CAST_SPELL || g.sort == WOLOLO || g.sort == BLINDNESS_SPELL || g.sort == TRADE_PLAYER || g.sort == SWIM_PLAYER || g.sort == ENDERMAN_LEAVE || g.sort == FOX_FACEPLANT || g.sort == FOX_STALK || g.sort == FOX_POUNCE || g.sort == FOX_SLEEP || g.sort == SILVERFISH_WAKE || g.sort == BREAK_DOOR || g.sort == OPEN_DOOR || g.sort == MOVE_TARGET || g.sort == EVOKER_SPELL || g.sort == GUARDIAN_BEAM || g.sort == BLAZE_ATTACK || g.sort == GHAST_FIREBALL || g.sort == BOW_ATTACK || g.sort == ENDERMAN_FREEZE || g.sort == DOLPHIN_TREASURE || g.sort == DOLPHIN_PLAY || g.sort == BEE_POLLINATE || g.sort == BEE_HIVE_GO || g.sort == BEE_CROP || g.sort == TRADER_WANDER || g.sort == PANDA_SIT || g.sort == PANDA_ROLL || g.sort == FOX_ITEMS || g.sort == FOX_BERRIES { return }
+    if g.sort == MOVE_VILLAGE || g.sort == SHOULDER || g.sort == CAT_RELAX || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT || g.sort == PANDA_BREED || g.sort == PANDA_AVOID || g.sort == PANDA_LIE || g.sort == PANDA_SNEEZE || g.sort == BEE_HIVE || g.sort == BEE_FLOWER || g.sort == WITHER_IDLE || g.sort == TRIDENT || g.sort == DROWNED_BEACH || g.sort == DROWNED_SWIM_UP || g.sort == CAST_SPELL || g.sort == WOLOLO || g.sort == BLINDNESS_SPELL || g.sort == TRADE_PLAYER || g.sort == SWIM_PLAYER || g.sort == ENDERMAN_LEAVE || g.sort == FOX_FACEPLANT || g.sort == FOX_STALK || g.sort == FOX_POUNCE || g.sort == FOX_SLEEP || g.sort == SILVERFISH_WAKE || g.sort == BREAK_DOOR || g.sort == OPEN_DOOR || g.sort == MOVE_TARGET || g.sort == EVOKER_SPELL || g.sort == GUARDIAN_BEAM || g.sort == BLAZE_ATTACK || g.sort == GHAST_FIREBALL || g.sort == BOW_ATTACK || g.sort == ENDERMAN_FREEZE || g.sort == DOLPHIN_TREASURE || g.sort == DOLPHIN_PLAY || g.sort == BEE_POLLINATE || g.sort == BEE_HIVE_GO || g.sort == BEE_CROP || g.sort == TRADER_WANDER || g.sort == PANDA_SIT || g.sort == PANDA_ROLL || g.sort == FOX_ITEMS || g.sort == FOX_BERRIES || g.sort == CROSSBOW_ATTACK || g.sort == SHULKER_ATTACK || g.sort == SHULKER_PEEK || g.sort == VEX_CHARGE || g.sort == PHANTOM_ATTACK || g.sort == TURTLE_EGG || g.sort == TURTLE_WATER || g.sort == TURTLE_HOME || g.sort == TURTLE_TRAVEL || g.sort == RABBIT_GARDEN || g.sort == STRIDER_LAVA || g.sort == PUFFER_PUFF { return }
     if g.sort == CLIMB_SNOW { m.swim_jump = true; return }
     if g.sort == BUCK {
         if mob_roll(mut host, mi, 25) == 0 { m.bucking = g.seen }

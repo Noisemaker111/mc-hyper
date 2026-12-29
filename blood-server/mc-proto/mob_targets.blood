@@ -77,6 +77,10 @@ priv fn target_variant(class: str) -> u8 {
         "Vex$$VexCopyOwnerTargetGoal" => 19u8,
         "Fox$$DefendTrustedTargetGoal" => 20u8,
         "Vindicator$$VindicatorJohnnyAttackGoal" => 21u8,
+        "TraderLlama$$TraderLlamaDefendWanderingTraderGoal" => 22u8,
+        "Phantom$$PhantomAttackPlayerTargetGoal" => 23u8,
+        "NearestHealableRaiderTargetGoal" => 24u8,
+        "EnderMan$$EndermanLookForPlayerGoal" => 25u8,
         _ => 0u8,
     }
 }
@@ -100,6 +104,10 @@ pub fn aim_of(kind: str, priority: i32, class: str, told: str) -> Option<Aim> {
         return .Some(Aim { sort: AIM_COPY_OWNER, priority, variant })
     } else if class == "Fox$$DefendTrustedTargetGoal" {
         return .Some(Aim { sort: AIM_FOX_TRUSTED, priority, variant })
+    } else if class == "TraderLlama$$TraderLlamaDefendWanderingTraderGoal" {
+        return .Some(Aim { sort: AIM_OWNER_HURT_BY, priority, variant })
+    } else if class == "Phantom$$PhantomAttackPlayerTargetGoal" {
+        return .Some(Aim { sort: AIM_NEAREST, priority, variant, whom: WHOM_PLAYER, interval: 10 })
     } else if class.ends_with("HurtByTargetGoal") || class.ends_with("HurtByOtherGoal") { AIM_HURT_BY } else { AIM_NEAREST }
     if words.len() < 5u64 { return .None }
     let aim = Aim { sort, priority, variant, must_see: words[0u64] == "1", unseen_memory: aim_number(words[2u64]) }
@@ -286,6 +294,8 @@ priv fn aim_begins(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut 
         if aim_is(aim, "Spider$$SpiderTargetGoal") && overworld_sky_light_for_time(host.day_time) >= 12u8 && floor_f64_i32(mv.y[mi]) >= host.surface_y_at(floor_f64_i32(mv.x[mi]), floor_f64_i32(mv.z[mi])) { return false }
         if aim_is(aim, "PolarBear$$PolarBearAttackPlayersGoal") && mv.age[mi] < 0 { return false }
         if aim_is(aim, "Vindicator$$VindicatorJohnnyAttackGoal") && !has_tag(host, mi, "Johnny") { return false }
+        if aim_is(aim, "NearestHealableRaiderTargetGoal") && raid_of(host, mi).is_none() { return false }
+        if aim_is(aim, "EnderMan$$EndermanLookForPlayerGoal") { return false }
         if aim.interval > 0 && java_next_int(mut dice, aim.interval) != 0 { return false }
         aim.found = nearest_prey(slots, mut host, aim, mi, eyes)
         if aim.found != 0 && aim_is(aim, "PolarBear$$PolarBearAttackPlayersGoal") {
