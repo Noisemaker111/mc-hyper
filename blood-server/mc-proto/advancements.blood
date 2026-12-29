@@ -11,6 +11,7 @@ namespace mc_proto
 pub struct Criterion {
     pub name: str
     pub trigger: str
+    recipe: str = ""
     /// Whether it asks anything beyond that the trigger went off.
     pub asks: bool
     /// Whether it asks which structure the player is in, which is looked up only for those that do.
@@ -56,6 +57,7 @@ pub struct AdvancementBook {
     pub all: Vec<Advancement> = []
     pub places: Map<str, u64> = Map.new()
     /// Every criterion a trigger may meet: the advancement, and which of its criteria.
+    by_recipe: Map<str, Vec<(u64, u64)>> = Map.new()
     pub by_trigger: Map<str, Vec<(u64, u64)>> = Map.new()
 }
 
@@ -160,7 +162,8 @@ priv fn read_advancement(data: LootData, id: str, raw: [u8], mut books: BookStor
         let want = one.value.opt_field("conditions")?
         let any_of: Vec<i32> = if trigger == "inventory_changed" && want is .Some(w) { plain_items(data, w)? } else { [] }
         let asks_structure: bool = if want is .Some(w) && (try std.text.from_utf8_slice(w.raw()?)) is .Ok(words) { words.contains("\"structures\"") } else { false }
-        criteria.push(Criterion { name: one.key_str()?, trigger, asks: want.is_some(), asks_structure, any_of: move any_of })
+        let recipe = if trigger == "recipe_unlocked" && want is .Some(w) { w.str_or("recipe", "")? } else { "" }
+        criteria.push(Criterion { name: one.key_str()?, trigger, recipe, asks: want.is_some(), asks_structure, any_of: move any_of })
     }
     let needs: Vec<Vec<str>> = []
     if c.opt_field("requirements")? is .Some(groups) {
@@ -231,6 +234,13 @@ pub fn AdvancementBook.read(mut data: LootData, mut books: BookStore) -> Advance
         if !parents[i].is_empty() && book.all[i].parent.is_none() { continue }
         for c in 0u64..book.all[i].criteria.len() {
             let trigger: str = book.all[i].criteria[c].trigger.clone()
+            let recipe = book.all[i].criteria[c].recipe
+            if trigger == "recipe_unlocked" {
+                let key = if recipe.is_empty() { "" } else { full_id(recipe) }
+                let matches = book.by_recipe.lookup(key) ?? []
+                matches.push((i, c))
+                book.by_recipe.insert(key, move matches)
+            }
             let list = book.by_trigger.lookup(trigger) ?? []
             list.push((i, c))
             book.by_trigger.insert(move trigger, move list)
@@ -300,38 +310,58 @@ pub fn step_advancements(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs
         note_carried(mut slots[si].conn, host.books)
         did(mut slots[si].conn, Feat { trigger: "tick" })
         if (host.world_age + si.to_i64()) % PLACE_EVERY == 0i64 { did(mut slots[si].conn, Feat { trigger: "location" }) }
-        // Seen once a tick, and only if anything is asked; the same for the structures round them.
-        let player: Vec<Seen> = []
-        let placed: bool = false
-        let earned: bool = false
-        // What is finished can unlock recipes, which is a feat of its own.
-        while slots[si].conn.feats.len() > 0u64 {
-            for feat in std.mem.take(mut slots[si].conn.feats).view_of() {
-                let open: Vec<(u64, u64)> = []
-                let .Some(list) = host.advancements.by_trigger.get_view(feat.trigger) else { continue }
-                for (ai, ci) in list.view_of() {
-                    if slots[si].conn.progress_places.lookup(host.advancements.all[ai].id) is .Some(at) {
-                        let p = slots[si].conn.progress[at]
-                        if p.done || has_met(p, host.advancements.all[ai].criteria[ci].name) { continue }
-                    }
-                    open.push((ai, ci))
-                }
-                if open.is_empty() { continue }
-                if player.is_empty() { player.push(see_player(slots[si].conn, mut host)) }
-                let asked: bool = for (ai, ci) in open.view_of() { if host.advancements.all[ai].criteria[ci].asks_structure { break true } } else { false }
-                if asked && !placed {
-                    placed = true
-                    player[0u64].spot.structures = structures_round(mut slots[si].conn, mut host)
-                }
-                for (ai, ci) in open.view_of() {
-                    if criterion_met(host.advancements, mut host.loot, ai, ci, feat, player[0u64], mut host.dice) && award(mut slots, si, mut host, ai, ci) { earned = true }
-                }
-            }
-        }
-        // Every advancement gives experience, if only none, and what it comes to is told.
-        if earned { slots[si].conn.xp_untold = true }
+        judge_feats(mut slots, si, mut host, 0u64)
         tell_advancements(mut slots[si].conn, host)
     }
+}
+
+priv fn outstanding(conn: ConnState, book: AdvancementBook, matches: [(u64, u64)], mut open: Vec<(u64, u64)>) {
+    for (ai, ci) in matches {
+        if conn.progress_places.lookup(book.all[ai].id) is .Some(at) {
+            let p = conn.progress[at]
+            if p.done || has_met(p, book.all[ai].criteria[ci].name) { continue }
+        }
+        open.push((ai, ci))
+    }
+}
+
+/// Recipe commands can unlock more recipes before the next tick. Leave previously
+/// queued movement, inventory and other events for their normal turn.
+/// @derived net/minecraft/advancements/critereon/RecipeUnlockedTrigger.trigger
+priv fn judge_feats(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, first: u64) needs { std.sys.Fs } {
+    // Seen once per batch, and only if anything is asked; the same for the structures round them.
+    let player: Vec<Seen> = []
+    let placed: bool = false
+    let earned: bool = false
+    // What is finished can unlock recipes, which is a feat of its own.
+    while slots[si].conn.feats.len() > first {
+        let batch = std.mem.take(mut slots[si].conn.feats)
+        for n in 0u64..first { slots[si].conn.feats.push(batch[n].clone()) }
+        for feat in batch[first..batch.len()] {
+            let open: Vec<(u64, u64)> = []
+            if feat.trigger == "recipe_unlocked" {
+                for key in ["", full_id(feat.about)] {
+                    if host.advancements.by_recipe.get_view(key) is .Some(pairs) {
+                        outstanding(slots[si].conn, host.advancements, pairs.view_of(), mut open)
+                    }
+                }
+            } else if host.advancements.by_trigger.get_view(feat.trigger) is .Some(pairs) {
+                outstanding(slots[si].conn, host.advancements, pairs.view_of(), mut open)
+            }
+            if open.is_empty() { continue }
+            if player.is_empty() { player.push(see_player(slots[si].conn, mut host)) }
+            let asked: bool = for (ai, ci) in open.view_of() { if host.advancements.all[ai].criteria[ci].asks_structure { break true } } else { false }
+            if asked && !placed {
+                placed = true
+                player[0u64].spot.structures = structures_round(mut slots[si].conn, mut host)
+            }
+            for (ai, ci) in open.view_of() {
+                if criterion_met(host.advancements, mut host.loot, ai, ci, feat, player[0u64], mut host.dice) && award(mut slots, si, mut host, ai, ci) { earned = true }
+            }
+        }
+    }
+    // Every advancement gives experience, if only none, and what it comes to is told.
+    if earned { slots[si].conn.xp_untold = true }
 }
 
 /// Notes each item that newly came to a player's hands.
@@ -359,11 +389,11 @@ priv fn note_carried(mut conn: ConnState, books: BookStore) {
 priv fn award(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, ai: u64, ci: u64) -> bool {
     let at: u64 = progress_at(mut slots[si].conn, host.advancements.all[ai].id)
     let name: str = host.advancements.all[ai].criteria[ci].name.clone()
-    if slots[si].conn.progress[at].done || has_met(slots[si].conn.progress[at], name) { return false }
+    if has_met(slots[si].conn.progress[at], name) { return false }
     slots[si].conn.progress[at].met.push((move name, stamp(host.wall_s)))
     slots[si].conn.progress_unsaved = true
     note_changed(mut slots[si].conn, ai, host.advancements.all.len())
-    if !needs_met(host.advancements.all[ai], slots[si].conn.progress[at]) { return false }
+    if slots[si].conn.progress[at].done || !needs_met(host.advancements.all[ai], slots[si].conn.progress[at]) { return false }
     slots[si].conn.progress[at].done = true
     slots[si].conn.advancements_told.finished = true
     give_points(mut slots[si].conn, host.advancements.all[ai].experience)

@@ -93,8 +93,8 @@ pub fn set_recipe_page(mut conn: ConnState, payload: [u8]) fails { WireError } {
 pub fn unlocked_recipes_tag(book: UnlockedRecipes) -> anvil.NbtTag {
     let c = anvil.NbtCompound.with_capacity(10u64)
     for i in 0u64..8u64 { c.push(PAGE_TAGS[i].clone(), nbt_flag(book.pages[i])) }
-    c.push("recipes", nbt_words(book.known.items_view()))
-    c.push("toBeDisplayed", nbt_words(book.fresh.items_view()))
+    c.push("recipes", nbt_words(recipe_ids(book.known.items_view()).view_of()))
+    c.push("toBeDisplayed", nbt_words(recipe_ids(book.fresh.items_view()).view_of()))
     anvil.NbtTag.Compound { compound: move c }
 }
 
@@ -118,4 +118,52 @@ pub fn read_unlocked_recipes(data: anvil.NbtCompound, book: RecipeBook) -> Unloc
         }
     }
     out
+}
+
+/// Resource locations are ASCII. Both a player's saved recipe sets and the
+/// advancement manager iterate hash buckets, preserving insertion order on ties.
+/// @derived net/minecraft/resources/ResourceLocation.hashCode
+/// @derived java/util/HashMap.hash
+priv fn resource_order(names: [str]) -> Vec<u64> {
+    let size = 16u64
+    while names.len() * 4u64 > size * 3u64 { size *= 2u64 }
+    let first: Vec<u64> = []
+    let next: Vec<u64> = []
+    for _ in 0u64..size { first.push(names.len()) }
+    for _ in names { next.push(names.len()) }
+    let at = names.len()
+    while at > 0u64 {
+        at -= 1u64
+        let name = names[at]
+        let hash = 0u64
+        let space = 0u64
+        for i in 0u64..name.len() {
+            if name.byte(i) == ':' {
+                space = hash
+                hash = 0u64
+            } else {
+                hash = (hash * 31u64 + name.byte(i).to_u64()) & 0xffff_ffffu64
+            }
+        }
+        hash = (space * 31u64 + hash) & 0xffff_ffffu64
+        let bucket = (hash ^ (hash >> 16u64)) & (size - 1u64)
+        next[at] = first[bucket]
+        first[bucket] = at
+    }
+    let order: Vec<u64> = []
+    for start in first.view_of() {
+        let index = start
+        while index < names.len() {
+            order.push(index)
+            index = next[index]
+        }
+    }
+    order
+}
+
+priv fn recipe_ids(names: [str]) -> Vec<str> {
+    if names.len() < 2u64 { return names.to_vec() }
+    let ids: Vec<str> = []
+    for i in resource_order(names).view_of() { ids.push(names[i].clone()) }
+    ids
 }

@@ -1,0 +1,175 @@
+/// Player progress changed by an operator or function, with the same rewards and
+/// recipe book updates as a criterion earned in play.
+namespace mc_proto
+
+/// @derived net/minecraft/server/commands/RecipeCommand
+priv fn recipes_for(targets: [u64], action: str, name: str, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs } {
+    let id = full_id(name)
+    if name != "*" && !host.books.recipes.names.contains(id) { return refused("recipe.notFound", [plain_name(id)]) }
+    let recipes: Vec<str> = if name == "*" { host.books.recipes.names.clone() } else { [id] }
+    if name == "*" { recipes.sort() }
+    let changed = 0u64
+    for si in targets {
+        if action == "give" {
+            let first = slots[si].conn.feats.len()
+            changed += unlock_recipes(mut slots[si].conn, recipes.view_of(), host.books.recipes)
+            if slots[si].conn.feats.len() > first && host.know_advancements() { judge_feats(mut slots, si, mut host, first) }
+        } else {
+            changed += lock_recipes(mut slots[si].conn, recipes.view_of())
+        }
+    }
+    if changed == 0u64 { return refused("commands.recipe.$action.failed", []) }
+    host.command_value = .Some(changed.to_i32())
+    told_each(slots, targets, "commands.recipe.$action.success", ["${recipes.len()}", "%"])
+}
+
+/// @derived net/minecraft/advancements/Advancement.name
+priv fn progress_title(a: Advancement) -> str {
+    let .Some(look) = a.look else { return a.id.clone() }
+    let title = match look.title {
+        .Compound { compound } => if compound.contains("translate") { worded(pd_str(compound, "translate"), []) } else { pd_str(compound, "text") },
+        .String { v } => v.clone(),
+        _ => a.id.clone(),
+    }
+    worded("chat.square_brackets", [title])
+}
+
+/// @derived net/minecraft/server/commands/AdvancementCommands.getAdvancements
+priv fn progress_selection(book: AdvancementBook, mode: str, root: u64) -> Vec<u64> {
+    let result: Vec<u64> = []
+    if mode == "everything" {
+        let names: Vec<str> = []
+        for a in book.all.view_of() { names.push(a.id.clone()) }
+        return resource_order(names.view_of())
+    }
+    if mode == "until" || mode == "through" {
+        let at = root
+        while book.all[at].parent is .Some(parent) {
+            if parent == root || result.contains(parent) { break }
+            result.push(parent)
+            at = parent
+        }
+    }
+    result.push(root)
+    if mode == "from" || mode == "through" {
+        let left: Vec<u64> = []
+        let at = root
+        loop {
+            let i = book.all[at].children.len()
+            while i > 0u64 {
+                i -= 1u64
+                left.push(book.all[at].children[i])
+            }
+            let .Ok(child) = try left.pop() else { break }
+            if result.contains(child) { break }
+            result.push(child)
+            at = child
+        }
+    }
+    result
+}
+
+/// A whole grant awards every missing criterion, including alternatives in the
+/// same requirement. Rewards fire only as the advancement first becomes complete.
+/// @derived net/minecraft/server/commands/AdvancementCommands$Action.perform
+priv fn change_progress(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, ai: u64, grant: bool, criterion: str) -> bool {
+    let at = slots[si].conn.progress_places.lookup(host.advancements.all[ai].id)
+    if !grant && at.is_none() { return false }
+    if grant && criterion.is_empty() && at is .Some(i) && slots[si].conn.progress[i].done { return false }
+    let changed = false
+    for ci in 0u64..host.advancements.all[ai].criteria.len() {
+        let name = host.advancements.all[ai].criteria[ci].name.clone()
+        if !criterion.is_empty() && name != criterion { continue }
+        if grant {
+            if at is .Some(i) && has_met(slots[si].conn.progress[i], name) { continue }
+            if award(mut slots, si, mut host, ai, ci) { slots[si].conn.xp_untold = true }
+            changed = true
+        } else if revoke(mut slots[si].conn, host.advancements, ai, name) {
+            changed = true
+        }
+    }
+    changed
+}
+
+/// @derived net/minecraft/server/commands/AdvancementCommands.perform
+/// @derived net/minecraft/server/commands/AdvancementCommands.performCriterion
+priv fn progress_command(asker: Asker, words: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs } {
+    let line = std.text.join(words.to_vec(), " ")
+    if words.len() < 4u64 { return unfinished_command(line) }
+    let recipe = words[0] == "recipe"
+    let action = words[1]
+    let mode = words[3]
+    if recipe {
+        if (action != "give" && action != "take") || words.len() != 4u64 { return unknown_command(line) }
+    } else {
+        if action != "grant" && action != "revoke" { return unknown_command(line) }
+        if mode == "everything" {
+            if words.len() != 4u64 { return unknown_command(line) }
+        } else {
+            if words.len() < 5u64 { return unfinished_command(line) }
+            if mode != "only" && (words.len() != 5u64 || mode != "from" && mode != "until" && mode != "through") { return unknown_command(line) }
+        }
+    }
+    if selects_nonplayers(words[2]) { return argument_failure("", line, "argument.player.entities", []) }
+    host.command_value = .Some(0)
+    let targets = match players_picked(slots, words[2], asker, host) { .Ok(t) => t, .Err(why) => return why }
+    if recipe { return recipes_for(targets.view_of(), action, mode, mut slots, mut host) }
+    if !host.know_advancements() { return cannot("No advancement data loaded") }
+    let root = if mode == "everything" { 0u64 } else {
+        let .Some(i) = host.advancements.places.lookup(full_id(words[4])) else { return refused("advancement.advancementNotFound", [plain_name(words[4])]) }
+        i
+    }
+    let selected = progress_selection(host.advancements, mode, root)
+    let criterion = if words.len() > 5u64 { joined(words, 5u64) } else { "" }
+    let args: Vec<str> = []
+    let kind = if selected.len() == 1u64 { "one" } else { "many" }
+    let title = if selected.len() == 1u64 { progress_title(host.advancements.all[selected[0]]) } else { "${selected.len()}" }
+    if !criterion.is_empty() {
+        let valid = for c in host.advancements.all[root].criteria.view_of() { if c.name == criterion { break true } } else { false }
+        if !valid { return refused("commands.advancement.criterionNotFound", [title, criterion]) }
+        kind = "criterion"
+        args.push(criterion.clone())
+    }
+    args.push(title)
+    args.push(if targets.len() == 1u64 { slots[targets[0]].conn.username.clone() } else { "${targets.len()}" })
+    let changed: i32 = 0
+    for si in targets.view_of() {
+        let first = slots[si].conn.feats.len()
+        for ai in selected.view_of() {
+            if change_progress(mut slots, si, mut host, ai, action == "grant", criterion) { changed += 1 }
+        }
+        if slots[si].conn.feats.len() > first { judge_feats(mut slots, si, mut host, first) }
+    }
+    let key = "commands.advancement.$action.$kind.to.${if targets.len() == 1u64 { "one" } else { "many" }}"
+    if changed == 0 { return refused("$key.failure", args.view_of()) }
+    host.command_value = .Some(changed)
+    worded("$key.success", args.view_of())
+}
+
+test "progress commands walk a tree, pay once and resolve recipe criteria before returning" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        small_tree(mut host)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.username = "Alex"
+        let cfg = ServerConfig.default()
+        let _ = execute_admin_command(.Some(0u64), "advancement grant @s through story/hunt", cfg, mut slots, mut host)
+        assert host.command_value == .Some(2)
+        assert slots[0].conn.xp_total == 50
+        let (again, _) = execute_admin_command(.Some(0u64), "advancement grant @s only story/hunt", cfg, mut slots, mut host)
+        assert is_refused(again) && slots[0].conn.xp_total == 50
+        let _ = execute_admin_command(.Some(0u64), "advancement revoke @s from story/root", cfg, mut slots, mut host)
+        assert host.command_value == .Some(2)
+        assert !done_with(slots[0].conn, "minecraft:story/root")
+        did(mut slots[0].conn, Feat { trigger: "tick" })
+        let _ = execute_admin_command(.Some(0u64), "recipe give @s oak_planks", cfg, mut slots, mut host)
+        assert done_with(slots[0].conn, "minecraft:recipes/oak_planks")
+        assert slots[0].conn.feats.len() == 1u64 && slots[0].conn.feats[0].trigger == "tick"
+        let _ = execute_admin_command(.Some(0u64), "recipe take @s *", cfg, mut slots, mut host)
+        assert host.command_value == .Some(1)
+        assert slots[0].conn.unlocked.known.len() == 0u64
+        host.release()
+    }
+}
