@@ -200,7 +200,11 @@ public final class Agent {
     public static byte[] transform(ClassLoader loader, String name, ProtectionDomain pd, byte[] bytes, Reads reads) {
         if (loader == null || name == null || bytes == null) return null;
         if (name.startsWith("java/") || name.startsWith("javax/") || name.startsWith("jdk/") || name.startsWith("sun/")
-            || name.startsWith("com/sun/") || name.startsWith("mchyper/")) return null;
+            || name.startsWith("com/sun/") || name.startsWith("mchyper/")
+            || name.startsWith("org/objectweb/asm/") || name.startsWith("org/spongepowered/asm/")
+            || name.startsWith("com/llamalad7/mixinextras/") || name.startsWith("org/apache/logging/")
+            || name.startsWith("org/slf4j/") || name.startsWith("com/google/gson/")
+            || name.startsWith("com/electronwill/nightconfig/")) return null;
         try {
             if (!dump.isEmpty() && (dump.contains(name) || dump.contains("all") || dump.contains("wanted") && wanted(name, bytes))) dumpClass(loader, name, bytes);
             boolean patching = mode.equals("patch");
