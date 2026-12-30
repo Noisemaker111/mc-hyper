@@ -1274,6 +1274,20 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
             out.insert("Motion.1", asked_number(mv.vy[mi]))
             out.insert("Motion.2", asked_number(mv.vz[mi]))
             out.insert("y", asked_number(mv.y[mi] - ASKED_Y.to_f64()))
+            asked_told(host, mi, mut out)
+            return out
+        } else if lives && keep_proj_gone && mv.health[mi] > 0.0f32 {
+            out.insert("removed", "discarded")
+            if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
+                if host.mech.mob_exposure[mi].fire_ticks != 0 || host.mech.mob_exposure[mi].doused { out.insert("Fire", "${host.mech.mob_exposure[mi].fire_ticks}") }
+                if host.mech.mob_exposure[mi].air != 300 { out.insert("Air", "${host.mech.mob_exposure[mi].air}") }
+            }
+            out.insert("Motion.0", asked_number(mv.vx[mi]))
+            out.insert("Motion.1", asked_number(mv.vy[mi]))
+            out.insert("Motion.2", asked_number(mv.vz[mi]))
+            out.insert("OnGround", "${mv.on_ground[mi]}")
+            out.insert("y", asked_number(mv.y[mi] - ASKED_Y.to_f64()))
+            asked_told(host, mi, mut out)
             return out
         } else {
             out.insert("removed", if discards { "discarded" } else { "killed" })
@@ -1319,12 +1333,79 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
         if what == 0 || what == 8 {
             said = if what == 8 { yes_no(raw[at] != 0u8) } else if raw[at] > 127u8 { "${raw[at].to_i32() - 256}" } else { "${raw[at]}" }
             at += 1u64
+        } else if what == 2 {
+            let vl: u64 = 0u64
+            let shift: u64 = 0u64
+            while at < raw.len() {
+                let bv: u8 = raw[at]
+                at += 1u64
+                vl |= (bv & 0x7Fu8).to_u64() << shift
+                if bv & 0x80u8 == 0u8 { break }
+                shift += 7u64
+            }
+            said = "${vl.to_i64()}"
+        } else if what == 3 {
+            if at + 4u64 > raw.len() { return }
+            said = asked_number(asked_f32(raw, at))
+            at += 4u64
         } else if what == 10 {
             let packed: u64 = 0u64
             for i in 0u64..8u64 { packed = (packed << 8u64) | raw[at + i].to_u64() }
             let p = unpack_block_pos_1211(packed)
             said = "${p.x - ASKED_X},${p.y - ASKED_Y},${p.z - ASKED_Z}"
             at += 8u64
+        } else if what == 11 {
+            if at >= raw.len() { return }
+            let present = raw[at] != 0u8
+            at += 1u64
+            if !present {
+                said = "none"
+            } else {
+                if at + 8u64 > raw.len() { return }
+                let packed: u64 = 0u64
+                for i in 0u64..8u64 { packed = (packed << 8u64) | raw[at + i].to_u64() }
+                let p = unpack_block_pos_1211(packed)
+                said = "${p.x - ASKED_X},${p.y - ASKED_Y},${p.z - ASKED_Z}"
+                at += 8u64
+            }
+        } else if what == 13 {
+            if at >= raw.len() { return }
+            let present = raw[at] != 0u8
+            at += 1u64
+            if !present {
+                said = "none"
+            } else {
+                if at + 16u64 > raw.len() { return }
+                said = "somebody"
+                at += 16u64
+            }
+        } else if what == 16 {
+            let (count, from) = read_varint(raw, at) catch { _ => return }
+            at = from
+            let parts: Vec<str> = []
+            for _ in 0i32..count {
+                let (pid, next_p) = read_varint(raw, at) catch { _ => return }
+                at = next_p
+                if pid == 20 && at + 4u64 <= raw.len() {
+                    at += 4u64
+                    parts.push("ColorParticleOption")
+                } else {
+                    parts.push("SimpleParticleType")
+                }
+            }
+            said = "[${std.text.join(parts, ",")}]"
+        } else if what == 18 {
+            let (vkind, f1) = read_varint(raw, at) catch { _ => return }
+            let (vjob, f2) = read_varint(raw, f1) catch { _ => return }
+            let (vlevel, f3) = read_varint(raw, f2) catch { _ => return }
+            at = f3
+            let kinds = VILLAGER_TYPES_1211.split(" ")
+            let kword: str = if vkind >= 0 && vkind.to_u64() < kinds.len() { kinds[vkind.to_u64()].clone() } else { "plains" }
+            said = "$kword,${villager_job_name(vjob)},$vlevel"
+        } else if what == 19 {
+            let (ov, from) = read_varint(raw, at) catch { _ => return }
+            at = from
+            said = if ov == 0 { "none" } else { "OptionalInt" }
         } else if what == 4 {
             let (len, from) = read_varint(raw, at) catch { _ => return }
             said = std.text.from_utf8_slice(raw[from..from + len.to_i64().to_u64()]) catch { _ => "?" }
@@ -1350,9 +1431,11 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
             at = from
             let names: str = match what {
                 12 => "down up north south west east",
+                20 => "standing fall_flying sleeping swimming spin_attack crouching long_jumping dying croaking using_tongue sitting roaring sniffing emerging digging sliding shooting inhaling",
                 22 => CAT_COATS.replace(",", " "),
                 23 => "ashen black chestnut pale rusty snowy spotted striped woods",
                 24 => "temperate warm cold",
+                27 => "idling feeling_happy scenting sniffing searching digging rising",
                 28 => "idle rolling scared unrolling",
                 _ => "",
             }
