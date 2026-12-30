@@ -136,6 +136,29 @@ pub fn handle_player_attack_entity(
     }
 }
 
+/// Vanilla `Player.attack(Entity)` called immediately after equipping a hotbar item before
+/// `LivingEntity.detectEquipmentUpdates()` has applied the item's attack-damage attribute modifier.
+///
+/// @derived net/minecraft/world/entity/player/Player.attack
+pub fn player_attack_without_equip_sync(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    target_eid: i32,
+    mut host: WorldHost,
+) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play || slots[actor_idx].conn.is_dead { return }
+    if slots[actor_idx].conn.game_mode == 3 { return }
+    let back: f32 = attack_strength(slots[actor_idx].conn)
+    let dmg: f32 = 1.0f32 * (0.2f32 + back * back * 0.8f32)
+    let blow = Blow { damage: dmg, plain: dmg, back, shove: 0.0f32, strong: back > 0.9f32, critical: false, sweeping: false, sharpened: false }
+    if mob_with_id(host, target_eid) is .Some(mi) {
+        let mv = host.mobs.mobs.view_of()
+        if !in_reach(slots[actor_idx].conn, mv.x[mi], mv.y[mi], mv.z[mi]) { return }
+        slots[actor_idx].conn.attack_ticks = 0
+        strike_a_mob(mut slots, actor_idx, mi, target_eid, blow, mut host)
+    }
+}
+
 /// The slot of a mob still to be seen, one lying dead too.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.getEntity

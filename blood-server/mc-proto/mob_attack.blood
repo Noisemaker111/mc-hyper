@@ -81,7 +81,9 @@ pub fn mob_winds_up(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
         "zoglin" => blow_sound(mut slots, host, mi, "entity.zoglin.attack", 1.0f32, blow_pitch(mut host, mi)),
         "warden" => {
             // Striking puts its sonic boom off for two seconds.
-            brain_remember(mut host, mi, "minecraft:sonic_boom_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 40i64)
+            if mi >= host.mech.minds.len() || !host.mech.minds[mi].brain.known.contains("sonic_boom_cooldown") {
+                brain_remember(mut host, mi, "minecraft:sonic_boom_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 40i64)
+            }
             blow_sound(mut slots, host, mi, "entity.warden.attack_impact", 10.0f32, blow_pitch(mut host, mi))
         },
         _ => {},
@@ -95,6 +97,9 @@ pub fn mob_landed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
         "bee" => {
             set_mob_tag(mut host, mi, "HasStung", anvil.NbtTag.Byte { v: 1i8 })
+            set_mob_tag(mut host, mi, "AngerTime", anvil.NbtTag.Int { v: 0 })
+            forget_tag(mut host, mi, "AngryAt")
+            if mi < host.mech.minds.len() && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] { host.mech.minds[mi].target = 0 }
             retell(mut slots, mut host, mi)
             blow_sound(mut slots, host, mi, "entity.bee.sting", 1.0f32, 1.0f32)
         },

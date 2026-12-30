@@ -75,13 +75,16 @@ pub fn open_villager_trading(
     let .Some(midx) = host.mobs.find_index_by_id(villager_eid) else {
         return false
     }
-    let mv = host.mobs.mobs.view_of()
-    let is_trader: bool = mc_tick.mob_kind_name(mv.kind[midx]) == "wandering_trader"
-    if mv.kind[midx] != mc_tick.MOB_KIND_VILLAGER && !is_trader {
-        return false
+    let (is_trader, vx, vy, vz): (bool, f64, f64, f64) = {
+        let mv = host.mobs.mobs.view_of()
+        let tr: bool = mc_tick.mob_kind_name(mv.kind[midx]) == "wandering_trader"
+        if mv.kind[midx] != mc_tick.MOB_KIND_VILLAGER && !tr {
+            return false
+        }
+        (tr, mv.x[midx], mv.y[midx], mv.z[midx])
     }
-    let dx: f64 = mv.x[midx] - slots[actor_idx].conn.x
-    let dz: f64 = mv.z[midx] - slots[actor_idx].conn.z
+    let dx: f64 = vx - slots[actor_idx].conn.x
+    let dz: f64 = vz - slots[actor_idx].conn.z
     if dx * dx + dz * dz > 64.0 {
         return false
     }
@@ -91,7 +94,7 @@ pub fn open_villager_trading(
     count(mut slots[actor_idx].conn, "talked_to_villager", 1)
     if !ready_offers(mut host, villager_eid) {
         // Without a job it only shakes its head.
-        note_sound(mut host, DIM_OVERWORLD, (mv.x[midx], mv.y[midx], mv.z[midx]), sound_id("entity.villager.no"), SOURCE_NEUTRAL, (1.0f32, 1.0f32), 0)
+        note_sound(mut host, DIM_OVERWORLD, (vx, vy, vz), sound_id("entity.villager.no"), SOURCE_NEUTRAL, (1.0f32, 1.0f32), 0)
         return false
     }
     // It names its prices to whoever comes.

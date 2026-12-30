@@ -40,6 +40,8 @@ pub struct MobExposure {
     pub spider_climbing: bool = false
     pub spider_climbing_sent: bool = false
     pub no_physics: bool = false
+    /// Ticks a bee has spent in water (`Bee.underWaterTicks`); > 20 deals 1 drown damage.
+    pub under_water_ticks: i32 = 0
 }
 
 /// Ticks of air a mob has.
@@ -353,7 +355,8 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
                 let dice = mob_dice(host, mi)
                 let pitch = 2.0f32 + next_float(mut dice) * 0.4f32
                 keep_dice(mut host, mi, dice)
-                play_named(mut slots, DIM_OVERWORLD, "entity.generic.burn", mob_sound_source(kind), x, y, z, 0.4f32, pitch, 0)
+                let bmv = host.mobs.mobs.view_of()
+                play_named(mut slots, DIM_OVERWORLD, "entity.generic.burn", mob_sound_source(kind), bmv.x[mi], bmv.y[mi], bmv.z[mi], 0.4f32, pitch, 0)
             }
         }
         if beat && !lava { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_ON_FIRE) }
@@ -396,7 +399,10 @@ pub fn set_mob_alight(mut host: WorldHost, mi: u64, ticks: i32) {
 priv fn mob_in_wall(host: WorldHost, mi: u64) -> bool {
     let mv = host.mobs.mobs.view_of()
     let kind: u8 = mv.kind[mi]
-    let scale: f64 = age_scale(host, mi)
+    let scale: f64 = age_scale(host, mi) * (if mc_tick.mob_kind_name(kind) == "pufferfish" {
+        let ps: i64 = pd_int(mob_tags(host, mi), "PuffState") ?? 0i64
+        if ps == 0i64 { 0.5 } else if ps == 1i64 { 0.7 } else { 1.0 }
+    } else { 1.0 })
     let half: f64 = (mob_width(kind).to_f32() * 0.8f32).to_f64() * scale * 0.5
     let eye: f64 = mv.y[mi] + mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)) * scale
     for x in floor_f64_i32(mv.x[mi] - half)..=floor_f64_i32(mv.x[mi] + half) {
