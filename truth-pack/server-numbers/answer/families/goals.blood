@@ -62,10 +62,28 @@ priv fn goal_mob_gone(host: WorldHost, mi: u64) -> bool {
     host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_GONE
 }
 
+/// Highest living entity id currently in the mob table.
+priv fn goal_max_mob_id(host: WorldHost) -> i32 {
+    let mv = host.mobs.mobs.view_of()
+    let hi: i32 = 0
+    for i in 0u64..mv.id.len() { if mv.alive[i] != mc_tick.MOB_GONE && mv.id[i] > hi { hi = mv.id[i] } }
+    hi
+}
+
 /// Advances the mob's lived tick count without keeping a mutable view alive across the loop.
 priv fn goal_inc_lived(mut host: WorldHost, mi: u64) {
     let mv = host.mobs.mobs.view_of_mut()
     mv.lived[mi] += 1u32
+}
+
+/// Marks newly spawned companion mobs as NoAI so only the subject mob ticks (matching AskGoals.java).
+priv fn goal_freeze_spawned(mut host: WorldHost, max_id: i32) {
+    let mv = host.mobs.mobs.view_of_mut()
+    for j in 0u64..mv.id.len() {
+        if mv.alive[j] != mc_tick.MOB_GONE && mv.id[j] > max_id {
+            mv.no_ai[j] |= mc_tick.STILL_TOLD
+        }
+    }
 }
 
 /// The kind of whom the mob is after; empty when nobody.
@@ -188,7 +206,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
             "asleep" => {
                 let mv_s = host.mobs.mobs.view_of_mut()
                 mv_s.x[mi] = (ASKED_X + 4).to_f64() + 0.5
-                mv_s.y[mi] = ASKED_Y.to_f64()
+                mv_s.y[mi] = ASKED_Y.to_f64() + 0.6875
                 mv_s.z[mi] = (ASKED_Z - 4).to_f64() + 0.5
                 let tags = mob_tags(host, mi)
                 tags.set("SleepingX", anvil.NbtTag.Int { v: ASKED_X + 4 })
@@ -201,6 +219,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
                 v.job = place_of(VILLAGER_JOBS_1211, "farmer")
                 v.level = 1
                 host.mech.villagers.insert(eid, move v)
+                let _ = ready_offers(mut host, eid)
             },
             "by-job" => {
                 let mv_p = host.mobs.mobs.view_of_mut()
@@ -498,7 +517,8 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     let held: str = asked_target(host, slots, mi)
     let drops_before: u64 = host.drops.items.len()
     let orbs_before: u64 = host.mech.orbs.len()
-    let mobs_before: u64 = host.mobs.mobs.view_of().id.len()
+    let arrows_before: u64 = host.mech.arrows.len()
+    let max_mob_id_before: i32 = goal_max_mob_id(host)
     for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
     let ran: Vec<bool> = []
     for tick in 1i32..41i32 {
@@ -512,6 +532,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         step_mob_life(mut slots, mut host)
         step_minds(slots.view_of(), mut host)
         after_minds(mut slots, mut host)
+        goal_freeze_spawned(mut host, max_mob_id_before)
         ran.push(mind_runs(host, mi))
         let _ = move_active_mobs(mut slots, mut host)
         if goal_mob_gone(host, mi) { break }
@@ -547,9 +568,15 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         came.push("${asked_stack(ItemStack { item_id: d.item_id, count: d.count, data: d.data }, host.books.extras)}@${asked_number(d.x - ASKED_X.to_f64() - 0.5)},${asked_number(d.y - ASKED_Y.to_f64())},${asked_number(d.z - ASKED_Z.to_f64() - 0.5)}~${asked_number(d.vx)},${asked_number(d.vy)},${asked_number(d.vz)}")
     }
     for oi in orbs_before..host.mech.orbs.len() { came.push("orb*${host.mech.orbs[oi].value}") }
+    for ai in arrows_before..host.mech.arrows.len() {
+        let arr = host.mech.arrows[ai]
+        if arr.active {
+            came.push("${shot_name(arr)}@${asked_number(arr.x - ASKED_X.to_f64() - 0.5)},${asked_number(arr.y - ASKED_Y.to_f64())},${asked_number(arr.z - ASKED_Z.to_f64() - 0.5)}~${asked_number(arr.vx)},${asked_number(arr.vy)},${asked_number(arr.vz)}")
+        }
+    }
     let mv_c = host.mobs.mobs.view_of()
-    for ci in mobs_before..mv_c.id.len() {
-        if mv_c.alive[ci] != mc_tick.MOB_GONE {
+    for ci in 0u64..mv_c.id.len() {
+        if mv_c.alive[ci] != mc_tick.MOB_GONE && mv_c.id[ci] > max_mob_id_before {
             came.push("${mc_tick.mob_kind_name(mv_c.kind[ci])}@${asked_number(mv_c.x[ci] - ASKED_X.to_f64() - 0.5)},${asked_number(mv_c.y[ci] - ASKED_Y.to_f64())},${asked_number(mv_c.z[ci] - ASKED_Z.to_f64() - 0.5)}~${asked_number(mv_c.vx[ci])},${asked_number(mv_c.vy[ci])},${asked_number(mv_c.vz[ci])}")
         }
     }
