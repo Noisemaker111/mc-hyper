@@ -151,7 +151,11 @@ interface SideRun {
 }
 
 async function fetchChecked(url: string, dest: string, sha1: string) {
-  if (existsSync(dest)) return;
+  if (existsSync(dest)) {
+    const cached = createHash("sha1").update(readFileSync(dest)).digest("hex");
+    if (cached === sha1) return;
+    rmSync(dest, { force: true });
+  }
   mkdirSync(dirname(dest), { recursive: true });
   const part = `${dest}.${crypto.randomUUID()}`;
   const proc = Bun.spawn(["curl", "-fsSL", "--retry", "3", "-A", "mc-hyper/1.0 (https://github.com/Noisemaker111/mc-hyper)", "-o", part, url], { stdout: "ignore", stderr: "pipe" });

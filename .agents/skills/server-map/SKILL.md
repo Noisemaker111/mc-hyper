@@ -5,7 +5,7 @@ description: Scans, inspects, exercises, and proves structural Server Map mod op
 
 # Server Map workflow
 
-Use this when working on `tools/map/`, `map/`, or Server Map structural fix families targeting the active pure-Blood (`v0.0.19`) per-mod-hash AOT pipeline (`blood-mod-aot/` atop `blood-jvm/`; design: `docs/server-map.md`). The legacy Rust server (`crates/mchyper-*`) and Java `-javaagent` (`agent/`) are stopped / reference-only.
+Use this when working on `tools/map/`, `map/`, or Server Map structural fix families targeting the active pure-Blood (`v0.0.19`) per-mod-hash AOT pipeline (`blood-mod-aot/` atop `blood-jvm/`; design: `docs/server-map.md`). The legacy Rust crates (`crates/mchyper-*`) have been removed; the Java drop-in (`agent/` + `blood-dropin/`) is maintained separately for existing Java modpacks.
 
 ## Structural invariant
 

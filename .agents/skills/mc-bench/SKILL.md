@@ -5,7 +5,7 @@ description: Runs preflighted Minecraft benchmarks, profiles, parity checks, and
 
 # MC Hyper benchmark and proof workflow
 
-Use this when running Blood checks/benchmarks, verifying real 1:1 parity on real worlds/JARs, or running quiet stock timing jobs. The active server stack is **100% pure Blood (`v0.0.19`)** (`blood-anvil/`, `blood-server/`, `blood-jvm/`, `blood-mod-aot/`), paired with `mc-client-hyper/blood-client-runtime/`. The old Rust server (`crates/mchyper-*`), Horizon Rust fork, and Java `agent/` are stopped / reference-only.
+Use this when running Blood checks/benchmarks, verifying real 1:1 parity on real worlds/JARs, or running quiet stock timing jobs. The active stack is **pure Blood (`v0.0.19`)** (`blood-anvil/`, `blood-server/`, `blood-jvm/`, `blood-mod-aot/`, `blood-client/`), plus the active drop-in (`agent/` + `blood-dropin/`) for existing Java modpacks. The legacy Rust crates (`crates/mchyper-*`) have been removed.
 
 ## Pick the right tier
 
@@ -28,4 +28,3 @@ Use this when running Blood checks/benchmarks, verifying real 1:1 parity on real
 - Name the exact real Vanilla 1.21.1 / Modded ATM10 `.mca` world, real Mojang server/`client.jar`, or real Fabric/NeoForge mod JAR used in every benchmark and scoreboard entry. Never count synthetic toy mob/island benchmarks or headless protocol-bot runs as playable modpack parity.
 - Verify behavioral parity against stock HotSpot on the same real world or JAR before claiming any speedup.
 - Hard-link pack directories (`tools/lib/proc.ts` `linkTree`), keeping `mods/` and `libraries/` real files so NeoForge mixin configs load cleanly.
-- Do not add features to stopped `crates/mchyper-*`; only run `bun tools/native-check.ts` when auditing legacy reference tools.

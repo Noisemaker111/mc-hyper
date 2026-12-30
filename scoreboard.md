@@ -24,7 +24,7 @@ Missing natives and JDK stand-ins, by pack: [docs/jvm-gaps.md](docs/jvm-gaps.md)
 
 ## Active pure-Blood (`v0.0.19`) stack status
 
-All active engineering happens in Blood (`v0.0.19`). The legacy Rust server (`crates/`) and Horizon Rust client fork are **stopped / reference-only**.
+All active engineering happens in Blood (`v0.0.19`) plus the drop-in (`agent/` + `blood-dropin/`). The legacy Rust crates (`crates/` and `native/mchyper-net`) have been removed.
 
 | Component | Proof class | Exact real input tested | Latest verified result (Linux build host / RTX 3070) | First remaining gap |
 | --- | --- | --- | --- | --- |

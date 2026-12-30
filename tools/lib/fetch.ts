@@ -57,14 +57,18 @@ async function hashFile(path: string, algo: "sha1" | "sha256") {
 
 /** Downloads url to dest once, verified against the pinned sha1/sha256 (required: every input is pinned). */
 export async function download(url: string, dest: string, pin: { sha1?: string; sha256?: string }, o: { rateLimit?: boolean } = {}) {
-  if (existsSync(dest)) return dest;
   if (!pin.sha1 && !pin.sha256) throw new Error(`refusing to download ${url}: no checksum pinned`);
+  const [algo, want] = pin.sha256 ? ["sha256", pin.sha256] as const : ["sha1", pin.sha1!] as const;
+  if (existsSync(dest)) {
+    const cached = await hashFile(dest, algo);
+    if (cached === want) return dest;
+    rmSync(dest, { force: true });
+  }
   mkdirSync(dirname(dest), { recursive: true });
   const part = `${dest}.part-${process.pid}`;
   try {
     // curl, not fetch: --limit-rate keeps a 1 GB pack download from starving the live ARK servers on the shared box
     await exec(["curl", "-fsSL", "--retry", "6", "--retry-all-errors", ...(o.rateLimit === false ? [] : ["--limit-rate", "60M"]), "-A", UA["User-Agent"], "-o", part, url]);
-    const [algo, want] = pin.sha256 ? ["sha256", pin.sha256] as const : ["sha1", pin.sha1!] as const;
     const got = await hashFile(part, algo);
     if (got !== want) throw new Error(`${url}: ${algo} ${got} != pinned ${want}`);
     renameSync(part, dest);
