@@ -1259,6 +1259,7 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
             for k in ["Time", "HasBeenShot", "LeftOwner", "Age", "Health"] {
                 if pd_int(tags, k) is .Some(v) { out.insert(k.clone(), "$v") }
             }
+            asked_told(host, mi, mut out)
             return out
         } else if is_proj && keep_proj_gone {
             out.insert("removed", "discarded")
@@ -1294,6 +1295,7 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
             if (name == "item" || name == "experience_orb") && pd_int(mob_tags(host, mi), "Health") is .Some(hp) && hp <= 0i64 {
                 out.insert("Health", "$hp")
             }
+            if !lives && !is_proj { asked_told(host, mi, mut out) }
             return out
         }
     }
@@ -1408,7 +1410,8 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
             said = if ov == 0 { "none" } else { "OptionalInt" }
         } else if what == 4 {
             let (len, from) = read_varint(raw, at) catch { _ => return }
-            said = std.text.from_utf8_slice(raw[from..from + len.to_i64().to_u64()]) catch { _ => "?" }
+            let _ = std.text.from_utf8_slice(raw[from..from + len.to_i64().to_u64()]) catch { _ => "?" }
+            said = "String"
             at = from + len.to_i64().to_u64()
         } else if what == 7 {
             // A stack with nothing beside its item: count, item, and no components added or taken off.
