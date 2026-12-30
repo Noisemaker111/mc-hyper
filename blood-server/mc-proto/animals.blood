@@ -95,16 +95,221 @@ priv fn dye_name(coat: u8) -> str {
 /// @derived net/minecraft/world/entity/animal/Sheep.ITEM_BY_DYE
 priv fn wool_of(coat: u8) -> i32 { parse_item_name_1211("${dye_name(coat)}_wool") ?? ITEM_WHITE_WOOL }
 
-/// What only some animals tell clients: being young (16), a sheep's coat (17), a pig's saddle (17).
+/// All synched entity data wire bytes for the entity in slot `mi`, as `ServerEntity.sendPairingData`
+/// and `SynchedEntityData.packAll` emit them in Minecraft 1.21.1.
 ///
+/// @derived net/minecraft/world/entity/Entity.defineSynchedData
+/// @derived net/minecraft/world/entity/LivingEntity.defineSynchedData
+/// @derived net/minecraft/world/entity/Mob.defineSynchedData
 /// @derived net/minecraft/world/entity/AgeableMob.defineSynchedData
 pub fn write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
     let mv = host.mobs.mobs.view_of()
-    if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
+    let eid: i32 = mv.id[mi]
+    let kname: str = mc_tick.mob_kind_name(mv.kind[mi])
+    let still: u8 = mv.no_ai[mi]
+    let lives: bool = still & mc_tick.STILL_LIFELESS == 0u8
+    let is_vehicle: bool = is_boat(kname) || kname.contains("minecart")
+    let has_exp: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid
+    let has_mind: bool = mi < host.mech.minds.len() && host.mech.minds[mi].id == eid
+
+    // Index 0: Entity.DATA_SHARED_FLAGS_ID (Byte 0) — bit 0 on fire, bit 5 invisible.
+    let flames: bool = has_exp && host.mech.mob_exposure[mi].flames
+    let invis: bool = mv.lived[mi] > 0u32 && mob_effect_level(host.mech.mob_effects.view_of(), eid, EFFECT_INVISIBILITY) > 0
+    let shared_flags: u8 = (if flames { 1u8 } else { 0u8 }) | (if invis { 32u8 } else { 0u8 })
+    if shared_flags != 0u8 {
+        out.push_byte(0u8)
+        write_varint(mut out, 0)
+        out.push_byte(shared_flags)
+    }
+
+    // Index 1: Entity.DATA_AIR_SUPPLY_ID (VarInt 1)
+    if has_exp && host.mech.mob_exposure[mi].air != 300 {
+        out.push_byte(1u8)
+        write_varint(mut out, 1)
+        write_varint(mut out, host.mech.mob_exposure[mi].air)
+    }
+
+    // Index 6: Entity.DATA_POSE (Pose 21)
+    let pose_id: i32 = if lives && mv.alive[mi] == mc_tick.MOB_DYING {
+        7
+    } else if has_mind && kname == "frog" && host.mech.minds[mi].brain.pose_change == "croaking" {
+        8
+    } else if has_mind && kname == "frog" && host.mech.minds[mi].tongue_target != 0 {
+        9
+    } else if has_mind && kname == "warden" && host.mech.minds[mi].brain.pose_change == "roaring" {
+        11
+    } else if has_mind && kname == "warden" && host.mech.minds[mi].brain.pose_change == "sniffing" {
+        12
+    } else if has_mind && kname == "warden" && host.mech.minds[mi].brain.pose_change == "emerging" {
+        13
+    } else if has_mind && kname == "warden" && host.mech.minds[mi].brain.pose_change == "digging" {
+        14
+    } else if has_mind && host.mech.minds[mi].crouching {
+        5
+    } else {
+        0
+    }
+    if pose_id != 0 {
+        out.push_byte(6u8)
+        write_varint(mut out, 21)
+        write_varint(mut out, pose_id)
+    }
+
+    // Index 7: Entity.DATA_TICKS_FROZEN (VarInt 1)
+    if has_exp && host.mech.mob_exposure[mi].frozen > 0 {
+        out.push_byte(7u8)
+        write_varint(mut out, 1)
+        write_varint(mut out, host.mech.mob_exposure[mi].frozen)
+    }
+
+    // VehicleEntity: DATA_ID_HURT (8, VarInt 1), DATA_ID_HURTDIR (9, VarInt 1), DATA_ID_DAMAGE (10, Float 3)
+    if is_vehicle && mv.last_hurt[mi] > 0.0f32 {
+        out.push_byte(8u8)
+        write_varint(mut out, 1)
+        write_varint(mut out, mv.hurt_cooldown[mi].to_i32())
+        if mv.rocks_left[mi] != 0u8 {
+            out.push_byte(9u8)
+            write_varint(mut out, 1)
+            write_varint(mut out, -1)
+        }
+        out.push_byte(10u8)
+        write_varint(mut out, 3)
+        write_f32_be(mut out, mv.last_hurt[mi])
+        return
+    }
+
+    if !lives { return }
+
+    // Index 9: LivingEntity.DATA_HEALTH_ID (Float 3) — non-default health (vanilla default is 1.0f)
+    if mv.health[mi] != 1.0f32 {
+        out.push_byte(9u8)
+        write_varint(mut out, 3)
+        write_f32_be(mut out, mv.health[mi])
+    }
+
+    // Index 10: LivingEntity.DATA_EFFECT_PARTICLES (Particles 18)
+    if kname != "armor_stand" {
+        let carried: Vec<ActiveEffect> = mob_effect_list(host.mech.mob_effects.view_of(), eid)
+        if !carried.is_empty() { write_swirls(mut out, carried.view_of()) }
+    }
+
+    // Index 15: Mob.DATA_MOB_FLAGS_ID (Byte 0)
+    let mob_flags: u8 = hand_flag(host, eid) | (if still & mc_tick.STILL_TOLD != 0u8 { 1u8 } else { 0u8 }) | (if mv.aggressive[mi] != 0u8 { 4u8 } else { 0u8 })
+    if mob_flags != 0u8 {
+        out.push_byte(15u8)
+        write_varint(mut out, 0)
+        out.push_byte(mob_flags)
+    }
+
+    if has_mind {
         if host.mech.minds[mi].cold { say_yes(mut out, 18u8) }
         if host.mech.minds[mi].creepy { say_yes(mut out, 17u8) }
+        if host.mech.minds[mi].celebrating && mc_world.entity_is(mc_tick.mob_kind_entity_type(mv.kind[mi]), "r") {
+            say_yes(mut out, 16u8)
+        }
+        if kname == "witch" && host.mech.minds[mi].drink != 0 {
+            say_yes(mut out, 17u8)
+        }
+        if (kname == "evoker" || kname == "illusioner") && host.mech.minds[mi].spell_id != 0u8 {
+            out.push_byte(17u8)
+            write_varint(mut out, 0)
+            out.push_byte(host.mech.minds[mi].spell_id)
+        }
+        if kname == "sniffer" {
+            let sid: i32 = match host.mech.minds[mi].brain.pose_change {
+                "feeling_happy" => 1,
+                "scenting" => 2,
+                "sniffing" => 3,
+                "searching" => 4,
+                "digging" => 5,
+                "rising" => 6,
+                _ => 0,
+            }
+            if sid != 0 {
+                out.push_byte(17u8)
+                write_varint(mut out, 27)
+                write_varint(mut out, sid)
+            }
+        }
+        if kname == "blaze" && host.mech.minds[mi].blaze_charged {
+            out.push_byte(16u8)
+            write_varint(mut out, 0)
+            out.push_byte(1u8)
+        }
+        if (kname == "guardian" || kname == "elder_guardian") && host.mech.minds[mi].guardian_moving {
+            say_yes(mut out, 16u8)
+        }
+        if kname == "wolf" && host.mech.minds[mi].wolf_begging {
+            say_yes(mut out, 19u8)
+        }
+        if kname == "frog" && host.mech.minds[mi].tongue_target != 0 {
+            out.push_byte(17u8)
+            write_varint(mut out, 20)
+            write_varint(mut out, host.mech.minds[mi].tongue_target + 1)
+        }
     }
-    if mv.age[mi] < 0 && mc_tick.mob_kind_name(mv.kind[mi]) != "bat" {
+
+    if kname == "bat" && bat_hangs(host, mi) {
+        out.push_byte(16u8)
+        write_varint(mut out, 0)
+        out.push_byte(1u8)
+    }
+    if kname == "creeper" && pd_int(mob_tags(host, mi), "powered") == .Some(1i64) {
+        say_yes(mut out, 17u8)
+    }
+    if kname == "mooshroom" && pd_str(mob_tags(host, mi), "Type") == "brown" {
+        out.push_byte(17u8)
+        write_varint(mut out, 4)
+        write_varint(mut out, 5)
+        out.push_bytes(std.bytes.of_str("brown").view_of())
+    }
+    if kname == "fox" && has_tag(host, mi, "Sitting") {
+        out.push_byte(18u8)
+        write_varint(mut out, 0)
+        out.push_byte(1u8)
+    }
+    if kname == "villager" {
+        let (vkind, vjob, vlevel, unhappy): (i32, i32, i32, i32) = if host.mech.villagers.get_view(eid) is .Some(v) {
+            (v.kind, v.job, v.level, v.unhappy_ticks)
+        } else {
+            (2, 0, 1, 0)
+        }
+        if unhappy > 0 {
+            out.push_byte(17u8)
+            write_varint(mut out, 1)
+            write_varint(mut out, unhappy)
+        }
+        out.push_byte(18u8)
+        write_varint(mut out, 19)
+        write_varint(mut out, vkind)
+        write_varint(mut out, vjob)
+        write_varint(mut out, vlevel)
+    }
+    if kname == "cat" || kname == "wolf" || kname == "parrot" {
+        let tags = mob_tags(host, mi)
+        let sit_bit: u8 = if has_mind {
+            if host.mech.minds[mi].sitting { 1u8 } else { 0u8 }
+        } else if tag_is_on(tags, "Sitting") { 1u8 } else { 0u8 }
+        let tame_bit: u8 = if tags.contains("Owner") || tag_is_on(tags, "Tame") { 4u8 } else { 0u8 }
+        let tflags: u8 = sit_bit | tame_bit
+        if tflags != 0u8 {
+            out.push_byte(17u8)
+            write_varint(mut out, 0)
+            out.push_byte(tflags)
+        }
+        if tags.get_view("Owner") is .Some(.IntArray { items }) && items.len() == 4u64 {
+            out.push_byte(18u8)
+            write_varint(mut out, 13)
+            out.push_byte(1u8)
+            for w in items.view_of() { write_i32_be(mut out, w) }
+        } else if tags.contains("Owner") {
+            out.push_byte(18u8)
+            write_varint(mut out, 13)
+            out.push_byte(1u8)
+            for _ in 0u64..16u64 { out.push_byte(0u8) }
+        }
+    }
+    if mv.age[mi] < 0 && kname != "bat" {
         out.push_byte(16u8)
         write_varint(mut out, 8)
         write_bool(mut out, mv.age[mi] < 0)
@@ -119,7 +324,7 @@ pub fn write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
         write_varint(mut out, 8)
         write_bool(mut out, mv.saddled[mi] != 0u8)
     }
-    if mv.saddled[mi] != 0u8 && mount_boost(host, mi) is .Some(boost) { write_boost(mut out, mc_tick.mob_kind_name(mv.kind[mi]), boost.length) }
+    if mv.saddled[mi] != 0u8 && mount_boost(host, mi) is .Some(boost) { write_boost(mut out, kname, boost.length) }
     nz_write_animal_data(mut out, host, mi)
 }
 

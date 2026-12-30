@@ -96,31 +96,17 @@ priv fn encode_mob_data(eid: i32, health: f32, rows: [MobEffect], flags: u8, mor
 /// @derived net/minecraft/server/level/ServerEntity.sendPairingData
 pub fn mob_pairing_packet(host: WorldHost, mi: u64) -> Vec<u8> {
     let mv = host.mobs.mobs.view_of()
-    let still: u8 = mv.no_ai[mi]
-    let flags: u8 = (if still & mc_tick.STILL_TOLD != 0u8 { 1u8 } else { 0u8 }) | (if mv.aggressive[mi] != 0u8 { 4u8 } else { 0u8 }) | hand_flag(host, mv.id[mi])
-    let own = std.bytes.Bytes.with_capacity(8u64)
+    let own = std.bytes.Bytes.with_capacity(16u64)
     let says_all: bool = if host.mech.looks.get_view(mv.id[mi]) is .Some(look) { look.whole } else { false }
     if !says_all { write_kind_values(mut own, mv.kind[mi], host.begun_in) }
-    if still & mc_tick.STILL_LIFELESS == 0u8 { write_animal_data(mut own, host, mi) }
+    write_animal_data(mut own, host, mi)
     if host.mech.looks.get_view(mv.id[mi]) is .Some(look) { own.push_bytes(look.values.view_of()) }
-    // Who comes near one that burns or is invisible sees it.
-    let burning: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].fire_ticks > 0
-    let invis: bool = mob_effect_level(host.mech.mob_effects.view_of(), mv.id[mi], EFFECT_INVISIBILITY) > 0
-    let shared_flags: u8 = (if burning { 1u8 } else { 0u8 }) | (if invis { 32u8 } else { 0u8 })
-    if shared_flags != 0u8 {
-        own.push_byte(0u8)
-        write_varint(mut own, 0)
-        own.push_byte(shared_flags)
-    }
-    if still & mc_tick.STILL_LIFELESS != 0u8 {
-        if own.is_empty() { return [] }
-        let out = std.bytes.Bytes.with_capacity(own.len() + 6u64)
-        write_varint(mut out, mv.id[mi])
-        out.push_bytes(own.view_of())
-        out.push_byte(0xffu8)
-        return std.bytes.Bytes.into_vec(move out)
-    }
-    encode_mob_data(mv.id[mi], mv.health[mi], host.mech.mob_effects.view_of(), flags, own.view_of(), true)
+    if own.is_empty() { return [] }
+    let out = std.bytes.Bytes.with_capacity(own.len() + 6u64)
+    write_varint(mut out, mv.id[mi])
+    out.push_bytes(own.view_of())
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Tells everyone what health the mob in slot `mi` has left.

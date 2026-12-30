@@ -220,19 +220,13 @@ pub fn nz_write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) 
         let pose_tick: i64 = pd_int(mob_tags(host, mi), "LastPoseTick") ?? 0i64
         if pose_tick != 0i64 {
             out.push_byte(19u8)
-            write_varint(mut out, 1)
-            write_varint(mut out, pose_tick.to_i32())
+            write_varint(mut out, 2)
+            write_varlong(mut out, pose_tick)
         }
     } else if kname == "axolotl" {
         if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.now > 0i64 && host.mech.minds[mi].brain.known.contains("play_dead_ticks") {
             say_yes(mut out, 18u8)
         }
-    }
-    if mv.lived[mi] > 0u32 && mob_effect_level(host.mech.mob_effects.view_of(), mv.id[mi], EFFECT_INVISIBILITY) > 0 {
-        let burning: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].fire_ticks > 0
-        out.push_byte(0u8)
-        write_varint(mut out, 0)
-        out.push_byte(32u8 | (if burning { 1u8 } else { 0u8 }))
     }
     if (kname == "guardian" || kname == "elder_guardian") && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
         for g in host.mech.minds[mi].goals.view_of() {
@@ -265,11 +259,6 @@ pub fn nz_write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) 
         }
     }
     if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
-        if host.mech.minds[mi].crouching {
-            out.push_byte(6u8)
-            write_varint(mut out, 21)
-            write_varint(mut out, 5)
-        }
         for g in host.mech.minds[mi].goals.view_of() {
             if g.sort == USE_ITEM && g.running {
                 out.push_byte(8u8)
