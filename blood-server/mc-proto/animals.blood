@@ -130,12 +130,13 @@ pub fn write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
     }
 
     // Index 6: Entity.DATA_POSE (Pose 21)
+    let sleeping: bool = lives && mob_tags(host, mi).contains("SleepingX")
     let pose_id: i32 = if lives && mv.alive[mi] == mc_tick.MOB_DYING {
         7
+    } else if sleeping {
+        2
     } else if has_mind && kname == "frog" && host.mech.minds[mi].brain.pose_change == "croaking" {
         8
-    } else if has_mind && kname == "frog" && host.mech.minds[mi].tongue_target != 0 {
-        9
     } else if has_mind && kname == "warden" && host.mech.minds[mi].brain.pose_change == "roaring" {
         11
     } else if has_mind && kname == "warden" && host.mech.minds[mi].brain.pose_change == "sniffing" {
@@ -153,6 +154,19 @@ pub fn write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
         out.push_byte(6u8)
         write_varint(mut out, 21)
         write_varint(mut out, pose_id)
+    }
+
+    // Index 14: LivingEntity.DATA_SLEEPING_POS_ID (OptionalBlockPos 11)
+    if sleeping {
+        let stags = mob_tags(host, mi)
+        let sx: i32 = (pd_int(stags, "SleepingX") ?? 0i64).to_i32()
+        let sy: i32 = (pd_int(stags, "SleepingY") ?? 0i64).to_i32()
+        let sz: i32 = (pd_int(stags, "SleepingZ") ?? 0i64).to_i32()
+        let packed: u64 = pack_block_pos_1211(sx, sy, sz)
+        out.push_byte(14u8)
+        write_varint(mut out, 11)
+        out.push_byte(1u8)
+        write_i64_be(mut out, packed.to_i64())
     }
 
     // Index 7: Entity.DATA_TICKS_FROZEN (VarInt 1)
@@ -243,7 +257,7 @@ pub fn write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
             say_yes(mut out, 19u8)
         }
         if kname == "frog" && host.mech.minds[mi].tongue_target != 0 {
-            out.push_byte(17u8)
+            out.push_byte(18u8)
             write_varint(mut out, 20)
             write_varint(mut out, host.mech.minds[mi].tongue_target + 1)
         }
