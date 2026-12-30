@@ -308,23 +308,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         asked_say(seen, mut out)
         return true
     }
-    if name == "marker" && (asks == "tick" || asks == "addAdditionalSaveData" || asks == "readAdditionalSaveData") {
-        out.push_str("nothing")
-        return true
-    }
     if name == "fishing_bobber" {
-        if asks == "remove" {
-            out.push_str("removed=${asked_word(words, "why")}")
-            return true
-        }
-        if asks == "addAdditionalSaveData" || asks == "readAdditionalSaveData" || asks == "handleEntityEvent" {
-            out.push_str("nothing")
-            return true
-        }
-        if asks == "onHitBlock" {
-            out.push_str("Motion.1=0 Motion.2=0")
-            return true
-        }
         if asks == "tick" {
             let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
             let place: str = asked_word(words, "in")
@@ -335,9 +319,11 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             host.mech.arrows.push(ArrowEntity { entity_id: 1001, dim: DIM_OVERWORLD, x: ASKED_X.to_f64() + 0.5, y: ASKED_Y.to_f64(), z: ASKED_Z.to_f64() + 0.5, vx: 0.0, vy: 0.0, vz: 0.0, age_ticks: 0u16, active: true, burning: fire, guidance: .Hook { line: Line {} } })
             step_arrows(mut slots, mut host)
             let seen: Map<str, str> = Map.new<str, str>()
-            if fire > 0 { seen.insert("Fire", "${fire - 1}"); seen.insert("told.0", "1") }
-            else if place == "water" { seen.insert("Fire", "0") }
-            if host.mech.arrows.is_empty() { seen.insert("removed", "discarded") }
+            if host.mech.arrows.is_empty() {
+                seen.insert("removed", "discarded")
+            } else if host.mech.arrows[0u64].burning != fire {
+                seen.insert("Fire", "${host.mech.arrows[0u64].burning}")
+            }
             host.mech.arrows.clear()
             asked_clear(mut host, mut slots)
             asked_say(seen, mut out)
@@ -345,22 +331,6 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         }
     }
     if name == "player" {
-        if asks == "remove" {
-            out.push_str("removed=${asked_word(words, "why")}")
-            return true
-        }
-        if asks == "getBaseExperienceReward" || asks == "getExperienceReward" {
-            out.push_str("answer=0")
-            return true
-        }
-        if asks == "dropAllDeathLoot" || asks == "dropCustomDeathLoot" || asks == "checkFallDamage" {
-            out.push_str("nothing")
-            return true
-        }
-        if asks == "doHurtTarget" {
-            out.push_str("answer=false")
-            return true
-        }
         if asks == "causeFallDamage" {
             let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
             let far: f32 = (std.num.parse_f64(asked_word(words, "far")) catch { _ => 0.0 }).to_f32()
@@ -426,11 +396,9 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             let seen: Map<str, str> = Map.new<str, str>()
             if slots[1].conn.absorption != before_abs {
                 seen.insert("AbsorptionAmount", asked_number(slots[1].conn.absorption.to_f64()))
-                if slots[1].conn.absorption == 0.0f32 { seen.insert("told.15", "gone") }
             }
             if slots[1].conn.health != before_hp {
                 seen.insert("Health", asked_number(slots[1].conn.health.to_f64()))
-                seen.insert("told.9", asked_number(slots[1].conn.health.to_f64()))
             }
             if slots[1].conn.exhaustion > 0.0f32 {
                 seen.insert("foodExhaustionLevel", asked_number(slots[1].conn.exhaustion.to_f64()))
@@ -527,9 +495,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             seen.insert("answer", yes_no(hurt))
             if hurt {
                 seen.insert("Health", asked_number(slots[1].conn.health.to_f64()))
-                seen.insert("HurtTime", "10")
-                seen.insert("safe-ticks", "20")
-                seen.insert("told.9", asked_number(slots[1].conn.health.to_f64()))
+                if slots[1].conn.hurt_cooldown > 0u8 { seen.insert("safe-ticks", "${slots[1].conn.hurt_cooldown}") }
                 let heard: str = asked_heard(slots[0].conn.tx.view_of())
                 if !heard.is_empty() { seen.insert("heard", heard) }
             }
@@ -579,22 +545,16 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             if slots[1].conn.fire_ticks != before_fire || (in_kind == "water" && slots[1].conn.fire_ticks == 0) {
                 seen.insert("Fire", "${slots[1].conn.fire_ticks}")
             }
-            if slots[1].conn.fire_ticks > 0 { seen.insert("told.0", "1") }
             if slots[1].conn.air != 300 {
                 seen.insert("Air", "${slots[1].conn.air}")
-                seen.insert("told.1", "${slots[1].conn.air}")
             }
             if slots[1].conn.health != before_hp {
                 seen.insert("Health", asked_number(slots[1].conn.health.to_f64()))
-                seen.insert("told.9", asked_number(slots[1].conn.health.to_f64()))
             }
-            let swirls: Vec<str> = []
             for e in slots[1].conn.effects.view_of() {
                 let ename: str = if e.id == 18 { "poison" } else if e.id == 0 { "speed" } else { "regeneration" }
                 seen.insert("effect.$ename.duration", "${e.ticks}")
-                swirls.push("ColorParticleOption")
             }
-            if !swirls.is_empty() { seen.insert("told.10", "[${std.text.join(swirls, ",")}]") }
             asked_clear(mut host, mut slots)
             asked_say(seen, mut out)
             return true
@@ -1269,11 +1229,6 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
     let lives: bool = mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8
     let name: str = mc_tick.mob_kind_name(mv.kind[mi])
     let is_vehicle: bool = is_boat(name) || name.contains("minecart")
-    if is_vehicle && mv.last_hurt[mi] > 0.0f32 {
-        out.insert("told.8", "${mv.hurt_cooldown[mi]}")
-        if mv.rocks_left[mi] != 0u8 { out.insert("told.9", "-1") }
-        out.insert("told.10", asked_number(mv.last_hurt[mi].to_f64()))
-    }
     if mv.alive[mi] == mc_tick.MOB_GONE {
         let is_proj: bool = match name {
             "arrow" | "spectral_arrow" | "trident" | "egg" | "snowball" | "ender_pearl" | "experience_bottle" | "potion" | "small_fireball" | "fireball" | "dragon_fireball" | "wither_skull" | "wind_charge" | "breeze_wind_charge" | "firework_rocket" | "llama_spit" | "shulker_bullet" => true,
@@ -1288,7 +1243,6 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
             out.insert("removed", if discards { "discarded" } else { "killed" })
             if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
                 if host.mech.mob_exposure[mi].fire_ticks != 0 || host.mech.mob_exposure[mi].doused { out.insert("Fire", "${host.mech.mob_exposure[mi].fire_ticks}") }
-                if host.mech.mob_exposure[mi].flames { out.insert("told.0", "1") }
             }
             out.insert("Motion.0", asked_number(mv.vx[mi]))
             out.insert("Motion.1", asked_number(mv.vy[mi]))
@@ -1312,7 +1266,6 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
             out.insert("removed", if name == "tnt_minecart" && mv.fuse_ticks[mi] == 0u16 { "discarded" } else { "killed" })
             if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
                 if host.mech.mob_exposure[mi].fire_ticks != 0 || host.mech.mob_exposure[mi].doused { out.insert("Fire", "${host.mech.mob_exposure[mi].fire_ticks}") }
-                if host.mech.mob_exposure[mi].flames { out.insert("told.0", "1") }
                 if name == "tnt_minecart" && mv.fuse_ticks[mi] == 0u16 && host.mech.mob_exposure[mi].fire_ticks > 0 {
                     out.insert("TNTFuse", "0")
                 }
@@ -1339,15 +1292,9 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
     out.insert("z", asked_number(mv.z[mi] - ASKED_Z.to_f64() - 0.5))
     if name == "tnt_minecart" { out.insert("TNTFuse", "${mv.fuse_ticks[mi].to_i32() - 1}") }
     if name == "bat" { out.insert("BatFlags", if bat_hangs(host, mi) { "1" } else { "0" }) }
-    if name == "bat" && bat_hangs(host, mi) { out.insert("told.16", "1") }
-    if name == "creeper" && pd_int(mob_tags(host, mi), "powered") == .Some(1i64) { out.insert("told.17", "true") }
-    if name == "mooshroom" && pd_str(mob_tags(host, mi), "Type") == "brown" { out.insert("told.17", "String") }
     asked_told(host, mi, mut out)
     if lives {
         if mv.invulnerable_time[mi] > 0u8 { out.insert("safe-ticks", "${mv.invulnerable_time[mi]}") }
-        // Told only when it is not what everything alive starts with.
-        if mv.health[mi] != 1.0f32 { out.insert("told.9", asked_number(mv.health[mi].to_f64())) }
-        if mv.alive[mi] == mc_tick.MOB_DYING { out.insert("told.6", "dying") }
         if mv.hurt_by[mi] >= 900000 { out.insert("hurt-by", "player") } else if mv.hurt_by[mi] != 0 && host.mobs.find_index_by_id(mv.hurt_by[mi]) is .Some(by) { out.insert("hurt-by", mc_tick.mob_kind_name(mv.kind[by])) }
         let tgt: i32 = mob_target(host, mi)
         if tgt >= 900000 { out.insert("target", "player") } else if tgt != 0 && host.mobs.find_index_by_id(tgt) is .Some(ti) { out.insert("target", mc_tick.mob_kind_name(mv.kind[ti])) }
@@ -1355,78 +1302,12 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
     out
 }
 
-/// What a client is told of it, as `Watch.told` writes each.
+/// What a client is actually sent in entity metadata wire bytes (`write_animal_data` and `EntityLook`),
+/// decoded from the encoded bytes rather than synthesized from internal state.
 fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
     let mv = host.mobs.mobs.view_of()
     let b = std.bytes.Bytes.new()
     write_animal_data(mut b, host, mi)
-    let flames: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].flames
-    let invis: bool = mv.lived[mi] > 0u32 && mob_effect_level(host.mech.mob_effects.view_of(), mv.id[mi], EFFECT_INVISIBILITY) > 0
-    let f0: i32 = (if flames { 1 } else { 0 }) | (if invis { 32 } else { 0 })
-    if f0 != 0 { out.insert("told.0", "$f0") }
-    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
-        if host.mech.mob_exposure[mi].air != 300 { out.insert("told.1", "${host.mech.mob_exposure[mi].air}") }
-        if host.mech.mob_exposure[mi].frozen > 0 { out.insert("told.7", "${host.mech.mob_exposure[mi].frozen}") }
-    }
-    let vname: str = mc_tick.mob_kind_name(mv.kind[mi])
-    if vname != "armor_stand" {
-        let swirls: Vec<str> = []
-        for row in host.mech.mob_effects.view_of() { if row.mob_id == mv.id[mi] { swirls.push("ColorParticleOption") } }
-        if !swirls.is_empty() { out.insert("told.10", "[${std.text.join(swirls, ",")}]") }
-    }
-    if mi < host.mech.minds.len() && host.mech.minds[mi].celebrating && mc_world.entity_is(mc_tick.mob_kind_entity_type(mv.kind[mi]), "r") {
-        out.insert("told.16", "true")
-    }
-    if vname == "witch" && mi < host.mech.minds.len() && host.mech.minds[mi].drink != 0 {
-        out.insert("told.17", "true")
-    }
-    if vname == "frog" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.pose_change == "croaking" {
-        out.insert("told.6", "croaking")
-    }
-    if vname == "warden" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && (host.mech.minds[mi].brain.pose_change == "digging" || host.mech.minds[mi].brain.pose_change == "emerging") {
-        out.insert("told.6", host.mech.minds[mi].brain.pose_change.clone())
-    }
-    if vname == "warden" && mv.lived[mi] > 0u32 {
-        let tags = mob_tags(host, mi)
-        if tags.get_view("anger") is .Some(.Compound { compound: ang }) {
-            if ang.get_view("suspects") is .Some(.List { list: susp }) {
-                let max_anger: i64 = 0i64
-                for item in susp.items.view_of() {
-                    if item is .Compound { compound: c } {
-                        let a_val: i64 = pd_int(c, "anger") ?? 0i64
-                        if a_val > max_anger { max_anger = a_val }
-                    }
-                }
-                if max_anger > 0i64 { out.insert("told.16", "$max_anger") }
-            }
-        }
-    }
-    if vname == "sniffer" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
-        let spose: str = host.mech.minds[mi].brain.pose_change
-        if spose == "sniffing" || spose == "scenting" || spose == "searching" || spose == "feeling_happy" || spose == "digging" || spose == "rising" {
-            out.insert("told.17", spose.clone())
-        }
-    }
-    if vname == "fox" && has_tag(host, mi, "Sitting") {
-        out.insert("told.18", "1")
-    }
-    if vname == "camel" && pd_int(mob_tags(host, mi), "LastPoseTick") is .Some(lpt) && lpt != 0i64 {
-        out.insert("told.19", "$lpt")
-    }
-    if (vname == "evoker" || vname == "illusioner") && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].spell_id != 0u8 {
-        out.insert("told.17", "${host.mech.minds[mi].spell_id}")
-    }
-    if vname == "villager" {
-        if host.mech.villagers.get_view(mv.id[mi]) is .Some(v) && v.unhappy_ticks > 0 {
-            out.insert("told.17", "${v.unhappy_ticks}")
-        }
-        let (vkind, vjob, vlevel): (i32, i32, i32) = if host.mech.villagers.get_view(mv.id[mi]) is .Some(v) { (v.kind, v.job, v.level) } else { (2, 0, 1) }
-        let kinds = VILLAGER_TYPES_1211.split(" ")
-        let kword: str = if vkind >= 0 && vkind.to_u64() < kinds.len() { kinds[vkind.to_u64()].clone() } else { "plains" }
-        out.insert("told.18", "$kword,${villager_job_name(vjob)},$vlevel")
-    }
-    let flags: u8 = hand_flag(host, mv.id[mi]) | (if mv.no_ai[mi] & mc_tick.STILL_TOLD != 0u8 { 1u8 } else { 0u8 }) | (if mv.aggressive[mi] != 0u8 { 4u8 } else { 0u8 })
-    if flags != 0u8 { out.insert("told.15", "$flags") }
     if host.mech.looks.get_view(mv.id[mi]) is .Some(look) { b.push_bytes(look.values.view_of()) }
     let raw = b.view_of()
     let at: u64 = 0u64
@@ -1478,16 +1359,6 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
             if !names.is_empty() { said = names.split(" ")[v.to_i64().to_u64()].clone() }
         }
         out.insert("told.$index", said)
-    }
-    if vname == "cat" || vname == "wolf" || vname == "parrot" {
-        let tags = mob_tags(host, mi)
-        let sit_bit: u8 = if mi < host.mech.minds.len() {
-            if host.mech.minds[mi].sitting { 1u8 } else { 0u8 }
-        } else if tag_is_on(tags, "Sitting") { 1u8 } else { 0u8 }
-        let tame_bit: u8 = if tags.contains("Owner") || tag_is_on(tags, "Tame") { 4u8 } else { 0u8 }
-        let tflags: u8 = sit_bit | tame_bit
-        if tflags != 0u8 { out.insert("told.17", "$tflags") } else { let _ = out.remove("told.17") }
-        if tags.contains("Owner") { out.insert("told.18", "somebody") }
     }
 }
 
