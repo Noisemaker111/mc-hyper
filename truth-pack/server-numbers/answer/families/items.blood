@@ -404,7 +404,17 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         seen.insert("answer", yes_no(give_block_data(mut slots, 1u64, mut host, DIM_OVERWORLD, pos, st, false)))
         let now = asked_tile(mut host, pos)
         for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert("at:0,1,0.$k", now.lookup(k) ?? "") } }
-        if slots[1].conn.tx.len() > 0u64 { seen.insert("heard", "opens:sign") }
+        let sv = slots[1].conn.tx.view_of()
+        let at_p: u64 = 0u64
+        let opened_sign: bool = false
+        while at_p < sv.len() {
+            let .Ok((plen, pfrom)) = try read_varint(sv, at_p) else { break }
+            let pend: u64 = pfrom + plen.to_i64().to_u64()
+            let .Ok((pid, _)) = try read_varint(sv, pfrom) else { break }
+            if pid == S2C_OPEN_SIGN_EDITOR { opened_sign = true; break }
+            at_p = pend
+        }
+        if opened_sign { seen.insert("heard", "opens:sign") }
         if !mc_world.is_air_state(get_block_or_air(host, pos)) { seen.insert("blocks", "0,1,0,${get_block_or_air(host, pos)}") }
         host.block_entities.empty_at(pos)
         let _ = host.block_entities.remove_at(pos)
