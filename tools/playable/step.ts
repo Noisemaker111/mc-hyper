@@ -8,7 +8,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, copyFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { rcon } from "./rcon";
@@ -112,7 +112,8 @@ async function startServer(kind: string, dir: string) {
     "view-distance=4", "simulation-distance=4", "spawn-monsters=false", "spawn-animals=false", "spawn-npcs=false",
     "generate-structures=false", "enable-rcon=true", `rcon.port=${console}`, `rcon.password=${PASSWORD}`, "difficulty=normal", "",
   ].join("\n"));
-  symlinkSync(unpacked(), join(dir, "versions/1.21.1/server-1.21.1.jar"));
+  const jarDst = join(dir, "versions/1.21.1/server-1.21.1.jar");
+  try { linkSync(unpacked(), jarDst); } catch { copyFileSync(unpacked(), jarDst); }
   const cmd = kind === "stock" ? ["java", "-Xmx2g", "-jar", serverJar(), "nogui"] : [ourServer()];
   const proc = Bun.spawn(cmd, { cwd: dir, stdin: "ignore", stdout: Bun.file(join(dir, "said.txt")), stderr: Bun.file(join(dir, "err.txt")) });
   const ready = kind === "stock" ? "Done (" : "READY ";
