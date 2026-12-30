@@ -76,7 +76,7 @@ pub fn mob_idle_voice(mut host: WorldHost, mi: u64) -> str {
         "guardian" | "elder_guardian" => if mob_in_water(host, mi) { plain.replace("_land", "") } else { plain },
         "axolotl" => if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.known.contains("play_dead_ticks") { "" } else if mob_in_water(host, mi) { "entity.axolotl.idle_water" } else { plain },
         "skeleton_horse" => if mob_in_water(host, mi) { "entity.skeleton_horse.ambient_water" } else { plain },
-        "turtle" => if grounded && !young && !mob_in_water(host, mi) { plain } else { "" },
+        "turtle" => if grounded && !young && !mob_in_water(host, mi) { "entity.turtle.ambient_land" } else { "" },
         "breeze" => if grounded { plain } else { "entity.breeze.idle_air" },
         "polar_bear" => if young { "entity.polar_bear.ambient_baby" } else { plain },
         "goat" => if tag_is_on(mob_tags(host, mi), "IsScreamingGoat") { "entity.goat.screaming.ambient" } else { plain },
@@ -108,12 +108,20 @@ pub fn mob_idle_voice(mut host: WorldHost, mi: u64) -> str {
             keep_dice(mut host, mi, dice)
             if purrs { "entity.cat.purreow" } else { "entity.cat.ambient" }
         },
-        "piglin" => if mob_target(host, mi) != 0 { "" } else if (mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED)) == 0u8 && !tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") { "entity.piglin.retreat" } else { plain },
+        "piglin" => if mob_target(host, mi) != 0 { "" } else if (mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED)) == 0u8 && !has_tag(host, mi, "NoAI") && !tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") { "entity.piglin.retreat" } else { plain },
         "piglin_brute" => if mob_target(host, mi) != 0 { "" } else { plain },
         "zoglin" => if mob_target(host, mi) != 0 { "entity.zoglin.angry" } else { plain },
         "zombified_piglin" => if mob_target(host, mi) != 0 || (pd_int(mob_tags(host, mi), "AngerTime") ?? 0i64) > 0i64 { "entity.zombified_piglin.angry" } else { plain },
         "hoglin" => if (mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED)) != 0u8 || tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") { "entity.hoglin.ambient" } else { "entity.hoglin.retreat" },
         "villager" => if mob_tags(host, mi).contains("SleepingX") { "" } else { plain },
+        "strider" => {
+            if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
+                for g in host.mech.minds[mi].goals.view_of() {
+                    if g.running && (g.sort == TEMPT || g.sort == PANIC) { return "" }
+                }
+            }
+            plain
+        },
         _ => plain,
     }
 }
@@ -285,6 +293,7 @@ fn water_sounds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut e
         let sound: str = match kind_name {
             "axolotl" => "entity.axolotl.swim",
             "dolphin" => "entity.dolphin.swim",
+            "drowned" => "entity.drowned.swim",
             "cod" | "salmon" | "pufferfish" | "tropical_fish" | "tadpole" => "entity.fish.swim",
             "turtle" => "entity.turtle.swim",
             "slime" | "magma_cube" | "ghast" | "phantom" | "shulker" | "hoglin" | "zoglin" | "ender_dragon" => "entity.generic.swim",
