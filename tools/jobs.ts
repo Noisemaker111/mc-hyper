@@ -79,6 +79,5 @@ export const RECIPES: Record<string, Recipe> = {
     ],
     quiet: true,
   },
-  "rust-check": { about: "native-check.ts --clippy: pure-Rust workspace check/test/clippy gate (crates/mchyper-*)", steps: [["tools/native-check.ts", "--clippy"]] },
 };
 RECIPES.unit = { about: "bun test tools/lib: the Stage 0 incidents replayed against real processes, and a lint per bug class", steps: [["test", "tools/lib"]] };

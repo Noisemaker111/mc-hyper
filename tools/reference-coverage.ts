@@ -56,9 +56,8 @@ const packs = values.pack ?? [join(root, ".runs/atm10-frameless-census/stock-atm
 // The reference is the pinned JDK 21 class library, never whatever JAVA_HOME points at.
 const javaHome = process.env.MCHYPER_JDK ?? "C:/Program Files/Microsoft/jdk-21.0.13.21-hotspot";
 const jmods = values.jmods ?? join(javaHome, "jmods");
-const exe = values.exe ?? ["target/iterate/mchyper-server.exe", "target/release/mchyper-server.exe", "target/iterate/mchyper-server", "target/release/mchyper-server"]
-  .map((p) => join(root, p)).find(existsSync);
-if (!exe) throw Error("build mchyper-server first (cargo build -p mchyper-server --profile iterate) or pass --exe");
+const exe = values.exe;
+if (!exe || !existsSync(exe)) throw Error("pass --exe <path-to-binary> (the legacy Rust crates/mchyper-server has been removed)");
 if (!existsSync(jmods)) throw Error(`JDK jmods not found at ${jmods}; set MCHYPER_JDK to a JDK 21 or pass --jmods`);
 
 const run = (args: string[]) => {
@@ -124,10 +123,11 @@ const shimSources = (() => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) walk(path);
-      else if (entry.name.endsWith(".rs")) files.push({ path: relative(root, path).replace(/\\/g, "/"), lines: readFileSync(path, "utf8").split(/\r?\n/) });
+      else if (entry.name.endsWith(".blood")) files.push({ path: relative(root, path).replace(/\\/g, "/"), lines: readFileSync(path, "utf8").split(/\r?\n/) });
     }
   };
-  walk(join(root, "crates/mchyper-jvmrt/src"));
+  const jvmDir = join(root, "blood-jvm");
+  if (existsSync(jvmDir)) walk(jvmDir);
   return files;
 })();
 const describeUnresolved = (r: ShimLinkRow) => {
