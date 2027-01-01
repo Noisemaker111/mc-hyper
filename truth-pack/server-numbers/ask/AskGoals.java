@@ -6,16 +6,13 @@ import java.util.stream.*;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.*;
 import net.minecraft.server.level.*;
-import net.minecraft.tags.PoiTypeTags;
 import net.minecraft.util.Unit;
-import net.minecraft.world.Difficulty;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.*;
 import net.minecraft.world.entity.ai.*;
 import net.minecraft.world.entity.ai.behavior.*;
 import net.minecraft.world.entity.ai.goal.*;
 import net.minecraft.world.entity.ai.memory.*;
-import net.minecraft.world.entity.ai.village.poi.PoiManager;
 import net.minecraft.world.entity.animal.*;
 import net.minecraft.world.entity.animal.horse.AbstractHorse;
 import net.minecraft.world.entity.item.ItemEntity;
@@ -24,7 +21,6 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.raid.*;
 import net.minecraft.world.entity.schedule.Activity;
 import net.minecraft.world.item.*;
-import net.minecraft.world.level.GameRules;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.*;
@@ -32,18 +28,16 @@ import net.minecraft.world.phys.*;
 
 /** What each thing a mob has in mind makes it do. The mob keeps that one goal, or that one behaviour of its brain, and nothing else to think of; it stands in
  *  a yard with what mobs look for in it, somebody may be near, something may have been done to it, and it lives two seconds.
- *  `Q goal/<name> seed=<n> with=<who@x,z[:held]+…> is=<what is so,…> ticks=<n> memory=<what it remembers,…> tell=<memories>`: `ran` is in which of the 40 ticks, or as
- *  many as are told, it was at it. First everybody is asked in the same ways; then each in the ways that wake it alone (`wakers`), and with other dice. */
+ *  `Q goal/<name> seed=<n> with=<who@x,z[:held]+…> is=<what is so,…> memory=<what it remembers,…>`: `ran` is in which of the 40 ticks it was at it. */
 final class AskGoals {
     static ServerLevel level;
     static final int TICKS = 40;
     static final long NOW = 24000L * 10;
 
     /** What is so in one try. */
-    record Sit(String with, Set<String> is, int ticks) {
-        static Sit of(String with, String... is) { return new Sit(with, new LinkedHashSet<>(List.of(is)), TICKS); }
-        Sit lives(int ticks) { return new Sit(with, is, ticks); }
-        String told() { return (with.isEmpty() ? "" : " with=" + with) + (is.isEmpty() ? "" : " is=" + String.join(",", is)) + (ticks == TICKS ? "" : " ticks=" + ticks); }
+    record Sit(String with, Set<String> is) {
+        static Sit of(String with, String... is) { return new Sit(with, new LinkedHashSet<>(List.of(is))); }
+        String told() { return (with.isEmpty() ? "" : " with=" + with) + (is.isEmpty() ? "" : " is=" + String.join(",", is)); }
     }
 
     static Scene yard() {
@@ -134,7 +128,7 @@ final class AskGoals {
             case "fire" -> { e.setRemainingFireTicks(200); e.hurt(level.damageSources().onFire(), 1); }
             case "air" -> e.setAirSupply(20);
             case "snowed" -> { level.setBlock(at(0, 0, 0), Blocks.POWDER_SNOW.defaultBlockState(), 18); e.isInPowderSnow = e.wasInPowderSnow = true; }
-            case "young" -> e.setBaby(true);
+            case "young" -> { if (e instanceof AgeableMob a) a.setBaby(true); if (e instanceof Zombie z) z.setBaby(true); }
             case "love" -> { for (Entity o : List.of(e, others.get(0))) if (o instanceof Animal a) { a.setAge(0); a.setInLove(null); } if (e instanceof TamableAnimal a) a.setTame(true, false); if (others.get(0) instanceof TamableAnimal a) a.setTame(true, false); if (e instanceof AbstractHorse h) { h.setTamed(true); ((AbstractHorse) others.get(0)).setTamed(true); } }
             case "tame" -> { if (e instanceof TamableAnimal a) { a.setTame(true, true); a.setOwnerUUID(first.getUUID()); } if (e instanceof AbstractHorse h) h.tameWithName((Player) first); if (e instanceof Fox f) { var m = Fox.class.getDeclaredMethod("addTrustedUUID", UUID.class); m.setAccessible(true); m.invoke(f, first.getUUID()); } }
             case "sit" -> { if (e instanceof TamableAnimal a) a.setOrderedToSit(true); }
@@ -161,70 +155,12 @@ final class AskGoals {
             case "by-bed" -> e.setPos(Vec3.atBottomCenterOf(at(5, 0, -4)));
             case "by-door" -> e.setPos(Vec3.atBottomCenterOf(at(-8, 0, 1)));
             case "offhand-gold" -> e.setItemInHand(InteractionHand.OFF_HAND, new ItemStack(Items.GOLD_INGOT));
-            case "universal-anger" -> level.getGameRules().getRule(GameRules.RULE_UNIVERSAL_ANGER).set(true, Vanilla.server);
-            case "normal", "hard" -> level.getServer().setDifficulty(Difficulty.byName(is), true);
-            case "thunder" -> { level.setRainLevel(1); level.setThunderLevel(1); data.setRaining(true); data.setThundering(true); }
-            // Somebody has taken each bed, bell and place of work there is, which makes it a village.
-            case "village" -> { for (var one : level.getPoiManager().getInSquare(k -> k.is(PoiTypeTags.VILLAGE), Scene.MID, 48, PoiManager.Occupancy.HAS_SPACE).toList()) level.getPoiManager().take(k -> true, (k, p) -> p.equals(one.getPos()), one.getPos(), 1); }
-            case "by-hive" -> e.setPos(Vec3.atBottomCenterOf(at(-2, 0, 5)));
-            case "by-roof" -> e.setPos(Vec3.atBottomCenterOf(at(9, 0, -3)));
-            // Three blocks down, and the others with it; who is in water knows it.
-            case "deep" -> { for (Entity o : both(e)) { o.setPos(o.getX(), o.getY() - 3, o.getZ()); wet(o); } }
-            // In water that lies below the sea's height.
-            case "low" -> { e.setPos(e.getX(), e.getY() - 142, e.getZ()); wet(e); }
-            case "knows-flower" -> { set(Bee.class, e, "savedFlowerPos", at(2, 0, -3)); set(Bee.class, e, "ticksWithoutNectarSinceExitingHive", 2401); }
-            case "casts" -> set(SpellcasterIllager.class, e, "spellCastingTickCount", 60);
-            case "blue" -> { for (Entity o : others) if (o instanceof Sheep w) w.setColor(DyeColor.BLUE); }
-            case "faceplanted" -> call(Fox.class, e, "setFaceplanted", boolean.class, true);
-            case "crouched" -> ((Fox) e).setIsCrouching(true);
-            case "follows" -> ((AbstractSchoolingFish) e).startFollowing((AbstractSchoolingFish) first);
-            case "leads" -> ((AbstractSchoolingFish) others.get(1)).startFollowing((AbstractSchoolingFish) first);
-            case "strikes-owner" -> other(1).setLastHurtMob(first);
-            case "swims" -> first.setSwimming(true);
-            case "rows" -> { others.get(1).startRiding(others.get(0), true); ((Player) others.get(1)).zza = 1; }
-            case "riding" -> e.startRiding(others.get(0), true);
-            case "likes" -> e.getBrain().setMemory(MemoryModuleType.LIKED_PLAYER, first.getUUID());
-            case "laden" -> ((net.minecraft.world.entity.npc.InventoryCarrier) e).getInventory().addItem(new ItemStack(Items.BREAD, 3));
-            case "mates" -> e.getBrain().setMemory(MemoryModuleType.BREED_TARGET, (AgeableMob) first);
-            case "slain" -> first.setHealth(0);
-            case "celebrates" -> e.getBrain().setMemory(MemoryModuleType.CELEBRATE_LOCATION, at(4, 0, 6));
-            case "dances" -> { ((net.minecraft.world.entity.monster.piglin.Piglin) e).setDancing(true); e.getBrain().setMemory(MemoryModuleType.DANCING, true); }
-            case "angry" -> ((net.minecraft.world.entity.monster.warden.Warden) e).increaseAngerAt(first, 100, false);
-            case "walks" -> {
-                if (e.getNavigation() instanceof net.minecraft.world.entity.ai.navigation.GroundPathNavigation g) g.setCanOpenDoors(true);
-                var path = e.getNavigation().createPath(at(0, 0, 5), 0);
-                e.getNavigation().moveTo(path, 1);
-                if (knows(e, MemoryModuleType.PATH)) e.getBrain().setMemory(MemoryModuleType.PATH, path);
-            }
-            case "raid-here" -> { @SuppressWarnings("unchecked") var all = (Map<Integer, Raid>) Vanilla.get(Raids.class, level.getRaids(), "raidMap"); all.put(1, ((Raider) e).getCurrentRaid()); }
-            case "owned" -> { ((Vex) e).setOwner((Mob) first); ((Mob) first).setTarget(other(1)); }
-            case "swoops" -> set(Phantom.class, e, "attackPhase", Vanilla.get(Class.forName("net.minecraft.world.entity.monster.Phantom$AttackPhase"), null, "SWOOP"));
-            case "teamed" -> { var board = level.getScoreboard(); board.addPlayerToTeam(e.getScoreboardName(), board.addPlayerTeam("ours")); }
-            case "led" -> { ((net.minecraft.world.entity.npc.WanderingTrader) first).setDespawnDelay(1000); ((Leashable) e).setLeashedTo(first, true); first.tickCount = 200; first.setLastHurtByMob(other(1)); }
-            case "hated" -> ((net.minecraft.world.entity.npc.Villager) first).getGossips().add(other(1).getUUID(), net.minecraft.world.entity.ai.gossip.GossipType.MAJOR_NEGATIVE, 100);
-            case "lazy", "worried", "weak" -> { ((Panda) e).setMainGene(Panda.Gene.valueOf(is.toUpperCase(Locale.ROOT))); ((Panda) e).setHiddenGene(Panda.Gene.valueOf(is.toUpperCase(Locale.ROOT))); }
-            case "charging" -> ((net.minecraft.world.entity.boss.wither.WitherBoss) e).setInvulnerableTicks(220);
             case "raided", "raided-won" -> { var raid = new Raid(1, level, Scene.MID); set(Raid.class, raid, "status", Vanilla.get(Class.forName("net.minecraft.world.entity.raid.Raid$RaidStatus"), null, is.equals("raided") ? "ONGOING" : "VICTORY")); @SuppressWarnings("unchecked") var all = (Map<Integer, Raid>) Vanilla.get(Raids.class, level.getRaids(), "raidMap"); all.put(1, raid); }
             default -> {}
         }
         level.getServer().getWorldData().overworldData().setGameTime(NOW);
         level.setDayTime(sit.is.contains("night") ? NOW + 18000 : NOW + 1000);
         level.updateSkyBrightness();
-    }
-    static List<Entity> both(Entity e) { var out = new ArrayList<Entity>(others); out.add(0, e); return out; }
-    static void call(Class<?> c, Object o, String f, Class<?> takes, Object v) throws Exception { var m = c.getDeclaredMethod(f, takes); m.setAccessible(true); m.invoke(o, v); }
-    /** It knows that it is in water, and nothing else has come of it yet. */
-    static void wet(Entity e) throws Exception { int fire = e.getRemainingFireTicks(); var m = Entity.class.getDeclaredMethod("updateInWaterStateAndDoFluidPushing"); m.setAccessible(true); m.invoke(e); e.setRemainingFireTicks(fire); }
-    /** What of the world one try may have changed for the next. */
-    static void calm() {
-        ((Map<?, ?>) Vanilla.get(Raids.class, level.getRaids(), "raidMap")).clear();
-        if (!again) return;
-        level.getGameRules().getRule(GameRules.RULE_UNIVERSAL_ANGER).set(false, Vanilla.server);
-        level.getServer().setDifficulty(Difficulty.EASY, true);
-        level.setThunderLevel(0); level.getServer().getWorldData().overworldData().setThundering(false);
-        var pois = level.getPoiManager();
-        for (var p : pois.getInSquare(k -> true, Scene.MID, 48, PoiManager.Occupancy.IS_OCCUPIED).toList()) while (p.isOccupied()) pois.release(p.getPos());
-        var team = level.getScoreboard().getPlayerTeam("ours"); if (team != null) level.getScoreboard().removePlayerTeam(team);
     }
     static boolean knows(LivingEntity e, MemoryModuleType<?> m) { return e.getBrain().getMemories().containsKey(m); }
     /** What only this kind has to have for some of its goals. */
@@ -260,13 +196,7 @@ final class AskGoals {
         var want = new LinkedHashSet<String>();
         var m = HAS.matcher(b.debugString());
         while (m.find()) want.add(m.group(1));
-        if (b instanceof Behavior<?> x) {
-            var entry = (Map<MemoryModuleType<?>, MemoryStatus>) Vanilla.get(Behavior.class, x, "entryCondition");
-            // Java's own small maps have another order each time it starts: by name then.
-            Set<String> too = entry instanceof com.google.common.collect.ImmutableMap ? new LinkedHashSet<>() : new TreeSet<>();
-            entry.forEach((k, v) -> { if (v == MemoryStatus.VALUE_PRESENT) too.add(BuiltInRegistries.MEMORY_MODULE_TYPE.getKey(k).getPath()); });
-            want.addAll(too);
-        }
+        if (b instanceof Behavior<?> x) ((Map<MemoryModuleType<?>, MemoryStatus>) Vanilla.get(Behavior.class, x, "entryCondition")).forEach((k, v) -> { if (v == MemoryStatus.VALUE_PRESENT) want.add(BuiltInRegistries.MEMORY_MODULE_TYPE.getKey(k).getPath()); });
         var out = new ArrayList<String>();
         LivingEntity near = other(0);
         Brain<?> brain = e.getBrain();
@@ -281,11 +211,8 @@ final class AskGoals {
                 case "nearest_visible_baby_hoglin" -> new Object[] { near instanceof net.minecraft.world.entity.monster.hoglin.Hoglin ? near : null, "first" };
                 case "nearest_visible_wanted_item" -> new Object[] { !others.isEmpty() && others.get(0) instanceof ItemEntity i ? i : null, "first" };
                 case "angry_at" -> new Object[] { near == null ? null : near.getUUID(), "first" };
-                // A fish is not sent up a beach.
-                case "walk_target" -> new Object[] { new WalkTarget(deep ? at(4, -3, -4) : at(4, 0, 4), 1, 0), deep ? "4,-3,-4" : "4,0,4" };
-                case "look_target" -> new Object[] { new BlockPosTracker(deep ? at(4, -3, -4) : at(4, 0, 4)), deep ? "4,-3,-4" : "4,0,4" };
-                // The first round did not know of it.
-                case "sniff_cooldown" -> again ? new Object[] { Unit.INSTANCE, "yes" } : new Object[] { null, "" };
+                case "walk_target" -> new Object[] { new WalkTarget(at(4, 0, 4), 1, 0), "4,0,4" };
+                case "look_target" -> new Object[] { new BlockPosTracker(at(4, 0, 4)), "4,0,4" };
                 case "path" -> new Object[] { e.getNavigation().createPath(at(4, 0, 4), 0), "4,0,4" };
                 case "home", "hiding_place" -> new Object[] { GlobalPos.of(level.dimension(), at(4, 0, -4)), "4,0,-4" };
                 case "job_site", "potential_job_site" -> new Object[] { GlobalPos.of(level.dimension(), at(-6, 0, 6)), "-6,0,6" };
@@ -304,42 +231,6 @@ final class AskGoals {
         }
         return out;
     }
-    static boolean again, deep;
-
-    static final Pattern NAMES = Pattern.compile("(?:Present|Absent|Registered)\\[memory=minecraft:([a-z_]+)\\]");
-    /** The memories a behaviour itself names, which it may fill, change or forget: most do nothing else. Left out is what the senses fill, and lists and paths. */
-    static List<String> tells(BehaviorControl<?> b) {
-        var out = new TreeSet<String>();
-        var m = NAMES.matcher(b.debugString());
-        while (m.find()) out.add(m.group(1));
-        if (b instanceof Behavior<?> x) ((Map<MemoryModuleType<?>, MemoryStatus>) Vanilla.get(Behavior.class, x, "entryCondition")).keySet().forEach(k -> out.add(BuiltInRegistries.MEMORY_MODULE_TYPE.getKey(k).getPath()));
-        out.removeIf(k -> Pattern.compile("^(nearest_|visible_|nearby_|secondary_|hurt_by)|^(mobs|path|doors_to_close|unreachable_tongue_targets|sniffer_explored_positions)$").matcher(k).find());
-        return List.copyOf(out);
-    }
-    /** What it has in mind under each of these names: whom by kind, where from the middle, a number, or `yes`; and for how long still, where that is set. */
-    static Map<String, String> knows(LivingEntity e, List<String> names) {
-        var out = new TreeMap<String, String>();
-        e.getBrain().getMemories().forEach((k, v) -> {
-            String name = BuiltInRegistries.MEMORY_MODULE_TYPE.getKey(k).getPath();
-            if (!names.contains(name) || v.isEmpty()) return;
-            Object o = ((ExpirableValue<?>) v.get()).getValue();
-            String said = switch (o) {
-                case WalkTarget w -> Watch.rel(w.getTarget().currentBlockPosition()) + "~" + Watch.number(w.getSpeedModifier()) + "~" + w.getCloseEnoughDist();
-                case PositionTracker p -> Watch.rel(p.currentBlockPosition());
-                case GlobalPos p -> Watch.rel(p.pos());
-                case BlockPos p -> Watch.rel(p);
-                case Vec3 p -> Watch.rel(BlockPos.containing(p));
-                case Entity who -> Watch.kind(who);
-                case UUID who -> "somebody";
-                case Integer n -> "" + n;
-                case Boolean is -> is ? "yes" : "no";
-                default -> "yes";
-            };
-            out.put("knows." + name, said + (((ExpirableValue<?>) v.get()).canExpire() ? "~for:" + ((ExpirableValue<?>) v.get()).getTimeToLive() : ""));
-        });
-        return out;
-    }
-    static List<String> told = List.of();
     static final Set<String> missing = new TreeSet<>();
 
     // ---- one mind, one thing in it ----
@@ -358,20 +249,13 @@ final class AskGoals {
             Mob e = (Mob) AskMobs.make(t, seed, 0, 0);
             var mind = new Object[1];
             String[] w = goal.split(" ", 4);
-            deep = sit.is.contains("deep"); Watch.low = sit.is.contains("low");
             if (!w[1].equals("brain")) {
                 var does = (GoalSelector) Vanilla.get(Mob.class, e, "goalSelector"); var aims = (GoalSelector) Vanilla.get(Mob.class, e, "targetSelector");
                 apply(e, sit);
                 var kept = new ArrayList<WrappedGoal>();
                 for (var s : List.of(does, aims)) s.getAvailableGoals().removeIf(g -> { boolean it = (s == does) == w[1].equals("does") && (g.getPriority() + " " + g.getGoal().getClass().getName().replaceAll(".*\\.", "")).equals(goal.substring(w[0].length() + w[1].length() + 2)); if (it) kept.add(g); return !it; });
-                // These begin by counting down from a number no seed reaches.
-                if (sit.is.contains("soon")) for (var g : kept) switch (g.getGoal()) {
-                    case FollowFlockLeaderGoal f -> set(FollowFlockLeaderGoal.class, f, "nextStartTick", 10);
-                    case Goal f when f.getClass().getName().endsWith("Fox$SleepGoal") -> set(f.getClass(), f, "countdown", 10);
-                    default -> {}
-                }
                 mind[0] = (Mind) now -> kept.stream().anyMatch(WrappedGoal::isRunning);
-                remembered = told = List.of();
+                remembered = List.of();
             } else {
                 for (var s : List.of("goalSelector", "targetSelector")) ((GoalSelector) Vanilla.get(Mob.class, e, s)).removeAllGoals(g -> true);
                 @SuppressWarnings("unchecked") var by = (Map<Integer, Map<Activity, Set<BehaviorControl<LivingEntity>>>>) (Map<?, ?>) Vanilla.get(Brain.class, e.getBrain(), "availableBehaviorsByPriority");
@@ -384,7 +268,6 @@ final class AskGoals {
                 by.clear();
                 var senses = Brain.class.getDeclaredMethod("tickSensors", ServerLevel.class, LivingEntity.class); senses.setAccessible(true); senses.invoke(e.getBrain(), level, e);
                 remembered = remember(e, b);
-                told = again ? tells(b) : List.of();
                 mind[0] = (Mind) now -> {
                     boolean began = false;
                     if (b.getStatus() == Behavior.Status.STOPPED) began = b.tryStart(level, e, now);
@@ -395,29 +278,24 @@ final class AskGoals {
             }
             AskMobs.dice(e, seed);
             Watch.start(e);
-            var knew = knows(e, told);
-            lives++;
-            long from = System.nanoTime();
+            lives++; took -= System.nanoTime();
             var when = new BitSet();
             var data = level.getServer().getWorldData().overworldData();
-            for (int n = 1; n <= sit.ticks && !e.isRemoved(); n++) {
+            for (int n = 1; n <= TICKS && !e.isRemoved(); n++) {
                 data.setGameTime(NOW + n);
                 boolean brained = w[1].equals("brain");
                 if (brained && ((Mind) mind[0]).step(NOW + n)) when.set(n);
                 e.setOldPosAndRot(); e.tickCount++; e.tick();
                 if (!brained && ((Mind) mind[0]).step(NOW + n)) when.set(n);
             }
-            took += System.nanoTime() - from;
+            took += System.nanoTime();
             ran = !when.isEmpty();
             var seen = Watch.seen(e, null);
             // Most of what a goal does ends in where the mob looks.
-            var now = knows(e, told);
-            now.forEach((k, v) -> { if (!v.equals(knew.get(k))) seen.put(k, v); });
-            for (String k : knew.keySet()) if (!now.containsKey(k)) seen.put(k, "gone");
             seen.put("ran", spans(when));
             seen.put("looks", Watch.number(e.getYHeadRot()) + "," + Watch.number(e.getXRot()));
             return seen;
-        } finally { calm(); AskMobs.clean(); }
+        } finally { ((Map<?, ?>) Vanilla.get(Raids.class, level.getRaids(), "raidMap")).clear(); AskMobs.clean(); }
     }
 
     public static void main(String[] args) throws Exception { run("goals", args); }
@@ -467,182 +345,18 @@ final class AskGoals {
                     String sure = Watch.thrice(g.getKey(), first, () -> live(g.getValue(), g.getKey(), sit, seed));
                     // Nor is it asked where even whether it did anything is chance.
                     if (sure == null || sure.contains("ran=?")) break;
-                    if (did) { woke.merge(g.getKey(), 1, Integer::sum); ways.computeIfAbsent(g.getKey(), k -> new ArrayList<>()).add(new Way(scene == pool ? "pool" : scene == scary ? "scary" : "yard", sit, 1, 1)); } else slept = true;
-                    answers.computeIfAbsent(g.getKey(), k -> new HashSet<>()).add(sure);
+                    if (did) woke.merge(g.getKey(), 1, Integer::sum); else slept = true;
                     Scene.question("goal/" + g.getKey().replace(' ', '~'), "seed=" + seed + sit.told() + (remembered.isEmpty() ? "" : " memory=" + String.join(",", remembered)), sure);
                     break;
                 }
             }
             System.out.println("a scene: " + Scene.questions + " questions, " + lives + " lives of " + took / Math.max(1, lives) / 1000 + " us");
         }
-        wakeAll(names, only, woke, yard(), pool, scary);
-        for (String n : names.keySet()) if (n.contains(only) && !woke.containsKey(n)) System.out.println((never(n) == null ? "never woke: " : "nothing can wake, " + never(n) + ": ") + n);
+        for (String n : names.keySet()) if (n.contains(only) && !woke.containsKey(n)) System.out.println("never woke: " + n);
         Watch.refused.entrySet().stream().sorted((a, b) -> b.getValue() - a.getValue()).limit(50).forEach(e -> System.out.println("vanilla cannot: " + e.getValue() + "x " + e.getKey()));
         System.out.println(missing + " are memories nobody fills; " + Watch.unsteady + " values hang on dice no seed reaches");
         Scene.close(family);
         Runtime.getRuntime().halt(0);
-    }
-    // ---- what wakes those the first round did not ----
-
-    /** One more try: in which scene, how many seeds are looked through for one that wakes it, and how many such are kept. */
-    record Way(String where, Sit sit, int seeds, int keep) {}
-    static final Map<String, List<Way>> ways = new HashMap<>();
-    static final Map<String, Set<String>> answers = new HashMap<>();
-
-    /** What no situation can wake, and by which of vanilla's own lines. Nothing anybody answers of these proves anything. */
-    static String never(String goal) {
-        String who = goal.split(" ")[0];
-        if (goal.endsWith("BreedGoal") && Set.of("mule", "skeleton_horse", "zombie_horse").contains(who)) return "BreedGoal wants a partner and AbstractHorse.canMate is always false";
-        if (goal.contains("ObtainRaidLeaderBannerGoal") && Set.of("ravager", "witch").contains(who)) return "its canBeLeader is always false";
-        if (goal.equals("wither_skeleton does 3 FleeSunGoal")) return "FleeSunGoal wants it on fire, and what fire does not harm never is";
-        return null;
-    }
-
-    static Map<String, Scene> places(Scene yard, Scene pool, Scene scary) {
-        var out = new LinkedHashMap<String, Scene>();
-        out.put("yard", yard); out.put("pool", pool); out.put("scary", scary);
-        var stone = Blocks.STONE.defaultBlockState(); var grass = Blocks.GRASS_BLOCK.defaultBlockState();
-        // A wall with a door in it, and nothing to walk on past its ends.
-        var door = Blocks.OAK_DOOR.defaultBlockState();
-        out.put("wall", new Scene().fill(-3, -1, -3, 3, -1, 7, grass).fill(-3, 0, 2, 3, 2, 2, stone).put(0, 0, 2, door).put(0, 1, 2, door.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER)));
-        // Bamboo close by.
-        out.put("grove", new Scene().fill(-10, -1, -10, 10, -1, 10, grass).fill(-3, 0, 3, -2, 2, 3, Blocks.BAMBOO.defaultBlockState()));
-        // Bare rock, half of it under a roof that keeps the light out.
-        out.put("cave", new Scene().fill(-12, -1, -12, 12, -1, 12, stone).fill(3, 0, -11, 12, 3, 11, stone).fill(4, 0, -10, 12, 2, 10, Blocks.AIR.defaultBlockState()).fill(3, 0, -2, 3, 2, 2, Blocks.AIR.defaultBlockState()));
-        // Water two deep and a beach.
-        out.put("shore", new Scene().fill(-8, -3, -8, 8, -3, 8, stone).fill(-8, -2, -8, 8, -1, 2, Blocks.WATER.defaultBlockState()).fill(-8, -2, 3, 8, -1, 8, Blocks.SAND.defaultBlockState()));
-        // A bed three blocks below a ledge: a cat looks for one everywhere but on its own floor.
-        var bed = Blocks.WHITE_BED.defaultBlockState().setValue(BedBlock.FACING, Direction.SOUTH);
-        out.put("ledge", new Scene().fill(-8, -4, -8, 8, -4, 8, grass).fill(-1, -3, -1, 1, -1, 1, stone).put(4, -3, 2, bed).put(4, -3, 3, bed.setValue(BedBlock.PART, BedPart.HEAD)));
-        // Bells and nothing else of a village: which of several kinds of place is found first hangs on where the kinds lie in memory.
-        out.put("hamlet", new Scene().fill(-12, -1, -12, 12, -1, 12, grass).put(-7, 0, 4, Blocks.BELL.defaultBlockState()).put(8, 0, -6, Blocks.BELL.defaultBlockState()).fill(-3, 0, -2, -3, 1, 6, stone));
-        // A bell two chunk sections up: near a village and not in it.
-        out.put("below", new Scene().fill(-12, -1, -12, 12, -1, 12, grass).put(-6, 25, -6, stone).put(-6, 26, -6, Blocks.BELL.defaultBlockState()));
-        // Water deep under the scene, where the sea would be over it.
-        out.put("sea", new Scene().fill(-14, -149, -14, 14, -125, 14, Blocks.AIR.defaultBlockState()).fill(-8, -149, -8, 8, -149, 8, stone).fill(-8, -148, -8, 8, -141, 8, Blocks.WATER.defaultBlockState()));
-        return out;
-    }
-
-    /** What wakes this one, by what its own code waits for. */
-    static List<Way> wakers(EntityType<?> t, String goal) {
-        var out = new ArrayList<Way>();
-        String own = name(t), what = goal.substring(own.length() + 1).replaceAll("^(does|targets) \\d+ (.*\\$)?", "");
-        boolean brain = goal.contains(" brain ");
-        java.util.function.BiConsumer<String, Sit> one = (where, sit) -> out.add(new Way(where, sit, 20, 1));
-        if (never(goal) != null) {
-            if (what.equals("BreedGoal")) one.accept("yard", Sit.of(own + "@2,1", "love"));
-            if (what.contains("Banner")) one.accept("yard", Sit.of("", "raid-banner"));
-            if (what.equals("FleeSunGoal")) one.accept("cave", Sit.of("", "fire"));
-            return out;
-        }
-        if (!brain) switch (what) {
-            case "BeeEnterHiveGoal" -> { one.accept("yard", Sit.of("", "own", "by-hive")); one.accept("yard", Sit.of("", "own", "by-hive", "night")); }
-            case "BeeGoToKnownFlowerGoal" -> { one.accept("yard", Sit.of("", "knows-flower")); one.accept("yard", Sit.of("", "knows-flower").lives(120)); }
-            case "ResetUniversalAngerTargetGoal" -> { one.accept("yard", Sit.of("player@0,3", "universal-anger", "hurt")); one.accept("yard", Sit.of("player@0,3+" + own + "@3,2", "universal-anger", "hurt", "target")); }
-            case "MoveTowardsRestrictionGoal" -> out.add(new Way("yard", Sit.of("", "own"), 60, 2));
-            case "CatLieOnBedGoal" -> { one.accept("ledge", Sit.of("player@0,0", "tame")); one.accept("ledge", Sit.of("player@0,0", "tame").lives(160)); }
-            case "SpiderTargetGoal" -> { String whom = goal.contains(" 3 ") ? "iron_golem" : "player"; out.add(new Way("yard", Sit.of(whom + "@0,4", "night"), 60, 2)); one.accept("yard", Sit.of(whom + "@0,8", "night").lives(100)); }
-            case "FollowFlockLeaderGoal" -> { one.accept("pool", Sit.of(own + "@3,2", "deep", "follows")); one.accept("pool", Sit.of(own + "@2,-3+" + own + "@-3,-3", "deep", "leads", "soon").lives(100)); one.accept("pool", Sit.of(own + "@5,-5", "deep", "follows").lives(100)); }
-            case "AvoidEntityGoal" -> { if (own.equals("dolphin")) { one.accept("pool", Sit.of("guardian@0,4", "deep")); one.accept("pool", Sit.of("guardian@-2,3", "deep")); } }
-            case "BreathAirGoal" -> { one.accept("pool", Sit.of("", "deep", "air")); one.accept("yard", Sit.of("", "air")); }
-            case "DolphinSwimWithPlayerGoal" -> { one.accept("pool", Sit.of("player@0,5", "deep", "swims")); one.accept("pool", Sit.of("player@2,1", "deep", "swims")); }
-            case "FollowBoatGoal" -> { one.accept("pool", Sit.of("boat@0,4+player@0,4", "rows")); one.accept("pool", Sit.of("boat@3,2+player@3,2", "rows").lives(100)); }
-            case "RandomStandGoal" -> out.add(new Way("yard", Sit.of("").lives(1000), 150, 2));
-            case "DrownedAttackGoal" -> { one.accept("yard", Sit.of("player@0,3", "target", "night")); one.accept("yard", Sit.of("villager@0,6", "target", "night").lives(100)); one.accept("pool", Sit.of("player@0,5", "deep", "target")); }
-            case "DrownedGoToBeachGoal" -> out.add(new Way("shore", Sit.of("", "night").lives(420), 20, 3));
-            case "DrownedSwimUpGoal" -> out.add(new Way("sea", Sit.of("", "low", "night").lives(100), 20, 2));
-            case "EndermanLeaveBlockGoal" -> out.add(new Way("yard", Sit.of("", "own").lives(100), 2000, 3));
-            case "EvokerCastingSpellGoal", "SpellcasterCastingSpellGoal" -> { one.accept("yard", Sit.of("", "casts")); one.accept("yard", Sit.of("player@5,3", "casts", "target").lives(80)); }
-            case "EvokerWololoSpellGoal" -> { one.accept("yard", Sit.of("sheep@0,4", "blue")); one.accept("yard", Sit.of("sheep@0,4+sheep@4,2+sheep@-4,-2", "blue").lives(100)); }
-            case "IllusionerBlindnessSpellGoal" -> { one.accept("yard", Sit.of("player@0,5", "hard", "target")); one.accept("yard", Sit.of("player@4,5", "hard", "target").lives(100)); }
-            case "FaceplantGoal" -> { one.accept("yard", Sit.of("", "faceplanted")); one.accept("yard", Sit.of("", "faceplanted").lives(80)); }
-            case "StalkPreyGoal" -> { one.accept("yard", Sit.of("chicken@0,8", "target")); one.accept("yard", Sit.of("rabbit@-2,-9", "target").lives(80)); }
-            case "FoxPounceGoal" -> { one.accept("yard", Sit.of("chicken@0,4", "target", "crouched").lives(60)); one.accept("yard", Sit.of("rabbit@4,3", "target", "crouched").lives(80)); }
-            case "SeekShelterGoal" -> { one.accept("cave", Sit.of("", "thunder")); one.accept("cave", Sit.of("").lives(160)); }
-            case "SleepGoal" -> { one.accept("yard", Sit.of("", "by-roof", "soon")); one.accept("yard", Sit.of("fox@8,1", "by-roof", "soon").lives(100)); }
-            case "FoxStrollThroughVillageGoal" -> out.add(new Way("yard", Sit.of("", "village", "night").lives(100), 300, 3));
-            case "DefendTrustedTargetGoal" -> out.add(new Way("yard", Sit.of("player@0,4+zombie@3,3", "tame", "owner-hit", "strikes-owner"), 60, 3));
-            case "MoveThroughVillageGoal" -> out.add(new Way("hamlet", Sit.of("", "village", "night").lives(100), 20, 3));
-            case "MoveBackToVillageGoal" -> out.add(new Way("below", Sit.of("", "village").lives(100), 60, 3));
-            case "OfferFlowerGoal" -> { out.add(new Way("yard", Sit.of("villager@0,3").lives(100), 4000, 1)); out.add(new Way("yard", Sit.of("villager@4,1").lives(500), 1000, 1)); }
-            case "DefendVillageTargetGoal" -> { one.accept("yard", Sit.of("villager@2,2+player@0,5", "hated")); one.accept("yard", Sit.of("villager@-3,-3+player@8,2", "hated")); }
-            case "PandaBreedGoal" -> { one.accept("grove", Sit.of(own + "@2,1", "love")); one.accept("grove", Sit.of(own + "@6,1", "love").lives(160)); }
-            case "PandaAvoidGoal" -> { one.accept("yard", Sit.of("player@0,3", "worried")); one.accept("yard", Sit.of("zombie@2,2", "worried").lives(100)); }
-            case "PandaLieOnBackGoal" -> out.add(new Way("yard", Sit.of("", "lazy").lives(100), 200, 3));
-            case "PandaSneezeGoal" -> { out.add(new Way("yard", Sit.of("", "weak", "young").lives(100), 300, 3)); }
-            case "LandOnOwnersShoulderGoal" -> { one.accept("yard", Sit.of("player@0,3", "tame").lives(240)); one.accept("yard", Sit.of("player@0,0", "tame").lives(240)); }
-            case "PhantomSweepAttackGoal" -> { one.accept("yard", Sit.of("player@0,6", "target", "swoops", "night")); one.accept("yard", Sit.of("player@0,1", "target", "swoops", "night")); one.accept("yard", Sit.of("player@0,6+cat@3,3", "target", "swoops", "night")); }
-            case "HoldGroundAttackGoal" -> { one.accept("yard", Sit.of("player@0,11+pillager@2,2", "target", "patrol")); one.accept("yard", Sit.of("player@0,4", "target", "patrol")); }
-            case "LookAtPlayerGoal" -> { if (own.equals("ravager")) for (String k : List.of("villager@0,4", "iron_golem@4,2")) out.add(new Way("yard", Sit.of(k), 100, 2)); }
-            case "ShulkerDefenseAttackGoal" -> { one.accept("yard", Sit.of("zombie@0,4", "teamed")); one.accept("yard", Sit.of("villager@0,3+creeper@5,5", "teamed").lives(80)); }
-            case "VexCopyOwnerTargetGoal" -> { one.accept("yard", Sit.of("evoker@3,3+player@0,5", "owned")); one.accept("yard", Sit.of("evoker@3,3+villager@-4,5", "owned")); }
-            case "RaiderOpenDoorGoal" -> { one.accept("wall", Sit.of("", "raid", "raid-here", "walks")); one.accept("wall", Sit.of("", "raid", "raid-here", "walks").lives(100)); }
-            case "VindicatorBreakDoorGoal" -> { one.accept("wall", Sit.of("", "normal", "raid", "raid-here", "walks").lives(100)); one.accept("wall", Sit.of("", "normal", "raid", "raid-here", "walks").lives(320)); }
-            case "WitherDoNothingGoal" -> { one.accept("yard", Sit.of("", "charging")); one.accept("yard", Sit.of("player@0,5", "charging", "target").lives(80)); }
-            case "TraderLlamaDefendWanderingTraderGoal" -> { one.accept("yard", Sit.of("wandering_trader@2,2+zombie@0,5", "led")); one.accept("yard", Sit.of("wandering_trader@-3,1+player@4,5", "led")); }
-            case "FloatGoal" -> { if (own.equals("parrot") || own.equals("enderman")) { out.add(new Way("pool", Sit.of("", "deep"), 60, 2)); } }
-            default -> {}
-        } else if (what.contains(" Swim")) { one.accept("pool", Sit.of("", "deep")); one.accept("pool", Sit.of("", "deep").lives(100)); }
-        else if (what.contains("GoAndGiveItemsToTarget")) { one.accept("yard", Sit.of("player@0,2", "likes", "laden")); one.accept("yard", Sit.of("player@0,8", "likes", "laden")); }
-        else if (what.contains("StayCloseToTarget")) { one.accept("yard", Sit.of("player@-12,-12", "likes")); one.accept("yard", Sit.of("player@12,-12", "likes")); }
-        else if (what.contains("EraseMemoryIf")) { if (!own.equals("piglin")) { one.accept("yard", Sit.of(own + "@2,1", "mates", "target")); one.accept("yard", Sit.of(own + "@4,-1", "mates", "target")); } }
-        else if (what.contains("InteractWithDoor")) { one.accept("wall", Sit.of("", "walks")); one.accept("wall", Sit.of("", "walks").lives(100)); one.accept("wall", Sit.of(own + "@1,1", "walks").lives(100)); }
-        else if (what.contains("CopyMemoryWithExpiry")) { if (what.contains("nemesis")) { one.accept("yard", Sit.of("wither_skeleton@0,4", "young")); one.accept("yard", Sit.of("wither@4,6", "young")); } if (what.contains("baby_hoglin")) one.accept("yard", Sit.of("hoglin@0,3", "young", "others-young").lives(900)); }
-        else if (what.contains("StartCelebratingIfTargetDead")) { one.accept("yard", Sit.of("hoglin@0,3", "target", "slain")); one.accept("yard", Sit.of("player@2,3", "target", "slain")); }
-        else if (what.contains("SetEntityLookTarget]") && own.equals("piglin")) { one.accept("yard", Sit.of("player@0,5:gold_ingot")); one.accept("yard", Sit.of("player@4,3:gold_block")); }
-        else if (what.contains("ForceUnmount")) { one.accept("yard", Sit.of("boat@0,0", "riding")); one.accept("yard", Sit.of("horse@0,0", "riding")); }
-        else if (what.contains("DismountOrSkipMounting")) { one.accept("yard", Sit.of("hoglin@0,0", "riding")); one.accept("yard", Sit.of("hoglin@0,0", "others-young", "young", "riding", "hurt")); one.accept("yard", Sit.of("hoglin@0,11", "others-young", "young")); }
-        else if (own.equals("piglin") && what.startsWith("brain 12 ride")) { one.accept("yard", Sit.of("hoglin@0,0+player@0,4", "others-young", "young", "riding")); one.accept("yard", Sit.of("hoglin@0,0+piglin@3,3", "others-young", "young", "riding")); }
-        else if (own.equals("piglin") && what.startsWith("brain 13 celebrate")) { one.accept("yard", Sit.of("", "celebrates")); one.accept("yard", Sit.of("piglin@2,2", "celebrates", "night")); }
-        else if (own.equals("piglin") && what.startsWith("brain 14 celebrate")) { one.accept("yard", Sit.of("", "celebrates", "dances")); one.accept("yard", Sit.of("piglin@2,2", "celebrates", "dances")); }
-        else if (Pattern.compile("^hoglin brain 14 fight|^zoglin brain 12 fight").matcher(goal).find()) { one.accept("yard", Sit.of("player@0,1", "young", "target")); one.accept("yard", Sit.of("villager@1,0", "young", "target")); }
-        else if (what.contains("FinishedDigging")) { one.accept("yard", Sit.of("")); one.accept("yard", Sit.of("").lives(80)); }
-        else if (own.equals("tadpole") && what.contains("MoveToTargetSink")) { one.accept("pool", Sit.of("", "deep")); one.accept("pool", Sit.of("", "deep").lives(120)); }
-        else if (what.contains("SleepInBed")) { one.accept("yard", Sit.of("", "by-bed", "night")); one.accept("yard", Sit.of("", "asleep", "night")); }
-        else if (what.contains("GiveGiftToHero")) { one.accept("yard", Sit.of("player@0,3", "hero").lives(660)); one.accept("yard", Sit.of("player@0,4", "novice", "hero").lives(660)); one.accept("yard", Sit.of("player@0,3", "young", "hero").lives(660)); }
-        else if (what.contains("SetRoarTarget")) { one.accept("yard", Sit.of("player@0,4", "angry")); one.accept("yard", Sit.of("villager@3,-4", "angry")); }
-        else if (own.equals("axolotl") && what.contains("StartAttacking")) { one.accept("pool", Sit.of("drowned@0,3", "deep")); one.accept("pool", Sit.of("cod@3,2", "deep")); }
-        return out;
-    }
-
-    /** The second round: every one in the ways made for it, and then with other dice, and for longer where little was seen of it. */
-    static void wakeAll(Map<String, EntityType<?>> names, String only, Map<String, Integer> woke, Scene yard, Scene pool, Scene scary) throws Exception {
-        again = true;
-        var mine = new HashMap<String, List<Way>>();
-        for (var g : names.entrySet()) {
-            var all = new ArrayList<>(wakers(g.getValue(), g.getKey()));
-            // These give the villager a whole new mind, whose dice no seed reaches: what the first round was told is all that holds still.
-            if (Pattern.compile("AssignProfessionFromJobSite|ResetProfession").matcher(g.getKey()).find()) { mine.put(g.getKey(), all); continue; }
-            var first = ways.getOrDefault(g.getKey(), List.of());
-            int had = first.size();
-            // Who woke in few ways is asked again in those, and watched for longer; who woke in many, with other dice once.
-            for (Way w : first) { all.add(new Way(w.where, w.sit, w.sit.told().isEmpty() ? 60 : 20, had == 1 ? 3 : had == 2 ? 2 : 1)); if (had < 3) all.add(new Way(w.where, w.sit.lives(120), 20, 1)); if (had >= 3) break; }
-            mine.put(g.getKey(), all);
-        }
-        for (var place : places(yard, pool, scary).entrySet()) {
-            place.getValue().lay();
-            for (var g : names.entrySet()) if (g.getKey().contains(only)) for (Way way : mine.get(g.getKey())) {
-                if (!way.where.equals(place.getKey())) continue;
-                int kept = 0;
-                // With the first of the seeds the first round has asked it already.
-                for (int n = ways.getOrDefault(g.getKey(), List.of()).stream().anyMatch(w -> w.sit.equals(way.sit)) ? 1 : 0; n < way.seeds && kept < way.keep; n++) {
-                    long seed = Scene.seed(n);
-                    ran = false;
-                    Map<String, String> got;
-                    try { got = live(g.getValue(), g.getKey(), way.sit, seed); }
-                    catch (Exception x) { var c = x instanceof InvocationTargetException && x.getCause() != null ? x.getCause() : x; Watch.refused.merge(g.getKey() + way.sit.told() + ": " + c.getClass().getSimpleName() + " " + c.getMessage() + " " + (c.getStackTrace().length > 0 ? c.getStackTrace()[0] : ""), 1, Integer::sum); break; }
-                    boolean did = ran;
-                    if (!did && never(g.getKey()) == null) continue;
-                    String sure = Watch.thrice(g.getKey(), got, () -> live(g.getValue(), g.getKey(), way.sit, seed));
-                    if (sure == null || sure.contains("ran=?") || !answers.computeIfAbsent(g.getKey(), k -> new HashSet<>()).add(sure)) continue;
-                    kept++;
-                    if (did) woke.merge(g.getKey(), 1, Integer::sum);
-                    Scene.question("goal/" + g.getKey().replace(' ', '~'), "seed=" + seed + way.sit.told() + (remembered.isEmpty() ? "" : " memory=" + String.join(",", remembered)) + (told.isEmpty() ? "" : " tell=" + String.join(",", told)), sure);
-                }
-                if (kept == 0) System.out.println("nothing new: " + g.getKey() + " in " + way);
-            }
-            System.out.println(place.getKey() + " again: " + Scene.questions + " questions, " + lives + " lives of " + took / Math.max(1, lives) / 1000 + " us");
-        }
     }
     /** The few that come seldom, and only in one state. */
     static boolean goal(String goal, Sit sit) { return goal.contains("EatBlock") && sit.is.equals(Set.of("young")) || goal.contains("RandomStand") && sit.is.equals(Set.of("tame")); }

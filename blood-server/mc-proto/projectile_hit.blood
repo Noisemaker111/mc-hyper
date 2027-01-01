@@ -151,7 +151,7 @@ pub fn projectile_hit(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut shot
     if name == "fireball" || name == "wither_skull" {
         if entity {
             if name == "wither_skull" { harmful_shot(mut slots, mut host, shot, target, true) }
-            else { let _ = shot_damage(mut slots, mut host, shot, target, 6.0f32, 13) }
+            else { let _ = shot_damage(mut slots, mut host, shot, target, 6.0f32, DAMAGE_TYPE_FIREBALL) }
         }
         if whole {
             host.mech.blasts.push(Blast { dim: shot.dim, x: shot.x, y: shot.y, z: shot.z, power: shot.explosion_power, burns: name == "fireball" && host.rules.is_on("mobGriefing"), source: shot.entity_id })
@@ -183,3 +183,47 @@ pub fn projectile_hit(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut shot
     }
     whole
 }
+
+/// A fireball or a charge of wind that a player strikes flies off the way they look, and is theirs from then on; whether
+/// `target` was one.
+///
+/// @derived net/minecraft/world/entity/player/Player.attack
+/// @derived net/minecraft/world/entity/projectile/Projectile.deflect
+/// @derived net/minecraft/world/entity/projectile/ProjectileDeflection.AIM_DEFLECT
+/// @derived net/minecraft/world/entity/projectile/AbstractHurtingProjectile.onDeflection
+fn hits_back(mut slots: Vec<SessionSlot>, actor: u64, mut host: WorldHost, target: i32) -> bool {
+    for i in 0u64..host.mech.arrows.len() {
+        let shot: ArrowEntity = host.mech.arrows[i]
+        if !shot.active || shot.entity_id != target || shot.dim != slots[actor].conn.dimension { continue }
+        let name: str = shot_name(shot)
+        if name != "fireball" && name != "wind_charge" && name != "breeze_wind_charge" { return false }
+        if !in_reach(slots[actor].conn, shot.x, shot.y, shot.z) { return true }
+        let rad: f32 = std.f64.PI.to_f32() / 180.0f32
+        let down: f32 = slots[actor].conn.pitch * rad
+        let round: f32 = (0.0f32 - slots[actor].conn.yaw) * rad
+        let level: f32 = game_cos(down)
+        shot.vx = (game_sin(round) * level).to_f64()
+        shot.vy = (0.0f32 - game_sin(down)).to_f64()
+        shot.vz = (game_cos(round) * level).to_f64()
+        shot.owner = slots[actor].conn.entity_id
+        shot.hit_back = true
+        shot.seen.impulse = true
+        host.mech.arrows[i] = shot
+        slots[actor].conn.attack_ticks = 0
+        sound_at_player(mut slots, actor, "entity.player.attack.nodamage", SOURCE_PLAYERS, 1.0f32, 1.0f32)
+        return true
+    }
+    false
+}
+
+/// Whether a blow is a ghast's own fireball sent back at it by a player, which it never survives.
+///
+/// @derived net/minecraft/world/entity/monster/Ghast.isReflectedFireball
+fn sent_back(host: WorldHost, hit: MobHit, killer: Option<u64>) -> bool {
+    if killer.is_none() || hit.direct_eid == 0 { return false }
+    for shot in host.mech.arrows.view_of() { if shot.entity_id == hit.direct_eid { return shot_name(shot) == "fireball" } }
+    hit.source == DAMAGE_TYPE_FIREBALL
+}
+
+/// @derived net/minecraft/world/damagesource/DamageTypes.FIREBALL
+const DAMAGE_TYPE_FIREBALL: i32 = 13

@@ -61,6 +61,21 @@ pub fn mob_cry(host: WorldHost, mi: u64, died: bool) -> str {
     }
 }
 
+/// A fox snores, screams in the night when nobody is about, or yaps.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.getAmbientSound
+priv fn fox_voice(mut host: WorldHost, mi: u64) -> str {
+    if mi < host.mech.minds.len() && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] && host.mech.minds[mi].temper.marks & FOX_SLEEPS != 0u8 { return "entity.fox.sleep" }
+    if is_daytime(host) { return "entity.fox.ambient" }
+    let dice = mob_dice(host, mi)
+    let screams: bool = next_float(mut dice) < 0.1f32
+    keep_dice(mut host, mi, dice)
+    if !screams { return "entity.fox.ambient" }
+    let about: Box = widened(own_box(host, mi), 16.0, 16.0, 16.0)
+    for b in host.mech.people.view_of() { if b.dim == DIM_OVERWORLD && b.player.is_some() && overlaps(about, box_at(b.x, b.y, b.z, 0.3, 1.8)) { return "entity.fox.ambient" } }
+    "entity.fox.screech"
+}
+
 /// What the mob in slot `mi` is heard to say when nothing happens to it; empty when it holds its tongue. Some roll for it.
 ///
 /// @derived net/minecraft/world/entity/Mob.getAmbientSound
@@ -74,7 +89,7 @@ pub fn mob_idle_voice(mut host: WorldHost, mi: u64) -> str {
     match mc_tick.mob_kind_name(mv.kind[mi]) {
         "drowned" | "dolphin" => if mob_in_water(host, mi) { "${plain}_water" } else { plain },
         "guardian" | "elder_guardian" => if mob_in_water(host, mi) { plain.replace("_land", "") } else { plain },
-        "axolotl" => if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.known.contains("play_dead_ticks") { "" } else if mob_in_water(host, mi) { "entity.axolotl.idle_water" } else { plain },
+        "axolotl" => if plays_dead(host, mi) { "" } else if mob_in_water(host, mi) { "entity.axolotl.idle_water" } else { plain },
         "skeleton_horse" => if mob_in_water(host, mi) { "entity.skeleton_horse.ambient_water" } else { plain },
         "turtle" => if grounded && !young && !mob_in_water(host, mi) { "entity.turtle.ambient_land" } else { "" },
         "breeze" => if grounded { plain } else { "entity.breeze.idle_air" },
@@ -91,6 +106,8 @@ pub fn mob_idle_voice(mut host: WorldHost, mi: u64) -> str {
             keep_dice(mut host, mi, dice)
             if still { "" } else { plain }
         },
+        "parrot" => parrot_voice(mut host),
+        "fox" => fox_voice(mut host, mi),
         "enderman" => if mob_target(host, mi) != 0 { "entity.enderman.scream" } else { plain },
         "wolf" => {
             let tags = mob_tags(host, mi)
@@ -195,6 +212,16 @@ priv fn idle_voices(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
             // @derived net/minecraft/world/entity/monster/piglin/AbstractPiglin.playAmbientSound
             if kind != "breeze" && (kind != "shulker" || has_tag(host, mi, "Peek")) && (kind != "piglin" && kind != "piglin_brute" || brain_activity(host, mi) == "idle") {
                 let name: str = mob_idle_voice(mut host, mi)
+                if kind == "fox" {
+                    // A scream is twice as loud; for anything else it thinks again what to say.
+                    // @derived net/minecraft/world/entity/animal/Fox.playAmbientSound
+                    if name == "entity.fox.screech" {
+                        let (_, pitch): (f32, f32) = mob_pitch(mut host, mi)
+                        blow_sound(mut slots, host, mi, name, 2.0f32, pitch)
+                        continue
+                    }
+                    name = mob_idle_voice(mut host, mi)
+                }
                 mob_says(mut slots, mut host, mi, name)
             }
         }
@@ -280,11 +307,9 @@ fn water_sounds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut e
     let mv = host.mobs.mobs.view_of()
     let source: i32 = mob_sound_source(mv.kind[mi])
     let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
-    let v: [f64; 3] = e.water_motion
-    let speed: f32 = std.f64.sqrt((v[0] * v[0] + v[2] * v[2]) * 0.20000000298023224 + v[1] * v[1]).to_f32()
     let silent: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
     if !silent && e.splash_pitch > 0.0f32 {
-        let volume: f32 = std.num.min(1.0f32, speed * 0.2f32)
+        let volume: f32 = std.num.min(1.0f32, water_speed(e.water_motion) * 0.2f32)
         let kind_name: str = mc_tick.mob_kind_name(mv.kind[mi])
         let is_monster_splash: bool = source == SOURCE_HOSTILE && kind_name != "slime" && kind_name != "magma_cube" && kind_name != "ghast" && kind_name != "phantom" && kind_name != "shulker" && kind_name != "hoglin" && kind_name != "zoglin" && kind_name != "ender_dragon"
         let sound: str = if kind_name == "axolotl" { "entity.axolotl.splash" } else if kind_name == "dolphin" { "entity.dolphin.splash" } else if is_monster_splash && volume < 0.25f32 { "entity.hostile.splash" } else { "entity.generic.splash" }
@@ -302,17 +327,29 @@ fn water_sounds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut e
             _ => if source == SOURCE_HOSTILE { "entity.hostile.swim" } else { "entity.generic.swim" },
         }
         // @derived net/minecraft/world/entity/animal/Turtle.playSwimSound
-        let loud: f32 = std.num.min(1.0f32, speed * 0.35f32) * (if kind_name == "turtle" { 1.5f32 } else { 1.0f32 })
+        let loud: f32 = std.num.min(1.0f32, water_speed(e.stroke_motion) * 0.35f32) * (if kind_name == "turtle" { 1.5f32 } else { 1.0f32 })
         play_named(mut slots, DIM_OVERWORLD, sound, source, x, y, z, loud, e.stroke_pitch, 0)
     }
     if e.quench_pitch > 0.0f32 {
         // Entity.move and LivingEntity.baseTick each see the previous burning state.
-        let again: f32 = water_pitch(mut host, mi, 1.6f32)
-        if !silent {
-            for pitch in [e.quench_pitch, again] { play_named(mut slots, DIM_OVERWORLD, "entity.generic.extinguish_fire", source, x, y, z, 0.7f32, pitch, 0) }
-        }
+        fire_hisses(mut slots, mut host, mi, e.quench_pitch)
+        e.hisses = true
     }
     e.splash_pitch = 0.0f32
     e.stroke_pitch = 0.0f32
     e.quench_pitch = 0.0f32
+}
+
+/// How fast a speed is to the ear: up and down counts for more than along.
+///
+/// @derived net/minecraft/world/entity/Entity.waterSwimSound
+priv fn water_speed(v: [f64; 3]) -> f32 { std.f64.sqrt((v[0] * v[0] + v[2] * v[2]) * 0.20000000298023224 + v[1] * v[1]).to_f32() }
+
+/// A burning mob goes out.
+///
+/// @derived net/minecraft/world/entity/Entity.playEntityOnFireExtinguishedSound
+priv fn fire_hisses(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pitch: f32) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    play_named(mut slots, DIM_OVERWORLD, "entity.generic.extinguish_fire", mob_sound_source(mv.kind[mi]), mv.x[mi], mv.y[mi], mv.z[mi], 0.7f32, pitch, 0)
 }

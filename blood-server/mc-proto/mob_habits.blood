@@ -120,7 +120,7 @@ fn horse_startles(mut host: WorldHost, mi: u64) {
     if no_ai & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
     while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
     if host.mech.minds[mi].id != id {
-        host.mech.minds[mi] = new_mind(id, kind, yaw, x, z)
+        host.mech.minds[mi] = fresh_mind(host, mi)
     }
     let m = std.mem.replace(mut host.mech.minds[mi], Mind {})
     if m.grazing > 0 { head_down(mut host, mut m, mi, false) }
@@ -149,46 +149,14 @@ priv fn trader_llama_wait(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: 
     else { set_mob_tag(mut host, mi, "DespawnDelay", anvil.NbtTag.Int { v: delay - 1 }) }
 }
 
-/// A monster in the light grows idle three times as fast.
-///
-/// @derived net/minecraft/world/entity/monster/Monster.updateNoActionTime
-priv fn bides_time(mut host: WorldHost, mi: u64) {
-    let mv = host.mobs.mobs.view_of()
-    if mv.idle[mi] > 600u16 || !peace_drives_out(mv.kind[mi]) { return }
-    let eyes: f64 = mv.y[mi] + mob_eyes(host, mi)
-    let (bx, by, bz): (i32, i32, i32) = (floor_f64_i32(mv.x[mi]), floor_f64_i32(eyes), floor_f64_i32(mv.z[mi]))
-    let sky: i32 = local_sky_light(host, bx, by, bz)
-    let block: i32 = compute_block_light_at(host, mc_world.BlockPos { x: bx, y: by, z: bz }).to_i32()
-    if std.num.max(block, sky - 15 + overworld_sky_light_for_time(host.day_time).to_i32()) < 12 { return }
-    let idles = host.mobs.mobs.view_of_mut()
-    idles.idle[mi] += 2u16
-}
-
 /// @derived net/minecraft/world/entity/animal/AbstractFish.aiStep
 /// @derived net/minecraft/world/entity/monster/Blaze.aiStep
 fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     swishes(mut host, mi)
-    bides_time(mut host, mi)
     let name0: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
     mob_sunburns(mut slots, mut host, mi)
-    if name0 == "wither" {
-        let lived_u32: u32 = host.mobs.mobs.view_of().lived[mi]
-        if (pd_int(mob_tags(host, mi), "Invul") ?? 0i64) == 0i64 {
-            let lived: i32 = lived_u32.to_i32()
-            while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
-            let dice = mob_dice(host, mi)
-            let rolled = false
-            for hi in 0u64..2u64 {
-                if lived >= host.mech.minds[mi].wither_head_next[hi] {
-                    host.mech.minds[mi].wither_head_next[hi] = lived + 10 + java_next_int(mut dice, 10)
-                    rolled = true
-                }
-            }
-            if rolled { keep_dice(mut host, mi, dice) }
-        }
-        if lived_u32 % 20u32 == 0u32 { mob_heals(mut host, mi, 1.0f32) }
-        return
-    }
+    if name0 == "wither" { wither_before(slots.view_of(), mut host, mi); return }
+    if name0 == "parrot" { parrot_before(mut host, mi) }
     let mv = host.mobs.mobs.view_of()
     let name: str = mc_tick.mob_kind_name(mv.kind[mi])
     if name == "guardian" || name == "elder_guardian" {
@@ -208,11 +176,10 @@ fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     if name == "trader_llama" { trader_llama_wait(mut slots, mut host, mi); return }
     if name == "allay" && mv.lived[mi] % 10u32 == 0u32 { mob_heals(mut host, mi, 1.0f32); return }
     if name == "witch" { witch_drinks(mut slots, mut host, mi); return }
+    if name == "fox" && mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) == 0u8 { fox_before_goals(mut slots, mut host, mi); return }
     if name == "tadpole" { set_mob_tag(mut host, mi, "Age", anvil.NbtTag.Int { v: tag_said(host, mi, "Age").to_i32() + 1 }) }
     if mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
-    if name == "bat" { mob_custom_server_ai_step(mut slots, mut host, mi); return }
     if name == "villager" { villager_gossip_clock(mut host, mi); return }
-    if name == "bee" && !has_tag(host, mi, "HasNectar") { mob_custom_server_ai_step(mut slots, mut host, mi); return }
     if name == "blaze" && mv.on_ground[mi] == 0u8 && mv.vy[mi] < 0.0 {
         let floating = host.mobs.mobs.view_of_mut()
         floating.vy[mi] *= 0.6
@@ -247,60 +214,6 @@ fn species_controls(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: 
     if name == "strider" {
         m.walk.speed_factor = if m.cold { 1.0 - 0.3400000035762787 } else { 1.0 }
     }
-    if name == "vex" {
-        let (vx_p, vy_p, vz_p): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
-        if m.grazing == 2 {
-            m.grazing = 0
-            let tags = mob_tags(host, mi)
-            let bx: i32 = (pd_int(tags, "BoundX") ?? floor_f64_i32(vx_p).to_i64()).to_i32()
-            let by: i32 = (pd_int(tags, "BoundY") ?? floor_f64_i32(vy_p).to_i64()).to_i32()
-            let bz: i32 = (pd_int(tags, "BoundZ") ?? floor_f64_i32(vz_p).to_i64()).to_i32()
-            let dice = mob_dice(host, mi)
-            for _ in 0i32..3i32 {
-                let tx: i32 = bx + java_next_int(mut dice, 15) - 7
-                let ty: i32 = by + java_next_int(mut dice, 11) - 5
-                let tz: i32 = bz + java_next_int(mut dice, 15) - 7
-                if mc_world.is_air_state(get_block_or_air(host, mc_world.BlockPos { x: tx, y: ty, z: tz })) {
-                    m.stroll_to = [tx.to_f64() + 0.5, ty.to_f64() + 0.5, tz.to_f64() + 0.5]
-                    m.grazing = 1
-                    if m.target == 0 {
-                        m.wanted = m.stroll_to
-                        m.wait = 2
-                        m.turn = 180.0f32
-                        m.tilt = 20.0f32
-                    }
-                    break
-                }
-            }
-            keep_dice(mut host, mi, dice)
-        }
-        // VexMoveControl.tick
-        if m.grazing != 0 {
-            let dx: f64 = m.stroll_to[0] - vx_p
-            let dy: f64 = m.stroll_to[1] - vy_p
-            let dz: f64 = m.stroll_to[2] - vz_p
-            let d: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
-            let bb_size: f64 = (mob_width(kind) * 2.0 + mob_height(kind)) / 3.0
-            let v_mut = host.mobs.mobs.view_of_mut()
-            if d < bb_size {
-                m.grazing = 0
-                v_mut.vx[mi] *= 0.5
-                v_mut.vy[mi] *= 0.5
-                v_mut.vz[mi] *= 0.5
-            } else {
-                let s: f64 = 0.25 * 0.05 / d
-                v_mut.vx[mi] += dx * s
-                v_mut.vy[mi] += dy * s
-                v_mut.vz[mi] += dz * s
-                if m.target == 0 {
-                    let yaw: f32 = -(game_atan2(v_mut.vx[mi], v_mut.vz[mi]) * 57.2957763671875).to_f32()
-                    v_mut.yaw[mi] = yaw
-                    m.body = yaw
-                }
-            }
-        }
-        return
-    }
     if name == "blaze" {
         m.height_wait -= 1
         if m.height_wait <= 0 {
@@ -309,23 +222,19 @@ fn species_controls(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: 
             m.height_wait = 100
             keep_dice(mut host, mi, dice)
         }
-        if m.target != 0 && sighted_again(slots, host, m.target) is .Some(s) {
+        if m.target != 0 && may_attack(slots, host, m.target) && sighted_again(slots, host, m.target) is .Some(s) {
             let b = host.mobs.mobs.view_of_mut()
             if s.y + s.eyes > b.y[mi] + m.eyes + m.allowed_height { b.vy[mi] += (0.30000001192092896 - b.vy[mi]) * 0.30000001192092896 }
         }
     }
-    if name == "ravager" {
-        let target: f64 = if m.target == 0 { 0.3 } else { 0.35 }
-        let tags = mob_tags(host, mi)
-        let changes: Vec<AttributeChange> = []
-        let base: f64 = own_attribute(tags, ATTR_MOVEMENT_SPEED, mut changes) ?? 0.3
-        if base == target { return }
-        let speed: f64 = base + (target - base) * 0.1
-        set_own_base(mut tags, mc_tick.mob_kind_entity_type(kind), ATTR_MOVEMENT_SPEED, speed)
-        host.preserved_entity_nbt.insert(m.id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
-        let v = host.mobs.mobs.view_of_mut()
-        v.own_speed[mi] = speed.to_f32()
-    }
+}
+
+/// Whether it burns, or what last hurt it, no more than two seconds ago, was fire.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getLastDamageSource
+priv fn burned_lately(host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].fire_ticks > 0 || mv.harm[mi] >= 0 && mv.lived[mi] - mv.harmed_at[mi] <= 40u32 && mc_world.harm_is(mv.harm[mi], mc_world.HARM_IS_FIRE_1211)
 }
 
 /// @derived net/minecraft/world/entity/monster/Witch.aiStep
@@ -334,7 +243,7 @@ priv fn witch_drinks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
     let id = mv.id[mi]
     while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
     if host.mech.minds[mi].id != id {
-        host.mech.minds[mi] = new_mind(id, mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
+        host.mech.minds[mi] = fresh_mind(host, mi)
     }
     let dice = mob_dice(host, mi)
     let held = host.mech.minds[mi].drink
@@ -357,7 +266,7 @@ priv fn witch_drinks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         let rows = host.mech.mob_effects.view_of()
         let p = if next_float(mut dice) < 0.15f32 && mob_fluid_height(host, mi, FLUID_WATER_KIND) > host.mech.minds[mi].eyes && mob_effect_level(rows, id, 12) == 0 {
             "water_breathing"
-        } else if next_float(mut dice) < 0.15f32 && mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].fire_ticks > 0 && mob_effect_level(rows, id, 11) == 0 {
+        } else if next_float(mut dice) < 0.15f32 && burned_lately(host, mi) && mob_effect_level(rows, id, 11) == 0 {
             "fire_resistance"
         } else if next_float(mut dice) < 0.05f32 && host.mobs.mobs.view_of().health[mi] < top {
             "healing"

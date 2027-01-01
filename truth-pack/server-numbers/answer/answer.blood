@@ -130,6 +130,26 @@ fn Asking.changes(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, 
     asked_quiet(mut host)
 }
 
+/// The flat world the game was asked in, over thirteen chunks each way: bedrock, two of dirt and grass. Hills were grown here
+/// first and thrown away, which took most of the time of each family that stands on it. Ground that is there already stays as it is
+/// unless it is to be laid `afresh`.
+fn asked_flat_world(mut host: WorldHost, afresh: bool = true) needs { std.sys.Fs } {
+    let layers: [u32; 4] = [block_named("bedrock"), block_named("dirt"), block_named("dirt"), block_named("grass_block")]
+    let was: bool = host.rules.flat
+    host.rules.flat = true
+    for cx in -5i32..=7i32 { for cz in -5i32..=7i32 {
+        let cp = mc_world.ChunkPos { x: cx, z: cz }
+        if !afresh && host.chunk_index.lookup(cp).is_some() { continue }
+        let _ = host.ensure_chunk_loaded_in_dim(DIM_OVERWORLD, cp)
+        let chunk = mc_world.Chunk.new_empty(cp)
+        for x in 0u8..16u8 { for z in 0u8..16u8 { for y in 0u64..4u64 { let _ = try chunk.set_block(x, y.to_i64().to_i32() - 64, z, layers[y]) } } }
+        let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else { continue }
+        Shared.with_mutex(bucket.handle) { mut r => let _ = r.insert_chunk(move chunk) }
+        bucket.release()
+    } }
+    host.rules.flat = was
+}
+
 /// One line for each question of the file at `asked`, into `said`; `jar` is the game's own, for the data the server reads from it.
 pub fn answer_questions(jar: str, asked: str, said: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     let text = std.sys.Fs.read(asked) catch { std.sys.IoError { .. } => { return 1u8 } }

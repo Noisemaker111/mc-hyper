@@ -1,0 +1,377 @@
+//! What an entity makes of the use key on the client, before the server says anything: whether it takes the press, and
+//! whether the arm swings for it. A server-only answer (an animal fed, a trade opened) still decides both here.
+namespace voxel_client
+
+/// What one thing made of a press of the use key.
+/// @derived net/minecraft/world/InteractionResult
+@derive(Copy)
+pub enum Took {
+    /// Nothing happened: the next thing is asked.
+    Pass,
+    /// Refused: on a block it ends the press.
+    Fail,
+    /// Taken, with the arm still (`CONSUME`): the server will say what came of it.
+    Still,
+    /// Taken, and the arm swings (`SUCCESS`).
+    Swing,
+}
+
+pub fn Took.takes(t: Took) -> bool { t is .Still || t is .Swing }
+pub fn Took.swings(t: Took) -> bool { t is .Swing }
+
+/// What is offered: the stack in the asking hand, and who offers it.
+pub struct Offer {
+    pub item: ContainerSlotItem
+    pub name: str = ""
+    /// The inventory menu slot it is in.
+    pub slot: u64 = 36u64
+    pub hand: u64 = 0u64
+    pub sneaking: bool = false
+    pub creative: bool = false
+    pub operator: bool = false
+    pub me: i32 = 0
+    /// The low half of the player's own id, as an owner's is kept.
+    pub id_low: u64 = 0u64
+}
+
+/// Whether an item is in one of the server's item tags.
+priv fn McClientConn.tagged(conn: McClientConn, tag: str, item: ContainerSlotItem) -> bool {
+    if item.is_empty() { return false }
+    let .Some(items) = conn.proto.tags.lookup("minecraft:item") else { return false }
+    let .Some(ids) = items.lookup("minecraft:${tag}") else { return false }
+    for i in 0u64..ids.len() { if ids[i] == item.item_id { return true } }
+    false
+}
+
+/// The tag of what an animal eats.
+/// @derived net/minecraft/world/entity/animal/Animal.isFood
+priv fn food_tag(kind: i32) -> str {
+    match kind {
+        ENTITY_TYPE_COW | ENTITY_TYPE_MOOSHROOM => "cow_food",
+        ENTITY_TYPE_TURTLE => "turtle_food",
+        ENTITY_TYPE_RABBIT => "rabbit_food",
+        ENTITY_TYPE_CAT => "cat_food",
+        ENTITY_TYPE_PANDA => "panda_food",
+        ENTITY_TYPE_FOX => "fox_food",
+        ENTITY_TYPE_BEE => "bee_food",
+        ENTITY_TYPE_SHEEP => "sheep_food",
+        ENTITY_TYPE_PIG => "pig_food",
+        ENTITY_TYPE_OCELOT => "ocelot_food",
+        ENTITY_TYPE_CHICKEN => "chicken_food",
+        ENTITY_TYPE_CAMEL => "camel_food",
+        ENTITY_TYPE_SNIFFER => "sniffer_food",
+        ENTITY_TYPE_FROG | ENTITY_TYPE_TADPOLE => "frog_food",
+        ENTITY_TYPE_GOAT => "goat_food",
+        ENTITY_TYPE_LLAMA | ENTITY_TYPE_TRADER_LLAMA => "llama_food",
+        ENTITY_TYPE_WOLF => "wolf_food",
+        ENTITY_TYPE_ARMADILLO => "armadillo_food",
+        ENTITY_TYPE_AXOLOTL => "axolotl_food",
+        ENTITY_TYPE_HORSE | ENTITY_TYPE_DONKEY | ENTITY_TYPE_MULE | ENTITY_TYPE_SKELETON_HORSE | ENTITY_TYPE_ZOMBIE_HORSE => "horse_food",
+        ENTITY_TYPE_STRIDER => "strider_food",
+        ENTITY_TYPE_HOGLIN => "hoglin_food",
+        _ => "",
+    }
+}
+
+/// Whether a lead can be tied to it at all: every mob that is no enemy but for the few that say otherwise, and boats.
+/// @derived net/minecraft/world/entity/Mob.canBeLeashed & net/minecraft/world/entity/animal/Wolf.canBeLeashed
+priv fn leads(world: VoxelWorld, e: RemoteEntity) -> bool {
+    match e.entity_type {
+        ENTITY_TYPE_WOLF => world.told(e.entity_id, 21u64) <= 0i64,
+        ENTITY_TYPE_BOAT | ENTITY_TYPE_CHEST_BOAT | ENTITY_TYPE_HOGLIN | ENTITY_TYPE_ZOGLIN | ENTITY_TYPE_ALLAY | ENTITY_TYPE_ARMADILLO | ENTITY_TYPE_AXOLOTL
+            | ENTITY_TYPE_BEE | ENTITY_TYPE_CAMEL | ENTITY_TYPE_CAT | ENTITY_TYPE_CHICKEN | ENTITY_TYPE_COW | ENTITY_TYPE_DOLPHIN | ENTITY_TYPE_DONKEY
+            | ENTITY_TYPE_FOX | ENTITY_TYPE_FROG | ENTITY_TYPE_GLOW_SQUID | ENTITY_TYPE_GOAT | ENTITY_TYPE_HORSE | ENTITY_TYPE_IRON_GOLEM | ENTITY_TYPE_LLAMA
+            | ENTITY_TYPE_MOOSHROOM | ENTITY_TYPE_MULE | ENTITY_TYPE_OCELOT | ENTITY_TYPE_PARROT | ENTITY_TYPE_PIG | ENTITY_TYPE_POLAR_BEAR | ENTITY_TYPE_RABBIT
+            | ENTITY_TYPE_SHEEP | ENTITY_TYPE_SKELETON_HORSE | ENTITY_TYPE_SNIFFER | ENTITY_TYPE_SNOW_GOLEM | ENTITY_TYPE_SQUID | ENTITY_TYPE_STRIDER
+            | ENTITY_TYPE_TRADER_LLAMA | ENTITY_TYPE_ZOMBIE_HORSE => true,
+        _ => false,
+    }
+}
+
+priv fn is_leashable(kind: i32) -> bool { kind == ENTITY_TYPE_BOAT || kind == ENTITY_TYPE_CHEST_BOAT || is_mob(kind) }
+
+/// Every living thing that is neither a player nor an armour stand.
+priv fn is_mob(kind: i32) -> bool { is_living_type(kind) && kind != ENTITY_TYPE_PLAYER && kind != ENTITY_TYPE_ARMOR_STAND }
+
+/// A name given on an anvil (`custom_name`), not one the item came with.
+priv fn is_named(item: ContainerSlotItem) -> bool { item.given_len > 0u8 && item.given_italic }
+
+/// Whether its last move left it standing on something.
+/// @derived net/minecraft/world/entity/animal/Parrot.isFlying
+priv fn is_standing(world: VoxelWorld, e: RemoteEntity) -> bool { world.standing.contains(e.entity_id) }
+
+/// @derived net/minecraft/world/entity/TamableAnimal.isTame & net/minecraft/world/entity/TamableAnimal.isOwnedBy
+priv fn is_tame(world: VoxelWorld, id: i32) -> bool { (world.told(id, 17u64) & 4i64) != 0i64 }
+priv fn is_mine(world: VoxelWorld, id: i32, offer: Offer) -> bool { world.told(id, 18u64) != 0i64 && world.told(id, 18u64) == owner_mark(offer.id_low) }
+
+/// How an owner's id is kept in an entity's facts: its low half, never nought.
+pub fn owner_mark(low: u64) -> i64 { if low == 0u64 { 1i64 } else { (low & 0x7fffffffffffffffu64).to_i64() | 1i64 } }
+
+/// What an entity makes of being used at the point looked at.
+/// @derived net/minecraft/world/entity/decoration/ArmorStand.interactAt
+pub fn entity_used_at(world: VoxelWorld, e: RemoteEntity, offer: Offer) -> Took {
+    if e.entity_type != ENTITY_TYPE_ARMOR_STAND || (world.told(e.entity_id, 15u64) & 16i64) != 0i64 || offer.name == "name_tag" { return .Pass }
+    .Still
+}
+
+/// What an entity makes of being used, and then, where it is alive, what the item makes of it.
+/// @derived net/minecraft/world/entity/player/Player.interactOn
+pub fn McClientConn.entity_used(mut conn: McClientConn, world: VoxelWorld, e: RemoteEntity, offer: Offer) -> Took {
+    let first = conn.entity_asked(world, e, offer)
+    if first.takes() { return first }
+    if offer.item.is_empty() || !is_living_type(e.entity_type) { return .Pass }
+    let second = conn.item_on_living(world, e, offer)
+    if second.takes() { second } else { .Pass }
+}
+
+/// @derived net/minecraft/world/item/NameTagItem.interactLivingEntity & net/minecraft/world/item/SaddleItem.interactLivingEntity
+/// @derived net/minecraft/world/item/DyeItem.interactLivingEntity
+priv fn McClientConn.item_on_living(conn: McClientConn, world: VoxelWorld, e: RemoteEntity, offer: Offer) -> Took {
+    let kind = e.entity_type
+    if offer.name == "name_tag" { return if is_named(offer.item) && kind != ENTITY_TYPE_PLAYER { .Swing } else { .Pass } }
+    if offer.name == "saddle" {
+        let takes_one = if kind == ENTITY_TYPE_PIG || kind == ENTITY_TYPE_STRIDER { true } else { is_steed(kind) && kind != ENTITY_TYPE_LLAMA && kind != ENTITY_TYPE_TRADER_LLAMA && (world.told(e.entity_id, 17u64) & 2i64) != 0i64 }
+        return if takes_one && !e.baby && !is_saddled(world, e) { .Swing } else { .Pass }
+    }
+    if kind == ENTITY_TYPE_SHEEP && offer.name.ends_with("_dye") {
+        let colours = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
+        let wool = world.told(e.entity_id, 17u64)
+        if (wool & 16i64) != 0i64 { return .Pass }
+        return if offer.name == "${colours[(wool & 15i64).to_u64()]}_dye" { .Pass } else { .Swing }
+    }
+    .Pass
+}
+
+priv fn is_steed(kind: i32) -> bool {
+    kind == ENTITY_TYPE_HORSE || kind == ENTITY_TYPE_DONKEY || kind == ENTITY_TYPE_MULE || kind == ENTITY_TYPE_SKELETON_HORSE || kind == ENTITY_TYPE_ZOMBIE_HORSE
+        || kind == ENTITY_TYPE_LLAMA || kind == ENTITY_TYPE_TRADER_LLAMA || kind == ENTITY_TYPE_CAMEL
+}
+
+/// @derived net/minecraft/world/entity/Saddleable.isSaddled
+priv fn is_saddled(world: VoxelWorld, e: RemoteEntity) -> bool {
+    if e.entity_type == ENTITY_TYPE_PIG { return world.told(e.entity_id, 17u64) != 0i64 }
+    if e.entity_type == ENTITY_TYPE_STRIDER { return world.told(e.entity_id, 19u64) != 0i64 }
+    world.saddled.contains(e.entity_id)
+}
+
+/// @derived net/minecraft/world/entity/Entity.interact & net/minecraft/world/entity/Mob.interact
+/// @derived net/minecraft/world/entity/vehicle/Boat.interact & net/minecraft/world/entity/vehicle/ChestBoat.interact & net/minecraft/world/entity/vehicle/Minecart.interact
+/// @derived net/minecraft/world/entity/vehicle/ContainerEntity.interactWithContainerVehicle & net/minecraft/world/entity/vehicle/MinecartCommandBlock.interact
+/// @derived net/minecraft/world/entity/decoration/ItemFrame.interact & net/minecraft/world/entity/decoration/LeashFenceKnotEntity.interact & net/minecraft/world/entity/Interaction.interact
+priv fn McClientConn.entity_asked(mut conn: McClientConn, world: VoxelWorld, e: RemoteEntity, offer: Offer) -> Took {
+    let (id, kind) = (e.entity_id, e.entity_type)
+    if is_mob(kind) {
+        if e.dead { return .Pass }
+        if offer.name == "name_tag" && is_named(offer.item) { return .Swing }
+        if offer.name.ends_with("_spawn_egg") { return .Still }
+    }
+    if is_leashable(kind) && !(kind == ENTITY_TYPE_CHEST_BOAT && offer.sneaking) {
+        let held_by = world.leashes.lookup(id)
+        if held_by == .Some(offer.me) { return .Swing }
+        if offer.name == "lead" && held_by is .None && leads(world, e) {
+            conn.container.spend_one(offer.slot, offer.creative)
+            return .Swing
+        }
+    }
+    match kind {
+        ENTITY_TYPE_BOAT => if offer.sneaking { .Pass } else { .Swing },
+        ENTITY_TYPE_CHEST_BOAT => .Swing,
+        ENTITY_TYPE_MINECART => if offer.sneaking || world.ridden.contains(id) { .Pass } else { .Swing },
+        ENTITY_TYPE_FURNACE_MINECART | ENTITY_TYPE_CHEST_MINECART | ENTITY_TYPE_HOPPER_MINECART | ENTITY_TYPE_LEASH_KNOT => .Swing,
+        ENTITY_TYPE_COMMAND_BLOCK_MINECART => if offer.operator { .Swing } else { .Pass },
+        ENTITY_TYPE_ITEM_FRAME | ENTITY_TYPE_GLOW_ITEM_FRAME => if world.told(id, 8u64) != 0i64 || !offer.item.is_empty() { .Swing } else { .Pass },
+        ENTITY_TYPE_INTERACTION => if world.told(id, 10u64) != 0i64 { .Swing } else { .Still },
+        _ => if is_mob(kind) { conn.mob_asked(world, e, offer) } else { .Pass },
+    }
+}
+
+/// What a mob makes of the hand held out to it.
+/// @derived net/minecraft/world/entity/Mob.mobInteract
+priv fn McClientConn.mob_asked(mut conn: McClientConn, world: VoxelWorld, e: RemoteEntity, offer: Offer) -> Took {
+    let (id, name) = (e.entity_id, offer.name.clone())
+    let eats = conn.tagged(food_tag(e.entity_type), offer.item)
+    match e.entity_type {
+        // @derived net/minecraft/world/entity/animal/Sheep.mobInteract
+        ENTITY_TYPE_SHEEP => if name == "shears" { return .Still },
+        // @derived net/minecraft/world/entity/animal/Cow.mobInteract & net/minecraft/world/entity/animal/goat/Goat.mobInteract
+        ENTITY_TYPE_COW | ENTITY_TYPE_GOAT => if name == "bucket" && !e.baby { conn.container.fill_one(offer.slot, "milk_bucket", offer.creative); return .Swing },
+        // @derived net/minecraft/world/entity/animal/MushroomCow.mobInteract
+        ENTITY_TYPE_MOOSHROOM => {
+            if name == "bowl" && !e.baby { conn.container.fill_one(offer.slot, "mushroom_stew", offer.creative); return .Swing }
+            if name == "shears" && !e.baby { return .Swing }
+            if (e.villager_prof & 1u8) != 0u8 && conn.tagged("small_flowers", offer.item) { conn.container.spend_one(offer.slot, offer.creative); return .Swing }
+            if name == "bucket" && !e.baby { conn.container.fill_one(offer.slot, "milk_bucket", offer.creative); return .Swing }
+        },
+        // @derived net/minecraft/world/entity/animal/Wolf.mobInteract
+        ENTITY_TYPE_WOLF => if !(e.baby && eats) {
+            let tame = is_tame(world, id)
+            return if tame || is_mine(world, id, offer) || (name == "bone" && world.told(id, 21u64) <= 0i64) { .Still } else { .Pass }
+        },
+        // @derived net/minecraft/world/entity/animal/Cat.mobInteract
+        ENTITY_TYPE_CAT => {
+            if is_tame(world, id) && is_mine(world, id, offer) {
+                let fed = if eats { conn.animal_asked(e, offer, eats) } else { Took.Pass }
+                return if fed is .Still { .Still } else { .Swing }
+            }
+            if !is_tame(world, id) && eats { return .Swing }
+        },
+        // @derived net/minecraft/world/entity/animal/Pig.mobInteract & net/minecraft/world/entity/monster/Strider.mobInteract
+        ENTITY_TYPE_PIG | ENTITY_TYPE_STRIDER => if !eats && is_saddled(world, e) && !world.ridden.contains(id) && !offer.sneaking { return .Swing },
+        // @derived net/minecraft/world/entity/animal/Parrot.mobInteract
+        ENTITY_TYPE_PARROT => {
+            if (!is_tame(world, id) && conn.tagged("parrot_food", offer.item)) || conn.tagged("parrot_poisonous_food", offer.item) {
+                conn.container.spend_one(offer.slot, offer.creative)
+                return .Swing
+            }
+            if is_standing(world, e) && is_tame(world, id) && is_mine(world, id, offer) { return .Swing }
+        },
+        // @derived net/minecraft/world/entity/animal/IronGolem.mobInteract
+        ENTITY_TYPE_IRON_GOLEM => {
+            if name != "iron_ingot" || (world.entity_health.lookup(id) ?? 100.0f32) >= 100.0f32 { return .Pass }
+            conn.container.spend_one(offer.slot, offer.creative)
+            return .Swing
+        },
+        // @derived net/minecraft/world/entity/animal/SnowGolem.mobInteract
+        ENTITY_TYPE_SNOW_GOLEM => return if name == "shears" && (world.told(id, 16u64) & 16i64) != 0i64 { .Swing } else { .Pass },
+        // @derived net/minecraft/world/entity/monster/Bogged.mobInteract
+        ENTITY_TYPE_BOGGED => return if name == "shears" && world.told(id, 16u64) == 0i64 { .Swing } else { .Pass },
+        // @derived net/minecraft/world/entity/animal/Dolphin.mobInteract
+        ENTITY_TYPE_DOLPHIN => {
+            if !conn.tagged("fishes", offer.item) { return .Pass }
+            conn.container.spend_one(offer.slot, offer.creative)
+            return .Swing
+        },
+        // @derived net/minecraft/world/entity/animal/Bucketable.bucketMobPickup & net/minecraft/world/entity/animal/frog/Tadpole.mobInteract
+        ENTITY_TYPE_COD | ENTITY_TYPE_SALMON | ENTITY_TYPE_PUFFERFISH | ENTITY_TYPE_TROPICAL_FISH | ENTITY_TYPE_AXOLOTL | ENTITY_TYPE_TADPOLE => {
+            if e.entity_type == ENTITY_TYPE_TADPOLE && eats { conn.container.spend_one(offer.slot, offer.creative); return .Swing }
+            if name == "water_bucket" {
+                let kinds = ENTITY_TYPE_NAMES.split(" ")
+                conn.container.fill_one(offer.slot, "${kinds[e.entity_type.to_u64()]}_bucket", offer.creative)
+                return .Swing
+            }
+        },
+        // @derived net/minecraft/world/entity/animal/Ocelot.mobInteract
+        ENTITY_TYPE_OCELOT => if world.told(id, 17u64) == 0i64 && eats {
+            conn.container.spend_one(offer.slot, offer.creative)
+            return .Swing
+        },
+        // @derived net/minecraft/world/entity/animal/armadillo/Armadillo.mobInteract
+        ENTITY_TYPE_ARMADILLO => {
+            if name == "brush" && !e.baby { return .Swing }
+            if world.told(id, 17u64) != 0i64 { return .Pass }
+        },
+        // @derived net/minecraft/world/entity/animal/Panda.mobInteract
+        ENTITY_TYPE_PANDA => {
+            if (world.told(id, 22u64) & 16i64) != 0i64 { return .Swing }
+            if !(eats && e.baby) { return .Pass }
+            conn.container.spend_one(offer.slot, offer.creative)
+            return .Swing
+        },
+        // @derived net/minecraft/world/entity/animal/allay/Allay.mobInteract
+        ENTITY_TYPE_ALLAY => {
+            let carries = e.main_item != 0u16
+            if name == "amethyst_shard" && world.told(id, 16u64) != 0i64 && world.told(id, 17u64) != 0i64 { conn.container.spend_one(offer.slot, offer.creative); return .Swing }
+            if !carries && !offer.item.is_empty() { conn.container.spend_one(offer.slot, offer.creative); return .Swing }
+            return if carries && offer.hand == 0u64 && offer.item.is_empty() { .Swing } else { .Pass }
+        },
+        // @derived net/minecraft/world/entity/monster/ZombieVillager.mobInteract
+        // Nobody else's effects reach the client, so it never sees the weakness.
+        ENTITY_TYPE_ZOMBIE_VILLAGER => return if name == "golden_apple" { .Still } else { .Pass },
+        // @derived net/minecraft/world/entity/monster/piglin/Piglin.mobInteract
+        ENTITY_TYPE_PIGLIN => return if name == "gold_ingot" && !e.baby && e.off_item == 0u16 { .Swing } else { .Pass },
+        // @derived net/minecraft/world/entity/monster/Creeper.mobInteract
+        ENTITY_TYPE_CREEPER => return if conn.tagged("creeper_igniters", offer.item) { .Swing } else { .Pass },
+        // @derived net/minecraft/world/entity/npc/Villager.mobInteract
+        ENTITY_TYPE_VILLAGER => return if e.pose == 2u8 { .Pass } else { .Swing },
+        // @derived net/minecraft/world/entity/npc/WanderingTrader.mobInteract
+        ENTITY_TYPE_WANDERING_TRADER => return if e.baby { .Pass } else { .Swing },
+        _ => if is_steed(e.entity_type) { return conn.steed_asked(world, e, offer, eats) },
+    }
+    conn.animal_asked(e, offer, eats)
+}
+
+/// An animal given what it eats: a young one is fed at once, a grown one waits for the server.
+/// @derived net/minecraft/world/entity/animal/Animal.mobInteract
+priv fn McClientConn.animal_asked(mut conn: McClientConn, e: RemoteEntity, offer: Offer, eats: bool) -> Took {
+    if !eats { return .Pass }
+    if !e.baby { return .Still }
+    conn.container.spend_one(offer.slot, offer.creative)
+    .Swing
+}
+
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.mobInteract & net/minecraft/world/entity/animal/horse/Horse.mobInteract
+/// @derived net/minecraft/world/entity/animal/horse/AbstractChestedHorse.mobInteract & net/minecraft/world/entity/animal/horse/SkeletonHorse.mobInteract
+/// @derived net/minecraft/world/entity/animal/horse/ZombieHorse.mobInteract & net/minecraft/world/entity/animal/camel/Camel.mobInteract
+priv fn McClientConn.steed_asked(mut conn: McClientConn, world: VoxelWorld, e: RemoteEntity, offer: Offer, eats: bool) -> Took {
+    let kind = e.entity_type
+    let tame = (world.told(e.entity_id, 17u64) & 2i64) != 0i64
+    if kind == ENTITY_TYPE_CAMEL {
+        if offer.sneaking && !e.baby { return .Swing }
+        if conn.item_on_living(world, e, offer).takes() { return .Swing }
+        return if eats { .Still } else { .Swing }
+    }
+    if (kind == ENTITY_TYPE_SKELETON_HORSE || kind == ENTITY_TYPE_ZOMBIE_HORSE) && !tame { return .Pass }
+    let ridden = world.ridden.contains(e.entity_id)
+    let bones = kind == ENTITY_TYPE_SKELETON_HORSE || kind == ENTITY_TYPE_ZOMBIE_HORSE
+    if !bones && !ridden && !(!e.baby && tame && offer.sneaking) && !offer.item.is_empty() {
+        if eats { return .Still }
+        if !tame { return .Swing }
+    }
+    if ridden || e.baby { return conn.animal_asked(e, offer, eats) }
+    .Swing
+}
+
+priv fn standing_about(id: i32, kind: i32, world: VoxelWorld) -> RemoteEntity {
+    world.entities.lookup(id) ?? RemoteEntity { entity_id: id, entity_type: kind, x: 0.0, y: 64.0, z: 2.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE }
+}
+
+test "a cow takes wheat quietly, a villager is greeted with a swing and a boat is boarded with one" {
+    provide { std.sys.Host } {
+        let conn = McClientConn.offline()
+        let world = VoxelWorld.new()
+        conn.phase = ClientPhase.Play
+        while conn.container.player_slots.len() < 46u64 { conn.container.player_slots.push(ContainerSlotItem.empty()) }
+        let wheat = pressed_stack("wheat")
+        conn.container.player_slots[36u64] = wheat
+        let tags: Map<str, Vec<i32>> = Map.new()
+        tags.insert("minecraft:cow_food", [wheat.item_id])
+        conn.proto.tags.insert("minecraft:item", tags)
+        world.upsert_entity(standing_about(7, ENTITY_TYPE_COW, world))
+        world.upsert_entity(standing_about(8, ENTITY_TYPE_VILLAGER, world))
+        world.upsert_entity(standing_about(9, ENTITY_TYPE_BOAT, world))
+
+        // Both interactions, and no swing: whether it is fed is the server's to say.
+        let before = conn.packets_out
+        assert !conn.start_use(mut world, 0u32, UseAim { entity: .Some((7, ENTITY_TYPE_COW)) }).swing && conn.packets_out - before == 2u64
+        let before = conn.packets_out
+        assert conn.start_use(mut world, 0u32, UseAim { entity: .Some((8, ENTITY_TYPE_VILLAGER)) }).swing && conn.packets_out - before == 3u64
+        assert conn.start_use(mut world, 0u32, UseAim { entity: .Some((9, ENTITY_TYPE_BOAT)) }).swing
+        // Sneaking, the boat is let be, and both hands ask it.
+        let before = conn.packets_out
+        assert !conn.start_use(mut world, 0u32, UseAim { entity: .Some((9, ENTITY_TYPE_BOAT)), sneaking: true }).swing && conn.packets_out - before == 5u64
+
+        // A calf eats at once.
+        let calf = standing_about(7, ENTITY_TYPE_COW, world)
+        calf.baby = true
+        world.upsert_entity(calf)
+        assert conn.start_use(mut world, 0u32, UseAim { entity: .Some((7, ENTITY_TYPE_COW)) }).swing && conn.container.player_slots[36u64].is_empty()
+        conn.close()
+    }
+}
+
+test "what is too far to be used still hides what is behind it, and an item on the ground hides nothing" {
+    let world = VoxelWorld.new()
+    for y in 64i32..68i32 { let _ = world.set_block(0, y, 4, STATE_STONE) }
+    let eye: [f64; 3] = [0.5, 65.62, 0.5]
+    assert seen_by(world, eye, 0.0f32, 0.0f32, 4.5, 3.0, 1).block is .Some(_)
+    let cow = standing_about(7, ENTITY_TYPE_COW, world)
+    cow.x = 0.5; cow.y = 64.5; cow.z = 3.5
+    world.upsert_entity(cow)
+    let near = seen_by(world, eye, 0.0f32, 0.0f32, 4.5, 3.0, 1)
+    assert near.block is .None && near.entity is .Some(met) && met.at[2u64] == -0.45f32
+    let far = seen_by(world, eye, 0.0f32, 0.0f32, 4.5, 2.0, 1)
+    assert far.block is .None && far.entity is .None
+    cow.entity_type = ENTITY_TYPE_ITEM
+    world.upsert_entity(cow)
+    assert seen_by(world, eye, 0.0f32, 0.0f32, 4.5, 3.0, 1).block is .Some(_)
+}

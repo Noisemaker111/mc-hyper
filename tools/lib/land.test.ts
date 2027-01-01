@@ -223,12 +223,12 @@ test("resolveBase prefers the current branch upstream when --base is omitted", (
 test("readyCheck fails closed on golden guard violation", () => {
   const repo = initTempRepo();
   try {
-    mkdirSync(join(repo, "crates/x/src"), { recursive: true });
+    mkdirSync(join(repo, "blood-x"), { recursive: true });
     mkdirSync(join(repo, "fixtures/golden"), { recursive: true });
-    commitFile(repo, "crates/x/src/lib.rs", "pub fn a() {}\n", "crate");
+    commitFile(repo, "blood-x/x.blood", "fn a() {}\n", "product");
     commitFile(repo, "fixtures/golden/t.json", "{}\n", "golden");
     gitRun(repo, ["checkout", "-q", "-b", "mixed"]);
-    writeFileSync(join(repo, "crates/x/src/lib.rs"), "pub fn b() {}\n");
+    writeFileSync(join(repo, "blood-x/x.blood"), "fn b() {}\n");
     writeFileSync(join(repo, "fixtures/golden/t.json"), "{\"x\":1}\n");
     gitRun(repo, ["add", "-A"]);
     gitRun(repo, ["commit", "-q", "-m", "mixed golden and implementation"]);
@@ -259,10 +259,10 @@ test("queue refuses overlapping SHAs and golden-guard violations unless allowed"
     expect(JSON.parse(decodeOut(allowed.stdout)).conflicts.length).toBe(1);
 
     // Golden guard on a queued SHA: one commit touches fixture + implementation.
-    mkdirSync(join(repo, "crates/x/src"), { recursive: true });
+    mkdirSync(join(repo, "blood-x"), { recursive: true });
     mkdirSync(join(repo, "fixtures/golden"), { recursive: true });
     gitRun(repo, ["checkout", "-q", "-b", "golden-mix", "main"]);
-    writeFileSync(join(repo, "crates/x/src/lib.rs"), "pub fn z() {}\n");
+    writeFileSync(join(repo, "blood-x/x.blood"), "fn z() {}\n");
     writeFileSync(join(repo, "fixtures/golden/g.json"), "{}\n");
     gitRun(repo, ["add", "-A"]);
     gitRun(repo, ["commit", "-q", "-m", "mixed"]);

@@ -184,8 +184,11 @@ fn send_play_state(mut conn: ConnState, cfg: ServerConfig, mut host: WorldHost) 
     send_packet(mut conn, S2C_SERVER_DATA, encode_server_data(cfg.motd).view_of())
     enter_end_fight(mut conn, mut host)
 
-    // 12. PlayKeepAliveS2C (0x26)
-    if conn.common.challenge.is_none() { challenge_player(mut conn, PLAY_KEEP_ALIVE_ID_BASE) }
+    // The fifteen seconds to the first keep alive begin with play. One sent at once reaches the game's own client while
+    // it is still changing protocols, and its answer then ends the connection.
+    // @derived net/minecraft/server/network/ServerCommonPacketListenerImpl.ServerCommonPacketListenerImpl
+    conn.common.elapsed_ns = 0u64
+    conn.common.challenge = .None
 }
 
 /// Streams newly entered chunks (`SetChunkCacheCenter` + `ChunkBatchStart` + `ChunkData` +
@@ -801,18 +804,10 @@ pub fn dispatch_client_actions(
                         continue
                     }
                 }
-                if held_id0 == ITEM_MINECART && existing_res is .Ok(ex_st) && mc_world.is_rail_state(ex_st) {
+                if held_id0 == ITEM_MINECART && existing_res is .Ok(ex_st) && is_any_rail(ex_st) {
                     let ack = encode_ack_block_change(sequence)
                     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                    let _ = spawn_minecart_at(
-                        mut slots,
-                        mut host,
-                        clicked.x.to_f64() + 0.5,
-                        clicked.y.to_f64() + 0.0625,
-                        clicked.z.to_f64() + 0.5,
-                        0.0,
-                        0.0,
-                    )
+                    put_cart(mut host, clicked, ex_st)
                     let cart: ItemStack = held_stack(slots[actor_idx].conn)
                     used(mut slots[actor_idx].conn, cart)
                     click_counts(mut slots[actor_idx].conn, mut host, "item_used_on_block", clicked, cart)
@@ -1299,8 +1294,6 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                     }
                 }
                 if seated.contains(mv.id[mi]) && !mounts.contains(mv.id[mi]) { mounts.push(mv.id[mi]) }
-                let nature = mob_nature_packet(host, mi)
-                if !nature.is_empty() { send_packet(mut slots[viewer_slot].conn, S2C_SET_ENTITY_DATA, nature.view_of()) }
                 // Someone new to an old mob has its place already; a new mob's first look is for everyone.
                 if host.mech.mob_seen[mi].ticks == 1 && host.mob_move_len[mi] > 0u64 {
                     slots[viewer_slot].conn.tx.push_bytes(arena_view[host.mob_move_off[mi]..host.mob_move_off[mi] + host.mob_move_len[mi]])
@@ -1363,6 +1356,8 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
 /// @derived net/minecraft/server/level/ServerLevel.tick
 priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     step_functions(mut slots, mut host, false)
+    let _weather_changed: bool = step_weather_cycle(mut slots, mut host)
+    dim_the_sky(mut host)
     host.advance_day_time()
     if !host.functions.pending.is_empty() { step_functions(mut slots, mut host, true) }
     let _mod_ticks: u64 = host.mods.fire_world_tick(host.world_age)
@@ -1377,7 +1372,6 @@ priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) nee
     run_block_events(mut host)
     swing_lids(mut slots, mut host)
     host.updates.in_tick = false
-    let _weather_changed: bool = step_weather_cycle(mut slots, mut host)
     let _active_furnaces: u64 = step_furnace_ticks(mut slots, mut host)
     for dim in 0u8..3u8 {
         host.swap_dim(dim)
@@ -1392,6 +1386,7 @@ priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) nee
     step_mob_effects(mut slots, mut host)
     // Clients are told how every mob is before a bottle, a cloud or an arrow does anything to it.
     let _mob_vis: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)
+    wither_bars(mut slots, mut host)
     step_mechanical_entities(mut slots, mut host)
     step_bodies_in_blocks(mut slots, mut host)
     step_leads(mut slots, mut host)
@@ -1449,6 +1444,7 @@ pub fn step_server_tick(
         step_running_world(mut slots, mut host)
     } else {
         // `/tick freeze` stops the world, not the players, and what is made meanwhile still shows.
+        dim_the_sky(mut host)
         step_portal_cooldowns(mut slots, mut host)
         step_hurt_cooldowns(mut slots)
         let _seen: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)
@@ -1463,6 +1459,7 @@ pub fn step_server_tick(
     step_advancements(mut slots, mut host)
     step_xp(mut slots)
     step_player_looks(mut slots, host.books, host.begun_in)
+    touch_shots(mut slots, mut host)
     step_owed_windows(mut slots, host)
     step_sight(mut slots, mut host)
     step_item_drops(mut slots, mut host)

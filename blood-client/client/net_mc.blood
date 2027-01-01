@@ -211,6 +211,15 @@ pub linear struct McClientConn {
     pub using_hand: u8 = 0u8
     /// The hotbar slot the main hand was on when it began.
     pub using_hotbar: u32 = 0u32
+    /// Waiting for the world after coming into it: until the server starts sending chunks, then until the one this
+    /// player stands in is there. What it came through shows behind the words.
+    pub arriving: Arrival = Arrival.Not
+    pub came_through: u8 = CAME_OTHER
+    /// The hotbar slot picked now, and the one the server was last told of.
+    pub picked: u32 = 0u32
+    pub carried: u32 = 0u32
+    /// The server swung this player's arm since it was last looked at.
+    pub swung: bool = false
     pub food: i32
     pub saturation: f32
     pub armor: i32
@@ -221,7 +230,6 @@ pub linear struct McClientConn {
     pub ticks_frozen: i32
     /// Whether the world joined is a hardcore one.
     pub hardcore: bool
-    pub self_using_item: bool
     /// Which axes the last teleport moved by an amount, keeping the speed along them.
     pub move_kept: u8
     /// This player's shared flags, until the player heeds them, and whether they say it burns.
@@ -229,6 +237,8 @@ pub linear struct McClientConn {
     pub self_burns: bool
     pub air_told: bool
     pub view_distance: u8
+    /// How the player has the client set, for when the server is told of it.
+    pub as_set: ClientSettings = ClientSettings {}
     /// The client information the server was last sent.
     pub told_settings: Vec<u8> = []
     /// The completions asked for last: their number, the part of the line they replace, and what they offer.
@@ -254,6 +264,8 @@ pub linear struct McClientConn {
     pub respawn_count: u64
     pub container: ContainerScreenState
     pub slot_components: SlotComponents = SlotComponents {}
+    /// The game's words, kept here once an anvil is opened: a thing's own name is not asked for as a new one.
+    pub words: Map<str, str> = Map.new()
     pub boss_bar: BossBarState
     pub scoreboard: Scoreboard
     pub mob_effects: MobEffectsState
@@ -717,34 +729,6 @@ pub fn read_nbt_u16_str(buf: [u8], pos: u64) -> (str, u64) fails { NetError } {
     (s, p1 + n)
 }
 
-priv fn format_vanilla_translate(key: str, args: [str]) -> str {
-    let a0 = if args.len() > 0u64 { args[0u64] } else { "" }
-    let a1 = if args.len() > 1u64 { args[1u64] } else { "" }
-    if key == "multiplayer.player.joined" { return "${a0} joined the game" }
-    if key == "multiplayer.player.left" { return "${a0} left the game" }
-    if key == "chat.type.text" { return "<${a0}> ${a1}" }
-    if key == "chat.type.announcement" { return "[${a0}] ${a1}" }
-    if key == "chat.type.emote" { return "* ${a0} ${a1}" }
-    if key == "chat.type.advancement.task" { return "${a0} has made the advancement ${a1}" }
-    if key == "chat.type.advancement.goal" { return "${a0} has reached the goal ${a1}" }
-    if key == "chat.square_brackets" { return "[${a0}]" }
-    if key == "advancements.story.obtain_armor.title" { return "Suit Up" }
-    if key == "advancements.story.iron_tools.title" { return "Isn't It Iron Pick" }
-    if key == "advancements.story.mine_stone.title" { return "Stone Age" }
-    if key == "advancements.story.smelt_iron.title" { return "Acquire Hardware" }
-    if key == "advancements.story.mine_diamond.title" { return "Diamonds!" }
-    if key == "advancements.story.form_obsidian.title" { return "Ice Bucket Challenge" }
-    if key == "advancements.story.enter_the_nether.title" { return "We Need to Go Deeper" }
-    if key == "advancements.nether.obtain_blaze_rod.title" { return "Into Fire" }
-    if key == "commands.gamemode.success.self" { return "Set own game mode to ${a0}" }
-    if key == "commands.time.set" { return "Set the time to ${a0}" }
-    if key == "commands.give.success.single" { return "Gave ${a0} ${a1}" }
-    if key == "entity.minecraft.ender_dragon" { return "Ender Dragon" }
-    if !a0.is_empty() && !a1.is_empty() { return "${a0} ${a1}" }
-    if !a0.is_empty() { return "${key}: ${a0}" }
-    key.clone()
-}
-
 priv fn chat_color_name_to_section(name: str) -> str {
     if name == "black" { return "§0" }
     if name == "dark_blue" { return "§1" }
@@ -823,10 +807,18 @@ priv fn read_said(buf: [u8], pos: u64, tag_type: u8, depth: u32, around: SaidSty
     }
     let words = ""
     let key = ""
+    let otherwise: Option<str> = .None
     let args: Vec<str> = []
     let with_at: Option<u64> = .None
     let extra_at: Option<u64> = .None
     if tag_type == 8u8 { words = read_nbt_u16_str(buf, pos)?.0 }
+    // A number among the arguments stands for itself.
+    else if tag_type == 1u8 { words = "${buf[pos].to_i8()}" }
+    else if tag_type == 2u8 { words = "${mc_read_i16_be(buf, pos)?.0}" }
+    else if tag_type == 3u8 { words = "${mc_read_i32_be(buf, pos)?.0}" }
+    else if tag_type == 4u8 { words = "${mc_read_i64_be(buf, pos)?.0}" }
+    else if tag_type == 5u8 { words = "${mc_read_f32_be(buf, pos)?.0}" }
+    else if tag_type == 6u8 { words = "${mc_read_f64_be(buf, pos)?.0}" }
     else if tag_type == 10u8 {
         let cur = pos
         loop {
@@ -843,6 +835,7 @@ priv fn read_said(buf: [u8], pos: u64, tag_type: u8, depth: u32, around: SaidSty
                 let said = read_nbt_u16_str(buf, at)?.0
                 if name == "text" { words = said }
                 else if name == "translate" { key = said }
+                else if name == "fallback" { otherwise = .Some(said) }
                 else if name == "color" { style.colour = chat_color_name_to_section(said) }
                 else if name == "font" { style.font = font_mark(said) }
             } else if kind == 1u8 {
@@ -870,7 +863,10 @@ priv fn read_said(buf: [u8], pos: u64, tag_type: u8, depth: u32, around: SaidSty
     if key.is_empty() {
         out.push(words)
         if words.contains("§") { now.loose = true }
-    } else { out.push(format_vanilla_translate(key, args.view_of())) }
+    } else if depth == 0u32 && args.len() == 0u64 && extra_at is .None && otherwise is .None && out.is_empty() {
+        // Nothing but a key: a screen's title is also known by it.
+        out.push(key)
+    } else { out.push(said_by_key(key, args.view_of(), otherwise)) }
     if extra_at is .Some(list) {
         let (kind, count, at) = nbt_list(buf, list)?
         for _ in 0u64..count { at = read_said(buf, at, kind, depth + 1u32, style, mut now, mut out)?.0 }
@@ -914,25 +910,6 @@ pub fn decode_system_chat_packet(payload: [u8]) -> (str, bool) fails { NetError 
     let (txt, p1) = extract_network_nbt_text(payload, 0u64)?
     let overlay = if p1 < payload.len() { payload[p1] != 0u8 } else { false }
     (txt, overlay)
-}
-
-/// Decodes Play S2C `PlayerChat` (`0x39`) in MC 1.21.1, extracting the plain chat body
-/// (and formatting `<sender> body` when the trailing sender component is present).
-pub fn decode_player_chat_packet(payload: [u8]) -> str fails { NetError } {
-    if payload.len() < 17u64 { fail .Truncated }
-    let p1 = 16u64 // skip 16-byte sender UUID
-    let (_idx, p2) = mc_read_varint(payload, p1)?
-    let (has_sig, p3) = mc_read_u8(payload, p2)?
-    let p4 = if has_sig != 0u8 { p3 + 256u64 } else { p3 }
-    if p4 > payload.len() { fail .Truncated }
-    let (plain_msg, _p5) = mc_read_string(payload, p4)?
-    plain_msg
-}
-
-/// Decodes Play S2C `DisguisedChat` (`0x1E`): returns formatted chat text.
-pub fn decode_disguised_chat_packet(payload: [u8]) -> str fails { NetError } {
-    let (msg, _p1) = extract_network_nbt_text(payload, 0u64)?
-    msg
 }
 
 /// Decodes Play S2C `BlockDestruction` (`0x06`): `(entity_id, bx, by, bz, stage_0_to_9)`.
@@ -1033,6 +1010,10 @@ priv fn skip_entity_metadata_value(payload: [u8], pos: u64, ser: i32) -> Option<
         if (try skip_network_nbt(payload, pos + 1u64)) is .Ok(np) { return .Some(np) }
         return .None
     }
+    if ser == 7 { // ITEM_STACK
+        if (try mc_read_wire_slot_1211(payload, pos)) is .Ok((_item, np)) { return .Some(np) }
+        return .None
+    }
     if ser == 9 { // ROTATIONS (3 floats)
         if pos + 12u64 <= payload.len() { return .Some(pos + 12u64) }
         return .None
@@ -1073,13 +1054,13 @@ priv fn skip_entity_metadata_value(payload: [u8], pos: u64, ser: i32) -> Option<
     .None
 }
 
-/// Extracts `LivingEntity.DATA_LIVING_ENTITY_FLAGS` (index `8`, byte serializer `0`, bit `0 = IS_USING_ITEM`)
-/// from Play S2C `SetEntityData` (`0x58`) targeting `self_entity_id`.
+/// This player's `LivingEntity.DATA_LIVING_ENTITY_FLAGS` from an entity data packet, where it has them: 1 something is
+/// in use, 2 it is in the off hand.
 /// @derived net/minecraft/world/entity/LivingEntity.DATA_LIVING_ENTITY_FLAGS
-pub fn extract_self_using_item_1211(payload: [u8], self_entity_id: i32, cur_using: bool) -> bool {
-    let .Ok((eid, cur)) = try mc_read_varint(payload, 0u64) else { return cur_using }
-    if eid != self_entity_id { return cur_using }
-    let out = cur_using
+pub fn extract_self_living_flags(payload: [u8], self_entity_id: i32) -> Option<u8> {
+    let .Ok((eid, cur)) = try mc_read_varint(payload, 0u64) else { return .None }
+    if eid != self_entity_id { return .None }
+    let out: Option<u8> = .None
     while cur < payload.len() {
         let idx = payload[cur]
         cur += 1u64
@@ -1087,7 +1068,7 @@ pub fn extract_self_using_item_1211(payload: [u8], self_entity_id: i32, cur_usin
         let .Ok((ser, p1)) = try mc_read_varint(payload, cur) else { break }
         if idx == 8u8 && ser == 0 {
             if p1 >= payload.len() { break }
-            out = (payload[p1] & 1u8) != 0u8
+            out = .Some(payload[p1])
             cur = p1 + 1u64
             continue
         }
@@ -1188,6 +1169,18 @@ pub fn is_living_type(et: i32) -> bool {
         || et == ENTITY_TYPE_WITHER_SKELETON || et == ENTITY_TYPE_ZOMBIE_VILLAGER
 }
 
+/// Keeps one plain number of an entity's data, for what the client must know of it before it is used (`told`).
+priv fn VoxelWorld.heed_fact(mut world: VoxelWorld, id: i32, index: u8, ser: i32, payload: [u8], at: u64) {
+    if index >= 24u8 || at >= payload.len() { return }
+    let value: i64 = if ser == 0 || ser == 8 { payload[at].to_i64() }
+        else if ser == 1 || ser == 7 || ser == 20 || ser == 21 || ser == 28 { if (try mc_read_varint(payload, at)) is .Ok((v, _)) { v.to_i64() } else { return } }
+        else if ser == 13 { if payload[at] == 0u8 { 0i64 } else if (try mc_read_u64_be(payload, at + 9u64)) is .Ok((low, _)) { owner_mark(low) } else { return } }
+        else { return }
+    let facts = world.facts.lookup(id) ?? [0i64; 24]
+    facts[index.to_u64()] = value
+    world.facts.insert(id, facts)
+}
+
 /// Inspects Play S2C `SetEntityData` (`0x58`) for:
 ///   - `self_entity_id`: metadata index `1` (`INT` serializer `1`) -> live underwater `air_ticks` (`0..300`)
 ///   - `ENTITY_TYPE_ITEM`: metadata index `8` (`Slot` serializer `7`) -> dropped item block state
@@ -1232,6 +1225,7 @@ pub fn apply_set_entity_data_packet(
             applied = true
             continue
         }
+        if !is_self { world.heed_fact(eid, idx, ser, payload, p1) }
         // `Entity.DATA_SILENT`, and `Guardian.DATA_ID_ATTACK_TARGET`: who its beam is on, or nobody (0).
         if idx == 4u8 && ser == 8 && p1 < payload.len() {
             if payload[p1] != 0u8 { world.silent.insert(eid) } else { let _ = world.silent.remove(eid) }
@@ -2056,7 +2050,9 @@ pub fn apply_set_entity_data_packet(
                 let .Ok((item_id, _p3)) = try mc_read_varint(payload, p2) else { break }
                 if item_id > 0 && item_id < 25_536 { world.set_entity_item_state(eid, (40_000 + item_id).to_u16()) }
             }
-            break
+            let .Some(after) = skip_entity_metadata_value(payload, p1, 7) else { break }
+            cur = after
+            continue
         }
         // `ThrownTrident.ID_FOIL`.
         if etype == ENTITY_TYPE_TRIDENT && idx == 11u8 && ser == 8 && p1 < payload.len() {
@@ -2092,9 +2088,11 @@ pub fn apply_set_entity_data_packet(
                     held.stack = cnt
                     world.entities.insert(eid, held)
                 }
-                return true
+                applied = true
             }
-            break
+            let .Some(after) = skip_entity_metadata_value(payload, p1, 7) else { break }
+            cur = after
+            continue
         }
         if (etype == ENTITY_TYPE_ITEM_FRAME || etype == ENTITY_TYPE_GLOW_ITEM_FRAME) && idx == 8u8 && ser == 7 {
             // Exact Vanilla `ItemFrame.DATA_ITEM` (metadata index 8, ItemStack).
@@ -2105,10 +2103,12 @@ pub fn apply_set_entity_data_packet(
                 if item_id > 0 && item_id <= 65_535 {
                     world.set_entity_foil(eid, stack_foils(payload, p1))
                     world.set_entity_item_state(eid, item_id.to_u16())
-                    return true
+                    applied = true
                 }
             }
-            break
+            let .Some(after) = skip_entity_metadata_value(payload, p1, 7) else { break }
+            cur = after
+            continue
         }
         if (etype == ENTITY_TYPE_ITEM_FRAME || etype == ENTITY_TYPE_GLOW_ITEM_FRAME) && idx == 9u8 && ser == 1 {
             // `ItemFrame.DATA_ROTATION`: eighths of a turn, kept in the low bits.
@@ -3471,8 +3471,8 @@ pub fn McClientConn.enter_configuration(mut conn: McClientConn, uuid_hi: u64, uu
     conn.player_uuid_hi = uuid_hi
     conn.player_uuid_lo = uuid_lo
     conn.phase = ClientPhase.Config
-    let said = login_joined(conn.view_distance)
-    conn.told_settings = client_information_body(ClientSettings { view_distance: conn.view_distance })
+    let said = login_joined(conn.as_set.view_distance, conn.as_set)
+    conn.told_settings = client_information_body(conn.as_set)
     for i in 0u64..said.len() { queue_packet(mut conn.tx, said[i].id, said[i].body.view_of(), conn.threshold, mut conn.packets_out) }
 }
 
@@ -3637,7 +3637,7 @@ pub fn McClientConn.offline() -> McClientConn {
         saturation: 5.0f32,
         armor: 0,
         air: 300, absorption: 0.0f32, ticks_frozen: 0, hardcore: false,
-        self_using_item: false, move_kept: 0u8, self_flags: .None, self_burns: false, air_told: false,
+        move_kept: 0u8, self_flags: .None, self_burns: false, air_told: false,
         view_distance: 12u8,
         xp_progress: 0.0f32,
         xp_level: 0,
@@ -3680,11 +3680,12 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
 
 /// Connects and signs in as `account`, as vanilla does before anything of the world arrives. A connection the server
 /// turned away comes back closed, with `disconnect_reason` saying why.
-pub fn McClientConn.join(host: str, port: u16, username: str, account: Account) -> McClientConn
+pub fn McClientConn.join(host: str, port: u16, username: str, account: Account, set: ClientSettings) -> McClientConn
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client, http.ClientFetchCtrl }
     fails { NetError }
 {
     let conn = McClientConn.open(host, dial_address(host), port, username, account, 2)?
+    conn.as_set = set.clone()
     let _ = conn.sign_in(account)
     conn
 }
@@ -3702,12 +3703,13 @@ pub fn McClientConn.look(host: str, port: u16) -> McClientConn
 
 /// Follows a server's transfer to where it sends the client, keeping the cookies it was given.
 /// @derived net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl.handleTransfer
-pub fn McClientConn.follow(host: str, port: u16, username: str, account: Account, move cookies: Cookies) -> McClientConn
+pub fn McClientConn.follow(host: str, port: u16, username: str, account: Account, set: ClientSettings, move cookies: Cookies) -> McClientConn
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client, http.ClientFetchCtrl }
     fails { NetError }
 {
     let conn = McClientConn.open(host, dial_address(host), port, username, account, 3)?
     conn.cookies = cookies
+    conn.as_set = set.clone()
     let _ = conn.sign_in(account)
     conn
 }
@@ -3855,7 +3857,7 @@ priv fn McClientConn.open(host: str, dial: str, port: u16, username: str, accoun
         saturation: 5.0f32,
         armor: 0,
         air: 300, absorption: 0.0f32, ticks_frozen: 0, hardcore: false,
-        self_using_item: false, move_kept: 0u8, self_flags: .None, self_burns: false, air_told: false,
+        move_kept: 0u8, self_flags: .None, self_burns: false, air_told: false,
         view_distance: 12u8,
         xp_progress: 0.0f32,
         xp_level: 0,
@@ -3948,11 +3950,11 @@ pub fn build_container_click_payload(
 }
 
 /// Builds a Play C2S `ChatMessage` (`0x06`, protocol 767 unsigned chat message) payload.
-pub fn build_chat_message_payload(msg: str, timestamp_ms: i64) -> Vec<u8> {
+pub fn build_chat_message_payload(msg: str, timestamp_ms: i64, salt: i64 = 0i64) -> Vec<u8> {
     let p = std.bytes.Bytes.with_capacity(msg.len() + 32u64)
     mc_write_string(mut p, msg)
     mc_write_i64_be(mut p, timestamp_ms)
-    mc_write_i64_be(mut p, 0i64) // salt
+    mc_write_i64_be(mut p, salt)
     mc_write_bool(mut p, false)  // no signature (offline / insecure chat)
     mc_write_varint(mut p, 0)    // message_count = 0
     p.push_byte(0u8); p.push_byte(0u8); p.push_byte(0u8) // 20-bit acknowledged bitset
@@ -3960,11 +3962,11 @@ pub fn build_chat_message_payload(msg: str, timestamp_ms: i64) -> Vec<u8> {
 }
 
 /// Queues and flushes Play C2S `ChatMessage` (`0x06`, protocol 767 chat broadcast).
-pub fn McClientConn.send_chat_message(mut conn: McClientConn, msg: str) -> bool needs { std.sys.Net } {
+pub fn McClientConn.send_chat_message(mut conn: McClientConn, msg: str, at_ms: i64 = 0i64, salt: i64 = 0i64) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
     let trimmed = msg.trim()
     if trimmed.is_empty() { return true }
-    let p = build_chat_message_payload(trimmed, 0i64)
+    let p = build_chat_message_payload(trimmed, at_ms, salt)
     queue_packet(mut conn.tx, C2S_CHAT_MESSAGE, p.view_of(), conn.threshold, mut conn.packets_out)
     conn.flush()
 }
@@ -3979,14 +3981,27 @@ pub fn McClientConn.send_chat_command(mut conn: McClientConn, cmd: str) -> bool 
     conn.flush()
 }
 
-/// Routes a player chat bar submission: leading `/` sends `ChatCommand (0x04)`, otherwise `ChatMessage (0x06)`.
-pub fn McClientConn.send_chat_or_command(mut conn: McClientConn, raw_input: str) -> bool needs { std.sys.Net } {
-    let trimmed = raw_input.trim()
-    if trimmed.is_empty() { return true }
-    if trimmed.starts_with("/") {
-        return conn.send_chat_command(trimmed)
+/// Words with single spaces between them and none around them.
+/// @derived net/minecraft/client/gui/screens/ChatScreen.normalizeChatMessage
+priv fn single_spaced(text: str) -> str {
+    let words = text.trim().split(" ")
+    let out = ""
+    for i in 0u64..words.len() { if !words[i].is_empty() { out = if out.is_empty() { words[i].clone() } else { "${out} ${words[i]}" } } }
+    out
+}
+
+/// Sends what was typed into the chat at `at_ms`: a command after a `/`, signed for where it holds words to others, and
+/// otherwise a message. `salt` is a number made up for it.
+/// @derived net/minecraft/client/gui/screens/ChatScreen.handleChatInput & net/minecraft/client/multiplayer/ClientPacketListener.sendCommand
+pub fn McClientConn.send_chat_or_command(mut conn: McClientConn, raw_input: str, at_ms: i64 = 0i64, salt: i64 = 0i64) -> bool needs { std.sys.Net } {
+    let said = single_spaced(raw_input)
+    if said.is_empty() { return true }
+    if said.starts_with("/") {
+        let command = said[1u64..said.len()].clone()
+        if command_says_words(conn.proto.command_tree.view_of(), command) { return conn.send_chat_command_signed(command, at_ms, salt) }
+        return conn.send_chat_command(command)
     }
-    conn.send_chat_message(trimmed)
+    conn.send_chat_message(said, at_ms, salt)
 }
 
 /// Queues and flushes Play C2S `ContainerClose` (`0x0F`).
@@ -4018,13 +4033,8 @@ pub fn McClientConn.send_edit_book(mut conn: McClientConn, draft: BookDraft) -> 
 /// Sends what has been written on the sign being edited, and stops editing it.
 /// @derived net/minecraft/client/gui/screens/inventory/AbstractSignEditScreen.removed
 pub fn McClientConn.send_sign_edit(mut conn: McClientConn) -> bool needs { std.sys.Net } {
-    let p: Vec<u8> = []
-    if conn.sign_edit is .Some(sign) { p = build_sign_update_payload(sign.x, sign.y, sign.z, sign.front, sign.lines[0u64].clone(), sign.lines[1u64].clone(), sign.lines[2u64].clone(), sign.lines[3u64].clone()) }
-    if p.is_empty() { return true }
-    conn.sign_edit = .None
-    if conn.phase != ClientPhase.Play { return false }
-    queue_packet(mut conn.tx, C2S_SIGN_UPDATE, p.view_of(), conn.threshold, mut conn.packets_out)
-    conn.flush()
+    let .Some(sign) = conn.sign_edit.take() else { return true }
+    conn.send_sign_update(sign.x, sign.y, sign.z, sign.front, sign.lines[0u64], sign.lines[1u64], sign.lines[2u64], sign.lines[3u64])
 }
 
 pub fn McClientConn.send_container_button_click(
@@ -4120,7 +4130,11 @@ pub fn McClientConn.send_container_click(
     if conn.phase != ClientPhase.Play { return false }
     if window_id != conn.container.window_id { return false }
     conn.turn_crafter_slot(slot_idx, button, mode)
-    let p = predicted_click_packet(mut conn.container, conn.slot_components, window_id, state_id, slot_idx, button, mode, conn.game_mode == 1u8)
+    let p: Vec<u8> = if conn.container.at_anvil() {
+        let before = conn.container.open_slots.clone()
+        if !conn.click_at_anvil(slot_idx, button, mode) { return false }
+        claimed(conn.container, conn.slot_components, before.view_of(), window_id, state_id, slot_idx, button, mode)
+    } else { predicted_click_packet(mut conn.container, conn.slot_components, window_id, state_id, slot_idx, button, mode, conn.game_mode == 1u8) }
     queue_packet(mut conn.tx, C2S_CONTAINER_CLICK, p.view_of(), conn.threshold, mut conn.packets_out)
     conn.flush()
 }
@@ -4130,10 +4144,36 @@ pub fn McClientConn.send_set_held_item(mut conn: McClientConn, slot: u32) -> boo
     if conn.phase != ClientPhase.Play {
         return false
     }
-    let clamped: i16 = (slot % HOTBAR_SLOTS).to_i16()
-    let p = build_set_held_item_payload(clamped)
+    conn.carried = slot % HOTBAR_SLOTS
+    let p = build_set_held_item_payload(conn.carried.to_i16())
     queue_packet(mut conn.tx, C2S_SET_HELD_ITEM, p.view_of(), conn.threshold, mut conn.packets_out)
     conn.flush()
+}
+
+/// How far this client is with the world it comes into.
+/// @derived net/minecraft/client/multiplayer/LevelLoadStatusManager.Status
+@derive(Copy, Eq)
+pub enum Arrival { Not, Server, Chunk }
+
+/// @derived net/minecraft/client/gui/screens/ReceivingLevelScreen.Reason
+pub const CAME_OTHER: u8 = 0u8
+pub const CAME_BY_NETHER: u8 = 1u8
+pub const CAME_BY_END: u8 = 2u8
+
+/// Whether the world came into is there to stand in now; a dead player, a spectator and one outside it do not wait.
+/// @derived net/minecraft/client/multiplayer/LevelLoadStatusManager.tick
+pub fn McClientConn.has_arrived(conn: McClientConn, world: VoxelWorld, at: [f64; 3]) -> bool {
+    if conn.arriving != Arrival.Chunk { return false }
+    let (low, tall): (i32, i32) = if world.dimension == DIM_OVERWORLD { (-64, 384) } else { (0, 256) }
+    let y = std.f64.floor(at[1u64]).to_i64().to_i32()
+    if y < low || y >= low + tall || conn.game_mode == 3u8 || conn.combat.player_dead { return true }
+    world.loaded_chunks.contains(ChunkColKey { cx: std.f64.floor(at[0u64] / 16.0).to_i64().to_i32(), cz: std.f64.floor(at[2u64] / 16.0).to_i64().to_i32() })
+}
+
+/// A slot picked is said at the next tick, or before whatever is done with it sooner.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.ensureHasSentCarriedItem
+pub fn McClientConn.ensure_carried(mut conn: McClientConn) needs { std.sys.Net } {
+    if conn.phase == ClientPhase.Play && conn.carried != conn.picked { let _ = conn.send_set_held_item(conn.picked) }
 }
 
 /// Queues and flushes `PlayerAction` (`0x24`, `START_DESTROY_BLOCK` status `0`) + `SwingArm` (`0x36`).
@@ -4215,17 +4255,15 @@ pub fn McClientConn.send_break_block(
     conn.send_start_dig(bx, by, bz, face)
 }
 
-/// `send_place_block` from either hand: 0 main, 1 off.
+/// Uses a hand, 0 main or 1 off, on a block. The swing is the caller's: it comes only when the use was taken.
 pub fn McClientConn.send_use_on(mut conn: McClientConn, hand: u8, hit: RaycastHit) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
+    conn.ensure_carried()
     let seq = conn.action_sequence
     conn.action_sequence += 1
     let p = build_use_item_on_payload(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z, seq)
     p[0u64] = hand
     queue_packet(mut conn.tx, C2S_USE_ITEM_ON, p.view_of(), conn.threshold, mut conn.packets_out)
-    let sw = std.bytes.Bytes.with_capacity(1u64)
-    mc_write_varint(mut sw, hand.to_i32())
-    queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
     conn.flush()
 }
 
@@ -4266,6 +4304,17 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     // Who sits on an entity this world does not hold, or looks through its eyes, is nothing to it.
     if (packet_id == S2C_SET_PASSENGERS || packet_id == S2C_SET_CAMERA) && (try mc_read_varint(raw, 0u64)) is .Ok((of, _end)) && of != conn.entity_id && world.entities.lookup(of).is_none() { return }
     conn.scoreboard.apply(packet_id, raw)
+    // Who holds the lead of what: nobody when the holder is 0.
+    if packet_id == S2C_SET_ENTITY_LINK && (try mc_read_i32_be(raw, 0u64)) is .Ok((tied, next)) && (try mc_read_i32_be(raw, next)) is .Ok((holder, _)) {
+        if holder == 0 { let _ = world.leashes.remove(tied) } else { world.leashes.insert(tied, holder) }
+    }
+    // The server swings this player's arm when it took what was offered, and the client says each swing of its own back.
+    // @derived net/minecraft/client/multiplayer/ClientPacketListener.handleAnimate & net/minecraft/client/player/LocalPlayer.swing
+    if packet_id == S2C_ANIMATE && (try mc_read_varint(raw, 0u64)) is .Ok((who, at)) && who == conn.entity_id && at < raw.len() && (raw[at] == 0u8 || raw[at] == 3u8) {
+        let swing: Vec<u8> = [if raw[at] == 0u8 { 0u8 } else { 1u8 }]
+        queue_packet(mut conn.tx, C2S_SWING_ARM, swing.view_of(), conn.threshold, mut conn.packets_out)
+        conn.swung = true
+    }
     if packet_id == S2C_PLAY_LOGIN {
         if raw.len() >= 4u64 {
             let (eid, gm, dim, vd, seed) = parse_play_login_fields(raw)
@@ -4296,18 +4345,32 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     } else if packet_id == S2C_COMMAND_SUGGESTIONS {
         conn.take_completions(raw)
     } else if packet_id == S2C_RESPAWN {
-        if (try decode_respawn_packet(raw)) is .Ok((new_dim, new_gm, _dk, seed)) {
+        if (try decode_respawn_packet(raw)) is .Ok((new_dim, new_gm, kept, seed)) {
+            // Coming back in the same dimension finds the level as it was; another one is a new level.
+            let moved = new_dim != world.dimension
+            let died = conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32)
+            conn.came_through = if died { CAME_OTHER } else if new_dim == DIM_NETHER || world.dimension == DIM_NETHER { CAME_BY_NETHER } else if new_dim == DIM_END || world.dimension == DIM_END { CAME_BY_END } else { CAME_OTHER }
+            conn.arriving = Arrival.Server
+            if conn.container.is_open() && conn.container.window_id != 0u8 { let left: Vec<u8> = [conn.container.window_id]; queue_packet(mut conn.tx, C2S_CONTAINER_CLOSE, left.view_of(), conn.threshold, mut conn.packets_out) }
+            // A new body: it holds nothing and nothing is on it until the server says so.
+            for i in 0u64..conn.container.player_slots.len() { conn.container.player_slots[i] = ContainerSlotItem.empty() }
+            conn.container.carried = ContainerSlotItem.empty()
+            conn.mob_effects = MobEffectsState.empty()
+            conn.xp_level = 0; conn.xp_progress = 0.0f32; conn.xp_total = 0
+            conn.food = 20; conn.saturation = 5.0f32
+            conn.combat.hearts.told = false; conn.combat.hearts.safe_for = 0
+            if kept & 2u8 == 0u8 { conn.health = 20.0f32 }
             conn.dimension = new_dim
             if conn.game_mode != new_gm { conn.previous_game_mode = .Some(conn.game_mode) }
             conn.game_mode = new_gm
             conn.respawn_count += 1u64
-            conn.chunks_received = 0u64
+            if moved { conn.chunks_received = 0u64 }
             conn.got_pos = false
             conn.pos_synced_from_server = false
             conn.container.close()
             conn.boss_bar.active = false
             conn.boss_bar.extra_bars.clear()
-            world.reset_for_dimension(new_dim)
+            if moved { world.reset_for_dimension(new_dim) }
             world.biome_zoom_seed = seed
             world.needles.spawn = (8i32, 64i32, 8i32)
             if (try read_last_death(raw, 0u64)) is .Ok(death) { world.needles.death = death }
@@ -4395,6 +4458,8 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     } else if packet_id == S2C_GAME_EVENT {
         // `ClientboundGameEventPacket.WIN_GAME`.
         if raw.len() > 0u64 && raw[0u64] == 4u8 { conn.won = true }
+        // `LEVEL_CHUNKS_LOAD_START`.
+        if raw.len() > 0u64 && raw[0u64] == 13u8 && conn.arriving == Arrival.Server { conn.arriving = Arrival.Chunk }
         let mode_before = conn.game_mode
         let _ = apply_game_event_packet(
             raw,
@@ -4409,6 +4474,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         }
     } else if packet_id == S2C_SET_HEALTH {
         if (try decode_set_health_packet(raw)) is .Ok((hp, fd, sat)) {
+            if conn.combat.hearts.hear(conn.health, hp) { conn.combat.hurt_left = HURT_LASTS }
             conn.health = hp
             conn.food = fd
             conn.saturation = sat
@@ -4420,17 +4486,13 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             conn.xp_progress = bar; conn.xp_level = lvl; conn.xp_total = tot; conn.got_experience = true
         }
     } else if packet_id == S2C_SYSTEM_CHAT {
-        if (try decode_system_chat_packet(raw)) is .Ok((txt, _overlay)) {
-            push_chat_message(mut conn.chat_messages, txt)
+        if (try decode_system_chat_packet(raw)) is .Ok((txt, overlay)) {
+            if overlay { conn.combat.show_action_bar(txt) } else { push_chat_message(mut conn.chat_messages, txt) }
         }
     } else if packet_id == S2C_PLAYER_CHAT {
-        if (try decode_player_chat_packet(raw)) is .Ok(txt) {
-            push_chat_message(mut conn.chat_messages, txt)
-        }
+        if (try read_player_chat(raw, world.registries)) is .Ok(txt) { push_chat_message(mut conn.chat_messages, txt) }
     } else if packet_id == S2C_DISGUISED_CHAT {
-        if (try decode_disguised_chat_packet(raw)) is .Ok(txt) {
-            push_chat_message(mut conn.chat_messages, txt)
-        }
+        if (try extract_network_nbt_text(raw, 0u64)) is .Ok((words, at)) && (try said_in_its_way(raw, at, words, world.registries)) is .Ok(txt) { push_chat_message(mut conn.chat_messages, txt) }
     } else if packet_id == S2C_TAB_LIST {
         if (try extract_network_nbt_text(raw, 0u64)) is .Ok((header, at)) {
             conn.tab_header = header
@@ -4442,7 +4504,10 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         let air_cur = conn.air; let _ = apply_set_entity_data_packet(raw, conn.entity_id, mut air_cur, mut world)
         if air_cur != conn.air { conn.air = air_cur; conn.air_told = true }
         if extract_self_flags(raw, conn.entity_id) is .Some(flags) { conn.self_flags = .Some(flags); conn.self_burns = flags & 1u8 != 0u8 }
-        conn.self_using_item = extract_self_using_item_1211(raw, conn.entity_id, conn.self_using_item)
+        // `LocalPlayer.onSyncedDataUpdated`: what the server says of the hands overrules what this client began.
+        if extract_self_living_flags(raw, conn.entity_id) is .Some(flags) {
+            if flags & 1u8 == 0u8 { conn.using_hand = 0u8 } else if conn.using_hand == 0u8 { conn.using_hand = if flags & 2u8 != 0u8 { 2u8 } else { 1u8 } }
+        }
         conn.absorption = extract_self_absorption_1211(raw, conn.entity_id, conn.absorption)
         conn.ticks_frozen = extract_self_ticks_frozen(raw, conn.entity_id, conn.ticks_frozen)
         let _ = apply_entity_custom_name_metadata(raw, mut world)
@@ -4549,7 +4614,10 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         // `EntityEvent.USE_ITEM_COMPLETE` for this player: what was held in use is used up now.
         if packet_id == S2C_ENTITY_EVENT && raw.len() >= 5u64 && raw[4u64] == 9u8 && conn.using_hand != 0u8 && (try mc_read_i32_be(raw, 0u64)) is .Ok((eid, _)) && eid == conn.entity_id {
             let slot: u64 = if conn.using_hand == 1u8 { 36u64 + (conn.using_hotbar % 9u32).to_u64() } else { 45u64 }
+            let eaten = conn.container.player_slots[slot]
             predict_finish_use(mut conn.container, slot, conn.game_mode == 1u8)
+            // @derived net/minecraft/world/item/ChorusFruitItem.finishUsingItem
+            if item_name_of(eaten) == "chorus_fruit" && !conn.combat.rests(eaten.item_id) { conn.combat.cooldowns.push(ItemCooldown { item_id: eaten.item_id, total: 20, left: 20 }) }
             conn.using_hand = 0u8
         }
     } else if packet_id == S2C_PLAYER_INFO_UPDATE {
@@ -4560,6 +4628,11 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         if (try apply_entity_packet_with_names(packet_id, raw, conn.entity_id, conn.player_names_by_uuid, mut conn.player_entity_by_uuid, mut world)) is .Err(e) {
             conn.last_error = .Some(e)
             return
+        }
+        // Each of the moves ends with whether it left the thing standing on something.
+        if (packet_id == S2C_MOVE_ENTITY_POS || packet_id == S2C_MOVE_ENTITY_POS_ROT || packet_id == S2C_MOVE_ENTITY_ROT || packet_id == S2C_TELEPORT_ENTITY) && raw.len() > 1u64
+            && (try mc_read_varint(raw, 0u64)) is .Ok((moved, _)) {
+            if raw[raw.len() - 1u64] != 0u8 { let _ = world.standing.insert(moved) } else { let _ = world.standing.remove(moved) }
         }
     } else if packet_id == S2C_DISCONNECT_PLAY {
         conn.disconnect_reason = component_said(raw)

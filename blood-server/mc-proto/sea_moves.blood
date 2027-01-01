@@ -79,7 +79,7 @@ priv fn someone_wet(slots: [SessionSlot], host: WorldHost, id: i32) -> bool {
 
 /// @derived net/minecraft/world/level/Level.isDay
 /// @derived net/minecraft/world/level/Level.updateSkyBrightness
-priv fn is_day(host: WorldHost) -> bool { sky_darkened(host) < 4 }
+priv fn is_day(host: WorldHost) -> bool { sky_dimmed(host) < 4 }
 
 /// A turn from one angle to another, by `most` degrees at the most, kept between 0 and 360.
 ///
@@ -92,7 +92,7 @@ priv fn steered(from: f32, to: f32, most: f32) -> f32 {
 /// The angle a move along `x`, `z` faces.
 ///
 /// @derived net/minecraft/world/entity/ai/control/MoveControl.tick
-priv fn faces(x: f64, z: f64) -> f32 { (game_atan2(z, x) * 57.2957763671875).to_f32() - 90.0f32 }
+priv fn heads_for(x: f64, z: f64) -> f32 { (game_atan2(z, x) * 57.2957763671875).to_f32() - 90.0f32 }
 
 /// @derived net/minecraft/util/Mth.lerp
 priv fn eased(part: f32, from: f32, to: f32) -> f32 { from + part * (to - from) }
@@ -102,7 +102,7 @@ priv fn eased(part: f32, from: f32, to: f32) -> f32 { from + part * (to - from) 
 /// @derived net/minecraft/world/entity/Mob.setSpeed
 priv fn sea_halts(mut w: Walk) {
     w.forward = 0.0f32
-    w.ahead = .Some(0.0f32)
+    w.pull = .Some(0.0f32)
     w.up = 0.0f32
 }
 
@@ -111,7 +111,7 @@ priv fn sea_halts(mut w: Walk) {
 /// @derived net/minecraft/world/entity/Mob.setSpeed
 priv fn sea_goes(mut w: Walk, speed: f32) {
     w.forward = speed
-    w.ahead = .Some(speed)
+    w.pull = .Some(speed)
 }
 
 /// One tick of the move control of what lives in water; whether it has to jump to get on.
@@ -126,7 +126,7 @@ priv fn sea_steer(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         "guardian" | "elder_guardian" => guardian_steer(mut host, mut m, mi),
         "drowned" => return drowned_steer(slots, mut host, mut m, mi),
         // A squid is carried by its own beat (`squid_beats`); its plain move control has nothing to do.
-        "squid" | "glow_squid" => m.walk.ahead = .Some(0.0f32),
+        "squid" | "glow_squid" => m.walk.pull = .Some(0.0f32),
         _ => fish_steer(mut host, mut m, mi),
     }
     false
@@ -143,8 +143,8 @@ priv fn smooth_steer(mut host: WorldHost, mut m: Mind, mi: u64, in_water: f32, o
     let speed: f32 = ((m.walk.told ?? m.walk.pace) * walking_speed(mut host, mi)).to_f32()
     let mv = host.mobs.mobs.view_of_mut()
     let (dx, dy, dz): (f64, f64, f64) = (m.walk.wanted[0u64] - mv.x[mi], m.walk.wanted[1u64] - mv.y[mi], m.walk.wanted[2u64] - mv.z[mi])
-    if dx * dx + dy * dy + dz * dz < 2.500000277905201e-7 { m.walk.ahead = .Some(0.0f32); return }
-    let wanted: f32 = faces(dx, dz)
+    if dx * dx + dy * dy + dz * dz < 2.500000277905201e-7 { m.walk.pull = .Some(0.0f32); return }
+    let wanted: f32 = heads_for(dx, dz)
     mv.yaw[mi] = steered(mv.yaw[mi], wanted, 10.0f32)
     m.body = mv.yaw[mi]
     m.head = mv.yaw[mi]
@@ -156,7 +156,7 @@ priv fn smooth_steer(mut host: WorldHost, mut m: Mind, mi: u64, in_water: f32, o
             mv.pitch[mi] = steered(mv.pitch[mi], std.num.clamp(wrap_degrees(tilt), -85.0f32, 85.0f32), 5.0f32)
         }
         let angle: f32 = mv.pitch[mi] * 0.017453292f32
-        m.walk.ahead = .Some(game_cos(angle) * speed)
+        m.walk.pull = .Some(game_cos(angle) * speed)
         m.walk.up = (0.0f32 - game_sin(angle)) * speed
     } else {
         let off: f32 = std.f32.abs(wrap_degrees(mv.yaw[mi] - wanted))
@@ -178,7 +178,7 @@ priv fn fish_steer(mut host: WorldHost, mut m: Mind, mi: u64) {
     let (dx, dy, dz): (f64, f64, f64) = (m.walk.wanted[0u64] - mv.x[mi], m.walk.wanted[1u64] - mv.y[mi], m.walk.wanted[2u64] - mv.z[mi])
     if dy != 0.0 { mv.vy[mi] += m.walk.forward.to_f64() * (dy / std.f64.sqrt(dx * dx + dy * dy + dz * dz)) * 0.1 }
     if dx != 0.0 || dz != 0.0 {
-        mv.yaw[mi] = steered(mv.yaw[mi], faces(dx, dz), 90.0f32)
+        mv.yaw[mi] = steered(mv.yaw[mi], heads_for(dx, dz), 90.0f32)
         m.body = mv.yaw[mi]
     }
 }
@@ -202,7 +202,7 @@ priv fn turtle_steer(mut host: WorldHost, mut m: Mind, mi: u64) {
     let far: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
     if far < 9.999999747378752e-6 { sea_halts(mut m.walk); return }
     let mv = host.mobs.mobs.view_of_mut()
-    mv.yaw[mi] = steered(mv.yaw[mi], faces(dx, dz), 90.0f32)
+    mv.yaw[mi] = steered(mv.yaw[mi], heads_for(dx, dz), 90.0f32)
     m.body = mv.yaw[mi]
     sea_goes(mut m.walk, eased(0.125f32, m.walk.forward, speed))
     mv.vy[mi] += m.walk.forward.to_f64() * (dy / far) * 0.1
@@ -221,7 +221,7 @@ priv fn guardian_steer(mut host: WorldHost, mut m: Mind, mi: u64) {
     let (dx, dy, dz): (f64, f64, f64) = (m.walk.wanted[0u64] - x, m.walk.wanted[1u64] - y, m.walk.wanted[2u64] - z)
     let far: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
     let (nx, ny, nz): (f64, f64, f64) = (dx / far, dy / far, dz / far)
-    mv.yaw[mi] = steered(mv.yaw[mi], faces(dx, dz), 90.0f32)
+    mv.yaw[mi] = steered(mv.yaw[mi], heads_for(dx, dz), 90.0f32)
     m.body = mv.yaw[mi]
     sea_goes(mut m.walk, eased(0.125f32, m.walk.forward, speed))
     let clock: f64 = (mv.lived[mi].to_i64() + mv.id[mi].to_i64()).to_f64()
@@ -249,7 +249,7 @@ priv fn drowned_steer(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi
     sea.wants_swim = drowned_wants_swim(slots, host, m)
     keep_sea(mut host, mut m, mi, sea)
     if !sea.wants_swim || !wet_by(host, mi) {
-        m.walk.ahead = .None
+        m.walk.pull = .None
         let mv = host.mobs.mobs.view_of_mut()
         if mv.on_ground[mi] == 0u8 { mv.vy[mi] -= 0.008 }
         return walk_steer(mut host, mut m.walk, mi)
@@ -261,7 +261,7 @@ priv fn drowned_steer(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi
     if m.walk.op != MOVE_TO || walk_done(m.walk) { sea_halts(mut m.walk); return false }
     let (dx, dy, dz): (f64, f64, f64) = (m.walk.wanted[0u64] - mv.x[mi], m.walk.wanted[1u64] - mv.y[mi], m.walk.wanted[2u64] - mv.z[mi])
     let far: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
-    mv.yaw[mi] = steered(mv.yaw[mi], faces(dx, dz), 90.0f32)
+    mv.yaw[mi] = steered(mv.yaw[mi], heads_for(dx, dz), 90.0f32)
     m.body = mv.yaw[mi]
     sea_goes(mut m.walk, eased(0.125f32, m.walk.forward, speed))
     let now: f64 = m.walk.forward.to_f64()
@@ -284,7 +284,7 @@ priv fn drowned_changes_way(mut host: WorldHost, mut m: Mind, mi: u64, swims: bo
     other.op = legs.op
     other.wanted = legs.wanted
     other.forward = legs.forward
-    other.ahead = legs.ahead
+    other.pull = legs.pull
     other.up = legs.up
     other.speed_factor = legs.speed_factor
     other.pace = legs.pace
@@ -301,7 +301,7 @@ priv fn smooth_look(mut host: WorldHost, mut m: Mind, mi: u64, off_body: f32) {
     if m.wait > 0 {
         m.wait -= 1
         let (dx, dy, dz): (f64, f64, f64) = (m.wanted[0u64] - mv.x[mi], m.wanted[1u64] - (mv.y[mi] + m.eyes), m.wanted[2u64] - mv.z[mi])
-        if std.f64.abs(dz) > 9.999999747378752e-6 || std.f64.abs(dx) > 9.999999747378752e-6 { m.head = turned_towards(m.head, faces(dx, dz) + 20.0f32, m.turn) }
+        if std.f64.abs(dz) > 9.999999747378752e-6 || std.f64.abs(dx) > 9.999999747378752e-6 { m.head = turned_towards(m.head, heads_for(dx, dz) + 20.0f32, m.turn) }
         let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
         if std.f64.abs(dy) > 9.999999747378752e-6 || flat > 9.999999747378752e-6 {
             mv.pitch[mi] = turned_towards(mv.pitch[mi], (0.0 - game_atan2(dy, flat) * 57.2957763671875).to_f32() + 10.0f32, m.tilt)
@@ -350,7 +350,7 @@ priv fn near_middle(pos: mc_world.BlockPos, at: [f64; 3], reach: f64) -> bool {
 /// @derived net/minecraft/world/entity/Entity.moveRelative
 priv fn sea_shoves(mut host: WorldHost, mut w: Walk, mi: u64, grip: f32) {
     let mv = host.mobs.mobs.view_of()
-    let ahead: f64 = ((w.ahead ?? w.forward) * 0.98f32).to_f64()
+    let ahead: f64 = ((w.pull ?? w.forward) * 0.98f32).to_f64()
     let up: f64 = w.up.to_f64()
     let turn: f32 = mv.yaw[mi] * 0.017453292f32
     let way: [f64; 3] = [mv.vx[mi], mv.vy[mi], mv.vz[mi]]

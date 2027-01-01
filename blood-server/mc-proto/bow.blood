@@ -242,7 +242,7 @@ priv fn return_trident(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: 
     a.vx *= 0.99
     a.vy *= 0.99
     a.vz *= 0.99
-    take_arrow(mut slots, mut host, a)
+    false
 }
 
 /// Using a crossbow looses what it holds at once, or else starts winding it; true when one is in
@@ -747,6 +747,8 @@ priv fn arrow_hits_body(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a:
         let lit: i32 = if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == target { host.mech.mob_exposure[mi].fire_ticks } else { 0 }
         if a.burning > 0 && !ender { set_burning(mut slots, mut host, target, 100) }
         let had: f32 = host.mobs.mobs.view_of().health[mi]
+        // @derived net/minecraft/world/entity/projectile/AbstractArrow.onHitEntity
+        if mob_with_id(host, a.owner) is .Some(by) && by < host.mech.mob_exposure.len() && host.mech.mob_exposure[by].mob_id == a.owner { host.mech.mob_exposure[by].struck = target }
         hurt_mob(mut slots, mut host, mi, target, points, a.vx * push, HIT_LIFT, a.vz * push, source, a.owner, a.entity_id, killer)
         if ender { return .Nobody }
         let now: Option<u64> = mob_with_id(host, target)
@@ -957,7 +959,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     if a.stuck {
         // It falls again when what held it is gone.
         if !open_air(host, a.in_x.to_f64() + 0.5, a.in_y.to_f64() + 0.5, a.in_z.to_f64() + 0.5) {
-            return take_arrow(mut slots, mut host, a)
+            return false
         }
         a.stuck = false
         a.age_ticks = 0u16
@@ -1047,7 +1049,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     let .Some(params) = flight_parameters(kind) else { return true }
     // @derived net/minecraft/world/entity/projectile/AbstractHurtingProjectile.tick
     if params.mode == "accelerating" {
-        let acceleration = if kind.ends_with("wind_charge") { 0.0 } else { 0.1 }
+        let acceleration = if kind.ends_with("wind_charge") && !a.hit_back { 0.0 } else { 0.1 }
         let inertia = if wet { params.liquid } else if a.dangerous && kind == "wither_skull" { 0.73f32 } else { params.inertia }
         fireball_speed(mut a, (speed + acceleration) * inertia.to_f64())
         aim_shot(mut a)
@@ -1129,6 +1131,22 @@ priv fn shot_base_tick(mut slots: Vec<SessionSlot>, host: WorldHost, mut a: Arro
     if lit != a.flames {
         a.flames = lit
         shot_flames(mut slots, a, lit)
+    }
+}
+
+/// Players take the arrows and tridents they touch. That is the player's own doing, after they have looked at their gear: a trident
+/// that comes straight back has been out of the hand for everybody.
+///
+/// @derived net/minecraft/world/entity/player/Player.touch
+pub fn touch_shots(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let ai: u64 = host.mech.arrows.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        let a: ArrowEntity = host.mech.arrows[ai]
+        if !a.stuck && !a.returning { continue }
+        host.swap_dim(a.dim)
+        if take_arrow(mut slots, mut host, a) { remove_shot(mut slots, mut host, ai) }
+        host.swap_dim(a.dim)
     }
 }
 

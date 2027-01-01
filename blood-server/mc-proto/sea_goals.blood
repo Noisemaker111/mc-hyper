@@ -562,7 +562,7 @@ priv fn sea_starts(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut g
         DROWNED_BEACH => {
             seeks_land(mut host, mut m, mi, false)
             drowned_changes_way(mut host, mut m, mi, false)
-            goes_to_block(mut host, mut m, mut g, mut dice, mi)
+            sea_goes_to_block(mut host, mut m, mut g, mut dice, mi)
         },
         // @derived net/minecraft/world/entity/monster/Drowned$DrownedSwimUpGoal.start
         DROWNED_SWIM_UP => {
@@ -609,7 +609,7 @@ priv fn sea_starts(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut g
             leap.vz[mi] += dz.to_f64() * 0.6
             walk_stop(mut m.walk)
         },
-        TURTLE_EGG | TURTLE_WATER => goes_to_block(mut host, mut m, mut g, mut dice, mi),
+        TURTLE_EGG | TURTLE_WATER => sea_goes_to_block(mut host, mut m, mut g, mut dice, mi),
         // @derived net/minecraft/world/entity/animal/Turtle$TurtleGoHomeGoal.start
         TURTLE_HOME => {
             let sea: Sea = m.sea
@@ -659,7 +659,7 @@ priv fn seeks_land(mut host: WorldHost, mut m: Mind, mi: u64, on: bool) {
 }
 
 /// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.start
-priv fn goes_to_block(mut host: WorldHost, mut m: Mind, mut g: Goal, mut dice: JavaRandom, mi: u64) {
+priv fn sea_goes_to_block(mut host: WorldHost, mut m: Mind, mut g: Goal, mut dice: JavaRandom, mi: u64) {
     sets_off_to_block(mut host, mut m, g, mi)
     g.age = 0
     let most: i32 = java_next_int(mut dice, 1200) + 1200
@@ -812,7 +812,7 @@ priv fn sea_ticks(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut g:
                 }
             } else if g.cooldown < 0 { g.cooldown = 40 }
         },
-        DROWNED_BEACH | TURTLE_WATER => nears_block(mut host, mut m, mut g, mi),
+        DROWNED_BEACH | TURTLE_WATER => sea_nears_block(mut host, mut m, mut g, mi),
         // @derived net/minecraft/world/entity/monster/Drowned$DrownedSwimUpGoal.tick
         DROWNED_SWIM_UP => if here[1u64] < (SEA_LEVEL - 1).to_f64() && (walk_done(m.walk) || drowned_close(m.walk, here)) {
             if place_on_way(mut host, mut dice, mi, [here[0u64], (SEA_LEVEL - 1).to_f64(), here[2u64]], 4, 8, QUARTER_TURN) is .Some(to) { sets_off(mut host, mut m.walk, mi, to, 1.0) }
@@ -892,7 +892,7 @@ priv fn drowned_close(w: Walk, here: [f64; 3]) -> bool {
 ///
 /// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.tick
 /// @derived net/minecraft/world/entity/animal/Turtle$TurtleGoToWaterGoal.shouldRecalculatePath
-priv fn nears_block(mut host: WorldHost, mut m: Mind, mut g: Goal, mi: u64) {
+priv fn sea_nears_block(mut host: WorldHost, mut m: Mind, mut g: Goal, mi: u64) {
     let top = mc_world.BlockPos { x: g.point.x, y: g.point.y + 1, z: g.point.z }
     g.level = near_middle(top, brain_feet(host, mi), 1.0)
     if g.level { g.age -= 1; return }
@@ -904,7 +904,7 @@ priv fn nears_block(mut host: WorldHost, mut m: Mind, mut g: Goal, mi: u64) {
 ///
 /// @derived net/minecraft/world/entity/animal/Turtle$TurtleLayEggGoal.tick
 priv fn turtle_lays(mut host: WorldHost, mut m: Mind, mut g: Goal, mut dice: JavaRandom, mi: u64) {
-    nears_block(mut host, mut m, mut g, mi)
+    sea_nears_block(mut host, mut m, mut g, mi)
     if wet_by(host, mi) || !g.level { return }
     let sea: Sea = m.sea
     if sea.laid_for < 1 {
@@ -1099,14 +1099,7 @@ priv fn turtle_bears(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, 
     let mv = host.mobs.mobs.view_of()
     let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
     let feeders: [i32; 2] = [mv.fed_by[mi], mv.fed_by[pi]]
-    for who in feeders {
-        if slot_of(slots, who) is .Some(si) {
-            let (parent, partner) = (see_mob(mut host, mi), see_mob(mut host, pi))
-            count(mut slots[si].conn, "animals_bred", 1)
-            did(mut slots[si].conn, Feat { trigger: "bred_animals", who: [("parent", [move parent]), ("partner", [move partner])] })
-            break
-        }
-    }
+    count_bred(mut slots, mut host, mi, pi, feeders)
     set_mob_tag(mut host, mi, "HasEgg", nbt_flag(true))
     show_animal(mut slots, host, mi, 18u8, 8, 1u8)
     let rest = host.mobs.mobs.view_of_mut()
@@ -1120,6 +1113,20 @@ priv fn turtle_bears(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, 
     drop_orb(mut host.mech, mut host.mobs.next_entity_id, DIM_OVERWORLD, x, y, z, points)
 }
 
+/// Whoever fed one of two that bred is credited with it, no young being there yet.
+///
+/// @derived net/minecraft/world/entity/animal/Animal.finalizeSpawnChildFromBreeding
+priv fn count_bred(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pi: u64, feeders: [i32; 2]) {
+    for who in feeders {
+        if slot_of(slots, who) is .Some(si) {
+            let (parent, partner) = (see_mob(mut host, mi), see_mob(mut host, pi))
+            count(mut slots[si].conn, "animals_bred", 1)
+            did(mut slots[si].conn, Feat { trigger: "bred_animals", who: [("parent", [move parent]), ("partner", [move partner])] })
+            return
+        }
+    }
+}
+
 /// The beam burns out: its own harm, and a blow with it.
 ///
 /// @derived net/minecraft/world/entity/monster/Guardian$GuardianAttackGoal.tick
@@ -1128,7 +1135,7 @@ priv fn beam_strikes(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, 
     let eid: i32 = host.mobs.mobs.view_of().id[mi]
     if slot_of(slots, at) is .Some(si) {
         let _ = apply_damage_to_player(mut slots, si, scaled_damage(host.rules.difficulty, harm), DAMAGE_TYPE_INDIRECT_MAGIC, eid, "was killed by magic")
-        strike_player(mut slots, mut host, mi, si)
+        let _ = strike_player(mut slots, mut host, mi, si)
         return
     }
     let .Some(ti) = host.mobs.find_index_by_id(at) else { return }

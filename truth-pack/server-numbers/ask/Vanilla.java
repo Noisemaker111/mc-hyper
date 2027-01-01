@@ -44,39 +44,12 @@ final class Vanilla {
 
     /** A server people play on is open to others and dedicated, and commands ask (a reload builds those of a dedicated one only then): the test server says no twice, and is made to say yes before it is loaded. */
     private static void published() throws Exception {
-        byte[] now; try (var in = Vanilla.class.getResourceAsStream("/net/minecraft/gametest/framework/GameTestServer.class")) { now = in.readAllBytes(); }
-        for (String says : List.of("isPublished", "isDedicatedServer")) yes(now, says);
+        var file = java.lang.classfile.ClassFile.of();
+        byte[] was; try (var in = Vanilla.class.getResourceAsStream("/net/minecraft/gametest/framework/GameTestServer.class")) { was = in.readAllBytes(); }
+        byte[] now = file.transformClass(file.parse(was), java.lang.classfile.ClassTransform.transformingMethodBodies(m -> m.methodName().equalsString("isPublished") || m.methodName().equalsString("isDedicatedServer"), new java.lang.classfile.CodeTransform() {
+            @Override public void accept(java.lang.classfile.CodeBuilder b, java.lang.classfile.CodeElement e) { if (e instanceof java.lang.classfile.instruction.ConstantInstruction) b.iconst_1(); else b.with(e); }
+        }));
         java.lang.invoke.MethodHandles.privateLookupIn(TestFunction.class, java.lang.invoke.MethodHandles.lookup()).defineClass(now);
-    }
-
-    /** Makes a method that is no more than `return false` say true. Read by hand, for the Java that `setup.sh` brings has no class file reader of its own yet. */
-    private static void yes(byte[] file, String method) {
-        var b = java.nio.ByteBuffer.wrap(file);
-        b.position(8);
-        var words = new HashMap<Integer, String>();
-        for (int n = b.getShort() & 0xffff, i = 1; i < n; i++) switch (b.get()) {
-            case 1 -> { var text = new byte[b.getShort() & 0xffff]; b.get(text); words.put(i, new String(text, java.nio.charset.StandardCharsets.UTF_8)); }
-            case 3, 4, 9, 10, 11, 12, 17, 18 -> b.getInt();
-            case 5, 6 -> { b.getLong(); i++; }
-            case 7, 8, 16, 19, 20 -> b.getShort();
-            case 15 -> { b.get(); b.getShort(); }
-            default -> throw new IllegalStateException("no class file");
-        }
-        b.position(b.position() + 6);
-        b.position(b.position() + 2 + 2 * (b.getShort(b.position()) & 0xffff));
-        for (int part = 0; part < 2; part++) for (int n = b.getShort() & 0xffff; n > 0; n--) {
-            b.getShort(); String name = words.get(b.getShort() & 0xffff); b.getShort();
-            for (int m = b.getShort() & 0xffff; m > 0; m--) {
-                boolean code = words.get(b.getShort() & 0xffff).equals("Code"); int length = b.getInt(), at = b.position();
-                if (part == 1 && code && name.equals(method)) {
-                    if (b.getInt(at + 4) != 2 || b.get(at + 8) != 3) throw new IllegalStateException(method + " says something else");
-                    b.put(at + 8, (byte) 4);
-                    return;
-                }
-                b.position(at + length);
-            }
-        }
-        throw new IllegalStateException("no " + method);
     }
 
     /** The test server switches on every pack it is offered, those of the experiments too, which a world has off. */

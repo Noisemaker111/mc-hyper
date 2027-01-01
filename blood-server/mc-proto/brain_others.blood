@@ -404,35 +404,6 @@ priv fn camel_stands_at_once(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
 
 // ---- allays ----
 
-/// A place in the air or over water, more or less the way its head was turned.
-///
-/// @derived net/minecraft/world/entity/ai/behavior/RandomStroll.getTargetFlyPos
-/// @derived net/minecraft/world/entity/ai/util/AirAndWaterRandomPos.getPos
-/// @derived net/minecraft/world/entity/ai/util/AirAndWaterRandomPos.generateRandomPos
-priv fn fly_place(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker, head: f32, reach: i32, climb: i32, lift: i32) -> Option<[f64; 3]> {
-    let way = seen_way(0.0f32, head)
-    let middle: f64 = game_atan2(way[2u64], way[0u64]) - 1.5707963705062866
-    let best: f32 = NEVER_LIKED
-    let found: Option<[f64; 3]> = .None
-    for _ in 0i32..10i32 {
-        let angle: f64 = middle + (2.0f32 * next_float(mut dice) - 1.0f32).to_f64() * 1.5707963705062866
-        let out: f64 = std.f64.sqrt(next_double(mut dice)) * std.f64.sqrt(2.0).to_f32().to_f64() * reach.to_f64()
-        let (east, south): (f64, f64) = (0.0 - out * std.f64.sin(angle), out * std.f64.cos(angle))
-        if abs_f64(east) > reach.to_f64() || abs_f64(south) > reach.to_f64() { continue }
-        let up: i32 = java_next_int(mut dice, 2 * climb + 1) - climb + lift
-        let (x, y, z): (i32, i32, i32) = (floor_f64_i32(floor_f64_i32(east).to_f64() + who.x), floor_f64_i32(up.to_f64() + who.y), floor_f64_i32(floor_f64_i32(south).to_f64() + who.z))
-        if y < who.lowest || y > 320 || host.chunk_index.lookup(mc_world.BlockPos { x, y, z }.chunk_pos()).is_none() { continue }
-        while y < 320 && walk_solid(walk_block(host, x, y, z)) { y += 1 }
-        if who.costs[mc_rules.path_kind_at(host, DIM_OVERWORLD, x, y, z, who.lowest).to_u64()] != 0.0f32 { continue }
-        let worth: f32 = liked(mut host, mi, x, y, z)
-        if worth > NEVER_LIKED && (found.is_none() || worth > best) {
-            best = worth
-            found = .Some([x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5])
-        }
-    }
-    found
-}
-
 /// @derived net/minecraft/world/SimpleContainer.isEmpty
 priv fn carries_any(mut host: WorldHost, mi: u64) -> bool {
     for st in read_stacks(mob_tags(host, mi), "Inventory", mut host.books).view_of() { if !st.is_empty() { return true } }
@@ -638,3 +609,8 @@ priv fn axolotl_thanks(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, wh
     if had >= 0 && had <= 2399 { apply_effect(mut slots, si, ActiveEffect { id: EFFECT_REGENERATION, amplifier: 0, ticks: std.num.min(2400, 100 + had) }) }
     remove_effect(mut slots[si].conn, EFFECT_MINING_FATIGUE)
 }
+
+/// Whether an axolotl plays dead.
+///
+/// @derived net/minecraft/world/entity/animal/axolotl/Axolotl.isPlayingDead
+priv fn plays_dead(host: WorldHost, mi: u64) -> bool { mi < host.mech.minds.len() && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] && host.mech.minds[mi].playing_dead }

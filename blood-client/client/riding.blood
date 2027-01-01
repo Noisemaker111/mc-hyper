@@ -54,6 +54,8 @@ pub struct Steed {
     pub mover: Mover
     /// Fallen out of the world, which takes away what is not alive.
     pub gone: bool
+    /// Dead and not yet taken away: it slides to a stop under the rider.
+    pub dead: bool
     /// As the server says it is, before riding changes any of it.
     pub traits: MoveTraits
     pub saddled: bool
@@ -80,6 +82,7 @@ pub struct Steed {
     pub boosted: i32
     pub boosts_for: i32
     pub shivers: bool
+    pub mindless: bool = false
     /// When a camel last sat down, less than nothing, or got up.
     pub posed: i64
     pub dash_wait: i32
@@ -104,7 +107,7 @@ pub fn Steed.new(kind: u8, at: [f64; 3]) -> Steed {
     mover.burned = -1
     mover.hops = false
     Steed {
-        mover: move mover, gone: false, traits: MoveTraits {}, saddled: false, lured: false, seat: 0u64, taken: 1u64, time: 0i64, bound: at, bound_yaw: 0.0, bound_pitch: 0.0, bound_in: 0,
+        mover: move mover, gone: false, dead: false, traits: MoveTraits {}, saddled: false, lured: false, seat: 0u64, taken: 1u64, time: 0i64, bound: at, bound_yaw: 0.0, bound_pitch: 0.0, bound_in: 0,
         pending: 0.0f32, leaping: false, slides: false, rears: false, rise: 0.0f32, rise_was: 0.0f32, quiet: 0, boosting: false, boosted: 0, boosts_for: 0, shivers: false,
         posed: 0i64, dash_wait: 0, dashing: false, idles: 0, high_seat: 0.0, back_seat: 0.0, stride: 0.0f32, strode: 0.0f32,
         rider_yaw: 0.0f32, rider_pitch: 0.0f32, rider_left: 0.0f32, rider_ahead: 0.0f32, rider_sprints: false,
@@ -306,7 +309,8 @@ pub fn cart_push_client_noop() {}
 /// @derived net/minecraft/world/entity/monster/Strider.tick
 priv fn tick_animal<P: MovePlace>(mut s: Steed, place: P, room: MoveRoom) {
     let kind = s.mover.body
-    if kind == STEED_STRIDER {
+    // One with no mind of its own stays as the server says it is.
+    if kind == STEED_STRIDER && !s.mindless {
         let under = block_under(s.mover, place, room, 0.2f32)
         s.shivers = kind_at(place, room, s.mover.block_at()).fluid != 2u8 && kind_at(place, room, under).fluid != 2u8 && !(s.mover.lava_depth > 0.0)
     }
@@ -317,7 +321,13 @@ priv fn tick_animal<P: MovePlace>(mut s: Steed, place: P, room: MoveRoom) {
     if s.bound_in > 0 { s.near_bound() } else { for a in 0u64..3u64 { s.mover.v[a] = s.mover.v[a] * 0.98 } }
     for a in 0u64..3u64 { if std.f64.abs(s.mover.v[a]) < 0.003 { s.mover.v[a] = 0.0 } }
     if s.traits.slow_falling || s.traits.levitation >= 0 { s.mover.fall = 0.0f32 }
-    if s.led() { carry(mut s, place, room) }
+    if s.led() {
+        if s.dead {
+            s.mover.sideways = 0.0f32
+            s.mover.ahead = 0.0f32
+            travel_through(mut s.mover, place, room)
+        } else { carry(mut s, place, room) }
+    }
     s.walk_on()
     if s.mover.is_horse() { s.rear() }
     if kind == STEED_CAMEL { tick_camel(mut s) }
@@ -419,7 +429,7 @@ priv fn carry<P: MovePlace>(mut s: Steed, place: P, room: MoveRoom) {
         if kind == STEED_PIG {
             speed = speed * 0.225 * boost.to_f64()
         } else {
-            if s.shivers { speed = speed + speed * (-0.34f32).to_f64() }
+            if s.shivers && !s.mindless { speed = speed + speed * (-0.34f32).to_f64() }
             speed = speed * (if s.shivers { 0.35f32 } else { 0.55f32 }).to_f64() * boost.to_f64()
         }
     }

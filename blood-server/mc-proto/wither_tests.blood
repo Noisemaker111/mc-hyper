@@ -1,0 +1,59 @@
+namespace mc_proto
+
+test "a wither's bar is on screen for whoever sees it, and follows its health" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot(), empty_session_slot()]
+        let id = host.put_mob(mc_tick.parse_mob_kind("wither") ?? 0u8, 4.5, 170.0, 4.5, 0)
+        let mi = host.mobs.find_index_by_id(id) ?? 999u64
+        for i in 0u64..2u64 {
+            slots[i].active = true
+            slots[i].conn.phase = ConnPhase.Play
+            slots[i].conn.known_mobs = [if i == 0u64 { 1u64 << mi } else { 0u64 }]
+        }
+        wither_bars(mut slots, mut host)
+        assert slots[0].conn.packets_out == 1u64
+        assert slots[1].conn.packets_out == 0u64
+        wither_bars(mut slots, mut host)
+        assert slots[0].conn.packets_out == 1u64
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.health[mi] = 150.0f32
+        mv.lived[mi] = 1u32
+        mob_custom_server_ai_step(mut slots, mut host, mi)
+        assert host.mech.minds[mi].wings.wither.bar == 0.5f32
+        wither_bars(mut slots, mut host)
+        assert slots[0].conn.packets_out == 2u64
+        slots[0].conn.known_mobs = [0u64]
+        wither_bars(mut slots, mut host)
+        assert slots[0].conn.packets_out == 3u64
+        assert slots[0].conn.wither_bars.is_empty()
+        host.release()
+    }
+}
+
+test "a ghast does not survive its own fireball hit back by a player" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.entity_id = 77
+        slots[0].conn.y = 200.0
+        slots[0].conn.yaw = 0.0f32
+        let id = host.put_mob(mc_tick.parse_mob_kind("ghast") ?? 0u8, 0.5, 200.0, 20.5, 0)
+        let mi = host.mobs.find_index_by_id(id) ?? 999u64
+        let .Some(shot) = fire_shot(host, mi, "fireball", [0.5, 200.0, 2.0], [0.0, 0.0, -1.0], 1.0f32) else { assert false
+            return }
+        shoot_arrow(mut slots, mut host, shot)
+        let flying = host.mech.arrows[host.mech.arrows.len() - 1u64]
+        assert hits_back(mut slots, 0u64, mut host, flying.entity_id)
+        let back = host.mech.arrows[host.mech.arrows.len() - 1u64]
+        assert back.owner == 77
+        assert back.vz > 0.999
+        let blow = MobHit { target_eid: id, dmg: 6.0f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_FIREBALL, cause_eid: id, direct_eid: back.entity_id }
+        assert strike_mob(mut slots, mut host, mi, blow, .None, true).is_none()
+        let struck = strike_mob(mut slots, mut host, mi, blow, .Some(0u64), true)
+        assert struck == .Some(true)
+        host.release()
+    }
+}

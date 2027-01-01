@@ -273,28 +273,26 @@ pub fn click_creative(mut st: ContainerScreenState, x: i32, y: i32, gui_w: i32, 
     asks
 }
 
-/// `ServerboundSetCreativeModeSlotPacket`, with the potion or the book's enchantment the stack carries.
-pub fn build_creative_stack_payload(slot: i16, stack: ContainerSlotItem, enchant: i32, level: i32) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(32u64)
-    b.push_u16_be(slot.to_u16())
-    if stack.is_empty() {
-        mc_write_varint(mut b, 0)
-    } else {
-        mc_write_varint(mut b, stack.count)
-        mc_write_varint(mut b, stack.item_id)
-        let added = (if stack.potion > 0 { 1 } else { 0 }) + (if enchant >= 0 { 1 } else { 0 })
-        mc_write_varint(mut b, added)
-        mc_write_varint(mut b, 0)
-        if enchant >= 0 {
-            // stored_enchantments: one, and shown in the tooltip.
-            mc_write_varint(mut b, 23); mc_write_varint(mut b, 1); mc_write_varint(mut b, enchant); mc_write_varint(mut b, level); mc_write_varint(mut b, 1)
-        }
-        if stack.potion > 0 {
-            // potion_contents: a potion, no colour of its own, no effects of its own.
-            mc_write_varint(mut b, 31); mc_write_varint(mut b, 1); mc_write_varint(mut b, stack.potion - 1); mc_write_varint(mut b, 0); mc_write_varint(mut b, 0)
-        }
+priv const POTION_CONTENTS: i32 = 31
+
+/// A stack out of the tabs with the potion or the book's enchantment it carries as a component of its own.
+/// @derived net/minecraft/world/item/CreativeModeTab$Output.accept
+fn SlotComponents.made_up(mut pool: SlotComponents, stack: ContainerSlotItem, enchant: i32, level: i32) -> ContainerSlotItem {
+    if stack.is_empty() || stack.patch > 0u64 { return stack }
+    let set: Vec<(i32, Vec<u8>)> = []
+    if enchant >= 0 {
+        // One enchantment, and shown in the tooltip.
+        let b = std.bytes.Bytes.with_capacity(4u64)
+        mc_write_varint(mut b, 1); mc_write_varint(mut b, enchant); mc_write_varint(mut b, level); mc_write_varint(mut b, 1)
+        set.push((STORED_ENCHANTMENTS, std.bytes.Bytes.into_vec(move b)))
     }
-    std.bytes.Bytes.into_vec(move b)
+    if stack.potion > 0 {
+        // A potion, no colour of its own, no effects of its own.
+        let b = std.bytes.Bytes.with_capacity(4u64)
+        mc_write_varint(mut b, 1); mc_write_varint(mut b, stack.potion - 1); mc_write_varint(mut b, 0); mc_write_varint(mut b, 0)
+        set.push((POTION_CONTENTS, std.bytes.Bytes.into_vec(move b)))
+    }
+    if set.is_empty() { stack } else { pool.with(stack, set.view_of()) }
 }
 
 /// Sends what a creative click asks for; a slot clicked is also shown moved before the server answers.
@@ -306,10 +304,9 @@ pub fn McClientConn.send_creative(mut conn: McClientConn, asks: [CreativeAsk]) -
         } else if asks[i].click == -999 {
             if !conn.send_container_click(0u8, conn.container.state_id, -999i16, 0u8, 0) { return false }
         } else {
-            if asks[i].set >= 0 { conn.container.player_slots[asks[i].set.to_u32().to_u64()] = asks[i].stack }
-            let p = build_creative_stack_payload(asks[i].set.to_i16(), asks[i].stack, asks[i].enchant, asks[i].level)
-            queue_packet(mut conn.tx, C2S_SET_CREATIVE_MODE_SLOT, p.view_of(), conn.threshold, mut conn.packets_out)
-            if !conn.flush() { return false }
+            let stack = conn.slot_components.made_up(asks[i].stack, asks[i].enchant, asks[i].level)
+            if asks[i].set >= 0 { conn.container.player_slots[asks[i].set.to_u32().to_u64()] = stack }
+            if !conn.send_set_creative_slot(asks[i].set.to_i16(), stack.item_id, stack.count, stack.patch) { return false }
         }
     }
     true

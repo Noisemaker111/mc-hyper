@@ -1,0 +1,29 @@
+namespace mc_proto
+
+priv fn rails_laid(mut host: WorldHost) {
+    for z in 0i32..12i32 { let _ = try host.set_block(mc_world.BlockPos { x: 0, y: 100, z }, block_named("stone")); let _ = try host.set_block(mc_world.BlockPos { x: 0, y: 101, z }, block_named("rail")) }
+}
+
+test "a cart put on rails runs along them, slower empty than ridden, and stops at a block" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(1, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        rails_laid(mut host)
+        let _ = try host.set_block(mc_world.BlockPos { x: 0, y: 101, z: 8 }, block_named("stone"))
+        put_cart(mut host, mc_world.BlockPos { x: 0, y: 101, z: 2 }, block_named("rail"))
+        let mi: u64 = host.mobs.len() - 1u64
+        assert mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "minecart"
+        while host.mech.mob_exposure.len() <= mi { host.mech.mob_exposure.push(MobExposure { mob_id: 0, fire_ticks: 0, fallen: 0.0f32, last_y: 0.0 }) }
+        let go = host.mobs.mobs.view_of_mut()
+        go.vz[mi] = 0.3
+        assert run_on_rails(mut slots, mut host, mi, false)
+        let one = host.mobs.mobs.view_of()
+        // `moveAlongTrack` moves first and slows after.
+        assert std.f64.abs(one.z[mi] - 2.8) < 0.000001 && std.f64.abs(one.vz[mi] - 0.3 * 0.96) < 0.000001
+        assert one.x[mi] == 0.5 && std.f64.abs(one.y[mi] - 101.0625) < 0.000001
+        for _ in 0i32..200i32 { let _ = run_on_rails(mut slots, mut host, mi, false) }
+        let end = host.mobs.mobs.view_of()
+        assert end.z[mi] < 8.0 && end.z[mi] > 7.4 && end.vz[mi] == 0.0
+        host.release()
+    }
+}

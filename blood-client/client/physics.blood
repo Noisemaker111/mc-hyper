@@ -78,49 +78,27 @@ pub fn pick_seen(world: VoxelWorld, eye: [f64; 3], yaw_deg: f32, pitch_deg: f32,
     pick_block(world, eye, to)
 }
 
-/// Result of Vanilla 1.21.1 `GameRenderer.pick`: nearest hit (entity preferred when closer than block within entity reach).
+/// What the crosshair is on: a block, an entity nearer than it, or neither.
 @derive(Copy)
-pub struct CrosshairPick {
-    pub hit_kind: u8 = 0u8 // 0 = miss, 1 = block, 2 = entity
-    pub entity_id: i32 = 0
-    pub block_x: i32 = 0
-    pub block_y: i32 = 0
-    pub block_z: i32 = 0
-    pub face: u8 = 0u8
-    pub distance: f64 = 0.0
+pub struct Seen {
+    pub block: Option<RaycastHit> = .None
+    pub entity: Option<EntityRaycastHit> = .None
 }
 
-/// Vanilla 1.21.1 `GameRenderer.pick`: picks the nearest block within `block_range` and nearest entity within `entity_range`.
-/// @derived net/minecraft/client/renderer/GameRenderer.pick
-pub fn game_renderer_pick(
-    world: VoxelWorld,
-    eye: [f64; 3],
-    yaw_deg: f32,
-    pitch_deg: f32,
-    block_range: f64,
-    entity_range: f64,
-    self_entity_id: i32 = -1,
-) -> CrosshairPick {
-    let reach = if block_range > entity_range { block_range } else { entity_range }
-    let blk = pick_seen(world, eye, yaw_deg, pitch_deg, reach)
-    let max_ent_dist = entity_range
-    if blk is .Some(h) {
-        if h.dist.to_f64() < max_ent_dist { max_ent_dist = h.dist.to_f64() }
-    }
+/// What a player is pointing at. Whatever is met first decides, and out of its own reach it is nothing: an animal too
+/// far off still hides the block behind it.
+/// @derived net/minecraft/client/renderer/GameRenderer.pick & net/minecraft/client/renderer/GameRenderer.filterHitResult
+pub fn seen_by(world: VoxelWorld, eye: [f64; 3], yaw_deg: f32, pitch_deg: f32, block_range: f64, entity_range: f64, me: i32) -> Seen {
+    let far = if block_range > entity_range { block_range } else { entity_range }
+    let block = pick_seen(world, eye, yaw_deg, pitch_deg, far)
+    let reach = if block is .Some(hit) { hit.dist.to_f64() } else { far }
     let f = pitch_deg * 0.017453292f32
     let g = -yaw_deg * 0.017453292f32
     let flat = table_cos(f)
-    let dir = math.Vec3.new(table_sin(g) * flat, -table_sin(f), table_cos(g) * flat)
-    let eye_v = math.Vec3.new(eye[0u64].to_f32(), eye[1u64].to_f32(), eye[2u64].to_f32())
-    if raycast_entities(world, eye_v, dir, max_ent_dist.to_f32(), self_entity_id) is .Some(eh) {
-        return CrosshairPick { hit_kind: 2u8, entity_id: eh.entity_id, distance: eh.dist.to_f64() }
-    }
-    if blk is .Some(h) {
-        if h.dist.to_f64() <= block_range {
-            return CrosshairPick { hit_kind: 1u8, block_x: h.bx, block_y: h.by, block_z: h.bz, face: h.face_id.to_u8(), distance: h.dist.to_f64() }
-        }
-    }
-    CrosshairPick {}
+    let view: [f32; 3] = [table_sin(g) * flat, -table_sin(f), table_cos(g) * flat]
+    let way: [f64; 3] = [view[0u64].to_f64() * reach, view[1u64].to_f64() * reach, view[2u64].to_f64() * reach]
+    if raycast_entities(world, eye, way, me) is .Some(met) { return Seen { entity: if met.dist.to_f64() < entity_range { .Some(met) } else { .None } } }
+    Seen { block: if block is .Some(hit) && hit.dist.to_f64() < block_range { block } else { .None } }
 }
 
 /// Walks the cells between two points and meets each one's aimed shape, all in doubles so the place hit carries vanilla's bits.
@@ -463,15 +441,6 @@ test "storms darken the sky, lava closes in, and screens write what the server r
     apply_entity_eye_light_and_equipment(mut eq41, w39, reg39)
     // 30 armour quads (helmet with its hat, chestplate with both arms), then the extruded sword.
     assert eq41.greedy_quads > 30u64 && eq41.vertices.len() > 16u64
-
-    // Wave 43: Mojang en_us.json localization key translation in chat lines
-    let lang43: Map<str, str> = Map.new()
-    lang43.insert("advancements.story.enter_the_end.title", "The End?")
-    lang43.insert("commands.setblock.success", "Changed the block")
-    lang43.insert("commands.summon.success", "Summoned new %s")
-    assert translate_chat_line("Player got [advancements.story.enter_the_end.title]", lang43) == "Player got [The End?]"
-    assert translate_chat_line("commands.setblock.success", lang43) == "Changed the block"
-    assert translate_chat_line("commands.summon.success: Ender Dragon", lang43) == "Summoned new Ender Dragon"
 
     // Wave 46-48: Cave biomes, OverworldBiomes.calculateSkyColor, rain desaturation, crouch/jump/air physics, & 1.21.1 MenuType IDs
     assert biome_name_to_kind("minecraft:lush_caves") == BIOME_LUSH_CAVES

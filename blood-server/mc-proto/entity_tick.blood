@@ -11,6 +11,7 @@ pub fn step_entity_base_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
     let eid = mv.id[mi]
     expose_mobs(mut slots, mut host, mi, mi + 1u64)
     advance_injury(mut host, mi)
+    grudge_wanes(slots.view_of(), mut host, mi)
     let after = host.mobs.mobs.view_of_mut()
     if after.alive[mi] == mc_tick.MOB_DYING {
         after.dying[mi] += 1u8
@@ -60,10 +61,14 @@ pub fn step_entity_ai(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
             send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, meta.view_of())
         }
     }
+    enters_heard(mut slots, mut host, mi)
+    mob_chills(mut slots, mut host, mi)
     jostle(mut slots, mut host, .Some(mi))
     mobs_loot(mut slots, mut host, mi, stop)
     water_hurts(mut slots, mut host, mi)
+    after_shoves(mut slots, mut host, mi)
     if kind == "snow_golem" { snow_trail(mut slots, mut host, mi) }
+    if !enabled { tires(mut host, mi, false) }
     if !enabled && (kind == "chicken" || is_grazer(kind) || kind == "llama" || kind == "trader_llama") {
         let rest = Mind {}
         habits(mut host, mut rest, mi)
@@ -86,6 +91,7 @@ pub fn step_entity_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
     sniffers_dig(mut slots, mut host, mi, mi + 1u64)
     let was_sampled: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == host.mobs.mobs.view_of().id[mi] && host.mech.mob_exposure[mi].sampled
     puffer_breathes(mut slots, mut host, mi)
+    creeper_ticks(mut slots, mut host, mi)
     step_entity_base_tick(mut slots, mut host, mi)
     let state = host.mobs.mobs.view_of().alive[mi]
     if state == mc_tick.MOB_GONE { return }
@@ -98,6 +104,7 @@ pub fn step_entity_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
         dying.way_z[mi] = 0.0
         clamp_mob_velocity(mut host, mi)
         let _ = mob_travel(mut host, mi, [0.0; 3], 0.0f32)
+        after_travel(mut slots, mut host, mi)
         return
     }
     if !turns_in_overworld(kind) { turning_mobs(mut slots, mut host, mi, mi + 1u64) }
@@ -113,7 +120,7 @@ pub fn step_entity_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
         let mv_v = host.mobs.mobs.view_of_mut()
         mv_v.on_ground[mi] = was_ground
     }
-    if (kind == "vex" || kind == "ender_dragon") && mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].fire_ticks == 0 {
+    if kind == "ender_dragon" && mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].fire_ticks == 0 {
         host.mech.mob_exposure[mi].doused = true
     }
     after_travel(mut slots, mut host, mi)
@@ -179,7 +186,15 @@ priv fn water_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let mv = host.mobs.mobs.view_of()
     if !hates_water(mc_tick.mob_kind_name(mv.kind[mi])) || mv.alive[mi] != mc_tick.MOB_LIVING { return }
     let id = mv.id[mi]
-    if mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || rained_on(host, feet_of(host, mi)) {
+    // It was in water as the tick began, or has just come into some.
+    let wet: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == id && host.mech.mob_exposure[mi].fluid_depth > 0.0 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
+    if wet || rained_on(host, feet_of(host, mi)) {
+        // It is heard to fall in before it is heard to mind.
+        if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == id && (host.mech.mob_exposure[mi].splash_pitch > 0.0f32 || host.mech.mob_exposure[mi].stroke_pitch > 0.0f32) {
+            let e: MobExposure = host.mech.mob_exposure[mi]
+            water_sounds(mut slots, mut host, mi, mut e)
+            host.mech.mob_exposure[mi] = e
+        }
         scorch(mut slots, mut host, mi, id, 1.0f32, DAMAGE_TYPE_DROWN)
     }
 }
@@ -280,8 +295,7 @@ priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
     }
     if kind == "evoker_fangs" {
         let _ = lifeless_base_tick(mut slots, mut host, mi, kind)
-        let w: i32 = (pd_int(mob_tags(host, mi), "Warmup") ?? 0i64).to_i32() - 1
-        set_mob_tag(mut host, mi, "Warmup", anvil.NbtTag.Int { v: w })
+        fangs_tick(mut slots, mut host, mi)
         return
     }
     if kind == "falling_block" {
@@ -552,11 +566,18 @@ priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
         return
     }
 
+    if cart && run_on_rails(mut slots, mut host, mi, wet) { return }
     let mv2 = host.mobs.mobs.view_of()
     let raw_vy: f64 = mv2.vy[mi] - (if boat { 0.04 } else if wet { 0.005 } else { 0.04 })
-    let vy: f64 = if cart && grounded { raw_vy * 0.5 } else { raw_vy }
+    // Off the rails a cart goes no faster than on them, and half as fast each tick on the ground.
+    // @derived net/minecraft/world/entity/vehicle/AbstractMinecart.comeOffTrack
+    let held_back: f64 = if cart && grounded { 0.5 } else { 1.0 }
+    let most: f64 = if wet { 0.2 } else { 0.4 }
+    let vy: f64 = raw_vy * held_back
+    let vx: f64 = if cart { std.num.clamp(mv2.vx[mi], -most, most) * held_back } else { mv2.vx[mi] }
+    let vz: f64 = if cart { std.num.clamp(mv2.vz[mi], -most, most) * held_back } else { mv2.vz[mi] }
     let body: Box = box_at(x, y, z, mob_width(mkind) / 2.0, mob_height(mkind))
-    let got: [f64; 3] = moved_among(host, DIM_OVERWORLD, body, [mv2.vx[mi], vy, mv2.vz[mi]], grounded)
+    let got: [f64; 3] = moved_among(host, DIM_OVERWORLD, body, [vx, vy, vz], grounded)
     let lands: bool = got[1u64] != vy && vy < 0.0
     let ny: f64 = y + got[1u64]
     let next_vy: f64 = if lands { 0.0 } else if cart { vy * 0.95 } else { vy }
@@ -574,12 +595,20 @@ priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
     let mv_set = host.mobs.mobs.view_of_mut()
     mv_set.y[mi] = ny
     mv_set.vy[mi] = next_vy
+    if cart {
+        let slows: f64 = if lands { 1.0 } else { 0.95 }
+        mv_set.x[mi] = x + got[0u64]
+        mv_set.z[mi] = z + got[2u64]
+        mv_set.vx[mi] = if got[0u64] != vx { 0.0 } else { vx * slows }
+        mv_set.vz[mi] = if got[2u64] != vz { 0.0 } else { vz * slows }
+    }
     mv_set.on_ground[mi] = if lands { 1u8 } else { 0u8 }
     if lands {
         host.mech.mob_exposure[mi].fallen = 0.0f32
     } else if got[1u64] < 0.0 {
         host.mech.mob_exposure[mi].fallen -= got[1u64].to_f32()
     }
+    if cart { face_along(mut host, mi, x, z) }
     if kind == "tnt_minecart" {
         let f: u16 = host.mobs.mobs.view_of().fuse_ticks[mi]
         if f > 1u16 {

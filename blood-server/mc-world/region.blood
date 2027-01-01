@@ -367,57 +367,54 @@ pub struct RandomTickSample {
 @overflow(wrap)
 pub fn next_place(row: u64) -> u64 { (row * 3u64 + 1013904223u64) & 0xFFFF_FFFFu64 }
 
-/// Samples `speed` random blocks of each section of chunk `pos` that has any to tick, bottom first,
-/// writing any random-tickable hits (`crops`, `farmland`, `saplings`, `grass_block`, `mycelium`,
-/// non-persistent `leaves`, `ice`) into pre-allocated `out` with **ZERO heap allocations**.
-/// Returns `(updated_rng_state, samples_drawn, hits_written)`.
+/// How far a chunk has got with its random ticks: the level's row of places, the section it is at and how many draws that has left.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickChunk
+@derive(Copy)
+pub struct RandomTickWalk {
+    pub row: u64
+    pub section: u64 = 0u64
+    pub left: Option<u32> = .None
+    pub drawn: u64 = 0u64
+}
+
+/// Goes on drawing `speed` places in each section of chunk `pos` that has any block to tick, bottom first, to the next one whose block
+/// takes a random tick. The caller ticks it before it goes on, so that each draw sees what those before it did.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickChunk
+/// @derived net/minecraft/world/level/chunk/LevelChunkSection.isRandomlyTicking
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
-pub fn Region.sample_chunk_random_ticks_zero_alloc(
-    r: Region,
-    pos: ChunkPos,
-    speed: u32,
-    rng_in: u64,
-    mut out: [RandomTickSample],
-    out_used: u64,
-) -> (u64, u64, u64) {
-    if speed == 0u32 || pos.region_pos() != r.pos {
-        return (rng_in, 0u64, out_used)
-    }
+pub fn Region.next_random_tick(r: Region, pos: ChunkPos, speed: u32, mut walk: RandomTickWalk) -> Option<RandomTickSample> {
+    if speed == 0u32 || pos.region_pos() != r.pos { return .None }
     let idx: i32 = r.slot_to_idx[pos.region_slot()]
-    if idx < 0i32 {
-        return (rng_in, 0u64, out_used)
-    }
+    if idx < 0i32 { return .None }
     let cidx: u64 = idx.to_u64()
-    let base_wx: i32 = pos.x * 16i32
-    let base_wz: i32 = pos.z * 16i32
-    let rng: u64 = rng_in
-    let drawn: u64 = 0u64
-    let used: u64 = out_used
-    let cap: u64 = out.len()
     let n_sec: u64 = r.chunks[cidx].sections.len()
-
-    for si in 0u64..n_sec {
-        if r.chunks[cidx].sections[si].non_air_count == 0u16 || !r.chunks[cidx].sections[si].blocks.may_tick() { continue }
-        let sec_base_y: i32 = r.chunks[cidx].sections[si].section_y.to_i32() * 16i32
-        for _ in 0u32..speed {
-            rng = next_place(rng)
-            let local_idx: u64 = ((rng >> 2u64) & 15u64) | (((rng >> 10u64) & 15u64) << 4u64) | (((rng >> 18u64) & 15u64) << 8u64)
-            drawn += 1u64
+    while walk.section < n_sec {
+        let si: u64 = walk.section
+        let left: u32 = walk.left ?? (if r.chunks[cidx].sections[si].non_air_count == 0u16 || !r.chunks[cidx].sections[si].blocks.may_tick() { 0u32 } else { speed })
+        while left > 0u32 {
+            left -= 1u32
+            walk.row = next_place(walk.row)
+            walk.drawn += 1u64
+            let local_idx: u64 = ((walk.row >> 2u64) & 15u64) | (((walk.row >> 10u64) & 15u64) << 4u64) | (((walk.row >> 18u64) & 15u64) << 8u64)
             let st: u32 = r.chunks[cidx].sections[si].blocks.get(local_idx)
-            if (is_random_tickable_state(st) || st.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT) && used < cap {
-                let lx: i32 = (local_idx & 15u64).to_i32()
-                let lz: i32 = ((local_idx >> 4u64) & 15u64).to_i32()
-                let ly: i32 = ((local_idx >> 8u64) & 15u64).to_i32()
-                out[used] = RandomTickSample {
-                    pos: BlockPos { x: base_wx + lx, y: sec_base_y + ly, z: base_wz + lz },
-                    state_id: st,
-                }
-                used += 1u64
-            }
+            if !is_random_tickable_state(st) && st.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { continue }
+            walk.left = .Some(left)
+            return .Some(RandomTickSample {
+                pos: BlockPos {
+                    x: pos.x * 16i32 + (local_idx & 15u64).to_i32(),
+                    y: r.chunks[cidx].sections[si].section_y.to_i32() * 16i32 + ((local_idx >> 8u64) & 15u64).to_i32(),
+                    z: pos.z * 16i32 + ((local_idx >> 4u64) & 15u64).to_i32(),
+                },
+                state_id: st,
+            })
         }
+        walk.section += 1u64
+        walk.left = .None
     }
-    (rng, drawn, used)
+    .None
 }
 
 /// Linear handle to one `Shared<Mutex<Region>>` bucket paired with its immutable canonical key.

@@ -1,5 +1,7 @@
 # ATM10's score
 
+**Paused.** Work on modpacks is on hold. Nothing here says that ATM10 works on this server, and what was published last can be older than today's code.
+
 How much of what All the Mods 10's 468 mods register does Hyper MC do as stock NeoForge does. The list is read from stock NeoForge running the whole pack (`ask/Asker.java`): blocks, items, block entities, machines (blocks whose block entity ticks), mobs and other entities, dimensions, command lines, recipes and network messages. Nothing is on it, or off it, by hand.
 
 ```
@@ -11,7 +13,7 @@ bun truth-pack/atm10/score.ts --mods create-1 --only recipes   # either of the t
 bun truth-pack/atm10/score.ts --mods Mekanism-,appliedenergistics2    # and ours beside them: the builder's quick check
 ```
 
-Both run on GitHub's machines (`.github/workflows/atm10.yml`); trunk's score is on the [`atm10-list` branch](https://github.com/Noisemaker111/mc-hyper/blob/atm10-list/README.md).
+Both run on GitHub's machines when `.github/workflows/atm10.yml` is started by hand; the last published score is on the [`atm10-list` branch](https://github.com/Noisemaker111/mc-hyper/blob/atm10-list/README.md).
 
 The same commands go to both servers over RCON (`questions.ts`): no window, no player, nothing recorded by hand. Stock is asked twice, standing elsewhere the second time, and an answer that differs between the two is not asked for; of saved data, only the fields that differ are not. A thing matches when every other answer is the same. One stock only refused, and one nobody has asked about, does not count.
 
@@ -29,4 +31,4 @@ A network message is asked by joining as a NeoForge client does (`network.ts`): 
 
 The score is `score.json`: `matched` (proven: every answer of ours is stock's), `present` (matched, or our server showed the thing), `total`, `differs` and `unasked`, in all and by kind; `marks.tsv.gz` has every thing.
 
-A server takes some 40 minutes to start the whole pack, so the answers are kept with `--keep`: the workflow holds them while the server's and the score's sources are unchanged, and a run then asks only what is missing.
+Starting the whole pack takes a long time, so the answers are kept with `--keep`: the workflow holds them while the server's and the score's sources are unchanged, and a run then asks only what is missing.

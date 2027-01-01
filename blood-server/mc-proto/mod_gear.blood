@@ -21,13 +21,28 @@ priv const GEAR_PLACES: [str; 6] = ["field_6173", "field_6169", "field_6174", "f
 /// @derived net/minecraft/world/entity/player/Player.getItemBySlot
 priv fn gear_in(conn: ConnState, place: u64) -> ItemStack { if place == 0u64 { held_stack(conn) } else if place <= ARMOR_SLOTS { conn.armor[place - 1u64] } else { conn.offhand } }
 
+/// The same as it was when their gear was last looked at, once a tick: a weapon just taken in hand does not strike as one before that.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getLastHandItem
+/// @derived net/minecraft/world/entity/LivingEntity.getLastArmorItem
+priv fn gear_noticed(conn: ConnState, place: u64) -> ItemStack { if place == 0u64 { conn.shown_held } else if place <= ARMOR_SLOTS { conn.shown_armor[place - 1u64] } else { conn.shown_offhand } }
+
+/// Looks at a player's gear without telling anyone: what each thing of it changes counts from here on.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.detectEquipmentUpdates
+pub fn notice_gear(mut conn: ConnState) {
+    conn.shown_held = held_stack(conn)
+    conn.shown_offhand = conn.offhand
+    for i in 0u64..ARMOR_SLOTS { conn.shown_armor[i] = conn.armor[i] }
+}
+
 /// Everything the gear of a player changes: what the mods said of theirs, and the game's own table for the rest.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.collectEquipmentChanges
 pub fn gear_changes(mut out: Vec<AttributeChange>, conn: ConnState) {
     let named: [str; 6] = ["mainhand", "head", "chest", "legs", "feet", "offhand"]
     for i in 0u64..named.len() {
-        let st: ItemStack = gear_in(conn, i)
+        let st: ItemStack = gear_noticed(conn, i)
         if i < conn.pack_gear.len() && conn.pack_gear.view_of()[i].asked {
             for c in conn.pack_gear.view_of()[i].changes.view_of() { out.push(c.clone()) }
         } else if !st.is_empty() { item_changes(mut out, st.item_id, named[i]) }

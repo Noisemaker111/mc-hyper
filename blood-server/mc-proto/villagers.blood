@@ -391,18 +391,25 @@ pub fn step_villagers(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 /// 1.21.5, where `VillagerData` became a record.
 priv const DATA_COMPARED_SINCE: i32 = 4325
 
+/// Whether clients hear of a villager's clothes: of all but a plain one's of no trade and the first level. Before villager data
+/// compared by value, stock told it for every villager.
+///
+/// @derived net/minecraft/network/syncher/SynchedEntityData.getNonDefaultValues
+pub fn clothes_told(release: i32, kind: i32, job: i32, level: i32) -> bool {
+    job != 0 || kind != 2 || level != 1 || release < DATA_COMPARED_SINCE
+}
+
 /// A villager's clothes (index 18, `VILLAGER_DATA`);
 /// empty when there is nothing to say.
 ///
 /// @derived net/minecraft/world/entity/npc/Villager.defineSynchedData
-pub fn mob_nature_packet(host: WorldHost, mi: u64) -> Vec<u8> {
+priv fn mob_nature_packet(host: WorldHost, mi: u64) -> Vec<u8> {
     let mv = host.mobs.mobs.view_of()
     let out = std.bytes.Bytes.with_capacity(16u64)
     let said = false
     write_varint(mut out, mv.id[mi])
     if mv.kind[mi] == mc_tick.MOB_KIND_VILLAGER && host.mech.villagers.get_view(mv.id[mi]) is .Some(v) {
-        // Before villager data compared by value, stock told it for every villager.
-        if v.job != 0 || v.kind != 2 || v.level != 1 || host.begun_in < DATA_COMPARED_SINCE {
+        if clothes_told(host.begun_in, v.kind, v.job, v.level) {
             out.push_byte(18u8)
             write_varint(mut out, 19)
             write_varint(mut out, v.kind)
@@ -610,7 +617,9 @@ pub fn dress_summoned(mut host: WorldHost, eid: i32, kind: str, command: str) {
     // What the tags leave out is as reading them leaves it: nought until 1.21.5, what the kind starts with since.
     let whole = anvil.NbtCompound.new()
     let id: i32 = mc_tick.mob_kind_entity_type(mc_tick.parse_mob_kind(kind) ?? 0u8)
-    if read_snbt(if host.begun_in >= OWN_STARTS_SINCE { mc_world.kind_saved(id) } else { mc_world.kind_read(id) }) is .Some(starts) { whole = starts.clone() }
+    // A bat is the exception: `getByteOr("BatFlags", 0)` has it let go of the ceiling in every release, though it is born hanging.
+    // @derived net/minecraft/world/entity/ambient/Bat.readAdditionalSaveData
+    if read_snbt(if host.begun_in >= OWN_STARTS_SINCE && kind != "bat" { mc_world.kind_saved(id) } else { mc_world.kind_read(id) }) is .Some(starts) { whole = starts.clone() }
     for e in tags.entries.view_of() { whole.set(e.name.clone(), e.tag.clone()) }
     if kind == "slime" || kind == "magma_cube" { size_strengths(mut whole, kind) }
     host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot { name: "", value: move whole }))

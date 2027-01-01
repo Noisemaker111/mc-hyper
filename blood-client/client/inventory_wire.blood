@@ -47,7 +47,7 @@ fn SlotComponents.read(mut pool: SlotComponents, raw: [u8], at: u64) -> (Contain
     (item, end)
 }
 
-priv fn SlotComponents.write(pool: SlotComponents, mut out: std.bytes.Bytes, st: ContainerSlotItem) {
+fn SlotComponents.write(pool: SlotComponents, mut out: std.bytes.Bytes, st: ContainerSlotItem) {
     if st.is_empty() || st.patch == 0u64 {
         mc_write_wire_slot_1211(mut out, st)
         return
@@ -62,10 +62,48 @@ priv fn SlotComponents.write(pool: SlotComponents, mut out: std.bytes.Bytes, st:
 fn predicted_click_packet(mut c: ContainerScreenState, pool: SlotComponents, window: u8, state: i32, slot: i16, button: u8, mode: i32, creative: bool) -> Vec<u8> {
     let before = if window == 0u8 { c.player_slots.clone() } else { c.open_slots.clone() }
     predict_container_slot_click(mut c, slot.to_i32(), button, mode, creative)
+    claimed(c, pool, before.view_of(), window, state, slot, button, mode)
+}
+
+@overflow(wrap)
+priv fn hashed(of: u64) -> u64 {
+    let h = of.to_u32() * 0x9e3779b9u32
+    (h ^ (h >> 16u32)).to_u64()
+}
+
+/// Puts `of` into its cell, or the next free one.
+priv fn hash_in(mut cells: Vec<u64>, of: u64) {
+    let at = hashed(of) & (cells.len() - 1u64)
+    while cells[at] != 0u64 { at = (at + 1u64) & (cells.len() - 1u64) }
+    cells[at] = of
+}
+
+/// The changed slots in the order vanilla's table of them is gone through: slot 0 first, then its cells from the last.
+/// @derived it/unimi/dsi/fastutil/ints/Int2ObjectOpenHashMap.fastForEach & rehash
+priv fn as_hashed(slots: [u64]) -> Vec<u64> {
+    let cells = Vec.filled<u64>(32u64, 0u64)
+    let out: Vec<u64> = []
+    let held = 0u64
+    for slot in slots {
+        if slot == 0u64 { out.push(0u64) } else { hash_in(mut cells, slot) }
+        held += 1u64
+        // It doubles once it is over three quarters full.
+        if held > cells.len() / 4u64 * 3u64 {
+            let wider = Vec.filled<u64>(cells.len() * 2u64, 0u64)
+            for back in 1u64..cells.len() + 1u64 { let moved = cells[cells.len() - back]; if moved != 0u64 { hash_in(mut wider, moved) } }
+            cells = wider
+        }
+    }
+    for back in 1u64..cells.len() + 1u64 { let slot = cells[cells.len() - back]; if slot != 0u64 { out.push(slot) } }
+    out
+}
+
+/// What a click is said to have changed since `before`.
+fn claimed(c: ContainerScreenState, pool: SlotComponents, before: [ContainerSlotItem], window: u8, state: i32, slot: i16, button: u8, mode: i32) -> Vec<u8> {
     let after = if window == 0u8 { c.player_slots.view_of() } else { c.open_slots.view_of() }
     let changed: Vec<u64> = []
     for i in 0u64..before.len() { if before[i] != after[i] { changed.push(i) } }
-    click_payload(window, state, slot, button, mode, c.carried, pool, changed.view_of(), after)
+    click_payload(window, state, slot, button, mode, c.carried, pool, as_hashed(changed.view_of()).view_of(), after)
 }
 
 /// @derived net/minecraft/network/protocol/game/ServerboundContainerClickPacket.write
@@ -83,4 +121,52 @@ fn click_payload(window: u8, state: i32, slot: i16, button: u8, mode: i32, carri
     }
     pool.write(mut p, carried)
     std.bytes.Bytes.into_vec(move p)
+}
+
+/// The bytes of one of a stack's components, empty for one it has none of its own of.
+fn SlotComponents.of(pool: SlotComponents, st: ContainerSlotItem, id: i32) -> Vec<u8> {
+    if st.patch == 0u64 { return [] }
+    let raw = pool.patches[st.patch - 1u64].view_of()
+    let all = component_ranges(raw)
+    for i in 0u64..all.len() { let (which, from, to) = all[i]; if which == id { return raw[from..to].to_vec() } }
+    []
+}
+
+/// The stack with components of its own set to these bytes, or taken off it where there are none.
+/// @derived net/minecraft/core/component/PatchedDataComponentMap.set
+fn SlotComponents.with(mut pool: SlotComponents, st: ContainerSlotItem, set: [(i32, Vec<u8>)]) -> ContainerSlotItem {
+    let old: Vec<u8> = if st.patch == 0u64 { [0u8, 0u8] } else { pool.patches[st.patch - 1u64].clone() }
+    let all = component_ranges(old.view_of())
+    let kept = std.bytes.Bytes.with_capacity(old.len() + 32u64)
+    let n: i32 = 0
+    let end = old.len()
+    if all.len() > 0u64 { let (_, _, to) = all[all.len() - 1u64]; end = to }
+    for i in 0u64..all.len() {
+        let (which, from, to) = all[i]
+        let over = false
+        for s in set { if s.0 == which { over = true } }
+        if over { continue }
+        mc_write_varint(mut kept, which)
+        kept.push_bytes(old[from..to])
+        n += 1
+    }
+    for s in set {
+        if s.1.is_empty() { continue }
+        mc_write_varint(mut kept, s.0)
+        kept.push_bytes(s.1.view_of())
+        n += 1
+    }
+    // What the patch takes off the item stays off: its count stands before the components and its ids after them.
+    let taken: i32 = 0
+    if (try mc_read_varint(old.view_of(), 0u64)) is .Ok((_, at)) { if (try mc_read_varint(old.view_of(), at)) is .Ok((some, _)) { taken = some } }
+    let whole = std.bytes.Bytes.with_capacity(kept.len() + 16u64)
+    mc_write_varint(mut whole, st.count)
+    mc_write_varint(mut whole, st.item_id)
+    mc_write_varint(mut whole, n)
+    mc_write_varint(mut whole, taken)
+    whole.push_bytes(kept.view_of())
+    if all.len() > 0u64 { whole.push_bytes(old[end..old.len()]) }
+    let raw = std.bytes.Bytes.into_vec(move whole)
+    let .Ok((made, _)) = try pool.read(raw.view_of(), 0u64) else { return st }
+    made
 }

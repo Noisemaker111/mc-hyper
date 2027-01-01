@@ -201,9 +201,13 @@ priv fn strolls(mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) -> bool 
     let dice = mob_dice(host, mi)
     let found: Option<[f64; 3]> = .None
     // @derived net/minecraft/world/entity/ai/behavior/RandomStroll.fly
-    if m.brain.kind == "allay" { found = fly_place(mut host, mut dice, mi, who, m.head_was, 10, 7, -2) }
-    else if who.swims || m.brain.kind == "axolotl" && who.in_water && n.args.len() == 1u64 && behavior_arg(n, 0u64) == 0.5 {
-        if !who.in_water { return false }
+    if m.brain.kind == "allay" {
+        let way: [f64; 3] = view_way(host, mi, m.head_was)
+        found = flight_wander(mut host, mut dice, mi, (way[0u64], way[2u64]))
+    }
+    // @derived net/minecraft/world/entity/ai/behavior/RandomStroll.swim
+    else if who.swims || n.args.len() == 1u64 && (m.brain.kind == "axolotl" && behavior_arg(n, 0u64) == 0.5 || m.brain.kind == "frog" && behavior_arg(n, 0u64) == 0.75) {
+        if !wet_by(host, mi) { return false }
         found = swim_destination(mut host, mut dice, mi, who)
     } else if n.args.len() == 3u64 {
         found = random_place(mut host, mut dice, mi, who, behavior_arg(n, 0u64).to_i32(), behavior_arg(n, 1u64).to_i32(), true)

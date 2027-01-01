@@ -11,7 +11,9 @@ const ATTRIBUTE_MOVEMENT_SPEED: i32 = 21
 /// @derived net/minecraft/world/entity/player/Player.createAttributes
 priv fn player_attributes() -> [f64; 32] {
     let a: [f64; 32] = [0.0; 32]
+    a[6u64] = 4.5
     a[7u64] = 1.0
+    a[9u64] = 3.0
     a[10u64] = 1.0
     a[13u64] = 0.08
     a[14u64] = (0.42f32).to_f64()
@@ -101,6 +103,7 @@ pub struct CombatSyncState {
     pub hurt_yaw_deg: f32
     /// Ticks left of the last blow's ten (`LivingEntity.hurtTime`).
     pub hurt_left: i32
+    pub hearts: HeartFlash = HeartFlash {}
     pub center_cx: i32
     pub center_cz: i32
     pub spawn_x: i32
@@ -222,6 +225,7 @@ pub fn chat_line_alpha(age: i32) -> f32 {
 /// `Gui.tick` for the title and action bar timers, `ItemCooldowns.tick`, and how long since a blow or death.
 pub fn CombatSyncState.tick_titles(mut combat: CombatSyncState) {
     if combat.hurt_left > 0i32 { combat.hurt_left -= 1i32 }
+    if combat.hearts.safe_for > 0 { combat.hearts.safe_for -= 1 }
     if combat.player_dead { combat.dead_ticks += 1u32 } else { combat.dead_ticks = 0u32 }
     if combat.action_bar_left > 0 { combat.action_bar_left -= 1 }
     let i = combat.cooldowns.len()
@@ -366,6 +370,7 @@ pub fn build_use_item_payload(hand: i32, seq: i32, yaw_deg: f32, pitch_deg: f32)
 /// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.useItem
 pub fn McClientConn.send_use_item(mut conn: McClientConn, hand: i32, yaw_deg: f32, pitch_deg: f32) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
+    conn.ensure_carried()
     // One number each, as digging and placing take them: the next is not taken before it is said.
     let seq = conn.action_sequence
     conn.action_sequence += 1
@@ -667,6 +672,8 @@ pub struct EntityRaycastHit {
     pub entity_id: i32
     pub entity_type: i32
     pub dist: f32
+    /// Where on it, from its own position.
+    pub at: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
 }
 
 /// Returns `(half_width, height)` for Vanilla 1.21.1 `EntityType.getDimensions()`.
@@ -675,96 +682,66 @@ pub fn entity_hitbox_size(entity_type: i32) -> (f32, f32) {
     vanilla_entity_hitbox_size(entity_type)
 }
 
-/// Ray-vs-AABB slab intersection returning entry distance `t >= 0` when hit within `max_t`.
-/// @derived net/minecraft/world/phys/AABB.clip & net/minecraft/client/renderer/LevelRenderer
-priv fn ray_aabb_hit(
-    origin: math.Vec3,
-    dir: math.Vec3,
-    min_x: f32, min_y: f32, min_z: f32,
-    max_x: f32, max_y: f32, max_z: f32,
-    max_t: f32,
-) -> Option<f32> {
-    let tmin = 0.0f32
-    let tmax = max_t
-
-    if dir.x.abs() < 1e-6f32 {
-        if origin.x < min_x || origin.x > max_x { return .None }
-    } else {
-        let inv = 1.0f32 / dir.x
-        let t0 = (min_x - origin.x) * inv
-        let t1 = (max_x - origin.x) * inv
-        let lo = if t0 < t1 { t0 } else { t1 }
-        let hi = if t0 < t1 { t1 } else { t0 }
-        if lo > tmin { tmin = lo }
-        if hi < tmax { tmax = hi }
-        if tmin > tmax { return .None }
+/// Whether the crosshair stops at such an entity at all: what lives, what is sat in or hung up, a primed or falling
+/// block, and the shots that can be struck back.
+/// @derived net/minecraft/world/entity/Entity.isPickable & net/minecraft/world/entity/projectile/Projectile.isPickable
+priv fn can_pick(world: VoxelWorld, e: RemoteEntity) -> bool {
+    let kind = e.entity_type
+    if kind == ENTITY_TYPE_ARMOR_STAND { return (world.told(e.entity_id, 15u64) & 16i64) == 0i64 }
+    is_living_type(kind) || is_minecart(kind) || turned_back(kind) || match kind {
+        ENTITY_TYPE_BOAT | ENTITY_TYPE_CHEST_BOAT | ENTITY_TYPE_ITEM_FRAME | ENTITY_TYPE_GLOW_ITEM_FRAME | ENTITY_TYPE_PAINTING | ENTITY_TYPE_LEASH_KNOT
+            | ENTITY_TYPE_END_CRYSTAL | ENTITY_TYPE_TNT | ENTITY_TYPE_FALLING_BLOCK | ENTITY_TYPE_SHULKER_BULLET | ENTITY_TYPE_INTERACTION => true,
+        _ => false,
     }
-
-    if dir.y.abs() < 1e-6f32 {
-        if origin.y < min_y || origin.y > max_y { return .None }
-    } else {
-        let inv = 1.0f32 / dir.y
-        let t0 = (min_y - origin.y) * inv
-        let t1 = (max_y - origin.y) * inv
-        let lo = if t0 < t1 { t0 } else { t1 }
-        let hi = if t0 < t1 { t1 } else { t0 }
-        if lo > tmin { tmin = lo }
-        if hi < tmax { tmax = hi }
-        if tmin > tmax { return .None }
-    }
-
-    if dir.z.abs() < 1e-6f32 {
-        if origin.z < min_z || origin.z > max_z { return .None }
-    } else {
-        let inv = 1.0f32 / dir.z
-        let t0 = (min_z - origin.z) * inv
-        let t1 = (max_z - origin.z) * inv
-        let lo = if t0 < t1 { t0 } else { t1 }
-        let hi = if t0 < t1 { t1 } else { t0 }
-        if lo > tmin { tmin = lo }
-        if hi < tmax { tmax = hi }
-        if tmin > tmax { return .None }
-    }
-
-    .Some(tmin)
 }
 
-/// Raycasts against all live `world.entities` (excluding dropped items & `self_entity_id`) within `max_dist`.
-/// @derived net/minecraft/world/entity/projectile/ProjectileUtil.getEntityHitResult & net/minecraft/client/renderer/LevelRenderer
-pub fn raycast_entities(
-    world: VoxelWorld,
-    origin: math.Vec3,
-    dir: math.Vec3,
-    max_dist: f32,
-    self_entity_id: i32,
-) -> Option<EntityRaycastHit> {
-    let d = dir.normalize_or_zero()
-    if d.x * d.x + d.y * d.y + d.z * d.z < 1e-6f32 || max_dist <= 0.0f32 {
-        return .None
+/// The shots a blow turns back (`#minecraft:redirectable_projectile`), which are met a block wider.
+/// @derived net/minecraft/world/entity/projectile/Projectile.getPickRadius
+priv fn turned_back(kind: i32) -> bool { kind == ENTITY_TYPE_FIREBALL || kind == ENTITY_TYPE_WIND_CHARGE || kind == ENTITY_TYPE_BREEZE_WIND_CHARGE }
+
+/// Where the way from `from` first enters a box, as a part of it.
+/// @derived net/minecraft/world/phys/AABB.clip
+priv fn box_met(b: MoveBox, from: [f64; 3], way: [f64; 3]) -> Option<f64> {
+    let best = 1.0
+    let met = false
+    for a in 0u64..3u64 {
+        if std.f64.abs(way[a]) <= 0.0000001 { continue }
+        let t = ((if way[a] > 0.0 { b.lo[a] } else { b.hi[a] }) - from[a]) / way[a]
+        if t <= 0.0 || t >= best { continue }
+        let (one, two) = ((a + 1u64) % 3u64, (a + 2u64) % 3u64)
+        let p = from[one] + way[one] * t
+        let q = from[two] + way[two] * t
+        if p < b.lo[one] - 0.0000001 || p > b.hi[one] + 0.0000001 || q < b.lo[two] - 0.0000001 || q > b.hi[two] + 0.0000001 { continue }
+        best = t
+        met = true
     }
-    let best_t = max_dist
-    let best_id = -1
-    let best_type = 0
+    if met { .Some(best) } else { .None }
+}
+
+/// The nearest entity the way from `from` meets, but for `me`, what `me` sits on and who sits there too.
+/// @derived net/minecraft/world/entity/projectile/ProjectileUtil.getEntityHitResult
+pub fn raycast_entities(world: VoxelWorld, from: [f64; 3], way: [f64; 3], me: i32) -> Option<EntityRaycastHit> {
+    let length = std.f64.sqrt(way[0u64] * way[0u64] + way[1u64] * way[1u64] + way[2u64] * way[2u64])
+    let best = 1.0
+    let found: Option<EntityRaycastHit> = .None
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let eid = keys[i]
-        // `ProjectileUtil.getEntityHitResult`: nobody hits what they sit on, or who sits there with them.
-        if eid == self_entity_id || world.mounted != 0 && (eid == world.mounted || world.rides_along(eid)) { continue }
-        let .Some(ent) = world.entities.get_view(eid) else { continue }
-        if ent.entity_type == ENTITY_TYPE_ITEM { continue }
-        let (hw, h) = entity_hitbox_size(ent.entity_type)
-        let pad = 0.1f32
-        let ex = ent.x.to_f32()
-        let ey = ent.y.to_f32()
-        let ez = ent.z.to_f32()
-        if ray_aabb_hit(origin, d, ex - hw - pad, ey - pad, ez - hw - pad, ex + hw + pad, ey + h + pad, ez + hw + pad, best_t) is .Some(t) {
-            best_t = t
-            best_id = ent.entity_id
-            best_type = ent.entity_type
-        }
+        if eid == me || world.mounted != 0 && (eid == world.mounted || world.rides_along(eid)) { continue }
+        let .Some(e) = world.entities.get_view(eid) else { continue }
+        if !can_pick(world, e) { continue }
+        let b = body_of(e)
+        if turned_back(e.entity_type) { for a in 0u64..3u64 { b.lo[a] -= 1.0; b.hi[a] += 1.0 } }
+        let inside = from[0u64] >= b.lo[0u64] && from[0u64] < b.hi[0u64] && from[1u64] >= b.lo[1u64] && from[1u64] < b.hi[1u64] && from[2u64] >= b.lo[2u64] && from[2u64] < b.hi[2u64]
+        let t = if box_met(b, from, way) is .Some(met) { met } else if inside { 0.0 } else { continue }
+        if !inside && t >= best { continue }
+        best = if inside { 0.0 } else { t }
+        found = .Some(EntityRaycastHit {
+            entity_id: eid, entity_type: e.entity_type, dist: (t * length).to_f32(),
+            at: [(from[0u64] + way[0u64] * t - e.x).to_f32(), (from[1u64] + way[1u64] * t - e.y).to_f32(), (from[2u64] + way[2u64] * t - e.z).to_f32()],
+        })
     }
-    if best_id < 0 { return .None }
-    .Some(EntityRaycastHit { entity_id: best_id, entity_type: best_type, dist: best_t })
+    found
 }
 
 /// Builds Play C2S `Interact` (`0x16`, protocol 767) payload with action `1` (`ATTACK`).
@@ -790,15 +767,16 @@ pub fn build_interact_use_payload(entity_id: i32, hand: i32, sneaking: bool) -> 
 
 /// Says where on an entity the use key landed, `at` from the entity's own position: an armour stand is dressed by this.
 /// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.interactAt & net/minecraft/network/protocol/game/ServerboundInteractPacket
-pub fn McClientConn.send_interact_at(mut conn: McClientConn, entity_id: i32, at: [f32; 3], sneaking: bool) -> bool
+pub fn McClientConn.send_interact_at(mut conn: McClientConn, entity_id: i32, at: [f32; 3], sneaking: bool, hand: i32) -> bool
     needs { std.sys.Net }
 {
     if conn.phase != ClientPhase.Play { return false }
+    conn.ensure_carried()
     let b = std.bytes.Bytes.with_capacity(24u64)
     mc_write_varint(mut b, entity_id)
     mc_write_varint(mut b, 2) // INTERACT_AT
     for a in 0u64..3u64 { mc_write_f32_be(mut b, at[a]) }
-    mc_write_varint(mut b, 0) // main hand
+    mc_write_varint(mut b, hand)
     mc_write_bool(mut b, sneaking)
     queue_packet(mut conn.tx, C2S_INTERACT, b.view_of(), conn.threshold, mut conn.packets_out)
     conn.flush()
@@ -818,6 +796,7 @@ pub fn McClientConn.send_attack_entity(mut conn: McClientConn, entity_id: i32, s
     needs { std.sys.Net }
 {
     if conn.phase != ClientPhase.Play { return false }
+    conn.ensure_carried()
     let p = build_interact_attack_payload(entity_id, sneaking)
     queue_packet(mut conn.tx, C2S_INTERACT, p.view_of(), conn.threshold, mut conn.packets_out)
     let sw = std.bytes.Bytes.with_capacity(2u64)
@@ -826,17 +805,13 @@ pub fn McClientConn.send_attack_entity(mut conn: McClientConn, entity_id: i32, s
     conn.flush()
 }
 
-/// Sends Play C2S `Interact (INTERACT)` + `SwingArm (MAIN_HAND)` for villager/mob interaction.
-/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.interact & net/minecraft/client/multiplayer/ClientLevel
-pub fn McClientConn.send_interact_entity(mut conn: McClientConn, entity_id: i32, sneaking: bool) -> bool
-    needs { std.sys.Net }
-{
+/// Uses an entity with one hand. The swing is the caller's: it comes only when the use was taken.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.interact
+pub fn McClientConn.send_interact_entity(mut conn: McClientConn, entity_id: i32, sneaking: bool, hand: i32) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
-    let p = build_interact_use_payload(entity_id, 0, sneaking)
+    conn.ensure_carried()
+    let p = build_interact_use_payload(entity_id, hand, sneaking)
     queue_packet(mut conn.tx, C2S_INTERACT, p.view_of(), conn.threshold, mut conn.packets_out)
-    let sw = std.bytes.Bytes.with_capacity(2u64)
-    mc_write_varint(mut sw, 0)
-    queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
     conn.flush()
 }
 
@@ -1669,9 +1644,9 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
         yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32,
         item_state: 0u16, villager_prof: 0u8,
     })
-    let hit = raycast_entities(w, math.Vec3.new(0.0f32, 65.62f32, 0.0f32), math.Vec3.new(0.0f32, -0.15f32, -1.0f32), ENTITY_REACH_BLOCKS, 1)
-    assert hit is .Some(h) && h.entity_id == 10 && h.entity_type == ENTITY_TYPE_COW
-    let miss = raycast_entities(w, math.Vec3.new(0.0f32, 65.62f32, 0.0f32), math.Vec3.new(0.0f32, 0.0f32, 1.0f32), ENTITY_REACH_BLOCKS, 1)
+    let hit = raycast_entities(w, [0.0, 65.62, 0.0], [0.0, -0.45, -3.0], 1)
+    assert hit is .Some(h) && h.entity_id == 10 && h.entity_type == ENTITY_TYPE_COW && h.at[2u64] == 0.45f32
+    let miss = raycast_entities(w, [0.0, 65.62, 0.0], [0.0, 0.0, 3.0], 1)
     assert miss.is_none()
 
     // S2C_FORGET_LEVEL_CHUNK (0x21) ChunkPos.asLong(cx=-3, cz=5) decoding & chunk/GPU-slot reclamation

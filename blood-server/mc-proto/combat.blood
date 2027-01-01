@@ -123,6 +123,8 @@ pub fn apply_damage_to_player(
         return false
     }
     let taken: f32 = damage_taken(slots[target_idx].conn, amount, source_type_id)
+    // Birds leave the shoulders of someone who is hurt (`step_shoulders`).
+    slots[target_idx].conn.shaken = true
     take_damage(mut slots, target_idx, amount, source_type_id, attacker_eid, death_reason, taken, glancing, direct, origin)
 }
 
@@ -354,6 +356,7 @@ pub fn remove_mob_at(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
     host.mech.health_due = move kept_due
     let _ = host.mech.looks.remove(eid)
     let _ = host.mech.turning.remove(eid)
+    let _ = host.mech.unborn.remove(eid)
     let _ = host.preserved_entity_nbt.remove(eid)
     let _ = host.entity_plugin_values.remove(eid)
     host.entities_dirty = true
@@ -434,8 +437,9 @@ priv fn mob_takes_blow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64
         return .None
     }
     let mob_kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    let returned: bool = mc_tick.mob_kind_name(mob_kind) == "ghast" && sent_back(host, hit, killer)
     // What a dragon is proof against does nothing to it, yet counts as a blow.
-    if mc_tick.mob_kind_name(mob_kind) != "ender_dragon" && mc_world.kind_is_proof(mc_tick.mob_kind_entity_type(mob_kind), hit.source) { return .None }
+    if mc_tick.mob_kind_name(mob_kind) != "ender_dragon" && !returned && mc_world.kind_is_proof(mc_tick.mob_kind_entity_type(mob_kind), hit.source) { return .None }
     if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { return strike_thing(mut slots, mut host, mi, hit, killer) }
     let name: str = mc_tick.mob_kind_name(mob_kind)
     let mx: f64 = host.mobs.mobs.view_of().x[mi]
@@ -448,6 +452,8 @@ priv fn mob_takes_blow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64
         .Over { struck } => return struck,
         .Goes { damage } => damage,
     }
+    // @derived net/minecraft/world/entity/monster/Ghast.hurt
+    if returned { dealt = 1000.0f32 }
     // Whatever it was, the mob is no longer idle.
     let roused = host.mobs.mobs.view_of_mut()
     roused.idle[mi] = 0u16
@@ -464,7 +470,7 @@ priv fn mob_takes_blow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64
         [now.vx, now.vy, now.vz] } else { speed_after(mut host, mi, hit) }
     let weapon: ItemStack = weapon_behind(slots, mut host, hit.cause_eid, hit.direct_eid)
     let pierced: (f32, f32) = armor_pierced(slots, mut host, weapon, Landed { victim: target_eid, by: hit.cause_eid, direct: hit.direct_eid, source: hit.source, dim: DIM_OVERWORLD })
-    let taken: f32 = mob_loses_to(mut host, mi, if glancing { dealt - before } else { dealt }, hit.source, pierced)
+    let taken: f32 = mob_loses_to(mut host, mi, if glancing { dealt - before } else { dealt }, hit.source, pierced, returned)
     let .Some(killed) = host.mobs.damage_mob(mi, dealt, taken, after[0u64], after[1u64], after[2u64]) else { return .None }
     if !killed { after_health_loss(mut slots, mut host, mi, hit) }
     if hit.cause_eid != 0 {
@@ -491,6 +497,8 @@ priv fn mob_takes_blow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64
         host.mech.looks.insert(target_eid, look_from_tags(mob_kind, mob_tags(host, mi), mut host.books))
     }
     horse_startles(mut host, mi)
+    panda_gets_up(mut host, mi)
+    if name == "bee" && mi < host.mech.minds.len() && host.mech.minds[mi].id == target_eid { host.mech.minds[mi].wings.bee.pollinating = false }
     // 1.8's enderman jumps away from what no armour stops, nine times in ten, dying or not.
     if host.begun_in < VERSIONED_SINCE && mob_kind == mc_tick.MOB_KIND_ENDERMAN && hit.source == DAMAGE_TYPE_OUT_OF_WORLD && next_float(mut host.dice) < 0.9f32 {
         play_sound(mut slots, DIM_OVERWORLD, sound_id("entity.enderman.teleport"), 5, mx, my, mz, 1.0f32, 1.0f32)
@@ -633,6 +641,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
     turn_out_barred(mut slots, mut host)
     if host.ticking { step_mob_base_ticks(mut slots, mut host) }
     step_freezing(mut slots, mut host)
+    step_shoulders(mut slots, mut host)
     step_turning(mut slots, mut host)
     step_mob_life(mut slots, mut host)
 }
@@ -698,7 +707,7 @@ pub fn strike_from_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             }
         } else if mkind == mc_tick.MOB_KIND_SKELETON {
             let shot: f32 = scaled_damage(host.rules.difficulty, 2.0f32)
-            mob_strikes(mut slots, best_si, host, mi, shot, DAMAGE_TYPE_ARROW)
+            mob_strikes(mut slots, best_si, mut host, mi, shot, DAMAGE_TYPE_ARROW)
             let mobs = host.mobs.mobs.view_of_mut()
             mobs.attack_cooldown[mi] = 40u8
         } else {
@@ -710,61 +719,69 @@ pub fn strike_from_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 }
 
 /// @derived net/minecraft/world/entity/Mob.doHurtTarget
-priv fn strike_player_in_reach(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, best_si: u64) {
-    mob_swings(mut slots, mi, host.mobs.mobs.view_of().id[mi])
-    strike_player(mut slots, mut host, mi, best_si)
+priv fn strike_player_in_reach(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, best_si: u64, swings: bool = true) {
+    let meid = host.mobs.mobs.view_of().id[mi]
+    if swings { mob_swings(mut slots, mi, meid) }
+    let _ = strike_player(mut slots, mut host, mi, best_si)
 }
 
-/// The blow alone, without the swing of an arm.
+/// The blow itself, whether or not the arm was swung for it; says whether it hurt.
 ///
 /// @derived net/minecraft/world/entity/Mob.doHurtTarget
-priv fn strike_player(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, best_si: u64) {
+fn strike_player(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, best_si: u64) -> bool {
     let meid = host.mobs.mobs.view_of().id[mi]
-    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "fox" {
-        blow_sound(mut slots, host, mi, "entity.fox.bite", 1.0f32, 1.0f32)
-    }
     mob_winds_up(mut slots, mut host, mi, slots[best_si].conn.entity_id)
-    let blow: f32 = mob_rolled_blow(mut host, mi, [see_player(slots[best_si].conn, mut host)])
+    let golem: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "iron_golem"
+    // @derived net/minecraft/world/entity/animal/Bee.doHurtTarget
+    let stings: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "bee"
+    let harm: i32 = if stings { DAMAGE_TYPE_STING } else { DAMAGE_TYPE_MOB_ATTACK }
+    let blow: f32 = if stings { sting_harm(mut host, mi) } else { mob_rolled_blow(mut host, mi, [see_player(slots[best_si].conn, mut host)]) }
+    let hurt: bool = false
     if blow > 0.0f32 {
         let own: i32 = slots[best_si].conn.entity_id
         let weapon: ItemStack = weapon_behind(slots, mut host, meid, meid)
-        let b = Landed { victim: own, by: meid, direct: meid, source: DAMAGE_TYPE_MOB_ATTACK, dim: DIM_OVERWORLD }
+        let b = Landed { victim: own, by: meid, direct: meid, source: harm, dim: DIM_OVERWORLD }
         slots[best_si].conn.pierced = armor_pierced(slots, mut host, weapon, b)
         let had: f32 = slots[best_si].conn.health + slots[best_si].conn.absorption
-        mob_strikes(mut slots, best_si, host, mi, scaled_damage(host.rules.difficulty, blow), DAMAGE_TYPE_MOB_ATTACK)
+        mob_strikes(mut slots, best_si, mut host, mi, scaled_damage(host.rules.difficulty, blow), harm)
         slots[best_si].conn.pierced = UNPIERCED
-        if slots[best_si].conn.health + slots[best_si].conn.absorption < had {
+        hurt = slots[best_si].conn.health + slots[best_si].conn.absorption < had
+        if hurt {
             let harder: f32 = shoved_by(slots, mut host, weapon, b)
             if harder > 0.0f32 {
                 let yaw: f64 = host.mobs.mobs.view_of().yaw[mi].to_f64() * 0.017453292519943295
                 shove(mut slots[best_si].conn, 0.5 * harder.to_f64(), 0.0 - std.f64.sin(yaw), std.f64.cos(yaw))
+                shove_slows(mut host, mi)
             }
+            // @derived net/minecraft/world/entity/animal/IronGolem.doHurtTarget
+            if golem { slots[best_si].conn.speed[1u64] += 0.4f32.to_f64() * (1.0 - steadiness(slots[best_si].conn)) }
             blow_follows(mut slots, mut host, b, weapon)
+            if stings && sting_poison(host) is .Some(poison) { apply_effect(mut slots, best_si, poison) }
             mob_landed(mut slots, mut host, mi)
+            bare_hand_lands(mut slots, mut host, mi, own)
+            // @derived net/minecraft/world/entity/LivingEntity.setLastHurtMob
+            if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == meid { host.mech.mob_exposure[mi].struck = own }
         }
     }
-}
-
-/// The creeper in slot `mi` is gone with its own blast.
-///
-/// @derived net/minecraft/world/entity/monster/Creeper.explodeCreeper
-fn creeper_bursts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
-    let mv = host.mobs.mobs.view_of()
-    let (eid, x, y, z): (i32, f64, f64, f64) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi])
-    host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x, y, z, power: 3.0f32, source: eid })
-    remove_mob(mut slots, mut host, eid)
+    if golem { golem_clangs(mut slots, host, mi) }
+    hurt
 }
 
 /// The mob in slot `mi` hits a player, whose shield may stop it.
 ///
 /// @derived net/minecraft/world/entity/Mob.doHurtTarget
-priv fn mob_strikes(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, mi: u64, damage: f32, kind: i32) {
+priv fn mob_strikes(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, mi: u64, damage: f32, kind: i32) {
     let mv = host.mobs.mobs.view_of()
-    if shield_stops(mut slots, si, mv.x[mi], mv.z[mi], damage, kind != DAMAGE_TYPE_ARROW, kind, mv.id[mi], host.books) { return }
+    // A ravager a shield holds off does not draw the one behind it, but reels or throws them.
+    let ravages: bool = kind != DAMAGE_TYPE_ARROW && mc_tick.mob_kind_name(mv.kind[mi]) == "ravager"
+    if shield_stops(mut slots, si, mv.x[mi], mv.z[mi], damage, kind != DAMAGE_TYPE_ARROW && !ravages, kind, mv.id[mi], host.books) {
+        if ravages { ravager_blocked(mut slots, mut host, mi, si) }
+        return
+    }
     let name: str = mc_tick.mob_kind_name(mv.kind[mi])
     let how: str = if kind == DAMAGE_TYPE_ARROW { "was shot by" } else { "was slain by" }
     slots[si].conn.striker = name.clone()
-    strike_and_shove(mut slots, si, damage, kind, mv.id[mi], "$how ${title_case(name)}", slots[si].conn.x - mv.x[mi], slots[si].conn.z - mv.z[mi])
+    strike_and_shove(mut slots, si, damage, kind, mv.id[mi], if kind == DAMAGE_TYPE_STING { "was stung to death by ${title_case(name)}" } else { "$how ${title_case(name)}" }, slots[si].conn.x - mv.x[mi], slots[si].conn.z - mv.z[mi])
 }
 
 /// Computes local block light level (`0..=15`) at `pos` by scanning nearby light-emitting blocks

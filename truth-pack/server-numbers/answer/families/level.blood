@@ -136,9 +136,10 @@ priv fn level_act(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, w
         "tickTime" => {
             if ready { host.advance_day_time(); return .Some("") }
             host.set_day_time(level_whole(level_part(what, "from")))
+            dim_the_sky(mut host)
         },
         "updateSkyBrightness" => {
-            if ready { host.set_day_time(level_whole(level_part(what, "at"))); return .Some("${sky_dimmed(host)}") }
+            if ready { host.set_day_time(level_whole(level_part(what, "at"))); dim_the_sky(mut host); return .Some("${sky_dimmed(host)}") }
             level_wet(mut host, level_part(what, "rain") == "1", level_part(what, "thunder") == "1")
         },
         "announceSleepStatus" | "wakeUpAllPlayers" => {
@@ -197,7 +198,7 @@ priv fn level_sender(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str
     if !ready {
         slots[1].conn.tallies.counts.insert("minecraft:custom minecraft:time_since_rest", 200000)
         host.world_age = 168000i64
-        if what == "night" || what == "midnight" { host.set_day_time(18000i64) }
+        if what == "night" || what == "midnight" { host.set_day_time(18000i64); dim_the_sky(mut host) }
         if name == "PatrolSpawner" { host.set_day_time(if what == "early" { 1000i64 } else { 145000i64 }) }
         if what == "village" || what == "midnight" { for n in 0i32..6i32 { level_set(mut host, n * 2 - 6, 0, 5, shape_with(block_named("red_bed"), "part", "head")) } }
         return .Some("")
@@ -366,6 +367,17 @@ priv fn level_ruled(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str,
             if !ready { slots[1].conn.health = 10.0f32; return .Some("") }
             slots[1].conn.acts = true
             for _ in 0i32..80i32 { step_hunger(mut slots, host) }
+        },
+        "a_fourth_warning" => {
+            let at = scene_at(2, 0, 0)
+            if !ready {
+                level_set(mut host, 2, 0, 0, shape_with(block_named("sculk_shrieker"), "can_summon", "true"))
+                let i: u64 = host.block_entities.ensure_at(at, .Shrieker)
+                host.block_entities.entries[i].named.set("warning_level", .Int { v: 4 })
+                return .Some("")
+            }
+            note_people(slots, mut host)
+            answer_shriek(mut host, at, get_block_or_air(host, at))
         },
         _ => return level_ended(mut host, mut slots, what, ready),
     }
@@ -558,6 +570,7 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     let what: str = asked_word(words, "do")
     a.asked_floor(mut host)
     host.mech.falling = []
+    host.updates.moving.clear()
     host.block_entities = BlockEntityStore.new()
     asked_scene(mut host, mut slots, seed)
     slots[0].active = false
@@ -576,6 +589,7 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     host.weather_rain = false
     host.weather_thunder = false
     level_wet(mut host, false, false)
+    dim_the_sky(mut host)
     host.random_ticks.clear_weather_ticks = 0
     host.random_ticks.rain_ticks = 0
     host.random_ticks.thunder_ticks = 0
@@ -626,6 +640,8 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
             }
         }
     }
+    // Vanilla says what every block entity of the scene keeps (`Watch.held`); those of blocks on the move are kept apart here.
+    for piece in host.updates.moving.view_of() { asked_flat("at:${level_place(piece.pos)}", moving_piston_tag(piece), mut seen) }
     asked_difference(world, level_sky(host), mut seen)
     // How dark the sky is kept to be changes when it is counted again, not with the hour.
     if name == "updateSkyBrightness" && told != "0" { seen.insert("world.dim", told.clone()) }
@@ -695,12 +711,30 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     let diff = std.bytes.Bytes.new()
     a.changes(mut host, mut diff, false)
     if diff.len() > 0u64 {
-        let blocks = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
-        seen.insert("blocks", blocks.replace(" ", "+"))
+        let blocks = level_in_sight(mut host, std.text.from_utf8_slice(diff.view_of()) catch { _ => "" })
+        if !blocks.is_empty() { seen.insert("blocks", blocks) }
     }
     level_land(mut host, "plains")
     asked_say(seen, mut out)
     asked_clear(mut host, mut slots)
+}
+
+/// The changes vanilla's asker looks for: those in the scene's four chunks, from six under its middle to twelve over it
+/// (`Scene.flat(6, 12)`). Snow on the flat world far below falls for both and is never said; the ground is put back here.
+priv fn level_in_sight(mut host: WorldHost, changes: str) -> str {
+    let out: Vec<str> = []
+    for b in changes.split(" ").view_of() {
+        let n: Vec<str> = b.split(",")
+        let (x, y, z): (i32, i32, i32) = (level_whole(n[0u64]).to_i32(), level_whole(n[1u64]).to_i32(), level_whole(n[2u64]).to_i32())
+        if x >= -16 && x < 16 && z >= -16 && z < 16 && y >= -6 && y <= 12 {
+            out.push(b.clone())
+            continue
+        }
+        let layer: i32 = ASKED_Y + y + 64
+        let flat: u32 = if layer == 0 { block_named("bedrock") } else if layer == 1 || layer == 2 { block_named("dirt") } else if layer == 3 { block_named("grass_block") } else { mc_world.AIR_STATE }
+        let _ = try host.set_block(scene_at(x, y, z), flat)
+    }
+    std.text.join(out, "+")
 }
 
 /// The floor these are asked on, over the flat world the game was asked in: bedrock, two of dirt and grass.
@@ -709,16 +743,7 @@ fn Asking.asked_floor(mut a: Asking, mut host: WorldHost) needs { std.sys.Fs } {
     for p in a.laid.keys_view() { let _ = try host.set_block(p, mc_world.AIR_STATE) }
     a.laid = Map.new<mc_world.BlockPos, u32>()
     if !a.place.starts_with("level") {
-        let layers: [u32; 4] = [block_named("bedrock"), block_named("dirt"), block_named("dirt"), block_named("grass_block")]
-        for cx in -5i32..=7i32 { for cz in -5i32..=7i32 {
-            let cp = mc_world.ChunkPos { x: cx, z: cz }
-            let _ = host.ensure_chunk_loaded_in_dim(DIM_OVERWORLD, cp)
-            let chunk = mc_world.Chunk.new_empty(cp)
-            for x in 0u8..16u8 { for z in 0u8..16u8 { for y in 0u64..4u64 { let _ = try chunk.set_block(x, y.to_i64().to_i32() - 64, z, layers[y]) } } }
-            let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else { continue }
-            Shared.with_mutex(bucket.handle) { mut r => let _ = r.insert_chunk(move chunk) }
-            bucket.release()
-        } }
+        asked_flat_world(mut host)
     }
     a.place = "level"
     for x in -6i32..=6i32 { for z in -6i32..=6i32 { for y in -2i32..=-1i32 { a.laid.insert(scene_at(x, y, z), block_named("stone")) } } }

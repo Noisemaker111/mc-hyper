@@ -281,15 +281,21 @@ export function diffTraces(expected: Trace, actual: Trace, opts?: DiffOptions): 
   return sameResult(keys.length);
 }
 
-/** Anti-Goodharting guard: one change set must not touch both golden fixtures (or this checker) and implementation. */
+/** What decides whether a change is right: the truth packs, the recordings and their replay drivers, the workflows that run them. */
+const isScorer = (f: string) => /^(truth-pack|fixtures\/golden|tools\/playable|agent\/session|\.github)\//.test(f) || ["agent/session.ts", "blood-server/mc-proto/replay.blood", "tools/parity-diff.ts"].includes(f);
+/** What is judged by it: the game's own code, whichever package it is in. */
+const isProduct = (f: string) => /^(blood-[^/]+|agent|door-two)\//.test(f) && !isScorer(f);
+
+/** Anti-Goodharting guard: one change set must not touch both what judges and what is judged. Words alone (.md) are neither. */
 export function checkGoldenGuard(changedFiles: string[]): GoldenGuardResult {
   const norm = [...new Set(changedFiles.map((f) => f.replaceAll("\\", "/").replace(/^(\.\/)+/, "")).filter(Boolean))];
-  const goldenFiles = norm.filter((f) => f.startsWith("fixtures/golden/") || f === "tools/parity-diff.ts");
-  const implementationFiles = norm.filter((f) => f.startsWith("crates/") || f.startsWith("native/"));
+  const goldenFiles = norm.filter((f) => isScorer(f) && !f.endsWith(".md"));
+  const implementationFiles = norm.filter((f) => isProduct(f) && !f.endsWith(".md"));
   const violated = goldenFiles.length > 0 && implementationFiles.length > 0;
+  const some = (files: string[]) => files.slice(0, 5).join(", ") + (files.length > 5 ? ` and ${files.length - 5} more` : "");
   const message = violated
-    ? `guard violated: golden/checker files (${goldenFiles.join(", ")}) changed with implementation files (${implementationFiles.join(", ")}) in the same commit`
-    : "guard ok: no commit touches both golden fixtures/checker and implementation files";
+    ? `guard violated: recordings, scorers and workflows change on their own. Move them or the game's code to another pull request: ${some(goldenFiles)} changed with ${some(implementationFiles)}`
+    : "guard ok: what judges and what is judged are not changed together";
   return { ok: !violated, violated, goldenFiles, golden: goldenFiles, implementationFiles, implementation: implementationFiles, message };
 }
 

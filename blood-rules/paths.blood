@@ -66,6 +66,8 @@ pub struct Walker {
     pub shallow: bool = false
     pub frog: bool = false
     pub lowest: i32 = -64
+    /// Whether it goes through the air rather than over the ground.
+    pub flies: bool = false
     pub costs: [f32; 26]
 }
 
@@ -141,7 +143,13 @@ pub fn path_kind_at<W: ?Discard + BlockAccess>(world: W, dim: u8, x: i32, y: i32
     if under == PATH_DAMAGE_FIRE || under == PATH_DAMAGE_OTHER || under == PATH_STICKY_HONEY || under == PATH_DAMAGE_CAUTIOUS { return under }
     if under == PATH_POWDER_SNOW { return PATH_DANGER_POWDER_SNOW }
     if under == PATH_TRAPDOOR { return PATH_DANGER_TRAPDOOR }
-    // @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.checkNeighbourBlocks
+    kind_beside(world, dim, x, y, z, PATH_WALKABLE)
+}
+
+/// What the blocks round about make of a place that is `plain` by itself.
+///
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.checkNeighbourBlocks
+priv fn kind_beside<W: ?Discard + BlockAccess>(world: W, dim: u8, x: i32, y: i32, z: i32, plain: u8) -> u8 {
     for dx in -1i32..=1i32 {
         for dy in -1i32..=1i32 {
             for dz in -1i32..=1i32 {
@@ -154,7 +162,27 @@ pub fn path_kind_at<W: ?Discard + BlockAccess>(world: W, dim: u8, x: i32, y: i32
             }
         }
     }
-    PATH_WALKABLE
+    plain
+}
+
+/// What a place in the air is to a flyer: open over the open and over water, somewhere to settle over most else.
+///
+/// @derived net/minecraft/world/level/pathfinder/FlyNodeEvaluator.getPathType
+priv fn air_kind_at<W: ?Discard + BlockAccess>(world: W, dim: u8, who: Walker, x: i32, y: i32, z: i32) -> u8 {
+    let kind: u8 = path_kind_of(path_cell(world, dim, x, y, z))
+    if kind != PATH_OPEN { return kind }
+    if y >= who.lowest + 1 {
+        let under: u8 = path_kind_of(path_cell(world, dim, x, y - 1, z))
+        if under == PATH_DAMAGE_FIRE || under == PATH_LAVA { return PATH_DAMAGE_FIRE }
+        if under == PATH_DAMAGE_OTHER || under == PATH_COCOA { return under }
+        if under == PATH_FENCE {
+            // The post it sits on itself does not count.
+            if x != floor_to_i32(who.x) || y - 1 != floor_to_i32(who.y) || z != floor_to_i32(who.z) { return PATH_FENCE }
+        } else if under != PATH_OPEN && under != PATH_WATER {
+            kind = PATH_WALKABLE
+        }
+    }
+    kind_beside(world, dim, x, y, z, kind)
 }
 
 /// What a place is to the walker's own way of looking: one at home in water shies from its edges, and a frog leaps over what it
@@ -163,6 +191,7 @@ pub fn path_kind_at<W: ?Discard + BlockAccess>(world: W, dim: u8, x: i32, y: i32
 /// @derived net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.getPathType
 /// @derived net/minecraft/world/entity/animal/frog/Frog$FrogNodeEvaluator.getPathType
 priv fn kind_here<W: ?Discard + BlockAccess>(world: W, s: Search, x: i32, y: i32, z: i32) -> u8 {
+    if s.who.flies { return air_kind_at(world, s.dim, s.who, x, y, z) }
     if s.who.frog {
         let under: u32 = path_cell(world, s.dim, x, y - 1, z)
         if under != AIR_STATE {
@@ -455,12 +484,68 @@ priv fn swim_neighbors<W: ?Discard + BlockAccess>(world: W, mut s: Search, at: P
     }
 }
 
+/// A place a flyer can go on to, none where it will not go at all. Each time a place to settle is looked at it costs one more.
+///
+/// @derived net/minecraft/world/level/pathfinder/FlyNodeEvaluator.findAcceptedNode
+priv fn air_node<W: ?Discard + BlockAccess>(world: W, mut s: Search, x: i32, y: i32, z: i32) -> i32 {
+    let kind: u8 = kind_for(world, mut s, x, y, z)
+    let cost: f32 = cost_of(s, kind)
+    if cost < 0.0f32 { return -1 }
+    let i: i32 = node_costing(mut s, x, y, z, kind, cost)
+    if kind == PATH_WALKABLE {
+        let n: PathNode = node(s, i)
+        n.cost += 1.0f32
+        keep(mut s, i, n)
+    }
+    i
+}
+
+/// The places a flyer may go on to from a node: the six it touches, and those cornerwise from it past places all of which are free.
+///
+/// @derived net/minecraft/world/level/pathfinder/FlyNodeEvaluator.getNeighbors
+priv fn air_neighbors<W: ?Discard + BlockAccess>(world: W, mut s: Search, at: PathNode, mut out: Vec<i32>) {
+    // In the order the game asks: to the side each way, up and down, slantwise up and down, and the corners. By where each lies
+    // from the node, `beside` keeps which are free: 9 up, 3 across, 1 along.
+    let ways: [[i32; 3]; 26] = [
+        [0, 0, 1], [-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 1, 0], [0, -1, 0],
+        [0, 1, 1], [-1, 1, 0], [1, 1, 0], [0, 1, -1], [0, -1, 1], [-1, -1, 0], [1, -1, 0], [0, -1, -1],
+        [1, 0, -1], [1, 0, 1], [-1, 0, -1], [-1, 0, 1],
+        [1, 1, -1], [1, 1, 1], [-1, 1, -1], [-1, 1, 1], [1, -1, -1], [1, -1, 1], [-1, -1, -1], [-1, -1, 1],
+    ]
+    let free: [bool; 27] = [false; 27]
+    for w in 0u64..26u64 {
+        let (dx, dy, dz): (i32, i32, i32) = (ways[w][0u64], ways[w][1u64], ways[w][2u64])
+        let i: i32 = air_node(world, mut s, at.x + dx, at.y + dy, at.z + dz)
+        free[air_slot(dx, dy, dz)] = i >= 0
+        if i < 0 || node(s, i).closed { continue }
+        // Each place reached by leaving out some of the steps to this one has to be free as well.
+        let clear = true
+        for left in 1i32..7i32 {
+            let (a, b, c): (i32, i32, i32) = (if left & 1 != 0 { dx } else { 0 }, if left & 2 != 0 { dy } else { 0 }, if left & 4 != 0 { dz } else { 0 })
+            if a == 0 && b == 0 && c == 0 || a == dx && b == dy && c == dz { continue }
+            if !free[air_slot(a, b, c)] { clear = false }
+        }
+        if clear { out.push(i) }
+    }
+}
+
+priv fn air_slot(dx: i32, dy: i32, dz: i32) -> u64 { ((dy + 1) * 9 + (dx + 1) * 3 + dz + 1).to_i64().to_u64() }
+
+/// Whether a flyer may set out from a place.
+///
+/// @derived net/minecraft/world/level/pathfinder/FlyNodeEvaluator.canStartAt
+pub fn takes_off_from<W: ?Discard + BlockAccess>(world: W, dim: u8, who: Walker, at: BlockPos) -> bool {
+    let s = Search { dim, who, known: Map.new<i64, i32>(), kinds: Map.new<BlockPos, u8>() }
+    cost_of(s, kind_for(world, mut s, at.x, at.y, at.z)) >= 0.0f32
+}
+
 /// The places a walker may go on to from a node: the four beside it, and between two of those where neither is in the way.
 ///
 /// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getNeighbors
 priv fn neighbors<W: ?Discard + BlockAccess>(world: W, mut s: Search, i: i32, mut out: Vec<i32>) {
     let at: PathNode = node(s, i)
     if s.who.swims { swim_neighbors(world, mut s, at, mut out); return }
+    if s.who.flies { air_neighbors(world, mut s, at, mut out); return }
     let over: u8 = kind_for(world, mut s, at.x, at.y + 1, at.z)
     let here: u8 = kind_for(world, mut s, at.x, at.y, at.z)
     let steps: i32 = if cost_of(s, over) >= 0.0f32 && here != PATH_STICKY_HONEY { floor_to_i32(std.f64.max(1.0, s.who.step_up.to_f64())) } else { 0 }
@@ -589,7 +674,7 @@ priv fn start_of<W: ?Discard + BlockAccess>(world: W, mut s: Search) -> i32 {
     // @derived net/minecraft/world/entity/animal/frog/Frog$FrogNodeEvaluator.getStart
     if who.amphibious && who.in_water {
         let radius: f64 = who.width.to_f64() * 0.5
-        return start_node(world, mut s, floor_to_i32(who.x - radius), floor_to_i32(if who.frog { who.y } else { who.y + 0.5 }), floor_to_i32(who.z - radius))
+        return start_at(world, mut s, BlockPos { x: floor_to_i32(who.x - radius), y: floor_to_i32(if who.frog { who.y } else { who.y + 0.5 }), z: floor_to_i32(who.z - radius) })
     }
     let bx: i32 = floor_to_i32(who.x)
     let bz: i32 = floor_to_i32(who.z)
@@ -631,24 +716,24 @@ priv fn start_of<W: ?Discard + BlockAccess>(world: W, mut s: Search) -> i32 {
             }
         }
     }
-    start_node(world, mut s, sx, sy, sz)
+    start_at(world, mut s, BlockPos { x: sx, y: sy, z: sz })
 }
 
 /// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getStartNode
-priv fn start_node<W: ?Discard + BlockAccess>(world: W, mut s: Search, x: i32, y: i32, z: i32) -> i32 {
-    let i: i32 = node_at(mut s, x, y, z)
+priv fn start_at<W: ?Discard + BlockAccess>(world: W, mut s: Search, at: BlockPos) -> i32 {
+    let i: i32 = node_at(mut s, at.x, at.y, at.z)
     let n: PathNode = node(s, i)
-    n.kind = kind_for(world, mut s, x, y, z)
+    n.kind = kind_for(world, mut s, at.x, at.y, at.z)
     n.cost = cost_of(s, n.kind)
     keep(mut s, i, n)
     i
 }
 
 /// The way from the walker to `target`: found when it comes within `within` steps of it, else to the nearest it can. It looks no
-/// further than `range` and at sixteen places for each block of it.
+/// further than `range` and at `effort` times sixteen places for each block of it. A flyer sets out from `from`.
 ///
 /// @derived net/minecraft/world/level/pathfinder/PathFinder.findPath
-pub fn find_path<W: ?Discard + BlockAccess>(world: W, dim: u8, walker: Walker, target: BlockPos, within: i32, range: f32) -> Path {
+pub fn find_path<W: ?Discard + BlockAccess>(world: W, dim: u8, walker: Walker, target: BlockPos, within: i32, range: f32, places: i32 = -1, effort: f32 = 1.0f32, from: Option<BlockPos> = .None) -> Path {
     let who: Walker = walker
     // @derived net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.prepare
     if who.amphibious {
@@ -657,7 +742,7 @@ pub fn find_path<W: ?Discard + BlockAccess>(world: W, dim: u8, walker: Walker, t
         who.costs[PATH_WATER_BORDER.to_u64()] = 4.0f32
     }
     let s = Search { dim, who, known: Map.new<i64, i32>(), kinds: Map.new<BlockPos, u8>() }
-    let start: i32 = start_of(world, mut s)
+    let start: i32 = if from is .Some(at) { start_at(world, mut s, at) } else { start_of(world, mut s) }
     let goal = PathNode { x: target.x, y: target.y, z: target.z }
     let best: i32 = start
     let nearest: f32 = node_gap(node(s, start), goal)
@@ -668,7 +753,8 @@ pub fn find_path<W: ?Discard + BlockAccess>(world: W, dim: u8, walker: Walker, t
     keep(mut s, start, first)
     s.open.push(start)
     let seen: i32 = 0
-    let most: i32 = floor_to_i32(range.to_f64() * 16.0)
+    // How many places it looks at goes by how far the walker sees, also when it is asked for a shorter way.
+    let most: i32 = ((if places >= 0 { places } else { floor_to_i32(range.to_f64() * 16.0) }).to_f32() * effort).to_i32()
     let reached = false
     let around: Vec<i32> = []
     while s.open.len() > 0u64 {

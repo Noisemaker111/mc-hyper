@@ -1,0 +1,45 @@
+namespace mc_proto
+
+test "a map in hand is painted around its carrier, who is marked on it" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(1, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.username = "Steve"
+        slots[0].conn.x = 0.5
+        slots[0].conn.z = 0.5
+        slots[0].conn.yaw = 90.0f32
+        slots[0].conn.hotbar[0] = host.block_entities.maps.chart(DIM_OVERWORLD, 0, 0)
+        slots[0].conn.held_slot = 0i16
+        // Water three deep between stone, and a step up.
+        for z in -4i32..4i32 { for y in 200i32..204i32 { let _ = try host.set_block(mc_world.BlockPos { x: 1, y, z }, if y == 200 || z < -2 { block_named("stone") } else { block_named("water") }) } }
+        step_maps(mut slots, mut host)
+        let id: i32 = slots[0].conn.hotbar[0].data.map_id - 1
+        let some = 0u64
+        if host.block_entities.maps.maps.get_view(id) is .Some(map) {
+            assert map.marks.len() == 1u64 && map.marks[0u64].key == "Steve" && map.marks[0u64].turn == 4i8
+            assert map.marks[0u64].x == 1i8 && map.marks[0u64].y == 1i8
+            for i in 0u64..map.colors.len() { if map.colors[i] != 0u8 { some += 1u64 } }
+        }
+        assert some > 1000u64
+        send_held_maps(mut slots, host.block_entities.maps)
+        assert !slots[0].conn.menu.maps_held[0u64].repainted && !slots[0].conn.menu.maps_held[0u64].marked
+        for _ in 0i32..15i32 { step_maps(mut slots, mut host) }
+        if host.block_entities.maps.maps.get_view(id) is .Some(map) {
+            // Water three deep: 0.3, and 0.5 where x and z are odd between them.
+            assert map.colors[65u64 + 64u64 * 128u64] == 12u8 * 4u8 + 1u8 && map.colors[65u64 + 65u64 * 128u64] == 12u8 * 4u8 + 2u8
+            assert map.colors[65u64 + 61u64 * 128u64] >> 2u8 == 11u8
+        }
+        // Put away, it is no longer painted, but still marked.
+        for _ in 0i32..5i32 { send_held_maps(mut slots, host.block_entities.maps) }
+        slots[0].conn.held_slot = 1i16
+        slots[0].conn.x = 20.5
+        step_maps(mut slots, mut host)
+        assert slots[0].conn.menu.maps_held[0u64].marked && !slots[0].conn.menu.maps_held[0u64].repainted
+        slots[0].conn.hotbar[0] = ItemStack.empty()
+        step_maps(mut slots, mut host)
+        assert slots[0].conn.menu.maps_held.is_empty()
+        host.release()
+    }
+}

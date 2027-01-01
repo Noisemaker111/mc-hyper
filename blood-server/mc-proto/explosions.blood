@@ -160,30 +160,6 @@ priv fn felt(host: WorldHost, b: Blast, x: f64, y: f64, z: f64, width: f64, heig
     .Some((damage, fx / len * impact, ey / len * impact, fz / len * impact))
 }
 
-/// A blast strong enough to do a minecart five points breaks it, and leaves the cart as an item.
-///
-/// @derived net/minecraft/world/entity/vehicle/VehicleEntity.hurt
-priv fn blast_carts(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) {
-    if b.dim != DIM_OVERWORLD { return }
-    let i: u64 = 0u64
-    while i < host.mech.minecarts.len() {
-        let cart = host.mech.minecarts[i]
-        if felt(host, b, cart.x, cart.y, cart.z, 0.98, 0.7, 0.595) is .Some((damage, _, _, _)) && damage > 4.0f32 {
-            // 1.8 tells how hard the cart was hit before it tells that it is gone.
-            if host.begun_in < VERSIONED_SINCE { broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, cart_hit_data(cart.entity_id, -1, damage * 10.0f32).view_of()) }
-            let _gone = try host.mech.minecarts.remove(i)
-            broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, encode_remove_entity(cart.entity_id).view_of())
-            // The item lies there at once: a blast this one set off takes it again.
-            if host.rules.is_on("doEntityDrops") {
-                host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, ItemStack { item_id: ITEM_MINECART, count: 1 }, cart.x, cart.y, cart.z)
-                broadcast_item_drop_spawn(mut slots, host.drops.last_in(b.dim), mut host.mob_pkt_scratch, host.books)
-            }
-        } else {
-            i += 1u64
-        }
-    }
-}
-
 /// An item has five points of health; all but a nether star are taken by a blast that does that much.
 ///
 /// @derived net/minecraft/world/entity/item/ItemEntity.hurt
@@ -201,10 +177,11 @@ priv fn blast_items(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) 
     }
 }
 
-/// Damages and shoves mobs and players, and tells each player what blew up.
+/// Damages and shoves mobs and players; what each player in the dimension is to be told of the blast comes back.
 ///
-/// @derived net/minecraft/world/level/Explosion.finalizeExplosion
-priv fn blast_bodies(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast, blocks: [mc_world.BlockPos], decays: bool) {
+/// @derived net/minecraft/world/level/Explosion.explode
+priv fn blast_bodies(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast, blocks: [mc_world.BlockPos], decays: bool) -> Vec<(u64, Vec<u8>)> {
+    let tells: Vec<(u64, Vec<u8>)> = []
     blast_items(mut slots, mut host, b)
     let n: u64 = if b.dim == DIM_OVERWORLD { host.mobs.len() } else { 0u64 }
     for mi in 0u64..n {
@@ -215,7 +192,7 @@ priv fn blast_bodies(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
         let y: f64 = mv.y[mi]
         let z: f64 = mv.z[mi]
         let kind: u8 = mv.kind[mi]
-        let .Some((damage, kx, ky, kz)) = felt(host, b, x, y, z, mob_width(kind), mob_height(kind), mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind))) else { continue }
+        let .Some((damage, kx, ky, kz)) = felt(host, b, x, y, z, mob_width(kind), mob_height(kind), mob_eyes(host, mi)) else { continue }
         // Any hurt takes an end crystal; it goes off for it, and since 1.9 not for another blast.
         if mc_tick.mob_kind_name(mv.kind[mi]) == "end_crystal" {
             remove_mob_at(mut slots, mut host, mi)
@@ -224,7 +201,6 @@ priv fn blast_bodies(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
         }
         hurt_mob(mut slots, mut host, mi, eid, damage, kx, ky, kz, DAMAGE_TYPE_EXPLOSION, b.source, b.source, .None)
     }
-    blast_carts(mut slots, mut host, b)
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != b.dim { continue }
         let kx: f64 = 0.0
@@ -253,9 +229,9 @@ priv fn blast_bodies(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
             }
         }
         slots[si].conn.speed = [slots[si].conn.speed[0u64] + kx, slots[si].conn.speed[1u64] + ky, slots[si].conn.speed[2u64] + kz]
-        let pkt = encode_explosion(b, blocks, decays, kx.to_f32(), ky.to_f32(), kz.to_f32())
-        send_packet(mut slots[si].conn, S2C_EXPLODE, pkt.view_of())
+        tells.push((si, encode_explosion(b, blocks, decays, kx.to_f32(), ky.to_f32(), kz.to_f32())))
     }
+    tells
 }
 
 /// A burst of wind: it throws whoever is near, moves what a hand can move, and hurts and breaks nothing.
@@ -271,7 +247,7 @@ pub fn gust(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] != mc_tick.MOB_LIVING || b.source != 0 && mv.id[mi] == b.source { continue }
         let kind: u8 = mv.kind[mi]
-        let .Some((_, kx, ky, kz)) = felt(host, b, mv.x[mi], mv.y[mi], mv.z[mi], mob_width(kind), mob_height(kind), mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind))) else { continue }
+        let .Some((_, kx, ky, kz)) = felt(host, b, mv.x[mi], mv.y[mi], mv.z[mi], mob_width(kind), mob_height(kind), mob_eyes(host, mi)) else { continue }
         let gives: f64 = b.wind.to_f64() * (1.0 - std.num.clamp(mob_attribute(mut host, mi, ATTR_BLAST_RESISTANCE), 0.0, 1.0))
         let moved = host.mobs.mobs.view_of_mut()
         moved.vx[mi] += kx * gives
@@ -358,7 +334,6 @@ pub fn destroy_blown(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
         order[i - 1u64] = order[with]
         order[with] = held
     }
-    let gone: Vec<(mc_world.BlockPos, u32)> = []
     let fallen: Vec<(ItemStack, mc_world.BlockPos)> = []
     for at in order.view_of() {
         let state: u32 = host.get_block_in_dim(b.dim, at) catch { _ => mc_world.AIR_STATE }
@@ -372,7 +347,12 @@ pub fn destroy_blown(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
             drop_block_contents(mut slots, mut host, b.dim, at, state)
         }
         let set = try host.set_block_in_dim(b.dim, at, mc_world.AIR_STATE)
-        if set is .Ok(_) { gone.push((at, state)) }
+        // What stood on it or by it knows at once, and a plant has popped by the time the blast gets to it.
+        if set is .Ok(_) {
+            host.swap_dim(b.dim)
+            after_change(mut host, at, state, mc_world.AIR_STATE, SET_NEIGHBORS | SET_CLIENTS)
+            host.swap_dim(b.dim)
+        }
     }
     for (st, at) in fallen.view_of() {
         if !host.rules.is_on("doTileDrops") { break }
@@ -381,7 +361,6 @@ pub fn destroy_blown(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
         broadcast_item_drop_spawn(mut slots, host.drops.last_in(b.dim), mut host.mob_pkt_scratch, host.books)
     }
     host.swap_dim(b.dim)
-    for (at, was) in gone.view_of() { after_change(mut host, at, was, mc_world.AIR_STATE, SET_NEIGHBORS | SET_CLIENTS) }
     if b.burns {
         for at in order.view_of() {
             if java_next_int(mut host.dice, 3) == 0 && empty_at(host, at) && conducts(host, get_block_or_air(host, step(at, DOWN))) { let _ = put_state(mut host, at, fire_for(host, at, 0u32), 3u32) }
@@ -445,7 +424,7 @@ pub fn step_explosions(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         host.dice = r
         let blocks: Vec<mc_world.BlockPos> = if spares { [] } else { move reached }
         let share: f32 = if decays { 1.0f32 / b.power } else { 1.0f32 }
-        blast_bodies(mut slots, mut host, b, blocks.view_of(), decays)
+        let tells = blast_bodies(mut slots, mut host, b, blocks.view_of(), decays)
         if host.explosions_heard {
             // Plugins are shown only what is there to be blown away.
             let there: Vec<mc_world.BlockPos> = []
@@ -453,7 +432,10 @@ pub fn step_explosions(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             host.held_blasts.push(HeldBlast { blast: b, blocks: move there, yield_share: share })
         } else {
             destroy_blown(mut slots, mut host, b, blocks.view_of(), share)
+            // What popped as its ground went is heard ahead of the blast itself.
+            send_notes_now(mut slots, mut host)
         }
+        for (si, pkt) in tells.view_of() { send_packet(mut slots[si].conn, S2C_EXPLODE, pkt.view_of()) }
         for more in std.mem.replace(mut host.mech.blasts, []).view_of() { due.push(more) }
     }
 }

@@ -1,0 +1,244 @@
+/// Painting the maps players carry: the ground around whoever has one in hand, at least a sixteenth of it a tick, and the marks
+/// of everyone who carries it.
+///
+/// @derived net/minecraft/world/item/MapItem.inventoryTick
+/// @derived net/minecraft/world/level/saveddata/maps/MapItemSavedData
+namespace mc_proto
+
+/// @derived net/minecraft/world/level/saveddata/maps/MapDecorationTypes
+priv const MARK_PLAYER: i32 = 0
+priv const MARK_OFF_MAP: i32 = 6
+priv const MARK_OFF_LIMITS: i32 = 7
+priv const MARKS: [str; 35] = [
+    "player", "frame", "red_marker", "blue_marker", "target_x", "target_point", "player_off_map", "player_off_limits", "mansion", "monument",
+    "banner_white", "banner_orange", "banner_magenta", "banner_light_blue", "banner_yellow", "banner_lime", "banner_pink", "banner_gray",
+    "banner_light_gray", "banner_cyan", "banner_purple", "banner_blue", "banner_brown", "banner_green", "banner_red", "banner_black",
+    "red_x", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga", "jungle_temple", "swamp_hut", "trial_chambers",
+]
+/// @derived net/minecraft/world/level/material/MapColor.WATER
+priv const COLOR_WATER: u8 = 12u8
+/// @derived net/minecraft/world/level/material/MapColor.DIRT
+priv const COLOR_DIRT: u8 = 10u8
+/// @derived net/minecraft/world/level/material/MapColor.STONE
+priv const COLOR_STONE: u8 = 11u8
+/// @derived net/minecraft/world/level/material/MapColor$Brightness
+priv const SHADE_LOW: u8 = 0u8
+priv const SHADE_NORMAL: u8 = 1u8
+priv const SHADE_HIGH: u8 = 2u8
+
+/// One tick of every map carried.
+pub fn step_maps(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
+    let ids: Vec<i32> = []
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        let carried: Vec<i32> = []
+        for at in 0u64..slots[i].conn.hotbar.len() + 1u64 {
+            let stack = if at < slots[i].conn.hotbar.len() { slots[i].conn.hotbar[at] } else { slots[i].conn.offhand }
+            if stack.is_empty() || stack.data.map_id <= 0 { continue }
+            let id: i32 = stack.data.map_id - 1
+            if !carried.contains(id) { carried.push(id) }
+            if !ids.contains(id) { ids.push(id) }
+        }
+        // What is no longer carried is told afresh when it is picked up again.
+        let kept: Vec<HeldMap> = []
+        for n in 0u64..slots[i].conn.menu.maps_held.len() { if carried.contains(slots[i].conn.menu.maps_held[n].id) { kept.push(slots[i].conn.menu.maps_held[n]) } }
+        slots[i].conn.menu.maps_held = move kept
+    }
+    for id in ids.view_of() {
+        let .Some(map) = host.block_entities.maps.maps.remove(id) else { continue }
+        let (marks, repainted) = (map.marks.clone(), false)
+        // Whoever left it or the game is no longer on it.
+        let stay: Vec<MapMark> = []
+        for m in map.marks.view_of() { if m.kind != MARK_PLAYER && m.kind != MARK_OFF_MAP && m.kind != MARK_OFF_LIMITS || carrier_named(slots.view_of(), m.key, id) { stay.push(m.clone()) } }
+        map.marks = move stay
+        for i in 0u64..slots.len() {
+            let held = carries(slots[i], id)
+            if held == HOLDS_NOT { continue }
+            mark_carrier(mut map, slots[i].conn, host.day_count * 24_000i64 + host.day_time)
+            mark_finds(mut map, slots[i].conn, id, host.books.extras)
+            if held == HOLDS_IN_HAND && !map.locked && map.dimension == dim_resource_name(slots[i].conn.dimension) && map.colors.len() == 16_384u64 {
+                let n = held_map(mut slots[i].conn, id)
+                slots[i].conn.menu.maps_held[n].step += 1
+                let changed: Vec<(u8, u8)> = []
+                paint(mut map, mut host, slots[i].conn.dimension, slots[i].conn.x, slots[i].conn.z, slots[i].conn.menu.maps_held[n].step, mut changed)
+                repainted = repainted || changed.len() > 0u64
+                for k in 0u64..slots.len() { if carries(slots[k], id) != HOLDS_NOT { owe(mut slots[k].conn, id, changed.view_of()) } }
+            }
+        }
+        let moved = marks != map.marks
+        if moved { for i in 0u64..slots.len() { if carries(slots[i], id) != HOLDS_NOT { let n = held_map(mut slots[i].conn, id); slots[i].conn.menu.maps_held[n].marked = true } } }
+        if (moved || repainted) && !host.block_entities.maps.unsaved.contains(id) { host.block_entities.maps.unsaved.push(id) }
+        host.block_entities.maps.maps.insert(id, move map)
+    }
+}
+
+priv const HOLDS_NOT: u8 = 0u8
+priv const HOLDS: u8 = 1u8
+priv const HOLDS_IN_HAND: u8 = 2u8
+
+/// Whether map `id` is on somebody, and whether it is in one of their hands.
+priv fn carries(slot: SessionSlot, id: i32) -> u8 {
+    if !slot.active || slot.conn.phase != ConnPhase.Play { return HOLDS_NOT }
+    if is_map(slot.conn.offhand, id) || is_map(slot.conn.hotbar[slot.conn.held_slot.to_u64()], id) { return HOLDS_IN_HAND }
+    for at in 0u64..slot.conn.hotbar.len() { if is_map(slot.conn.hotbar[at], id) { return HOLDS } }
+    HOLDS_NOT
+}
+
+priv fn is_map(stack: ItemStack, id: i32) -> bool { !stack.is_empty() && stack.data.map_id == id + 1 }
+
+priv fn carrier_named(slots: [SessionSlot], name: str, id: i32) -> bool {
+    for i in 0u64..slots.len() { if slots[i].active && slots[i].conn.username == name && carries(slots[i], id) != HOLDS_NOT { return true } }
+    false
+}
+
+/// @derived net/minecraft/world/level/saveddata/maps/MapItemSavedData$HoldingPlayer.markColorsDirty
+priv fn owe(mut conn: ConnState, id: i32, changed: [(u8, u8)]) {
+    if changed.len() == 0u64 { return }
+    let n = held_map(mut conn, id)
+    let owed = conn.menu.maps_held[n]
+    for i in 0u64..changed.len() {
+        let (x, y) = changed[i]
+        if owed.repainted {
+            owed.from = [std.num.min(owed.from[0u64], x), std.num.min(owed.from[1u64], y)]
+            owed.to = [std.num.max(owed.to[0u64], x), std.num.max(owed.to[1u64], y)]
+        } else { owed.repainted = true; owed.from = [x, y]; owed.to = [x, y] }
+    }
+    conn.menu.maps_held[n] = owed
+}
+
+/// @derived net/minecraft/world/level/saveddata/maps/MapItemSavedData.tickCarriedBy
+priv fn mark_carrier(mut map: MapData, conn: ConnState, day_time: i64) {
+    if map.dimension != dim_resource_name(conn.dimension) || !map.tracking { return }
+    put_mark(mut map, conn.username, MARK_PLAYER, conn.x, conn.z, conn.yaw.to_f64(), .Some(day_time))
+}
+
+/// What an explorer's map came with is marked once it is carried.
+priv fn mark_finds(mut map: MapData, conn: ConnState, id: i32, extras: ItemExtras) {
+    for at in 0u64..conn.hotbar.len() + 1u64 {
+        let stack = if at < conn.hotbar.len() { conn.hotbar[at] } else { conn.offhand }
+        if stack.is_empty() || stack.data.map_id != id + 1 { continue }
+        let .Some(e) = extras.at(stack.data.extra) else { continue }
+        let .Some(.Compound { compound: finds }) = extras.all[e].saved.get_view("minecraft:map_decorations") else { continue }
+        for found in finds.entries.view_of() {
+            if map.marks.view_of().any(|m| m.key == found.name) { continue }
+            let .Compound { compound: icon } = found.tag else { continue }
+            let kind = plain_name(pd_str(icon, "type"))
+            for k in 0u64..MARKS.len() {
+                if MARKS[k] == kind { put_mark(mut map, found.name, k.to_i32(), mark_number(icon, "x"), mark_number(icon, "z"), mark_number(icon, "rotation"), .None) }
+            }
+        }
+    }
+}
+
+priv fn mark_number(c: anvil.NbtCompound, key: str) -> f64 {
+    let .Some(at) = c.find_index(key) else { return 0.0 }
+    match c.entries[at].tag { .Double { v } => v, .Float { v } => v.to_f64(), .Int { v } => v.to_f64(), _ => 0.0 }
+}
+
+/// Java's cast of a number to a byte.
+priv fn as_byte(v: f64) -> i8 { (v.to_i64().wrapping_add(128i64) & 255i64).wrapping_sub(128i64).to_i8() }
+
+/// Puts a mark on the map, or takes it off when it is too far out.
+/// @derived net/minecraft/world/level/saveddata/maps/MapItemSavedData.addDecoration
+priv fn put_mark(mut map: MapData, key: str, kind_: i32, x: f64, z: f64, turned: f64, day_time: Option<i64>) {
+    let across = (1 << map.scale).to_f32()
+    let (right, down) = ((x - map.x.to_f64()).to_f32() / across, (z - map.z.to_f64()).to_f32() / across)
+    let kind = kind_
+    let (px, py, turn) = (as_byte((right * 2.0f32).to_f64() + 0.5), as_byte((down * 2.0f32).to_f64() + 0.5), 0i8)
+    let gone = false
+    if right >= -63.0f32 && down >= -63.0f32 && right <= 63.0f32 && down <= 63.0f32 {
+        turn = as_byte((turned + (if turned < 0.0 { -8.0 } else { 8.0 })) * 16.0 / 360.0)
+        // Nothing points the right way in the Nether.
+        if map.dimension == "minecraft:the_nether" && day_time is .Some(now) {
+            let t: i32 = (now / 10i64).to_i32()
+            turn = ((t.wrapping_mul(t).wrapping_mul(34_187_121).wrapping_add(t.wrapping_mul(121)) >> 15) & 15).to_i8()
+        }
+    } else if kind == MARK_PLAYER {
+        if std.f32.abs(right) < 320.0f32 && std.f32.abs(down) < 320.0f32 { kind = MARK_OFF_MAP } else if map.unlimited { kind = MARK_OFF_LIMITS } else { gone = true }
+        if right <= -63.0f32 { px = -128i8 }
+        if down <= -63.0f32 { py = -128i8 }
+        if right >= 63.0f32 { px = 127i8 }
+        if down >= 63.0f32 { py = 127i8 }
+    } else { gone = true }
+    for i in 0u64..map.marks.len() {
+        if map.marks[i].key != key { continue }
+        if gone { let _ = try map.marks.remove(i) } else { map.marks[i] = MapMark { key: key.clone(), kind, x: px, y: py, turn } }
+        return
+    }
+    if !gone { map.marks.push(MapMark { key: key.clone(), kind, x: px, y: py, turn }) }
+}
+
+/// @derived net/minecraft/world/item/MapItem.update
+priv fn paint(mut map: MapData, mut host: WorldHost, dim: u8, x: f64, z: f64, step: i32, mut changed: Vec<(u8, u8)>) needs { std.sys.Fs } {
+    let across: i32 = 1 << map.scale
+    let roofed = dim == DIM_NETHER
+    let (mid_x, mid_z): (i32, i32) = (floor_f64_i32(x - map.x.to_f64()) / across + 64, floor_f64_i32(z - map.z.to_f64()) / across + 64)
+    let reach: i32 = 128 / across / (if roofed { 2 } else { 1 })
+    let goes_on = false
+    let loaded: Option<mc_world.ChunkPos> = .None
+    for px in mid_x - reach + 1..mid_x + reach {
+        if (px & 15) != (step & 15) && !goes_on { continue }
+        goes_on = false
+        let before = 0.0
+        for pz in mid_z - reach - 1..mid_z + reach {
+            if px < 0 || pz < -1 || px >= 128 || pz >= 128 { continue }
+            let far: i32 = (px - mid_x) * (px - mid_x) + (pz - mid_z) * (pz - mid_z)
+            let edge = far > (reach - 2) * (reach - 2)
+            let (wx, wz): (i32, i32) = ((map.x / across + px - 64) * across, (map.z / across + pz - 64) * across)
+            let (color, height, depth) = if roofed { roof_at(wx, wz) } else {
+                let cp = mc_world.BlockPos { x: wx, y: 0, z: wz }.chunk_pos()
+                if loaded != .Some(cp) { let _ = host.ensure_chunk_loaded_in_dim(dim, cp); loaded = .Some(cp) }
+                let .Some(columns) = host.map_columns(dim, wx, wz, across.to_u8()) else { continue }
+                seen_from_above(columns.view_of())
+            }
+            let odd: i32 = (px + pz) & 1
+            let shade = if color == COLOR_WATER {
+                let deep = depth.to_f64() * 0.1 + odd.to_f64() * 0.2
+                if deep < 0.5 { SHADE_HIGH } else if deep > 0.9 { SHADE_LOW } else { SHADE_NORMAL }
+            } else {
+                let rise = (height - before) * 4.0 / (across + 4).to_f64() + (odd.to_f64() - 0.5) * 0.4
+                if rise > 0.6 { SHADE_HIGH } else if rise < -0.6 { SHADE_LOW } else { SHADE_NORMAL }
+            }
+            before = height
+            if pz < 0 || far >= reach * reach || (edge && odd == 0) { continue }
+            let at = (px + pz * 128).to_u64()
+            let painted: u8 = (color << 2u8) | shade
+            if map.colors[at] != painted { map.colors[at] = painted; changed.push((px.to_u8(), pz.to_u8())); goes_on = true }
+        }
+    }
+}
+
+/// Under a roof a map shows no more than noise.
+priv fn roof_at(wx: i32, wz: i32) -> (u8, f64, i32) {
+    let n: i32 = wx.wrapping_add(wz.wrapping_mul(231_871))
+    let m: i32 = n.wrapping_mul(n).wrapping_mul(31_287_121).wrapping_add(n.wrapping_mul(11))
+    (if ((m >> 20) & 1) == 0 { COLOR_DIRT } else { COLOR_STONE }, 100.0, 0)
+}
+
+/// The colour most of the columns have, the first of them where two are as many; how high they are between them, and
+/// how deep.
+priv fn seen_from_above(columns: [mc_world.MapColumn]) -> (u8, f64, i32) {
+    let counts: Vec<(u8, u64)> = []
+    let (height, depth): (f64, i32) = (0.0, 0)
+    let n: i32 = columns.len().to_i32()
+    for i in 0u64..columns.len() {
+        height += columns[i].height.to_f64() / n.to_f64()
+        depth += columns[i].depth
+        let known = false
+        for k in 0u64..counts.len() { if counts[k].0 == columns[i].color { counts[k].1 += 1u64; known = true } }
+        if !known { counts.push((columns[i].color, 1u64)) }
+    }
+    let best: (u8, u64) = (0u8, 0u64)
+    for k in 0u64..counts.len() { if counts[k].1 > best.1 { best = counts[k] } }
+    (best.0, height, depth / n)
+}
+
+/// The square of columns a pixel of a map covers, from `(wx, wz)` on; `.None` where there is no chunk.
+priv fn WorldHost.map_columns(host: WorldHost, dim: u8, wx: i32, wz: i32, across: u8) -> Option<Vec<mc_world.MapColumn>> {
+    let cp = mc_world.BlockPos { x: wx, y: 0, z: wz }.chunk_pos()
+    let shared = if dim == DIM_NETHER { host.nether.regions.share_bucket(cp.region_pos()) } else if dim == DIM_END { host.the_end.regions.share_bucket(cp.region_pos()) } else { host.regions.share_bucket(cp.region_pos()) }
+    let .Some(bucket) = move shared else { return .None }
+    let out: Option<Vec<mc_world.MapColumn>> = Shared.with_mutex(bucket.handle) { mut r => r.map_columns(cp, mc_world.floor_mod_16(wx), mc_world.floor_mod_16(wz), across, dim_min_y(dim), dim_max_y(dim)) }
+    bucket.release()
+    move out
+}

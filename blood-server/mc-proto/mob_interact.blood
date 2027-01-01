@@ -157,6 +157,11 @@ fn retell(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             if host.mech.minds[mi].standing > 0 { pose |= 32u8 }
             if host.mech.minds[mi].mouth_open > 0 { pose |= 64u8 }
         }
+        if name == "bee" {
+            if host.mech.minds[mi].wings.bee.rolling { pose = 2u8 }
+            // One that no longer flies at anyone has to be told so, as no flag at all is left out of what follows.
+            if pose == 0u8 && !tag_is_on(tags, "HasStung") && !tag_is_on(tags, "HasNectar") { show_animal(mut slots, host, mi, 17u8, 0, 0u8) }
+        }
         if name == "wolf" || name == "parrot" || name == "cat" { tags.set("Sitting", nbt_flag(host.mech.minds[mi].sitting)) }
     }
     // Spawn metadata omits default values. A dirty flag must also send its reset.
@@ -259,7 +264,7 @@ priv fn try_tame(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost, one
     flag(mut host, c.mi, "Sitting", true)
     while host.mech.minds.len() <= c.mi { host.mech.minds.push(Mind {}) }
     let v = host.mobs.mobs.view_of()
-    if host.mech.minds[c.mi].id != c.eid { host.mech.minds[c.mi] = new_mind(c.eid, v.kind[c.mi], v.yaw[c.mi], c.x, c.z) }
+    if host.mech.minds[c.mi].id != c.eid { host.mech.minds[c.mi] = fresh_mind(host, c.mi) }
     if c.kind == "wolf" {
         let tags = mob_tags(host, c.mi)
         set_own_base(mut tags, mc_tick.mob_kind_entity_type(v.kind[c.mi]), ATTR_MAX_HEALTH, 40.0)
@@ -367,6 +372,7 @@ priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) ->
             keep_dice(mut host, c.mi, dice)
             click_sound(mut slots, c, if c.item == "fire_charge" { "item.firecharge.use" } else { "item.flintandsteel.use" }, SOURCE_HOSTILE, 1.0f32, pitch)
             flag(mut host, c.mi, "ignited", true)
+            if c.mi < host.mech.minds.len() && host.mech.minds[c.mi].id == host.mobs.mobs.view_of().id[c.mi] { host.mech.minds[c.mi].ignited = true }
             retell(mut slots, mut host, c.mi)
             if c.item == "fire_charge" { take_one(mut slots, c, host) } else { wear_tool(mut slots, c, mut host, 1) }
             CLICK_CONSUME
@@ -452,7 +458,8 @@ priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) ->
             wear_tool(mut slots, c, mut host, 1)
             CLICK_CONSUME
         },
-        "chicken" | "rabbit" | "turtle" | "bee" | "frog" | "hoglin" | "panda" => click_feed(mut slots, c, mut host),
+        "chicken" | "rabbit" | "turtle" | "bee" | "frog" | "hoglin" => click_feed(mut slots, c, mut host),
+        "panda" => click_panda(mut slots, c, mut host),
         "fox" => {
             let done: str = click_feed(mut slots, c, mut host)
             if done != CLICK_PASS { click_sound(mut slots, c, "entity.fox.eat", SOURCE_NEUTRAL, 1.0f32, 1.0f32) }

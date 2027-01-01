@@ -169,6 +169,7 @@ pub fn tell_new_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 ///
 /// @derived net/minecraft/server/level/ChunkHolder.broadcastChanges
 pub fn send_world_notes(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    if !host.updates.darkened.is_empty() { darken_people(mut slots, mut host) }
     if host.updates.changed.is_empty() && host.updates.notes.is_empty() && host.updates.packets.is_empty() { return }
     let changed: Vec<(u8, mc_world.BlockPos)> = std.mem.replace(mut host.updates.changed, [])
     let told: Set<(u8, mc_world.BlockPos)> = Set.new<(u8, mc_world.BlockPos)>()
@@ -187,6 +188,13 @@ pub fn send_world_notes(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             send_packet(mut slots[s].conn, packets[i].2, packets[i].3.view_of())
         }
     }
+    send_notes_now(mut slots, mut host)
+}
+
+/// The sounds, level events and block events waiting to be told; the blocks themselves are told at the end of the tick.
+///
+/// @derived net/minecraft/server/level/ServerLevel.levelEvent
+fn send_notes_now(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let notes: Vec<WorldNote> = std.mem.replace(mut host.updates.notes, [])
     for n in notes.view_of() {
         if n.kind == NOTE_SOUND {
