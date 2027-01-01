@@ -34,4 +34,4 @@ Files ending in `_1211.blood`, and `paths_cases.blood`, are written by programs 
 
 ## Tests
 
-`blood test mc_rules` from the repository root. The path test compares `find_path` with routes the game's own navigation found. A change here also affects the server and its generated world, so run the scorers in the [truth pack](../truth-pack/README.md) for what you touched, and the client's own tests once its revision is moved.
+`blood test -k path` from the repository root. The path test compares `find_path` with routes the game's own navigation found. A change here also affects the server and its generated world, so run the scorers in the [truth pack](../truth-pack/README.md) for what you touched, and the client's own tests once its revision is moved.
