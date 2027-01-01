@@ -309,7 +309,9 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     } else { under }
     if got[1u64] != way[1u64] { v[1u64] = if lands { mc_rules.landing_speed(landing_surface(state_around(host.books.pack.facts, landed_on)), way[1u64], false, true) } else { 0.0 } }
     if lands && state_around(host.books.pack.facts, landed_on) & FACT_SLIME != 0u16 { step_on_slime(mut v, false) }
-    let in_snow_after: bool = is_block(mob_block(host, x + got[0u64], y + got[1u64] + 0.001, z + got[2u64]), "powder_snow")
+    // What goes through walls touches nothing on its way.
+    // @derived net/minecraft/world/entity/Entity.move
+    let in_snow_after: bool = !ghost && is_block(mob_block(host, x + got[0u64], y + got[1u64] + 0.001, z + got[2u64]), "powder_snow")
     if contact {
         if in_snow_after {
             host.mech.mob_exposure[mi].snow_stuck = true
@@ -401,9 +403,9 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
                 e.splash_pitch = splash_pitch(mut host, mi)
             }
             let strokes = host.mobs.mobs.view_of_mut()
-            if strokes.walked[mi] > strokes.next_step[mi] && !lands && (mob_step(kind) != .Some(("", 0.0f32)) || is_fish(name)) {
-                strokes.next_step[mi] = floor_f64_i32(strokes.walked[mi].to_f64()).to_f32() + 1.0f32
-                e.stroke_pitch = water_pitch(mut host, mi, 1.0f32)
+            if strokes.walked[mi] > strokes.next_step[mi] && !lands {
+                strokes.next_step[mi] = step_after(name, strokes.walked[mi])
+                if moves_aloud(name) { e.stroke_pitch = water_pitch(mut host, mi, 1.0f32) }
             }
             if enters && e.fire_ticks > 0 {
                 e.quench_pitch = water_pitch(mut host, mi, 1.6f32)
@@ -412,6 +414,13 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
             e.water_motion = way
             host.mech.mob_exposure[mi] = e
         }
+    }
+    if feels_water(name) {
+        // It is in water from the moment any of its body is below the surface.
+        // @derived net/minecraft/world/entity/Entity.updateFluidHeightAndDoFluidPushing
+        let soaks: bool = mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
+        let felt = host.mobs.mobs.view_of_mut()
+        felt.wall_flags[mi] = flags & ~mc_tick.WALL_FLAG_IN_WATER | (if soaks { mc_tick.WALL_FLAG_IN_WATER } else { 0u8 })
     }
     if !moves { return false }
     let ev = host.mobs.entities.view_of_mut()
@@ -514,6 +523,22 @@ pub fn player_shoves(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, 
     }
 }
 
+/// Whether one body, on its own turn, pushes another it stands in: a vex is no body at all while it moves, a bat makes room
+/// for everyone and a parrot for players.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.doPush
+/// @derived net/minecraft/world/entity/monster/Vex.tick
+/// @derived net/minecraft/world/entity/ambient/Bat.pushEntities
+/// @derived net/minecraft/world/entity/animal/Parrot.doPush
+priv fn shoves_back(host: WorldHost, who: Shoved, whom: Shoved) -> bool {
+    if who.player { return false }
+    match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[who.at]) {
+        "vex" | "bat" => false,
+        "parrot" => !whom.player,
+        _ => true,
+    }
+}
+
 /// Bodies that overlap push each other apart; too many in one place hurt.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.pushEntities
@@ -565,10 +590,10 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             let b_no_ai: bool = !b.player && host.mobs.mobs.view_of().no_ai[b.at] & mc_tick.STILL_TOLD != 0u8
             if !a.player && !a_no_ai && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[a.at]) == "warden" { warden_do_push(mut slots, mut host, a.at, b) }
             if !b.player && !b_no_ai && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[b.at]) == "warden" { warden_do_push(mut slots, mut host, b.at, a) }
-            if a_no_ai && b_no_ai { continue }
-            let .Some((px, pz)) = shove_apart(dx, dz) else { continue }
             // Every active mob pushes once a tick, so two active mobs push each other twice; a player's own push is `player_shoves`, and a NoAI mob doesn't call pushEntities.
-            let times: f64 = if a.player || b.player || a_no_ai || b_no_ai { 1.0 } else { 2.0 }
+            let times: f64 = (if !a_no_ai && shoves_back(host, a, b) { 1.0 } else { 0.0 }) + (if !b_no_ai && shoves_back(host, b, a) { 1.0 } else { 0.0 })
+            if times == 0.0 { continue }
+            let .Some((px, pz)) = shove_apart(dx, dz) else { continue }
             pushed(mut slots, mut host, a, 0.0 - px * times, 0.0 - pz * times)
             pushed(mut slots, mut host, b, px * times, pz * times)
         }
@@ -739,9 +764,6 @@ pub fn move_active_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64
             let mv = host.mobs.mobs.view_of()
             (mv.alive[mi] == mc_tick.MOB_LIVING && mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8, mc_tick.mob_kind_name(mv.kind[mi]) == "vex", mv.id[mi])
         }
-        if living {
-            water_hurts(mut slots, mut host, mi)
-        }
         if living && is_vex && mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid {
             host.mech.mob_exposure[mi].no_physics = true
         }
@@ -756,6 +778,10 @@ pub fn move_active_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64
         after_travel(mut slots, mut host, mi)
     }
     jostle(mut slots, mut host)
+    // What water hurts feels it once it has gone where it was going and been shoved about.
+    for mi in 0u64..host.mobs.len() {
+        if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8 { water_hurts(mut slots, mut host, mi) }
+    }
     moved
 }
 

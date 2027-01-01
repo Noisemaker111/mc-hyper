@@ -538,6 +538,7 @@ fn update_anger(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64)
     if left == original && !changed { return }
     if left <= 0 {
         m.target = 0
+        lets_go(mut host, mi)
         forget_tag(mut host, mi, "AngryAt")
         tags = mob_tags(host, mi)
     }
@@ -545,6 +546,28 @@ fn update_anger(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64)
     host.mech.looks.insert(m.id, look_from_tags(kind, tags, mut host.books))
     host.preserved_entity_nbt.insert(m.id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
     m.relook = true
+}
+
+/// The mob in slot `mi` holds nothing against anyone any more, and remembers when it let go.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.setLastHurtByMob
+pub fn lets_go(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.hurt_by[mi] = 0
+    mv.hurt_at[mi] = mv.lived[mi]
+}
+
+/// Who hurt it is forgotten once they are dead or gone, and after a hundred ticks.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.baseTick
+pub fn grudge_wanes(slots: [SessionSlot], mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let by: i32 = mv.hurt_by[mi]
+    if by == 0 { return }
+    let about: bool = for s in slots { if s.active && s.conn.entity_id == by && s.conn.phase == ConnPhase.Play && s.conn.health > 0.0f32 { break true } } else {
+        host.mobs.find_index_by_id(by) is .Some(oi) && mv.alive[oi] == mc_tick.MOB_LIVING
+    }
+    if !about || mv.lived[mi] - mv.hurt_at[mi] > 100u32 { lets_go(mut host, mi) }
 }
 
 /// @derived net/minecraft/world/entity/NeutralMob.playerDied
@@ -558,6 +581,6 @@ pub fn neutral_player_died(mut host: WorldHost, mi: u64, player: ConnState) {
     set_mob_tag(mut host, mi, "AngerTime", anvil.NbtTag.Int { v: 0 })
     set_mob_target(mut host, mi, 0)
     let cleared = host.mobs.mobs.view_of_mut()
-    cleared.hurt_by[mi] = 0
     cleared.engaged[mi] = 0u8
+    lets_go(mut host, mi)
 }

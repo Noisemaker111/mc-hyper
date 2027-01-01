@@ -241,6 +241,12 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     expose_mobs(mut slots, mut host, 0u64, stop, true)
 }
 
+/// Whether it goes through walls, and so never touches the snow it is in.
+///
+/// @derived net/minecraft/world/entity/monster/Vex.tick
+/// @derived net/minecraft/world/entity/boss/enderdragon/EnderDragon.EnderDragon
+priv fn never_touches(name: str) -> bool { name == "vex" || name == "ender_dragon" }
+
 /// @derived net/minecraft/world/entity/LivingEntity.baseTick
 pub fn step_mob_base_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let stop = host.mobs.len()
@@ -249,6 +255,7 @@ pub fn step_mob_base_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] != mc_tick.MOB_GONE && mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8 {
             advance_injury(mut host, mi)
+            grudge_wanes(slots.view_of(), mut host, mi)
             strider_check_cold(mut slots, mut host, mi)
         }
     }
@@ -281,7 +288,7 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
 
         let feet: u32 = mob_block(host, x, y + 0.001, z)
         e.was_in_powder_snow = e.in_powder_snow
-        e.in_powder_snow = is_block(feet, "powder_snow")
+        e.in_powder_snow = is_block(feet, "powder_snow") && !never_touches(mc_tick.mob_kind_name(kind))
         let head: u32 = mob_block(host, x, y + 1.5, z)
         let ground: u16 = state_around(host.books.pack.facts, mob_block(host, x, y - 0.2, z))
         let facts: u16 = state_around(host.books.pack.facts, feet) | state_around(host.books.pack.facts, head)

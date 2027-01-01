@@ -196,20 +196,26 @@ priv fn approach_goal(class: str) -> u8 {
     }
 }
 
+/// How much further than its own sides a mob strikes.
+///
+/// @derived net/minecraft/world/entity/Mob.DEFAULT_ATTACK_REACH
+pub const STRIKES_BEYOND: f64 = 0.8282856485126004
+
+/// Whether a blow from the mob in slot `mi` reaches someone: with what it rides, if it rides, counted as part of it.
+///
+/// @derived net/minecraft/world/entity/Mob.isWithinMeleeAttackRange
 /// @derived net/minecraft/world/entity/Mob.getAttackBoundingBox
-priv fn reaches_body(host: WorldHost, mi: u64, at: Sighted) -> bool {
-    let mv = host.mobs.mobs.view_of()
-    let width = mob_width(mv.kind[mi]) * age_scale(host, mi)
-    let height = mob_height(mv.kind[mi]) * age_scale(host, mi)
-    let wide = 0.6
-    let tall = 1.8
-    if host.mobs.find_index_by_id(at.id) is .Some(ti) {
-        wide = mob_width(mv.kind[ti]) * age_scale(host, ti)
-        tall = mob_height(mv.kind[ti]) * age_scale(host, ti)
+fn reaches_body(host: WorldHost, mi: u64, at: Sighted) -> bool {
+    let b: Box = own_body(host, mi, 0.0)
+    let id: i32 = host.mobs.mobs.view_of().id[mi]
+    for (rider, mount) in host.mech.riders.view_of() {
+        if rider != id { continue }
+        let .Some(vi) = host.mobs.find_index_by_id(mount) else { break }
+        let under: Box = own_body(host, vi, 0.0)
+        b = Box { lo: [std.num.min(b.lo[0u64], under.lo[0u64]), b.lo[1u64], std.num.min(b.lo[2u64], under.lo[2u64])], hi: [std.num.max(b.hi[0u64], under.hi[0u64]), b.hi[1u64], std.num.max(b.hi[2u64], under.hi[2u64])] }
+        break
     }
-    let extra = (width + wide) * 0.5 + 0.8
-    std.f64.abs(mv.x[mi] - at.x) < extra && std.f64.abs(mv.z[mi] - at.z) < extra &&
-        at.y + tall > mv.y[mi] && at.y < mv.y[mi] + height
+    overlaps(Box { lo: [b.lo[0u64] - STRIKES_BEYOND, b.lo[1u64], b.lo[2u64] - STRIKES_BEYOND], hi: [b.hi[0u64] + STRIKES_BEYOND, b.hi[1u64], b.hi[2u64] + STRIKES_BEYOND] }, body_about(host, at))
 }
 
 priv fn rider_id(slots: [SessionSlot], host: WorldHost, id: i32) -> i32 {

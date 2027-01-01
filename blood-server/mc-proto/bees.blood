@@ -439,6 +439,24 @@ fn bee_after(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     host.mech.minds[mi].wings.bee = move m
     if turned { retell(mut slots, mut host, mi) }
     if host.mobs.mobs.view_of().lived[mi] % 20u32 == 0u32 && mob_tags(host, mi).contains("hive_pos") && !hive_is_good(host, mi) { forget_tag(mut host, mi, "hive_pos") }
+    nectar_drips(mut host, mi)
+}
+
+/// Nectar falls from a bee that has it until it has helped ten plants. Only clients see it, but the dice thrown are the game's.
+///
+/// @derived net/minecraft/world/entity/animal/Bee.tick
+/// @derived net/minecraft/world/entity/animal/Bee.spawnFluidParticle
+priv fn nectar_drips(mut host: WorldHost, mi: u64) {
+    if !has_tag(host, mi, "HasNectar") || tag_said(host, mi, "CropsGrownSincePollination") >= 10i64 { return }
+    let dice = mob_dice(host, mi)
+    if next_float(mut dice) < 0.05f32 {
+        let drops: i32 = 0
+        while drops < java_next_int(mut dice, 2) + 1 {
+            for _ in 0i32..2i32 { let _ = next_double(mut host.dice) }
+            drops += 1
+        }
+    }
+    keep_dice(mut host, mi, dice)
 }
 
 /// The bee in slot `mi` is gone from the world into its hive, and the hive knows its flower.

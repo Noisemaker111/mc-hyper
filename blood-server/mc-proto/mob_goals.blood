@@ -406,7 +406,7 @@ priv fn new_mind(id: i32, kind: u8, yaw: f32, x: f64, z: f64) -> Mind {
         slime: SlimeControl { yaw: 180.0f32 * yaw / std.f64.PI.to_f32() },
         swimming_look: mc_tick.mob_kind_name(kind) == "dolphin" || mc_tick.mob_kind_name(kind) == "axolotl" || mc_tick.mob_kind_name(kind) == "tadpole",
         id, head: yaw, body: yaw, steady: yaw, from_x: x, from_z: z,
-        eyes: row_number(mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 9u64)),
+        eyes: mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)),
         goals: goals_of(kind),
         lures: lures_of(kind),
         shunned: shunned_by(kind),
@@ -496,13 +496,14 @@ fn sighted_player(slots: [SessionSlot], si: u64) -> Option<Sighted> {
     let c = slots[si].conn
     if !slots[si].active || c.phase != ConnPhase.Play || c.dimension != DIM_OVERWORLD || c.game_mode == 3 || c.is_dead { return .None }
     // @derived net/minecraft/world/entity/LivingEntity.getVisibilityPercent
-    .Some(Sighted { id: c.entity_id, x: c.x, y: c.y, z: c.z, eyes: if c.sneaking { 1.27 } else { 1.62 }, plain: if c.sneaking { 0.8 } else { 1.0 } })
+    // @derived net/minecraft/world/entity/player/Player.getDefaultDimensions
+    .Some(Sighted { id: c.entity_id, x: c.x, y: c.y, z: c.z, eyes: if c.sleeping { 0.2f32.to_f64() } else if c.gliding || c.shown_pose == 3 { 0.4f32.to_f64() } else if c.sneaking { 1.27f32.to_f64() } else { 1.62f32.to_f64() }, plain: if c.sneaking { 0.8 } else { 1.0 } })
 }
 
 fn sighted_mob(host: WorldHost, mi: u64) -> Option<Sighted> {
     let mv = host.mobs.mobs.view_of()
     if mv.alive[mi] != mc_tick.MOB_LIVING { return .None }
-    .Some(Sighted { id: mv.id[mi], x: mv.x[mi], y: mv.y[mi], z: mv.z[mi], eyes: row_number(mc_world.entity_field(mc_tick.mob_kind_entity_type(mv.kind[mi]), 9u64)) })
+    .Some(Sighted { id: mv.id[mi], x: mv.x[mi], y: mv.y[mi], z: mv.z[mi], eyes: mc_world.kind_eyes(mc_tick.mob_kind_entity_type(mv.kind[mi])) * age_scale(host, mi) })
 }
 
 fn sighted_again(slots: [SessionSlot], host: WorldHost, id: i32) -> Option<Sighted> {
