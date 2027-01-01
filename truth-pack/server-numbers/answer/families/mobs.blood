@@ -425,8 +425,11 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         be_as_tagged(mut host, mi, move tags)
     }
     keep_dice(mut host, mi, JavaRandom.from_long(seed))
-    // A brain that does one of several things draws which by dice of its own, set as the creature's are: it is there from birth.
-    if has_brain(host, mi) { wake_mind(mut host, mi) }
+    // As `AskMobs.settle` and `AskMobs.dice` leave a mind: every sense looks on the next tick, and every choice has the same dice.
+    wake_mind(mut host, mi)
+    for i in 0u64..host.mech.minds[mi].brain.wakes.len() { host.mech.minds[mi].brain.wakes[i] = 1 }
+    for i in 0u64..host.mech.minds[mi].brain.nodes.len() { host.mech.minds[mi].brain.nodes[i].random = JavaRandom.from_long(seed) }
+    host.mech.sense_dice = JavaRandom.from_long(seed)
     if asks == "checkFallDamage" {
         host.mech.mob_exposure[mi].fallen = far
     }
@@ -604,7 +607,9 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             ""
         },
         "rideTick" => {
-            mob_ride_tick(mut slots, mut host, mi, ASKED_Y.to_f64())
+            let boat: i32 = asked_helper(mut host, "boat", 0.0, 0.0)
+            host.mech.riders.push((eid, boat))
+            mob_ride_tick(mut slots, mut host, mi)
             ""
         },
         "customServerAiStep" => {
