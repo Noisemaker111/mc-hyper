@@ -56,6 +56,11 @@ pub struct Goal {
     pub next_try: i64 = 0i64
     pub point: mc_world.BlockPos = mc_world.BlockPos { x: 0, y: 0, z: 0 }
     pub way: f64 = 0.0
+    /// Which way it goes round whom it shoots at.
+    pub right: bool = false
+    pub back: bool = false
+    /// Of a goal about a block: whether the mob is at it.
+    pub reached: bool = false
 }
 
 /// One mob's mind and the turning of its head.
@@ -63,6 +68,7 @@ pub struct Goal {
 /// @derived net/minecraft/world/entity/ai/control/LookControl
 pub struct Mind {
     pub brain: MobBrain = MobBrain {}
+    pub temper: Temper = Temper {}
     slime: SlimeControl = SlimeControl {}
     pub strike: i32 = 0
     pub fire_at: i32 = 0
@@ -112,7 +118,6 @@ pub struct Mind {
     pub max_pitch: f32 = HEAD_TILT
     pub max_yaw: f32 = HEAD_OFF_BODY
     pub neutral: bool = false
-    pub had_target: bool = false
     pub anger_sound_in: i32 = 0
     pub anger_sound: bool = false
     pub swell: i32 = 0
@@ -253,6 +258,8 @@ priv fn goals_of(kind: u8) -> Vec<Goal> {
             goals.push(Goal { sort: USE_ITEM, priority, level: second })
             continue
         }
+        let mine_of = land_goal(words[3])
+        if mine_of != 0u8 { goals.push(land_goal_made(name, words[3], mine_of, priority)); continue }
         let extra = approach_goal(words[3])
         if extra != 0u8 {
             let args = words[4].split(",")
@@ -436,6 +443,7 @@ priv fn new_mind(id: i32, kind: u8, yaw: f32, x: f64, z: f64) -> Mind {
 pub fn keep_one_goal(mut host: WorldHost, mi: u64, priority: i32, class: str) -> bool {
     let sort: u8 = match class {
         _ if slime_goal(class) != 0u8 => slime_goal(class),
+        _ if land_goal(class) != 0u8 => land_goal(class),
         "EatBlockGoal" => EAT_GRASS,
         "Silverfish$$SilverfishMergeWithStoneGoal" => SILVERFISH_MERGE,
         "UseItemGoal" => USE_ITEM,
@@ -646,7 +654,9 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             let goal: Goal = m.goals[at]
             if !goal.running { continue }
             let gives_way: bool = goal.sort != FLOAT && goal.sort != PANIC && goal.sort != AVOID && (hunts || goal.sort == LOOK_AROUND && walks)
-            let continues = if goal.sort >= SLIME_FLOAT && goal.sort <= SLIME_JUMP { slime_ready(slots, host, mi, m, mut goal) } else if goal.sort == EAT_GRASS { goal.left > 0 } else if goal.sort == SILVERFISH_MERGE { !goal.level && !walk_done(m.walk) } else if goal.sort == USE_ITEM { true } else if goal.sort >= MELEE {
+            let continues = if goal.sort >= LAND_FIRST && goal.sort <= LAND_LAST {
+                land_goes_on(slots, mut host, mi, mut m, mut goal, mut dice)
+            } else if goal.sort >= SLIME_FLOAT && goal.sort <= SLIME_JUMP { slime_ready(slots, host, mi, m, mut goal) } else if goal.sort == EAT_GRASS { goal.left > 0 } else if goal.sort == SILVERFISH_MERGE { !goal.level && !walk_done(m.walk) } else if goal.sort == USE_ITEM { true } else if goal.sort >= MELEE {
                 approaches(slots, mut host, mi, mut m, mut goal, mut dice)
             } else if goal.sort >= PATROL && goal.sort <= HOLD_GROUND {
                 can_raid(slots, mut host, mi, mut m, mut goal, mut dice)
@@ -678,6 +688,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
                 PANIC => takes_fright(mut host, mut m, goal, mut dice, mi),
                 AVOID => shies(slots, mut host, mut m, mut goal, mut dice, mi),
                 TEMPT | BREED | FOLLOW => seeks_company(slots, host, mut m, mut goal, mi),
+                _ if goal.sort >= LAND_FIRST && goal.sort <= LAND_LAST => land_begins(slots, mut host, mi, mut m, mut goal, mut dice),
                 _ if goal.sort >= MELEE => approaches(slots, mut host, mi, mut m, mut goal, mut dice),
                 _ => begins(slots, host, mut goal, mut dice, mi, m.eyes),
             }
@@ -692,6 +703,11 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
                 m.goals[other] = was
             }
             goal.running = true
+            if goal.sort >= LAND_FIRST && goal.sort <= LAND_LAST {
+                land_starts(slots, mut host, mi, mut m, mut goal, mut dice)
+                m.goals[at] = goal
+                continue
+            }
             if goal.sort == EAT_GRASS {
                 walk_stop(mut m.walk)
                 goal.left = 20
@@ -728,6 +744,13 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
     }
     for at in 0u64..m.goals.len() {
         if !m.goals[at].running || goal_has_no_tick(m.goals[at].sort) { continue }
+        if m.goals[at].sort >= LAND_FIRST && m.goals[at].sort <= LAND_LAST {
+            if !full && !land_every_tick(m.goals[at].sort) { continue }
+            let g = m.goals[at]
+            land_tick(slots, mut host, mi, mut m, mut g)
+            m.goals[at] = g
+            continue
+        }
         if m.goals[at].sort >= SLIME_FLOAT && m.goals[at].sort <= SLIME_JUMP {
             let g = m.goals[at]
             slime_intent(slots, mut host, mi, mut m, mut g, full)
@@ -791,6 +814,7 @@ priv fn goal_has_no_tick(sort: u8) -> bool {
 ///
 /// @derived net/minecraft/world/entity/ai/goal/Goal.getFlags
 fn goal_holds(sort: u8) -> u8 {
+    if sort >= LAND_FIRST && sort <= LAND_LAST { return land_holds(sort) }
     match sort {
         SLIME_FLOAT | SLIME_JUMP => MOVES | JUMPS,
         SLIME_ATTACK | SLIME_TURN => LOOKS,
@@ -818,6 +842,11 @@ fn goal_holds(sort: u8) -> u8 {
 /// @derived net/minecraft/world/entity/ai/goal/RandomStrollGoal.stop
 /// @derived net/minecraft/world/entity/ai/goal/TemptGoal.stop
 priv fn ends(mut host: WorldHost, mi: u64, mut m: Mind, mut goal: Goal) {
+    if goal.sort >= LAND_FIRST && goal.sort <= LAND_LAST {
+        goal.running = false
+        land_ends(mut host, mi, mut m, mut goal)
+        return
+    }
     if goal.sort == MELEE { show_attack(mut host, mi, mut m, false) }
     if goal.sort == MELEE || goal.sort == FOLLOW_OWNER || goal.sort == STALK || goal.sort == SWELL { walk_stop(mut m.walk) }
     if goal.sort == STALK && m.crouching { m.crouching = false; m.changed_crouch = true }
@@ -1102,7 +1131,8 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         }
         // One grazing does nothing else.
         // @derived net/minecraft/world/entity/animal/horse/AbstractHorse.isImmobile
-        let grazes: bool = m.grazing > 0 || m.standing > 0
+        let grazes: bool = m.grazing > 0 || m.standing > 0 || ravager_held(host, mi)
+        if m.temper.drawn >= 0 { m.temper.drawn += 1 }
         // LivingEntity.aiStep discards residual motion before the jump control acts.
         clamp_mob_velocity(mut host, mi)
         let early_anger: bool = m.neutral && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "enderman"
@@ -1112,9 +1142,13 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         if hunts { walk_stop(mut m.walk) }
         if grazes {
             m.walk.forward = 0.0f32
+            m.walk.sideways = 0.0f32
         } else {
             species_controls(slots, mut host, mut m, mi)
             walk_tick(host, mut m.walk, mi)
+            land_server_step(slots, mut host, mi, mut m)
+            // What is asked of the mob while its mind is out is asked of this.
+            host.mech.minds[mi] = Mind { id, target: m.target, temper: Temper { sprints: m.temper.sprints } }
             let name = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
             if name == "slime" || name == "magma_cube" { slime_control(mut host, mi, mut m, name == "magma_cube") }
             else if name == "guardian" || name == "elder_guardian" { guardian_control(mut host, mi, mut m) }

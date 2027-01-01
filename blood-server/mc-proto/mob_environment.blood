@@ -42,6 +42,12 @@ pub struct MobExposure {
     pub no_physics: bool = false
     /// Ticks a bee has spent in water (`Bee.underWaterTicks`); > 20 deals 1 drown damage.
     pub under_water_ticks: i32 = 0
+    /// Whether its last move ran into something at its side.
+    ///
+    /// @derived net/minecraft/world/entity/Entity.horizontalCollision
+    pub bumped: bool = false
+    /// How far it went sideways in its last move.
+    pub went: [f64; 2] = [0.0; 2]
 }
 
 /// Ticks of air a mob has.
@@ -276,6 +282,7 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
             continue
         }
 
+        sprint_dust(mut host, mi)
         let feet: u32 = mob_block(host, x, y + 0.001, z)
         e.was_in_powder_snow = e.in_powder_snow
         e.in_powder_snow = is_block(feet, "powder_snow")
@@ -364,6 +371,28 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         let after = host.mobs.mobs.view_of()
         if aged && after.hurt_cooldown[mi] > cooling && after.harm[mi] != DAMAGE_TYPE_IN_WALL { advance_injury(mut host, mi) }
     }
+}
+
+/// The dust one raises that runs, or a golem as it goes: nobody is told of it here, but it is thrown for.
+///
+/// @derived net/minecraft/world/entity/Entity.canSpawnSprintParticle
+/// @derived net/minecraft/world/entity/Entity.spawnSprintParticle
+/// @derived net/minecraft/world/entity/animal/IronGolem.canSpawnSprintParticle
+priv fn sprint_dust(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[mi] != mc_tick.MOB_LIVING { return }
+    let golem: bool = mc_tick.mob_kind_name(mv.kind[mi]) == "iron_golem"
+    if golem {
+        if mv.vx[mi] * mv.vx[mi] + mv.vz[mi] * mv.vz[mi] <= 2.5000003e-7f32.to_f64() || mob_roll(mut host, mi, 5) != 0 { return }
+    } else {
+        if mi >= host.mech.minds.len() || host.mech.minds[mi].id != mv.id[mi] || !host.mech.minds[mi].temper.sprints || host.mech.minds[mi].crouching { return }
+        if mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].lava_depth > 0.0 { return }
+    }
+    if mc_world.is_air_state(get_block_or_air(host, block_stood_on(host, mi, 0.2f32))) { return }
+    let dice = mob_dice(host, mi)
+    let _ = next_double(mut dice)
+    let _ = next_double(mut dice)
+    keep_dice(mut host, mi, dice)
 }
 
 /// The mob in slot `mi` went `went` up or down in this tick: what it has fallen adds up until it lands, onto ground as hard as

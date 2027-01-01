@@ -1,0 +1,478 @@
+/// The goals of the mobs that live on land, each whole: when it may begin, when it goes on, what it does as it begins, on every
+/// tick and as it ends. `mob_goals` runs them as it runs its own; what needs the players (a blow, a voice, a block broken) is
+/// left as a deed, done as soon as the minds have made up theirs (`land_deeds`).
+namespace mc_proto
+
+priv const LAND_FIRST: u8 = 150u8
+priv const NEAR_TARGET: u8 = 150u8
+priv const TO_VILLAGE: u8 = 151u8
+priv const NIGHT_VILLAGE: u8 = 152u8
+priv const FOX_VILLAGE: u8 = 153u8
+priv const FLOWER: u8 = 154u8
+priv const CAT_HUNT: u8 = 155u8
+priv const BOW: u8 = 156u8
+priv const CASTS: u8 = 157u8
+priv const SPELL_VEXES: u8 = 158u8
+priv const SPELL_FANGS: u8 = 159u8
+priv const SPELL_WOLOLO: u8 = 160u8
+priv const SPELL_MIRROR: u8 = 161u8
+priv const SPELL_BLIND: u8 = 162u8
+priv const STARED_DOWN: u8 = 163u8
+priv const PUTS_BLOCK: u8 = 164u8
+priv const TAKES_BLOCK: u8 = 165u8
+priv const FACE_DOWN: u8 = 166u8
+priv const STALKS: u8 = 167u8
+priv const POUNCES: u8 = 168u8
+priv const SHELTERS: u8 = 169u8
+priv const SLEEPS: u8 = 170u8
+priv const PICKS_BERRIES: u8 = 171u8
+priv const SEEKS_ITEMS: u8 = 172u8
+priv const PERCHES: u8 = 173u8
+priv const PANDA_SITS: u8 = 174u8
+priv const PANDA_LIES: u8 = 175u8
+priv const PANDA_SNEEZES: u8 = 176u8
+priv const PANDA_ROLLS: u8 = 177u8
+priv const SITS_ON: u8 = 178u8
+priv const LIES_ON_BED: u8 = 179u8
+priv const STAMPS_EGGS: u8 = 180u8
+priv const RAIDS_GARDEN: u8 = 181u8
+priv const TO_LAVA: u8 = 182u8
+priv const OPENS_DOOR: u8 = 183u8
+priv const BREAKS_DOOR: u8 = 184u8
+priv const LAND_LAST: u8 = 184u8
+
+/// What a land mob holds besides its goals: how it is set to look, the clocks of its kind and what it is about to do.
+///
+/// @derived net/minecraft/world/entity/PathfinderMob
+pub struct Temper {
+    /// @derived net/minecraft/world/entity/LivingEntity.setSprinting
+    pub sprints: bool = false
+    /// The bits of its own clients are told that are not saved: of a fox or a panda.
+    pub marks: u8 = 0u8
+    pub marks_told: u8 = 0u8
+    /// @derived net/minecraft/world/entity/animal/Fox.crouchAmount
+    pub crouch: f32 = 0.0f32
+    /// @derived net/minecraft/world/entity/animal/Fox.ticksSinceEaten
+    pub eaten_for: i32 = 0
+    /// @derived net/minecraft/world/entity/animal/Panda.getUnhappyCounter
+    pub unhappy: i32 = 0
+    /// @derived net/minecraft/world/entity/animal/Panda.getSneezeCounter
+    pub sneezed: i32 = 0
+    /// @derived net/minecraft/world/entity/animal/Panda.getEatCounter
+    pub eats: i32 = 0
+    /// @derived net/minecraft/world/entity/animal/Panda.rollCounter
+    pub rolled: i32 = 0
+    pub roll_way: [f64; 3] = [0.0; 3]
+    pub fed: bool = false
+    pub bit: bool = false
+    /// The sheep an evoker means to dye, by entity id.
+    pub wololo: i32 = 0
+    /// Ticks the bow has been drawn, -1 when it is not.
+    ///
+    /// @derived net/minecraft/world/entity/LivingEntity.getTicksUsingItem
+    pub drawn: i32 = -1
+    /// @derived net/minecraft/world/entity/monster/EnderMan.targetChangeTime
+    pub aimed_at: u32 = 0u32
+    /// @derived net/minecraft/world/entity/monster/EnderMan.hasBeenStaredAt
+    pub stared: bool = false
+    /// @derived net/minecraft/world/entity/monster/ZombifiedPiglin.ticksUntilNextAlert
+    pub alert_in: i32 = 0
+    pub deeds: Vec<Deed> = []
+}
+
+/// Something a goal does that others hear, see or feel.
+pub enum Deed {
+    /// A blow at whoever has this id, with the arm swung for it or not.
+    Strikes { whom: i32, swings: bool },
+    Says { sound: str, loud: f32, pitch: f32 },
+    Tells { event: u8 },
+    /// An enderman goes elsewhere: anywhere, or towards somebody.
+    Blinks { towards: i32 },
+    Casts { spell: u8 },
+    /// The synched byte or flag at `index` is now this.
+    Shows { index: u8, kind: i32, value: u8 },
+}
+
+priv fn land_goal(class: str) -> u8 {
+    match class {
+        "MoveTowardsTargetGoal" => NEAR_TARGET,
+        "OcelotAttackGoal" => CAT_HUNT,
+        "RangedBowAttackGoal" => BOW,
+        "EnderMan$$EndermanFreezeWhenLookedAt" => STARED_DOWN,
+        _ => 0u8,
+    }
+}
+
+/// The numbers a goal is made with that `goals_1211` has no column for.
+///
+/// @derived net/minecraft/world/entity/Mob.registerGoals
+priv fn land_goal_made(name: str, class: str, sort: u8, priority: i32) -> Goal {
+    let g = Goal { sort, priority }
+    match sort {
+        // @derived net/minecraft/world/entity/animal/IronGolem.registerGoals
+        NEAR_TARGET => { g.reach = 0.9; g.way = 32.0 },
+        // @derived net/minecraft/world/entity/monster/Illusioner.registerGoals
+        BOW => { g.reach = 0.5; g.interval_min = 20; g.way = 15.0; g.cooldown = -1; g.age = 0; g.left = -1 },
+        _ => {},
+    }
+    g
+}
+
+/// What one of these goals takes for itself.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.setFlags
+priv fn land_holds(sort: u8) -> u8 {
+    match sort {
+        NEAR_TARGET => MOVES,
+        CAT_HUNT | BOW => MOVES | LOOKS,
+        STARED_DOWN => MOVES | JUMPS,
+        _ => 0u8,
+    }
+}
+
+/// Whether the goal is at it on every tick and not every other.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.requiresUpdateEveryTick
+priv fn land_every_tick(sort: u8) -> bool {
+    match sort {
+        CAT_HUNT | BOW => true,
+        _ => false,
+    }
+}
+
+/// Whether the mob may start: what the game asks of each goal that is not running.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.canUse
+priv fn land_begins(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    match g.sort {
+        NEAR_TARGET => nears_target(slots, mut host, mi, mut m, mut g, mut dice),
+        // @derived net/minecraft/world/entity/ai/goal/OcelotAttackGoal.canUse
+        CAT_HUNT => {
+            g.seen = m.target
+            m.target != 0
+        },
+        // @derived net/minecraft/world/entity/ai/goal/RangedBowAttackGoal.canUse
+        BOW => m.target != 0 && !pursued(slots, host, mi, m) && holds_bow(mut host, mi),
+        STARED_DOWN => stared_down(slots, host, mi, m, mut g),
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/Goal.canContinueToUse
+priv fn land_goes_on(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    match g.sort {
+        // @derived net/minecraft/world/entity/ai/goal/MoveTowardsTargetGoal.canContinueToUse
+        NEAR_TARGET => {
+            if walk_done(m.walk) { return false }
+            let .Some(at) = sighted_again(slots, host, g.seen) else { return false }
+            far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < g.way * g.way
+        },
+        // @derived net/minecraft/world/entity/ai/goal/OcelotAttackGoal.canContinueToUse
+        CAT_HUNT => {
+            let .Some(at) = sighted_again(slots, host, g.seen) else { return false }
+            if far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) > 225.0 { return false }
+            if !walk_done(m.walk) { return true }
+            g.seen = m.target
+            m.target != 0
+        },
+        // @derived net/minecraft/world/entity/ai/goal/RangedBowAttackGoal.canContinueToUse
+        BOW => (m.target != 0 || !walk_done(m.walk)) && holds_bow(mut host, mi),
+        STARED_DOWN => stared_down(slots, host, mi, m, mut g),
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/Goal.start
+priv fn land_starts(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) {
+    match g.sort {
+        NEAR_TARGET => { let _ = walk_to(mut host, mut m.walk, mi, m.stroll_to, g.reach) },
+        // @derived net/minecraft/world/entity/ai/goal/RangedBowAttackGoal.start
+        BOW => show_attack(mut host, mi, mut m, true),
+        // @derived net/minecraft/world/entity/monster/EnderMan$EndermanFreezeWhenLookedAt.start
+        STARED_DOWN => walk_stop(mut m.walk),
+        _ => {},
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/Goal.stop
+priv fn land_ends(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    match g.sort {
+        NEAR_TARGET => g.seen = 0,
+        CAT_HUNT => { g.seen = 0; walk_stop(mut m.walk) },
+        // @derived net/minecraft/world/entity/ai/goal/RangedBowAttackGoal.stop
+        BOW => {
+            show_attack(mut host, mi, mut m, false)
+            g.age = 0
+            g.cooldown = -1
+            lowers_bow(mut m)
+        },
+        _ => {},
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/Goal.tick
+priv fn land_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    match g.sort {
+        CAT_HUNT => hunts_like_cat(slots, mut host, mi, mut m, mut g),
+        BOW => aims_bow(slots, mut host, mi, mut m, mut g),
+        // @derived net/minecraft/world/entity/monster/EnderMan$EndermanFreezeWhenLookedAt.tick
+        STARED_DOWN => if sighted_again(slots, host, g.seen) is .Some(at) { look_at(mut m, at.x, at.y + at.eyes, at.z, m.turn_rate, m.max_pitch) },
+        _ => {},
+    }
+}
+
+/// Whether the older pursuit pass holds the chase after this target: of a player, by a mob that hunts them by its target goals.
+priv fn pursued(slots: [SessionSlot], host: WorldHost, mi: u64, m: Mind) -> bool {
+    if host.mobs.mobs.view_of().hostile[mi] == 0u8 || !hunts_by_goals(m) { return false }
+    for slot in slots { if slot.active && slot.conn.entity_id == m.target { return true } }
+    false
+}
+
+/// Whether the sun is high enough for the game to call it day.
+///
+/// @derived net/minecraft/world/level/Level.isDay
+fn is_daytime(host: WorldHost) -> bool { overworld_sky_light_for_time(host.day_time) >= 12u8 && !host.thunders() }
+
+/// Whether open sky is over this block.
+///
+/// @derived net/minecraft/world/level/BlockAndTintGetter.canSeeSky
+priv fn sky_over(host: WorldHost, at: mc_world.BlockPos) -> bool { local_sky_light(host, at.x, at.y, at.z) >= 15 }
+
+/// @derived net/minecraft/world/entity/LivingEntity.playSound
+priv fn utters(mut m: Mind, sound: str) { m.temper.deeds.push(.Says { sound: sound.clone(), loud: 1.0f32, pitch: 1.0f32 }) }
+
+// ---- a golem goes up to whom it is after ----
+
+/// @derived net/minecraft/world/entity/ai/goal/MoveTowardsTargetGoal.canUse
+priv fn nears_target(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    if m.target == 0 { return false }
+    let .Some(at) = sighted_again(slots, host, m.target) else { return false }
+    g.seen = m.target
+    let here = brain_feet(host, mi)
+    if far_apart(here, [at.x, at.y, at.z]) > g.way * g.way { return false }
+    let .Some(who) = walker_of(mut host, mi) else { return false }
+    let .Some(to) = place_towards(mut host, mut dice, mi, who, 16, 7, false, .Some((at.x - here[0u64], at.z - here[2u64]))) else { return false }
+    m.stroll_to = to
+    true
+}
+
+// ---- cats and ocelots hunt ----
+
+/// @derived net/minecraft/world/entity/ai/goal/OcelotAttackGoal.tick
+priv fn hunts_like_cat(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    let .Some(at) = sighted_again(slots, host, g.seen) else { return }
+    look_at(mut m, at.x, at.y + at.eyes, at.z, 30.0f32, 30.0f32)
+    let wide: f32 = (mob_width(host.mobs.mobs.view_of().kind[mi]) * age_scale(host, mi)).to_f32()
+    let close: f64 = (wide * 2.0f32 * wide * 2.0f32).to_f64()
+    let far: f64 = far_apart(brain_feet(host, mi), [at.x, at.y, at.z])
+    let pace: f64 = if far > close && far < 16.0 { 1.33 } else if far < 225.0 { 0.6 } else { 0.8 }
+    let _ = walk_to(mut host, mut m.walk, mi, [at.x, at.y, at.z], pace)
+    g.cooldown = std.num.max(g.cooldown - 1, 0)
+    if far > close || g.cooldown > 0 { return }
+    g.cooldown = 20
+    m.temper.deeds.push(.Strikes { whom: at.id, swings: false })
+}
+
+/// How a cat or an ocelot holds itself by the pace it goes at: low when it creeps, stretched when it runs.
+///
+/// @derived net/minecraft/world/entity/animal/Cat.customServerAiStep
+/// @derived net/minecraft/world/entity/animal/Ocelot.customServerAiStep
+priv fn cat_gait(mut m: Mind) {
+    let goes: bool = m.walk.op == MOVE_TO
+    let low: bool = goes && m.walk.pace == 0.6
+    let fast: bool = goes && m.walk.pace == 1.33
+    if m.crouching != low {
+        m.crouching = low
+        m.changed_crouch = true
+    }
+    m.temper.sprints = fast
+}
+
+// ---- those who shoot a bow ----
+
+/// @derived net/minecraft/world/entity/LivingEntity.isHolding
+priv fn holds_bow(mut host: WorldHost, mi: u64) -> bool {
+    let bow: i32 = item_id_1211("bow") ?? -1
+    let tags = mob_tags(host, mi)
+    for hand in 0u64..2u64 {
+        let held = read_slot(mob_gear_in(tags, hand), mut host.books)
+        if !held.is_empty() && held.item_id == bow { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.stopUsingItem
+priv fn lowers_bow(mut m: Mind) {
+    if m.temper.drawn < 0 { return }
+    m.temper.drawn = -1
+    m.temper.deeds.push(.Shows { index: 8u8, kind: 0, value: 0u8 })
+}
+
+/// The whole body turns to somebody, by so much at the most.
+///
+/// @derived net/minecraft/world/entity/Mob.lookAt
+priv fn faces(mut host: WorldHost, mi: u64, m: Mind, at: Sighted, turn: f32, tilt: f32) {
+    let mv = host.mobs.mobs.view_of_mut()
+    let (dx, dy, dz): (f64, f64, f64) = (at.x - mv.x[mi], at.y + at.eyes - (mv.y[mi] + m.eyes), at.z - mv.z[mi])
+    let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
+    let yaw: f32 = (game_atan2(dz, dx) * 57.2957763671875).to_f32() - 90.0f32
+    let pitch: f32 = (0.0 - game_atan2(dy, flat) * 57.2957763671875).to_f32()
+    mv.pitch[mi] = turned_towards(mv.pitch[mi], pitch, tilt)
+    mv.yaw[mi] = turned_towards(mv.yaw[mi], yaw, turn)
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/RangedBowAttackGoal.tick
+priv fn aims_bow(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    if m.target == 0 { return }
+    let .Some(at) = sighted_again(slots, host, m.target) else { return }
+    let to: [f64; 3] = [at.x, at.y, at.z]
+    let far: f64 = far_apart(brain_feet(host, mi), to)
+    let sees: bool = aim_sees(host, mi, m.eyes, at)
+    // `age` is how long it has seen them, or, below nothing, how long it has not.
+    if sees != (g.age > 0) { g.age = 0 }
+    g.age += if sees { 1 } else { -1 }
+    let reach: f32 = g.way.to_f32() * g.way.to_f32()
+    if far <= reach.to_f64() && g.age >= 20 {
+        walk_stop(mut m.walk)
+        g.left += 1
+    } else {
+        let _ = walk_to(mut host, mut m.walk, mi, to, g.reach)
+        g.left = -1
+    }
+    if g.left >= 20 {
+        let dice = mob_dice(host, mi)
+        if next_float(mut dice).to_f64() < 0.3 { g.right = !g.right }
+        if next_float(mut dice).to_f64() < 0.3 { g.back = !g.back }
+        keep_dice(mut host, mi, dice)
+        g.left = 0
+    }
+    if g.left > -1 {
+        if far > (reach * 0.75f32).to_f64() { g.back = false } else if far < (reach * 0.25f32).to_f64() { g.back = true }
+        // @derived net/minecraft/world/entity/ai/control/MoveControl.strafe
+        m.walk.op = MOVE_STRAFE
+        m.walk.ahead = if g.back { -0.5f32 } else { 0.5f32 }
+        m.walk.aside = if g.right { 0.5f32 } else { -0.5f32 }
+        m.walk.pace = 0.25
+        if host.mobs.find_index_by_id(mob_vehicle(host, m.id)) is .Some(mount) { faces(mut host, mount, m, at, 30.0f32, 30.0f32) }
+        faces(mut host, mi, m, at, 30.0f32, 30.0f32)
+    } else {
+        look_at(mut m, at.x, at.y + at.eyes, at.z, 30.0f32, 30.0f32)
+    }
+    if m.temper.drawn >= 0 {
+        if !sees && g.age < -60 {
+            lowers_bow(mut m)
+        } else if sees && m.temper.drawn >= 20 {
+            let drawn: f32 = m.temper.drawn.to_f32() / 20.0f32
+            lowers_bow(mut m)
+            m.fire_at = at.id
+            // @derived net/minecraft/world/item/BowItem.getPowerForTime
+            m.fire_power = std.f32.min((drawn * drawn + drawn * 2.0f32) / 3.0f32, 1.0f32)
+            g.cooldown = g.interval_min
+        }
+        return
+    }
+    g.cooldown -= 1
+    if g.cooldown <= 0 && g.age >= -60 {
+        m.temper.drawn = 0
+        let off: bool = (read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books)).item_id != (item_id_1211("bow") ?? -1)
+        m.temper.deeds.push(.Shows { index: 8u8, kind: 0, value: if off { 3u8 } else { 1u8 } })
+    }
+}
+
+// ---- endermen ----
+
+/// Whether the player looks an enderman in the eye, with nothing in the way and no pumpkin on.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.isLookingAtMe
+priv fn stares_at(host: WorldHost, conn: ConnState, mi: u64, eyes: f64) -> bool {
+    let worn = conn.armor[0u64]
+    if !worn.is_empty() && item_name_1211(worn.item_id) == "carved_pumpkin" { return false }
+    let mv = host.mobs.mobs.view_of()
+    let tall: f64 = if conn.sneaking { 1.27 } else { 1.62 }
+    // @derived net/minecraft/world/entity/Entity.calculateViewVector
+    let pitch: f32 = conn.pitch * 0.017453292f32
+    let yaw: f32 = (0.0f32 - conn.yaw) * 0.017453292f32
+    let look: [f64; 3] = [(game_sin(yaw) * game_cos(pitch)).to_f64(), (0.0f32 - game_sin(pitch)).to_f64(), (game_cos(yaw) * game_cos(pitch)).to_f64()]
+    let size: f64 = std.f64.sqrt(look[0u64] * look[0u64] + look[1u64] * look[1u64] + look[2u64] * look[2u64])
+    let to: [f64; 3] = [mv.x[mi] - conn.x, mv.y[mi] + eyes - (conn.y + tall), mv.z[mi] - conn.z]
+    let far: f64 = std.f64.sqrt(to[0u64] * to[0u64] + to[1u64] * to[1u64] + to[2u64] * to[2u64])
+    let along: f64 = (look[0u64] * to[0u64] + look[1u64] * to[1u64] + look[2u64] * to[2u64]) / (size * far)
+    along > 1.0 - 0.025 / far && clear_between(host, [conn.x, conn.y + tall, conn.z], [mv.x[mi], mv.y[mi] + eyes, mv.z[mi]])
+}
+
+/// @derived net/minecraft/world/entity/monster/EnderMan$EndermanFreezeWhenLookedAt.canUse
+priv fn stared_down(slots: [SessionSlot], host: WorldHost, mi: u64, m: Mind, mut g: Goal) -> bool {
+    if m.target == 0 { return false }
+    for s in slots {
+        if !s.active || s.conn.entity_id != m.target { continue }
+        g.seen = m.target
+        return far_apart([s.conn.x, s.conn.y, s.conn.z], brain_feet(host, mi)) <= 256.0 && stares_at(host, s.conn, mi, m.eyes)
+    }
+    false
+}
+
+// ---- what its mood does to its pace ----
+
+/// What changes how fast a mob goes for the moment and is never saved.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.setSprinting
+/// @derived net/minecraft/world/entity/monster/EnderMan.setTarget
+/// @derived net/minecraft/world/entity/monster/ZombifiedPiglin.customServerAiStep
+fn mood_change(host: WorldHost, mi: u64) -> Option<AttributeChange> {
+    let mv = host.mobs.mobs.view_of()
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != mv.id[mi] { return .None }
+    if host.mech.minds[mi].temper.sprints { return .Some(AttributeChange { attribute: ATTR_MOVEMENT_SPEED, id: "minecraft:sprinting", amount: 0.3f32.to_f64(), operation: 2u8 }) }
+    match mc_tick.mob_kind_name(mv.kind[mi]) {
+        "enderman" => if host.mech.minds[mi].target != 0 { return .Some(AttributeChange { attribute: ATTR_MOVEMENT_SPEED, id: "minecraft:attacking", amount: 0.15f32.to_f64(), operation: 0u8 }) },
+        "zombified_piglin" => if mv.age[mi] >= 0 && tag_said(host, mi, "AngerTime") > 0i64 { return .Some(AttributeChange { attribute: ATTR_MOVEMENT_SPEED, id: "minecraft:attacking", amount: 0.05, operation: 0u8 }) },
+        _ => {},
+    }
+    .None
+}
+
+// ---- the kind's own step, between the navigation and the legs ----
+
+/// @derived net/minecraft/world/entity/Mob.customServerAiStep
+priv fn land_server_step(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
+        "cat" | "ocelot" => cat_gait(mut m),
+        _ => {},
+    }
+}
+
+// ---- deeds ----
+
+/// The mob in slot `mi` strikes whoever has this id.
+///
+/// @derived net/minecraft/world/entity/Mob.doHurtTarget
+fn land_strikes(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, whom: i32, swings: bool) {
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    if swings { mob_swings(mut slots, mi, eid) }
+    if host.mobs.find_index_by_id(whom) is .Some(ti) {
+        let _ = mob_hurts(mut slots, mut host, mi, ti)
+    } else if slot_of(slots, whom) is .Some(si) {
+        let _ = strike_player(mut slots, mut host, mi, si)
+    }
+}
+
+/// Does what the mind of the mob in slot `mi` left to be done among the players, in the order it was thought of.
+///
+/// @derived net/minecraft/world/entity/Mob.serverAiStep
+fn land_deeds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let deeds = std.mem.replace(mut host.mech.minds[mi].temper.deeds, [])
+    for deed in deeds.view_of() {
+        if host.mobs.mobs.view_of().alive[mi] != mc_tick.MOB_LIVING { return }
+        let mv = host.mobs.mobs.view_of()
+        let (eid, kind, x, y, z): (i32, u8, f64, f64, f64) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+        match deed {
+            .Strikes { whom, swings } => land_strikes(mut slots, mut host, mi, whom, swings),
+            .Says { sound, loud, pitch } => if mv.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
+                play_named_on(mut slots, DIM_OVERWORLD, eid, sound, mob_sound_source(kind), x, y, z, loud, pitch, 0)
+            },
+            .Tells { event } => send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(eid, event).view_of()),
+            .Blinks { towards } => { let _ = enderman_jumps(mut slots, mut host, mi) },
+            .Casts { spell } => {},
+            .Shows { index, kind: wire, value } => show_animal(mut slots, host, mi, index, wire, value),
+        }
+    }
+}

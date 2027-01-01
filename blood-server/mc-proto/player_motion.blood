@@ -6,14 +6,22 @@ namespace mc_proto
 /// @derived net/minecraft/world/entity/player/Player.DEFAULT_BASE_GRAVITY
 priv const PLAYER_GRAVITY: f64 = 0.08
 
-/// Knocks a player away: `dx`, `dz` point from whoever struck to the player.
+/// How little of a knock a player takes, by what they wear.
 ///
-/// @derived net/minecraft/world/entity/LivingEntity.knockback
-pub fn shove(mut conn: ConnState, strength: f64, dx: f64, dz: f64) {
+/// @derived net/minecraft/world/entity/LivingEntity.getAttributeValue
+fn steadiness(conn: ConnState) -> f64 {
     let steady: f64 = 0.0
     for piece in conn.armor.view_of() {
         if !piece.is_empty() && item_name_1211(piece.item_id).starts_with("netherite_") { steady += 0.1 }
     }
+    steady
+}
+
+/// Knocks a player away: `dx`, `dz` point from whoever struck to the player.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.knockback
+pub fn shove(mut conn: ConnState, strength: f64, dx: f64, dz: f64) {
+    let steady: f64 = steadiness(conn)
     let hard: f64 = strength * (1.0 - steady)
     let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
     if hard <= 0.0 || flat < 0.0001 { return }

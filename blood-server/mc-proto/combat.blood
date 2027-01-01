@@ -659,7 +659,7 @@ pub fn strike_from_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             }
         } else if mkind == mc_tick.MOB_KIND_SKELETON {
             let shot: f32 = scaled_damage(host.rules.difficulty, 2.0f32)
-            mob_strikes(mut slots, best_si, host, mi, shot, DAMAGE_TYPE_ARROW)
+            mob_strikes(mut slots, best_si, mut host, mi, shot, DAMAGE_TYPE_ARROW)
             let mobs = host.mobs.mobs.view_of_mut()
             mobs.attack_cooldown[mi] = 40u8
         } else {
@@ -674,29 +674,49 @@ pub fn strike_from_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 priv fn strike_player_in_reach(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, best_si: u64) {
     let meid = host.mobs.mobs.view_of().id[mi]
     mob_swings(mut slots, mi, meid)
-    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "fox" {
-        blow_sound(mut slots, host, mi, "entity.fox.bite", 1.0f32, 1.0f32)
-    }
+    let _ = strike_player(mut slots, mut host, mi, best_si)
+    fox_snaps(mut slots, host, mi)
+}
+
+/// A fox's snap is heard once it has bitten.
+///
+/// @derived net/minecraft/world/entity/animal/Fox$FoxMeleeAttackGoal.checkAndPerformAttack
+fn fox_snaps(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
+    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "fox" { blow_sound(mut slots, host, mi, "entity.fox.bite", 1.0f32, 1.0f32) }
+}
+
+/// The blow itself, whether or not the arm was swung for it; says whether it hurt.
+///
+/// @derived net/minecraft/world/entity/Mob.doHurtTarget
+fn strike_player(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, best_si: u64) -> bool {
+    let meid = host.mobs.mobs.view_of().id[mi]
     mob_winds_up(mut slots, mut host, mi)
+    let golem: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "iron_golem"
     let blow: f32 = mob_rolled_blow(mut host, mi, [see_player(slots[best_si].conn, mut host)])
+    let hurt: bool = false
     if blow > 0.0f32 {
         let own: i32 = slots[best_si].conn.entity_id
         let weapon: ItemStack = weapon_behind(slots, mut host, meid, meid)
         let b = Landed { victim: own, by: meid, direct: meid, source: DAMAGE_TYPE_MOB_ATTACK, dim: DIM_OVERWORLD }
         slots[best_si].conn.pierced = armor_pierced(slots, mut host, weapon, b)
         let had: f32 = slots[best_si].conn.health + slots[best_si].conn.absorption
-        mob_strikes(mut slots, best_si, host, mi, scaled_damage(host.rules.difficulty, blow), DAMAGE_TYPE_MOB_ATTACK)
+        mob_strikes(mut slots, best_si, mut host, mi, scaled_damage(host.rules.difficulty, blow), DAMAGE_TYPE_MOB_ATTACK)
         slots[best_si].conn.pierced = UNPIERCED
-        if slots[best_si].conn.health + slots[best_si].conn.absorption < had {
+        hurt = slots[best_si].conn.health + slots[best_si].conn.absorption < had
+        if hurt {
             let harder: f32 = shoved_by(slots, mut host, weapon, b)
             if harder > 0.0f32 {
                 let yaw: f64 = host.mobs.mobs.view_of().yaw[mi].to_f64() * 0.017453292519943295
                 shove(mut slots[best_si].conn, 0.5 * harder.to_f64(), 0.0 - std.f64.sin(yaw), std.f64.cos(yaw))
             }
+            // @derived net/minecraft/world/entity/animal/IronGolem.doHurtTarget
+            if golem { slots[best_si].conn.speed[1u64] += 0.4f32.to_f64() * (1.0 - steadiness(slots[best_si].conn)) }
             blow_follows(mut slots, mut host, b, weapon)
             mob_landed(mut slots, mut host, mi)
         }
     }
+    if golem { golem_clangs(mut slots, host, mi) }
+    hurt
 }
 
 /// The creeper in slot `mi` is gone with its own blast.
@@ -712,9 +732,14 @@ fn creeper_bursts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
 /// The mob in slot `mi` hits a player, whose shield may stop it.
 ///
 /// @derived net/minecraft/world/entity/Mob.doHurtTarget
-priv fn mob_strikes(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, mi: u64, damage: f32, kind: i32) {
+priv fn mob_strikes(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, mi: u64, damage: f32, kind: i32) {
     let mv = host.mobs.mobs.view_of()
-    if shield_stops(mut slots, si, mv.x[mi], mv.z[mi], damage, kind != DAMAGE_TYPE_ARROW, kind, mv.id[mi], host.books) { return }
+    // A ravager a shield holds off does not draw the one behind it, but reels or throws them.
+    let ravages: bool = kind != DAMAGE_TYPE_ARROW && mc_tick.mob_kind_name(mv.kind[mi]) == "ravager"
+    if shield_stops(mut slots, si, mv.x[mi], mv.z[mi], damage, kind != DAMAGE_TYPE_ARROW && !ravages, kind, mv.id[mi], host.books) {
+        if ravages { ravager_blocked(mut slots, mut host, mi, si) }
+        return
+    }
     let name: str = mc_tick.mob_kind_name(mv.kind[mi])
     let how: str = if kind == DAMAGE_TYPE_ARROW { "was shot by" } else { "was slain by" }
     slots[si].conn.striker = name.clone()

@@ -41,6 +41,21 @@ pub struct Walk {
     pub phantom_has_anchor: bool = false
     pub phantom_target: [f64; 3] = [0.0; 3]
     pub phantom_has_target: bool = true
+    /// Which way it is to go without turning, and how hard it still goes sideways.
+    ///
+    /// @derived net/minecraft/world/entity/ai/control/MoveControl.strafe
+    pub ahead: f32 = 0.0f32
+    pub aside: f32 = 0.0f32
+    pub sideways: f32 = 0.0f32
+    /// The speed it was last given.
+    pub gait: f32 = 0.0f32
+    /// Whether its legs are put forward by `ahead` and not by its speed.
+    pub strafes: bool = false
+    /// The spot a climber makes for once its path is walked.
+    ///
+    /// @derived net/minecraft/world/entity/ai/navigation/WallClimberNavigation.pathToPosition
+    pub climbs: bool = false
+    pub climb_to: [i32; 3] = [0; 3]
 }
 
 /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.isDone
@@ -344,6 +359,11 @@ pub fn walk_within(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace
     let x: i32 = floor_f64_i32(to[0u64])
     let y: i32 = floor_f64_i32(to[1u64])
     let z: i32 = floor_f64_i32(to[2u64])
+    // @derived net/minecraft/world/entity/ai/navigation/WallClimberNavigation.createPath
+    if climbs_walls(mname) {
+        w.climbs = true
+        w.climb_to = [x, y, z]
+    }
     if !who.swims && !flying && walk_block(host, x, y, z) == mc_world.AIR_STATE {
         let under: i32 = y - 1
         while under > who.lowest && walk_block(host, x, under, z) == mc_world.AIR_STATE { under -= 1 }
@@ -427,7 +447,10 @@ priv fn node_point(node: mc_rules.BlockPos, width: f32) -> [f64; 3] {
 /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.followThePath
 pub fn walk_tick(host: WorldHost, mut w: Walk, mi: u64) {
     w.ticks += 1
-    if walk_done(w) { return }
+    if walk_done(w) {
+        if w.climbs { climb_on(host, mut w, mi) }
+        return
+    }
     let mv = host.mobs.mobs.view_of()
     let (x, y, z, kind, eid_m): (f64, f64, f64, u8, i32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi], mv.id[mi])
     let grounded: bool = mv.on_ground[mi] != 0u8
@@ -644,6 +667,10 @@ pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
         return false
     }
     w.up = 0.0f32
+    w.strafes = false
+    // What it was given to go sideways by wears off a little every tick.
+    // @derived net/minecraft/world/entity/LivingEntity.aiStep
+    w.sideways *= 0.98f32
     // @derived net/minecraft/world/entity/monster/Drowned$DrownedMoveControl.tick
     if mob_name == "drowned" && !grounded {
         let sink = host.mobs.mobs.view_of_mut()
@@ -672,11 +699,12 @@ pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
         return false
     }
     if w.op == MOVE_STRAFE {
-        w.op = MOVE_WAITS
+        strafes(host, mut w, mi, speed)
         return false
     }
     if w.op == MOVE_JUMPS {
         w.forward = speed
+        w.gait = speed
         if grounded { w.op = MOVE_WAITS }
         return false
     }
@@ -702,12 +730,15 @@ pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
         return false
     }
     w.forward = speed
+    w.gait = speed
     let (bx, by, bz): (i32, i32, i32) = (floor_f64_i32(x), floor_f64_i32(y), floor_f64_i32(z))
     let state: u32 = walk_block(host, bx, by, bz)
     let top: f64 = -1.0
     for b in walk_boxes(state).view_of() { top = std.f64.max(top, b.hi[1u64]) }
     let name: str = mc_world.state_name(state)
-    let climbs: bool = dy > 0.6 && dx * dx + dz * dz < std.num.max(1.0, mob_width(kind))
+    // @derived net/minecraft/world/entity/LivingEntity.maxUpStep
+    let steps: f64 = mc_world.kind_attribute(mc_tick.mob_kind_entity_type(kind), ATTR_STEP_HEIGHT) ?? 0.6
+    let climbs: bool = dy > steps && dx * dx + dz * dz < std.num.max(1.0, mob_width(kind) * age_scale(host, mi))
     if climbs || top >= 0.0 && y < top + by.to_f64() && !name.ends_with("_door") && !name.ends_with("_fence") {
         w.op = MOVE_JUMPS
         return true
@@ -723,8 +754,66 @@ pub fn walk_push(host: WorldHost, mi: u64) -> Option<([f64; 3], f32)> {
     if mi >= host.mech.minds.len() || host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { return .None }
     let forward: f32 = host.mech.minds[mi].walk.forward
     let up: f32 = host.mech.minds[mi].walk.up
+    let side: f32 = host.mech.minds[mi].walk.sideways
+    if side != 0.0f32 {
+        // Sideways as well as forward, at the speed it was last given.
+        let w = host.mech.minds[mi].walk
+        let yaw: f32 = host.mobs.mobs.view_of().yaw[mi] * (std.f64.PI.to_f32() / 180.0f32)
+        let (sin, cos): (f64, f64) = (std.f32.to_f64(game_sin(yaw)), std.f32.to_f64(game_cos(yaw)))
+        let (right, front): (f64, f64) = ((side * 0.98f32).to_f64(), ((if w.strafes { w.ahead } else { forward }) * 0.98f32).to_f64())
+        return .Some(([right * cos - front * sin, 0.0, front * cos + right * sin], w.gait))
+    }
     if forward == 0.0f32 && up == 0.0f32 { return .None }
     let turn: f32 = host.mobs.mobs.view_of().yaw[mi] * (std.f64.PI.to_f32() / 180.0f32)
     let ahead: f64 = (forward * 0.98f32).to_f64()
     .Some(([0.0 - ahead * std.f32.to_f64(game_sin(turn)), up.to_f64(), ahead * std.f32.to_f64(game_cos(turn))], std.f32.abs(forward)))
+}
+
+/// Whether the kind goes up walls.
+///
+/// @derived net/minecraft/world/entity/monster/Spider.createNavigation
+priv fn climbs_walls(name: str) -> bool { name == "spider" || name == "cave_spider" }
+
+/// A climber whose path is walked still goes straight for the corner of the block it was sent to, until it is over or under it.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/WallClimberNavigation.tick
+priv fn climb_on(host: WorldHost, mut w: Walk, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let wide: f64 = (mob_width(mv.kind[mi]) * age_scale(host, mi)).to_f32().to_f64()
+    let here: [f64; 3] = [mv.x[mi], mv.y[mi], mv.z[mi]]
+    let (x, y, z): (f64, f64, f64) = (w.climb_to[0u64].to_f64(), w.climb_to[1u64].to_f64(), w.climb_to[2u64].to_f64())
+    let level: f64 = std.f64.floor(here[1u64])
+    let there: bool = far_apart(here, [x + 0.5, y + 0.5, z + 0.5]) < wide * wide
+    let over: bool = here[1u64] > y && far_apart(here, [x + 0.5, level + 0.5, z + 0.5]) < wide * wide
+    if there || over {
+        w.climbs = false
+        return
+    }
+    w.wanted = [x, y, z]
+    if w.op != MOVE_JUMPS { w.op = MOVE_TO }
+}
+
+/// It goes as it was told to without turning, unless that is off the ground it could walk on: then straight on.
+///
+/// @derived net/minecraft/world/entity/ai/control/MoveControl.tick
+/// @derived net/minecraft/world/entity/ai/control/MoveControl.isWalkable
+priv fn strafes(host: WorldHost, mut w: Walk, mi: u64, speed: f32) {
+    let mv = host.mobs.mobs.view_of()
+    let size: f32 = std.f64.sqrt((w.ahead * w.ahead + w.aside * w.aside).to_f64()).to_f32()
+    let part: f32 = speed / std.f32.max(size, 1.0f32)
+    let (front, right): (f32, f32) = (w.ahead * part, w.aside * part)
+    let yaw: f32 = mv.yaw[mi] * (std.f64.PI.to_f32() / 180.0f32)
+    let (sin, cos): (f32, f32) = (game_sin(yaw), game_cos(yaw))
+    let dx: f32 = front * cos - right * sin
+    let dz: f32 = right * cos + front * sin
+    let ground: u8 = mc_rules.path_kind_at(host, DIM_OVERWORLD, floor_f64_i32(mv.x[mi] + dx.to_f64()), floor_f64_i32(mv.y[mi]), floor_f64_i32(mv.z[mi] + dz.to_f64()), mc_world.CHUNK_MIN_Y)
+    if ground != mc_rules.PATH_WALKABLE {
+        w.ahead = 1.0f32
+        w.aside = 0.0f32
+    }
+    w.strafes = true
+    w.forward = speed
+    w.gait = speed
+    w.sideways = w.aside
+    w.op = MOVE_WAITS
 }

@@ -20,22 +20,16 @@ priv const OFF_GROUND_GRIP: f64 = 0.019999999552965164
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.getSpeed
 fn walking_speed(mut host: WorldHost, mi: u64) -> f64 {
+    // What changes from tick to tick is not kept.
+    if mob_frost(host, mi) != 0.0 || mood_change(host, mi).is_some() { return mob_attribute(mut host, mi, ATTR_MOVEMENT_SPEED) }
     if host.mobs.mobs.view_of().own_speed[mi] == 0.0f32 {
         let own: f64 = own_walking_speed(host, mi)
         let slow = host.mobs.mobs.view_of_mut()
         slow.own_speed[mi] = own.to_f32()
     }
     let mv = host.mobs.mobs.view_of()
-    let base: f64 = if mv.speed_scale[mi] != 1.0f32 {
-        mob_attribute(mut host, mi, ATTR_MOVEMENT_SPEED)
-    } else {
-        mv.own_speed[mi].to_f64() * mv.speed_scale[mi].to_f64()
-    }
-    // @derived net/minecraft/world/entity/monster/ZombifiedPiglin.SPEED_MODIFIER_ATTACKING
-    if mc_tick.mob_kind_name(mv.kind[mi]) == "zombified_piglin" && mv.age[mi] >= 0 && mob_target(host, mi) != 0 {
-        return base + 0.05
-    }
-    base
+    if mv.speed_scale[mi] != 1.0f32 { return mob_attribute(mut host, mi, ATTR_MOVEMENT_SPEED) }
+    mv.own_speed[mi].to_f64() * mv.speed_scale[mi].to_f64()
 }
 
 /// The pace a mob settles at on plain ground, in blocks a tick, going `pace` times its own speed.
@@ -377,6 +371,8 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
         // Entity.checkFallDamage runs after each move. Leave impacts for
         // mob_comes_down but never count this displacement a second time.
         host.mech.mob_exposure[mi].last_y = ny
+        host.mech.mob_exposure[mi].went = [got[0u64], got[2u64]]
+        host.mech.mob_exposure[mi].bumped = bumped
         if lands {
             // A landing ends this fall before the next jump can start.
             host.mech.mob_exposure[mi].landed_distance = host.mech.mob_exposure[mi].fallen
@@ -758,6 +754,7 @@ priv fn after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         "dolphin" => dolphin_after_travel(mut slots, mut host, mi),
         "vex" => vex_after_travel(mut host, mi),
         "strider" => strider_after_travel(mut host, mi),
+        "ravager" => ravager_after_travel(mut slots, mut host, mi),
         _ => {},
     }
 }
