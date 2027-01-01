@@ -729,12 +729,23 @@ fn wing_commands(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind
     }
 }
 
+/// The mob in slot `mi` has a mind of its own from here on, if it had none yet: one told to do nothing still beats its wings.
+///
+/// @derived net/minecraft/world/entity/Mob.Mob
+fn mind_made(mut host: WorldHost, mi: u64) {
+    while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+    let mv = host.mobs.mobs.view_of()
+    if host.mech.minds[mi].id == mv.id[mi] { return }
+    let fresh: Mind = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
+    if mc_tick.mob_kind_name(mv.kind[mi]) == "bee" { fresh.wings.bee = new_bee(host, mi) }
+    host.mech.minds[mi] = move fresh
+}
+
 /// What a flyer still does after it has moved.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.aiStep
 fn after_flight(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: str) {
-    let mv = host.mobs.mobs.view_of()
-    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != mv.id[mi] { return }
+    mind_made(mut host, mi)
     match name {
         "bee" => bee_after(mut slots, mut host, mi),
         "parrot" => parrot_after(mut host, mi),
