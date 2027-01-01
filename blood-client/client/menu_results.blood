@@ -1,0 +1,149 @@
+/// What a menu's own screen works out before the server answers: a result taken uses up what it was made of, and a
+/// trader's offer is filled and weighed here as well as there.
+namespace voxel_client
+
+priv const ITEM_ID_BUCKET: i32 = 908
+priv const ITEM_ID_GLASS_BOTTLE: i32 = 999
+
+/// What is left of something crafted with, by name.
+/// @derived net/minecraft/world/item/Item.getCraftingRemainingItem
+priv fn left_of(name: str) -> i32 {
+    if name == "water_bucket" || name == "lava_bucket" || name == "milk_bucket" { return ITEM_ID_BUCKET }
+    if name == "honey_bottle" || name == "dragon_breath" { return ITEM_ID_GLASS_BOTTLE }
+    0
+}
+
+/// One of everything in the grid, from cell 1 on, goes into what was taken. What is left behind stays in its cell when
+/// that is free; where it is not, the server says where it went.
+/// @derived net/minecraft/world/inventory/ResultSlot.onTake
+priv fn use_up_grid(mut cells: Vec<ContainerSlotItem>, grid: u64) {
+    for i in 1u64..grid + 1u64 {
+        if i >= cells.len() || cells[i].is_empty() { continue }
+        let left = left_of(item_name_of(cells[i]))
+        let fewer = cells[i]
+        fewer.count -= 1
+        cells[i] = if fewer.count > 0 { fewer } else if left > 0 { ContainerSlotItem { item_id: left, count: 1, enchanted: false } } else { ContainerSlotItem.empty() }
+    }
+}
+
+// ---- trading ----
+
+priv fn MerchantOfferEntry.pays(o: MerchantOfferEntry, a: ContainerSlotItem, b: ContainerSlotItem) -> bool {
+    if a.is_empty() || a.item_id != o.cost_a_id || a.count < o.cost_a_count { return false }
+    if o.cost_b_id > 0 { !b.is_empty() && b.item_id == o.cost_b_id && b.count >= o.cost_b_count } else { b.is_empty() }
+}
+
+/// The offer these two pay for: the one picked, when one past the first is, and otherwise the first that fits.
+/// @derived net/minecraft/world/item/trading/MerchantOffers.getRecipeFor
+priv fn ContainerScreenState.offer_for(st: ContainerScreenState, a: ContainerSlotItem, b: ContainerSlotItem) -> Option<u64> {
+    let picked = st.merchant_picked
+    if picked > 0u64 && picked < st.merchant_offers.len() { return if st.merchant_offers[picked].pays(a, b) { .Some(picked) } else { .None } }
+    for i in 0u64..st.merchant_offers.len() { if st.merchant_offers[i].pays(a, b) { return .Some(i) } }
+    .None
+}
+
+/// Which offer is being bought, and its goods laid out.
+/// @derived net/minecraft/world/inventory/MerchantContainer.updateSellItem
+pub fn ContainerScreenState.weigh_offer(mut st: ContainerScreenState) -> Option<u64> {
+    if st.open_slots.len() < 39u64 { return .None }
+    let none = ContainerSlotItem.empty()
+    let (a, b) = if st.open_slots[0].is_empty() { (st.open_slots[1], none) } else { (st.open_slots[0], st.open_slots[1]) }
+    let found: Option<u64> = if a.is_empty() { .None } else { st.offer_for(a, b) }
+    if found.is_none() || found is .Some(i) && st.merchant_offers[i].out_of_stock { if !a.is_empty() && st.offer_for(b, a) is .Some(other) { found = .Some(other) } }
+    if found is .Some(i) && !st.merchant_offers[i].out_of_stock {
+        let o = st.merchant_offers[i]
+        // The server's own stack, where it is the same, says more about it than an offer does.
+        if st.open_slots[2].item_id != o.result_id || st.open_slots[2].count != o.result_count {
+            st.open_slots[2] = ContainerSlotItem { item_id: o.result_id, count: o.result_count, enchanted: false }
+        }
+        return .Some(i)
+    }
+    st.open_slots[2] = none
+    .None
+}
+
+/// Takes the price of the offer being bought.
+/// @derived net/minecraft/world/inventory/MerchantResultSlot.onTake & net/minecraft/world/item/trading/MerchantOffer.take
+priv fn ContainerScreenState.pay(mut st: ContainerScreenState, offer: u64) {
+    let o = st.merchant_offers[offer]
+    let turned = !o.pays(st.open_slots[0], st.open_slots[1])
+    let (first, second): (u64, u64) = if turned { (1u64, 0u64) } else { (0u64, 1u64) }
+    let costs: [(u64, i32); 2] = [(first, o.cost_a_count), (second, if o.cost_b_id > 0 { o.cost_b_count } else { 0 })]
+    for i in 0u64..2u64 {
+        let (at, much) = costs[i]
+        let less = st.open_slots[at]
+        less.count -= much
+        st.open_slots[at] = if less.count > 0 { less } else { ContainerSlotItem.empty() }
+    }
+    st.merchant_offers[offer].uses += 1
+    if st.merchant_offers[offer].uses >= st.merchant_offers[offer].max_uses { st.merchant_offers[offer].out_of_stock = true }
+    let _ = st.weigh_offer()
+}
+
+/// Picks an offer: what was laid out for another goes back, and what this one asks for comes out of the inventory.
+/// @derived net/minecraft/world/inventory/MerchantMenu.tryMoveItems & net/minecraft/world/inventory/MerchantMenu.moveFromInventoryToPaymentSlot
+pub fn ContainerScreenState.pick_offer(mut st: ContainerScreenState, offer: u64) {
+    if offer >= st.merchant_offers.len() || st.open_slots.len() < 39u64 { return }
+    st.merchant_picked = offer
+    let menu = mc_rules.MenuLayout { kind: mc_rules.MERCHANT_MENU, first: 3u64, slots: 39u64 }
+    let _ = st.weigh_offer()
+    for at in 0u64..2u64 {
+        if st.open_slots[at].is_empty() { continue }
+        if !mc_rules.move_stack(menu, mut st.open_slots, at, 3u64, 39u64, true) { st.mirror_inventory(); return }
+    }
+    if st.open_slots[0].is_empty() && st.open_slots[1].is_empty() {
+        let o = st.merchant_offers[offer]
+        let asked: [i32; 2] = [o.cost_a_id, o.cost_b_id]
+        for to in 0u64..2u64 {
+            if asked[to] <= 0 { continue }
+            for from in 3u64..39u64 {
+                let there = st.open_slots[from]
+                if there.is_empty() || there.item_id != asked[to] { continue }
+                let laid = st.open_slots[to]
+                let alike = there
+                alike.count = laid.count
+                if !laid.is_empty() && alike != laid { continue }
+                let most = if there.max_stack > 0 { there.max_stack } else { mc_rules.stack_limit(there.item_id) }
+                let moved = std.num.min(most - laid.count, there.count)
+                alike.count = laid.count + moved
+                st.open_slots[to] = alike
+                there.count -= moved
+                st.open_slots[from] = if there.count > 0 { there } else { ContainerSlotItem.empty() }
+                if alike.count >= most { break }
+            }
+        }
+    }
+    let _ = st.weigh_offer()
+    st.mirror_inventory()
+}
+
+/// The offer under a spot of the screen, counted in its own pixels from its corner; -1 for none.
+/// @derived net/minecraft/client/gui/screens/inventory/MerchantScreen.init & net/minecraft/client/gui/screens/inventory/MerchantScreen.mouseScrolled
+pub fn ContainerScreenState.offer_at(st: ContainerScreenState, x: i32, y: i32) -> i32 {
+    if x < 5 || x >= 93 || y < 18 || y >= 158 { return -1 }
+    let row = ((y - 18) / 20).to_u64() + st.merchant_scroll
+    if row < st.merchant_offers.len() { row.to_i32() } else { -1 }
+}
+
+pub fn ContainerScreenState.scroll_offers(mut st: ContainerScreenState, by: i32) {
+    if st.merchant_offers.len() <= 7u64 { return }
+    let to = st.merchant_scroll.to_i32() - by
+    let most = st.merchant_offers.len().to_i32() - 7
+    st.merchant_scroll = (if to < 0 { 0 } else if to > most { most } else { to }).to_u64()
+}
+
+/// What a click on a result does besides moving it, given what the menu held before.
+pub fn ContainerScreenState.after_click(mut st: ContainerScreenState, slot: i32, had: ContainerSlotItem, now: ContainerSlotItem) -> bool {
+    let taken = !had.is_empty() && had != now
+    if st.window_id == 0u8 { if slot == 0 && taken { use_up_grid(mut st.player_slots, 4u64) } }
+    else if st.menu_type == mc_rules.CRAFTING_MENU { if slot == 0 && taken { use_up_grid(mut st.open_slots, 9u64) } }
+    else if st.menu_type == mc_rules.MERCHANT_MENU {
+        if slot == 2 && taken {
+            // The goods were laid out for this offer.
+            st.open_slots[2] = had
+            if st.weigh_offer() is .Some(offer) { st.pay(offer) } else { st.open_slots[2] = now }
+        } else { let _ = st.weigh_offer() }
+        return slot == 2 && taken
+    }
+    false
+}

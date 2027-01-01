@@ -1,0 +1,196 @@
+/// The anvil's own work on this side of the wire: what is typed into its field is asked of the server letter by letter,
+/// and what comes out is weighed here as well as there.
+namespace voxel_client
+
+priv const DAMAGE: i32 = 3
+priv const CUSTOM_NAME: i32 = 5
+priv const ENCHANTMENTS: i32 = 9
+priv const REPAIR_COST: i32 = 16
+priv const STORED_ENCHANTMENTS: i32 = 23
+priv const NBT_STRING: u8 = 8u8
+
+pub struct AnvilField {
+    /// What the field reads, and the name last asked for; `.None` until there was one.
+    text: str = ""
+    asked: Option<str> = .None
+    /// The stack the field was last filled for.
+    held: ContainerSlotItem = ContainerSlotItem.empty()
+    /// How many of the second stack the work eats; 0 for all of it.
+    units: i32 = 0
+}
+
+/// Whether a stack of `with` mends `name`.
+/// @derived net/minecraft/world/item/Item.isValidRepairItem & net/minecraft/world/item/Tiers & net/minecraft/world/item/ArmorMaterials
+priv fn mends(name: str, with: str) -> bool {
+    if name == "shield" || name.starts_with("wooden_") { return with.ends_with("_planks") }
+    if name.starts_with("stone_") { return with == "cobblestone" || with == "blackstone" || with == "cobbled_deepslate" }
+    if name == "elytra" { return with == "phantom_membrane" }
+    if name == "mace" { return with == "breeze_rod" }
+    if name == "turtle_helmet" { return with == "turtle_scute" }
+    if name == "wolf_armor" { return with == "armadillo_scute" }
+    if name.starts_with("leather_") { return with == "leather" }
+    if name.starts_with("iron_") || name.starts_with("chainmail_") { return with == "iron_ingot" }
+    if name.starts_with("golden_") { return with == "gold_ingot" }
+    if name.starts_with("diamond_") { return with == "diamond" }
+    name.starts_with("netherite_") && with == "netherite_ingot"
+}
+
+priv fn wire_number(raw: [u8]) -> i32 {
+    if (try mc_read_varint(raw, 0u64)) is .Ok((v, _)) { v } else { 0 }
+}
+
+priv fn wire_bytes(v: i32) -> Vec<u8> {
+    if v == 0 { return [] }
+    let b = std.bytes.Bytes.with_capacity(5u64)
+    mc_write_varint(mut b, v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// A name typed by a player as the component it becomes.
+priv fn name_bytes(said: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(said.len() + 3u64)
+    b.push_byte(NBT_STRING)
+    b.push_u16_be(said.len().to_u16())
+    b.push_bytes(std.bytes.of_str(said))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn plain_name(st: ContainerSlotItem, lang: Map<str, str>) -> str {
+    let shown = stack_hover_name(st, lang)
+    if shown.starts_with("§o") { shown["§o".len()..shown.len()].clone() } else { shown }
+}
+
+pub fn ContainerScreenState.at_anvil(st: ContainerScreenState) -> bool {
+    st.menu_type == WINDOW_TYPE_ANVIL && st.window_id != 0u8 && st.open_slots.len() >= 3u64
+}
+
+/// The field takes the keys while there is something in front of it to name.
+/// @derived net/minecraft/client/gui/screens/inventory/AnvilScreen.slotChanged
+pub fn ContainerScreenState.naming(st: ContainerScreenState) -> bool {
+    st.is_open() && st.at_anvil() && !st.open_slots[0].is_empty()
+}
+
+/// What the work in front of it comes to: the thing made, its cost in levels and how much of the second stack it eats.
+/// `.None` where only the server's answer will do: this client is not told what each enchantment costs or goes with.
+/// @derived net/minecraft/world/inventory/AnvilMenu.createResult
+pub fn SlotComponents.worked(mut pool: SlotComponents, left: ContainerSlotItem, right: ContainerSlotItem, asked: str, own_name: str, creative: bool) -> Option<(ContainerSlotItem, i32, i32)> {
+    let nothing: Option<(ContainerSlotItem, i32, i32)> = .Some((ContainerSlotItem.empty(), 0, 0))
+    if left.is_empty() { return nothing }
+    let name = item_name_of(left)
+    let most = if left.max_damage > 0 { left.max_damage } else { item_max_damage(name) }
+    let damage = left.damage
+    let (work, units): (i32, i32) = (0, 0)
+    if !right.is_empty() {
+        if most > 0 && mends(name, item_name_of(right)) {
+            let mend = std.num.min(damage, most / 4)
+            if mend <= 0 { return nothing }
+            while mend > 0 && units < right.count {
+                damage -= mend
+                work += 1
+                units += 1
+                mend = std.num.min(damage, most / 4)
+            }
+        } else {
+            if !pool.of(right, STORED_ENCHANTMENTS).is_empty() || !pool.of(right, ENCHANTMENTS).is_empty() { return .None }
+            if right.item_id != left.item_id || most == 0 { return nothing }
+            let other = if right.max_damage > 0 { right.max_damage } else { most }
+            let mended = std.num.max(0, most - ((most - damage) + (other - right.damage) + most * 12 / 100))
+            if mended < damage { damage = mended; work += 2 }
+        }
+    }
+    let named = !pool.of(left, CUSTOM_NAME).is_empty()
+    let new_name: Option<Vec<u8>> = if asked.trim().is_empty() { if named { .Some([]) } else { .None } } else if asked != own_name { .Some(name_bytes(asked)) } else { .None }
+    let only_named = new_name.is_some() && work == 0
+    if new_name.is_some() { work += 1 }
+    let (before, beside) = (wire_number(pool.of(left, REPAIR_COST).view_of()), wire_number(pool.of(right, REPAIR_COST).view_of()))
+    let cost = before + beside + work
+    if work <= 0 { return .Some((ContainerSlotItem.empty(), cost, units)) }
+    if only_named && cost >= 40 { cost = 39 }
+    if cost >= 40 && !creative { return .Some((ContainerSlotItem.empty(), cost, units)) }
+    let worked_on = std.num.max(before, beside)
+    if !only_named { worked_on = worked_on * 2 + 1 }
+    let set: Vec<(i32, Vec<u8>)> = [(DAMAGE, wire_bytes(damage)), (REPAIR_COST, wire_bytes(worked_on))]
+    if new_name is .Some(bytes) { set.push((CUSTOM_NAME, bytes)) }
+    .Some((pool.with(left, set.view_of()), cost, units))
+}
+
+/// Weighs the work again and lays out what it makes.
+fn McClientConn.weigh_anvil(mut conn: McClientConn) {
+    let (left, right) = (conn.container.open_slots[0], conn.container.open_slots[1])
+    let own_name = plain_name(left, conn.words)
+    let asked = if conn.container.anvil.asked is .Some(said) { said } else { "" }
+    let .Some((made, cost, units)) = conn.slot_components.worked(left, right, asked, own_name, conn.game_mode == 1u8) else { return }
+    conn.container.open_slots[2] = made
+    conn.container.anvil_cost = cost.to_i16()
+    conn.container.anvil.units = units
+}
+
+/// Asks for the name the field reads, if it is another than before.
+/// @derived net/minecraft/client/gui/screens/inventory/AnvilScreen.onNameChanged
+priv fn McClientConn.ask_name(mut conn: McClientConn) -> bool needs { std.sys.Net } {
+    let left = conn.container.open_slots[0]
+    if left.is_empty() { return true }
+    let own_name = plain_name(left, conn.words)
+    let text = conn.container.anvil.text.clone()
+    let said = if conn.slot_components.of(left, CUSTOM_NAME).is_empty() && text == own_name { "" } else { text }
+    if conn.container.anvil.asked is .Some(before) && before == said { return true }
+    conn.container.anvil.asked = .Some(said.clone())
+    conn.weigh_anvil()
+    conn.send_rename_item(said)
+}
+
+/// Something else in front of the anvil fills the field with its name.
+/// @derived net/minecraft/client/gui/screens/inventory/AnvilScreen.slotChanged
+pub fn McClientConn.fill_anvil_field(mut conn: McClientConn) -> bool needs { std.sys.Net } {
+    if !conn.container.at_anvil() { return true }
+    let left = conn.container.open_slots[0]
+    if left == conn.container.anvil.held { return true }
+    conn.container.anvil.held = left
+    conn.container.anvil.text = plain_name(left, conn.words)
+    conn.ask_name()
+}
+
+/// A letter for the field, or a step back in it.
+/// @derived net/minecraft/client/gui/components/EditBox.insertText
+pub fn McClientConn.type_in_anvil(mut conn: McClientConn, c: u8) -> bool needs { std.sys.Net } {
+    if !conn.container.naming() { return true }
+    let kept: Vec<u8> = []
+    for b in std.bytes.of_str(conn.container.anvil.text) { kept.push(b) }
+    if c == 8u8 {
+        // A letter of several bytes goes whole.
+        while kept.len() > 0u64 { let last = kept[kept.len() - 1u64]; kept.truncate(kept.len() - 1u64); if last < 128u8 || last >= 192u8 { break } }
+    } else if c >= 32u8 && c != 127u8 && kept.len() < 50u64 { kept.push(c) } else { return true }
+    let now = std.text.from_utf8_lossy(kept.view_of())
+    if now == conn.container.anvil.text { return true }
+    conn.container.anvil.text = now
+    conn.ask_name()
+}
+
+/// Whether what the anvil made may be taken: it costs something, and the player has it.
+/// @derived net/minecraft/world/inventory/AnvilMenu.mayPickup
+pub fn McClientConn.may_take_work(conn: McClientConn) -> bool {
+    let cost = conn.container.anvil_cost.to_i32()
+    cost > 0 && (conn.game_mode == 1u8 || conn.xp_level >= cost)
+}
+
+/// The finished piece was taken: it is paid for, and what it was made of is gone.
+/// @derived net/minecraft/world/inventory/AnvilMenu.onTake
+pub fn McClientConn.took_work(mut conn: McClientConn) {
+    if conn.game_mode != 1u8 { conn.xp_level = std.num.max(0, conn.xp_level - conn.container.anvil_cost.to_i32()) }
+    conn.container.open_slots[0] = ContainerSlotItem.empty()
+    let rest = conn.container.open_slots[1]
+    let eaten = conn.container.anvil.units
+    if eaten > 0 && rest.count > eaten { rest.count -= eaten } else { rest = ContainerSlotItem.empty() }
+    conn.container.open_slots[1] = rest
+    conn.container.anvil_cost = 0i16
+}
+
+/// A click at the anvil, up to what the packet says of it: whatever it changed weighs the work again.
+fn McClientConn.click_at_anvil(mut conn: McClientConn, slot: i16, button: u8, mode: i32) -> bool needs { std.sys.Net } {
+    let (left, right, made) = (conn.container.open_slots[0], conn.container.open_slots[1], conn.container.open_slots[2])
+    if slot == 2i16 && !made.is_empty() && !conn.may_take_work() { return true }
+    predict_container_slot_click(mut conn.container, slot.to_i32(), button, mode, conn.game_mode == 1u8)
+    if slot == 2i16 && !made.is_empty() && conn.container.open_slots[2] != made { conn.took_work() }
+    if conn.container.open_slots[0] != left || conn.container.open_slots[1] != right { conn.weigh_anvil() }
+    conn.fill_anvil_field()
+}
