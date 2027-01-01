@@ -1,0 +1,489 @@
+/// A bee's day: it finds a flower, hangs about it until it is full of nectar, feeds the crops it passes on the way home, and goes
+/// into its hive; what angers it, it stings once, and dies of that.
+namespace mc_proto
+
+/// What a bee has in mind and never saves.
+///
+/// @derived net/minecraft/world/entity/animal/Bee
+/// @derived net/minecraft/world/entity/animal/Bee$BeePollinateGoal
+/// @derived net/minecraft/world/entity/animal/Bee$BeeGoToHiveGoal
+pub struct BeeMind {
+    /// Ticks before it looks for another flower, or another hive.
+    pub flower_wait: i32 = 0
+    pub hive_wait: i32 = 0
+    pub pollinating: bool = false
+    /// Where over the flower it means to hang.
+    pub hover: Option<[f64; 3]> = .None
+    /// How long it has been at this flower, how much of that close enough, and how far into that it last hummed.
+    pub tried: i32 = 0
+    pub fed: i32 = 0
+    pub hummed: i32 = 0
+    /// Hives it could not get to.
+    pub shunned: Vec<mc_world.BlockPos> = []
+    pub last_way: Vec<mc_rules.BlockPos> = []
+    pub same_way: i32 = 0
+    pub stung_for: i32 = 0
+    pub rolling: bool = false
+}
+
+/// A bee new to the world does not look for flowers at once.
+///
+/// @derived net/minecraft/world/entity/animal/Bee.remainingCooldownBeforeLocatingNewFlower
+fn new_bee(host: WorldHost, mi: u64) -> BeeMind {
+    // Drawn as it is made, before any of what it rolls for as it lives: on dice of its own, so that those stay as they were.
+    let dice = mob_dice(host, mi)
+    BeeMind { flower_wait: 20 + java_next_int(mut dice, 41) }
+}
+
+priv fn bee_is_angry(host: WorldHost, mi: u64) -> bool { tag_said(host, mi, "AngerTime") > 0i64 }
+
+/// A place the mob's tags tell of.
+///
+/// @derived net/minecraft/nbt/NbtUtils.readBlockPos
+fn place_said(host: WorldHost, mi: u64, key: str) -> Option<mc_world.BlockPos> {
+    if mob_tags(host, mi).get_view(key) is .Some(.IntArray { items }) && items.len() == 3u64 { return .Some(mc_world.BlockPos { x: items[0], y: items[1], z: items[2] }) }
+    .None
+}
+
+priv fn note_place(mut host: WorldHost, mi: u64, key: str, p: mc_world.BlockPos) { set_mob_tag(mut host, mi, key, anvil.NbtTag.IntArray { items: [p.x, p.y, p.z] }) }
+
+/// @derived net/minecraft/core/Vec3i.closerThan
+priv fn bee_within(host: WorldHost, mi: u64, p: mc_world.BlockPos, reach: i64) -> bool { far_squared(p, feet_of(host, mi)) < reach * reach }
+
+/// @derived net/minecraft/tags/BlockTags.BEEHIVES
+fn is_hive(state: u32) -> bool { is_block(state, "beehive") || is_block(state, "bee_nest") }
+
+/// How many live in the hive at `p`.
+///
+/// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity.isFull
+priv fn hive_holds(host: WorldHost, p: mc_world.BlockPos) -> u64 {
+    let .Some(at) = host.block_entities.get_index(p) else { return 0u64 }
+    if host.block_entities.entries[at].named.get_view("bees") is .Some(.List { list }) { list.items.len() } else { 0u64 }
+}
+
+/// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity.isFireNearby
+priv fn hive_near_fire(host: WorldHost, p: mc_world.BlockPos) -> bool {
+    for x in -1i32..2i32 { for y in -1i32..2i32 { for z in -1i32..2i32 { if is_block(walk_block(host, p.x + x, p.y + y, p.z + z), "fire") { return true } } } }
+    false
+}
+
+/// @derived net/minecraft/world/entity/animal/Bee.isHiveValid
+priv fn hive_is_good(host: WorldHost, mi: u64) -> bool {
+    let .Some(p) = place_said(host, mi, "hive_pos") else { return false }
+    bee_within(host, mi, p, 32i64) && is_hive(walk_block(host, p.x, p.y, p.z))
+}
+
+/// Whether it has reason to go home: full, tired of looking, or the night or the rain.
+///
+/// @derived net/minecraft/world/entity/animal/Bee.wantsToEnterHive
+priv fn wants_hive(host: WorldHost, mi: u64, m: Mind) -> bool {
+    let tags = mob_tags(host, mi)
+    if (pd_int(tags, "CannotEnterHiveTicks") ?? 0i64) > 0i64 || m.wings.bee.pollinating || tag_is_on(tags, "HasStung") || m.target != 0 { return false }
+    if (pd_int(tags, "TicksSincePollination") ?? 0i64) <= 3600i64 && !host.rains() && sky_dimmed(host) < 4 && !tag_is_on(tags, "HasNectar") { return false }
+    let .Some(p) = place_said(host, mi, "hive_pos") else { return true }
+    !(is_hive(walk_block(host, p.x, p.y, p.z)) && hive_near_fire(host, p))
+}
+
+/// @derived net/minecraft/world/entity/animal/Bee$BeeGoToHiveGoal.hasReachedTarget
+priv fn at_hive(host: WorldHost, mi: u64, w: Walk, p: mc_world.BlockPos) -> bool {
+    bee_within(host, mi, p, 2i64) || !w.path.is_empty() && w.target[0u64] == p.x && w.target[1u64] == p.y && w.target[2u64] == p.z && w.reaches && walk_done(w)
+}
+
+/// @derived net/minecraft/world/entity/animal/Bee.isFlowerValid
+priv fn is_flower_at(host: WorldHost, p: mc_world.BlockPos) -> bool { is_flower(short_name(walk_block(host, p.x, p.y, p.z))) }
+
+/// The nearest flower fit to feed at, within five blocks.
+///
+/// @derived net/minecraft/world/entity/animal/Bee$BeePollinateGoal.findNearestBlock
+/// @derived net/minecraft/world/entity/animal/Bee$BeePollinateGoal.VALID_POLLINATION_BLOCKS
+priv fn flower_near(host: WorldHost, mi: u64) -> Option<mc_world.BlockPos> {
+    let at = feet_of(host, mi)
+    let y: i32 = 0
+    while y <= 5 {
+        for ring in 0i32..5i32 {
+            let x: i32 = 0
+            while x <= ring {
+                let z: i32 = if x < ring && x > -ring { ring } else { 0 }
+                while z <= ring {
+                    let p = mc_world.BlockPos { x: at.x + x, y: at.y + y - 1, z: at.z + z }
+                    if far_squared(at, p) < 25i64 {
+                        let state: u32 = walk_block(host, p.x, p.y, p.z)
+                        let name: str = short_name(state)
+                        if is_flower(name) && shape_prop(state, "waterlogged") != "true" && (name != "sunflower" || shape_prop(state, "half") == "upper") { return .Some(p) }
+                    }
+                    z = if z > 0 { -z } else { 1 - z }
+                }
+                x = if x > 0 { -x } else { 1 - x }
+            }
+        }
+        y = if y > 0 { -y } else { 1 - y }
+    }
+    .None
+}
+
+/// All but wandering is given up in anger, though what one of them does while it makes up its mind stands.
+///
+/// @derived net/minecraft/world/entity/animal/Bee$BaseBeeGoal.canUse
+/// @derived net/minecraft/world/entity/animal/Bee$BaseBeeGoal.canContinueToUse
+fn bee_ready(mut host: WorldHost, mi: u64, mut m: Mind, g: Goal, mut dice: JavaRandom) -> bool {
+    if g.sort == BEE_WANDER { return if g.running { !walk_done(m.walk) } else { walk_done(m.walk) && java_next_int(mut dice, 10) == 0 } }
+    let would: bool = match g.sort {
+        // @derived net/minecraft/world/entity/animal/Bee$BeeEnterHiveGoal.canBeeUse
+        BEE_HIVE => !g.running && place_said(host, mi, "hive_pos") is .Some(p) && wants_hive(host, mi, m) && {
+            let mv = host.mobs.mobs.view_of()
+            far_apart([p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5], [mv.x[mi], mv.y[mi], mv.z[mi]]) < 4.0 && is_hive(walk_block(host, p.x, p.y, p.z)) && {
+                let full: bool = hive_holds(host, p) == 3u64
+                if full { forget_tag(mut host, mi, "hive_pos") }
+                !full
+            }
+        },
+        // @derived net/minecraft/world/entity/animal/Bee$BeeGoToHiveGoal.canBeeUse
+        BEE_HIVE_GO => place_said(host, mi, "hive_pos") is .Some(p) && host.mobs.mobs.view_of().home_reach[mi] < 0 && wants_hive(host, mi, m) && !at_hive(host, mi, m.walk, p) && is_hive(walk_block(host, p.x, p.y, p.z)),
+        // @derived net/minecraft/world/entity/animal/Bee$BeeGoToKnownFlowerGoal.canBeeUse
+        BEE_FLOWER => place_said(host, mi, "flower_pos") is .Some(p) && host.mobs.mobs.view_of().home_reach[mi] < 0 && tag_said(host, mi, "TicksSincePollination") > 2400i64 && is_flower_at(host, p) && !bee_within(host, mi, p, 2i64),
+        // @derived net/minecraft/world/entity/animal/Bee$BeeLocateHiveGoal.canBeeUse
+        BEE_LOCATE_HIVE => !g.running && m.wings.bee.hive_wait == 0 && !mob_tags(host, mi).contains("hive_pos") && wants_hive(host, mi, m),
+        // @derived net/minecraft/world/entity/animal/Bee$BeeGrowCropGoal.canBeeUse
+        BEE_CROP => tag_said(host, mi, "CropsGrownSincePollination") < 10i64 && next_float(mut dice) >= 0.3f32 && has_tag(host, mi, "HasNectar") && hive_is_good(host, mi),
+        BEE_POLLINATE => if g.running { stays_at_flower(mut host, mi, mut m, mut dice) } else { finds_flower(mut host, mi, mut m, mut dice) },
+        _ => false,
+    }
+    would && !bee_is_angry(host, mi)
+}
+
+/// @derived net/minecraft/world/entity/animal/Bee$BeePollinateGoal.canBeeUse
+priv fn finds_flower(mut host: WorldHost, mi: u64, mut m: Mind, mut dice: JavaRandom) -> bool {
+    if m.wings.bee.flower_wait > 0 || has_tag(host, mi, "HasNectar") || host.rains() { return false }
+    let .Some(p) = flower_near(host, mi) else {
+        m.wings.bee.flower_wait = 20 + java_next_int(mut dice, 41)
+        return false
+    }
+    note_place(mut host, mi, "flower_pos", p)
+    keep_dice(mut host, mi, dice)
+    let _ = walk_to(mut host, mut m.walk, mi, [p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5], 1.2f32.to_f64())
+    dice = mob_dice(host, mi)
+    true
+}
+
+/// @derived net/minecraft/world/entity/animal/Bee$BeePollinateGoal.canBeeContinueToUse
+priv fn stays_at_flower(mut host: WorldHost, mi: u64, mut m: Mind, mut dice: JavaRandom) -> bool {
+    if !m.wings.bee.pollinating { return false }
+    let .Some(p) = place_said(host, mi, "flower_pos") else { return false }
+    if host.rains() { return false }
+    if m.wings.bee.fed > 400 { return next_float(mut dice) < 0.2f32 }
+    if host.mobs.mobs.view_of().lived[mi] % 20u32 == 0u32 && !is_flower_at(host, p) {
+        forget_tag(mut host, mi, "flower_pos")
+        return false
+    }
+    true
+}
+
+/// @derived net/minecraft/world/entity/animal/Bee$BeePollinateGoal.start
+/// @derived net/minecraft/world/entity/animal/Bee$BeeEnterHiveGoal.start
+/// @derived net/minecraft/world/entity/animal/Bee$BeeGoToHiveGoal.start
+/// @derived net/minecraft/world/entity/animal/Bee$BeeWanderGoal.start
+fn bee_starts(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    match g.sort {
+        BEE_HIVE => if place_said(host, mi, "hive_pos") is .Some(hive) { m.wings.deeds.push(WingDeed.Hides { hive }) },
+        BEE_HIVE_GO => { g.left = 0; m.wings.bee.same_way = 0 },
+        BEE_FLOWER => g.left = 0,
+        BEE_LOCATE_HIVE => {
+            m.wings.bee.hive_wait = 200
+            finds_hive(mut host, mi, mut m)
+        },
+        BEE_POLLINATE => {
+            m.wings.bee.fed = 0
+            m.wings.bee.tried = 0
+            m.wings.bee.hummed = 0
+            m.wings.bee.pollinating = true
+            set_mob_tag(mut host, mi, "TicksSincePollination", anvil.NbtTag.Int { v: 0 })
+        },
+        BEE_WANDER => {
+            // One that has strayed from its hive turns back towards it.
+            let way: [f64; 3] = view_way(host, mi, m.head)
+            if hive_is_good(host, mi) && place_said(host, mi, "hive_pos") is .Some(p) && !bee_within(host, mi, p, 22i64) {
+                let here = brain_feet(host, mi)
+                way = [p.x.to_f64() + 0.5 - here[0u64], 0.0, p.z.to_f64() + 0.5 - here[2u64]]
+            }
+            let dice = mob_dice(host, mi)
+            let spot = flight_spot(mut host, mut dice, mi, (way[0u64], way[2u64]))
+            keep_dice(mut host, mi, dice)
+            if spot is .Some(to) { let _ = walk_to(mut host, mut m.walk, mi, to, 1.0) }
+        },
+        _ => {},
+    }
+}
+
+/// The nearest hive with room in it becomes its own, but for those it could not get to before, unless there are no others.
+///
+/// @derived net/minecraft/world/entity/animal/Bee$BeeLocateHiveGoal.start
+/// @derived net/minecraft/world/entity/animal/Bee$BeeLocateHiveGoal.findNearbyHivesWithSpace
+priv fn finds_hive(mut host: WorldHost, mi: u64, mut m: Mind) {
+    let here = feet_of(host, mi)
+    let first: Option<mc_world.BlockPos> = .None
+    let fresh: Option<mc_world.BlockPos> = .None
+    for p in village_points(host, here, 20, "hive", 0).view_of() {
+        if hive_holds(host, p) == 3u64 { continue }
+        let far: i64 = far_squared(p, here)
+        if first is .None || first is .Some(had) && far < far_squared(had, here) { first = .Some(p) }
+        if !m.wings.bee.shunned.contains(p) && (fresh is .None || fresh is .Some(had) && far < far_squared(had, here)) { fresh = .Some(p) }
+    }
+    if fresh is .Some(p) { note_place(mut host, mi, "hive_pos", p); return }
+    let .Some(p) = first else { return }
+    m.wings.bee.shunned = []
+    note_place(mut host, mi, "hive_pos", p)
+}
+
+/// @derived net/minecraft/world/entity/animal/Bee$BeePollinateGoal.stop
+/// @derived net/minecraft/world/entity/animal/Bee$BeeGoToHiveGoal.stop
+/// @derived net/minecraft/world/entity/animal/Bee$BeeGoToKnownFlowerGoal.stop
+fn bee_ends(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    walk_stop(mut m.walk)
+    if g.sort == BEE_POLLINATE {
+        if m.wings.bee.fed > 400 {
+            set_mob_tag(mut host, mi, "TicksSincePollination", anvil.NbtTag.Int { v: 0 })
+            flag(mut host, mi, "HasNectar", true)
+            m.relook = true
+        }
+        m.wings.bee.pollinating = false
+        m.wings.bee.flower_wait = 200
+        return
+    }
+    g.left = 0
+    m.wings.bee.same_way = 0
+    m.walk.effort = 1.0f32
+}
+
+fn bee_tick(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    match g.sort {
+        BEE_POLLINATE => pollinates(mut host, mi, mut m),
+        BEE_HIVE_GO => heads_for_hive(mut host, mi, mut m, mut g),
+        BEE_FLOWER => heads_for_flower(mut host, mi, mut m, mut g),
+        BEE_CROP => feeds_crops(mut host, mi),
+        _ => {},
+    }
+}
+
+/// It hangs over the flower, now and then a little to the side, and hums.
+///
+/// @derived net/minecraft/world/entity/animal/Bee$BeePollinateGoal.tick
+priv fn pollinates(mut host: WorldHost, mi: u64, mut m: Mind) {
+    m.wings.bee.tried += 1
+    if m.wings.bee.tried > 600 { forget_tag(mut host, mi, "flower_pos"); return }
+    let .Some(p) = place_said(host, mi, "flower_pos") else { return }
+    let over: [f64; 3] = [p.x.to_f64() + 0.5, p.y.to_f64() + 0.6f32.to_f64(), p.z.to_f64() + 0.5]
+    let here = brain_feet(host, mi)
+    let pace: f64 = 0.35f32.to_f64()
+    if std.f64.sqrt(far_apart(over, here)) > 1.0 {
+        m.wings.bee.hover = .Some(over)
+        fly_at(mut m.walk, over, pace)
+        return
+    }
+    let hover: [f64; 3] = m.wings.bee.hover ?? over
+    m.wings.bee.hover = .Some(hover)
+    let dice = mob_dice(host, mi)
+    let moves = true
+    if std.f64.sqrt(far_apart(here, hover)) <= 0.1 {
+        if java_next_int(mut dice, 25) == 0 {
+            let dx: f32 = (next_float(mut dice) * 2.0f32 - 1.0f32) * 0.33333334f32
+            let dz: f32 = (next_float(mut dice) * 2.0f32 - 1.0f32) * 0.33333334f32
+            hover = [over[0u64] + dx.to_f64(), over[1u64], over[2u64] + dz.to_f64()]
+            m.wings.bee.hover = .Some(hover)
+            walk_stop(mut m.walk)
+        } else {
+            moves = false
+        }
+        look_at(mut m, over[0u64], over[1u64], over[2u64], m.turn_rate, m.max_pitch)
+    }
+    if moves { fly_at(mut m.walk, hover, pace) }
+    m.wings.bee.fed += 1
+    let hums: bool = next_float(mut dice) < 0.05f32 && m.wings.bee.fed > m.wings.bee.hummed + 60
+    keep_dice(mut host, mi, dice)
+    if hums {
+        m.wings.bee.hummed = m.wings.bee.fed
+        wing_says(mut host, mi, "entity.bee.pollinate", 1.0f32, 1.0f32)
+    }
+}
+
+/// From afar it goes roughly that way; a hive it cannot get to it leaves be.
+///
+/// @derived net/minecraft/world/entity/animal/Bee$BeeGoToHiveGoal.tick
+priv fn heads_for_hive(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    let .Some(p) = place_said(host, mi, "hive_pos") else { return }
+    g.left += 1
+    if g.left > 300 { leaves_hive_be(mut host, mi, mut m, .Some(p)); return }
+    if !walk_done(m.walk) { return }
+    if !bee_within(host, mi, p, 16i64) {
+        if !bee_within(host, mi, p, 32i64) { leaves_hive_be(mut host, mi, mut m, .None) } else { strays_towards(mut host, mi, mut m, p) }
+        return
+    }
+    // @derived net/minecraft/world/entity/animal/Bee$BeeGoToHiveGoal.pathfindDirectlyTowards
+    m.walk.effort = 10.0f32
+    let _ = walk_within(mut host, mut m.walk, mi, [p.x.to_f64(), p.y.to_f64(), p.z.to_f64()], 1.0, 2)
+    if m.walk.path.is_empty() || !m.walk.reaches { leaves_hive_be(mut host, mi, mut m, .Some(p)); return }
+    let last: [mc_rules.BlockPos] = m.wings.bee.last_way.view_of()
+    let same: bool = !last.is_empty() && last.len() == m.walk.path.len() && for i in 0u64..last.len() { if last[i] != m.walk.path[i] { break false } } else { true }
+    if !same {
+        m.wings.bee.last_way = m.walk.path.clone()
+        return
+    }
+    m.wings.bee.same_way += 1
+    if m.wings.bee.same_way > 60 {
+        leaves_hive_be(mut host, mi, mut m, .None)
+        m.wings.bee.same_way = 0
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Bee$BeeGoToHiveGoal.dropHive
+/// @derived net/minecraft/world/entity/animal/Bee$BeeGoToHiveGoal.dropAndBlacklistHive
+priv fn leaves_hive_be(mut host: WorldHost, mi: u64, mut m: Mind, shuns: Option<mc_world.BlockPos>) {
+    if shuns is .Some(p) {
+        m.wings.bee.shunned.push(p)
+        while m.wings.bee.shunned.len() > 3u64 { let _ = try m.wings.bee.shunned.remove(0u64) }
+    }
+    forget_tag(mut host, mi, "hive_pos")
+    m.wings.bee.hive_wait = 200
+}
+
+/// @derived net/minecraft/world/entity/animal/Bee$BeeGoToKnownFlowerGoal.tick
+priv fn heads_for_flower(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    let .Some(p) = place_said(host, mi, "flower_pos") else { return }
+    g.left += 1
+    if g.left > 300 { forget_tag(mut host, mi, "flower_pos"); return }
+    if !walk_done(m.walk) { return }
+    if !bee_within(host, mi, p, 32i64) { forget_tag(mut host, mi, "flower_pos") } else { strays_towards(mut host, mi, mut m, p) }
+}
+
+/// @derived net/minecraft/world/entity/animal/Bee.pathfindRandomlyTowards
+priv fn strays_towards(mut host: WorldHost, mi: u64, mut m: Mind, p: mc_world.BlockPos) {
+    let at = feet_of(host, mi)
+    let here = brain_feet(host, mi)
+    let up: i32 = p.y - at.y
+    let lift: i32 = if up > 2 { 4 } else if up < -2 { -4 } else { 0 }
+    let blocks: i32 = std.num.max(p.x - at.x, at.x - p.x) + std.num.max(up, 0 - up) + std.num.max(p.z - at.z, at.z - p.z)
+    let (reach, climb): (i32, i32) = if blocks < 15 { (blocks / 2, blocks / 2) } else { (6, 8) }
+    let dice = mob_dice(host, mi)
+    let spot = air_spot(mut host, mut dice, mi, SPOT_AIR, reach, climb, lift, (p.x.to_f64() + 0.5 - here[0u64], p.z.to_f64() + 0.5 - here[2u64]), (std.f64.PI / 10.0).to_f32().to_f64())
+    keep_dice(mut host, mi, dice)
+    let .Some(to) = spot else { return }
+    m.walk.effort = 0.5f32
+    let _ = walk_to(mut host, mut m.walk, mi, to, 1.0)
+}
+
+/// What grows in the two blocks beneath a bee with nectar grows a little more.
+///
+/// @derived net/minecraft/world/entity/animal/Bee$BeeGrowCropGoal.tick
+priv fn feeds_crops(mut host: WorldHost, mi: u64) {
+    if mob_roll(mut host, mi, 15) != 0 { return }
+    for down in 1i32..3i32 {
+        let p = off(feet_of(host, mi), 0, 0 - down, 0)
+        let state: u32 = get_block_or_air(host, p)
+        let grown: Option<u32> = match short_name(state) {
+            "wheat" | "carrots" | "potatoes" | "melon_stem" | "pumpkin_stem" => older(state, 7),
+            "beetroots" | "sweet_berry_bush" => older(state, 3),
+            // @derived net/minecraft/world/level/block/TorchflowerCropBlock.getStateForAge
+            "torchflower_crop" => if number_prop(state, "age") >= 1 { .Some(block_named("torchflower")) } else { older(state, 1) },
+            "cave_vines" | "cave_vines_plant" => {
+                // @derived net/minecraft/world/level/block/CaveVinesBlock.performBonemeal
+                let _ = put_state(mut host, p, shape_with(state, "berries", "true"), 2u32)
+                .None
+            },
+            _ => .None,
+        }
+        let .Some(next) = grown else { continue }
+        note_level_event(mut host, 2011, p, 15)
+        let _ = put_state(mut host, p, next, SET_NOW)
+        set_mob_tag(mut host, mi, "CropsGrownSincePollination", anvil.NbtTag.Int { v: tag_said(host, mi, "CropsGrownSincePollination").to_i32() + 1 })
+    }
+}
+
+/// A plant one stage on, if it is not at its last.
+priv fn older(state: u32, last: i32) -> Option<u32> {
+    let age: i32 = number_prop(state, "age")
+    if age < last { .Some(shape_with(state, "age", "${age + 1}")) } else { .None }
+}
+
+/// What a bee's tick does after its goals: it drowns, dies of having stung, and grows tired of finding no nectar. The harm is left
+/// among its deeds.
+///
+/// @derived net/minecraft/world/entity/animal/Bee.customServerAiStep
+fn bee_wears_on(mut host: WorldHost, mi: u64, mut m: Mind) {
+    let mv = host.mobs.mobs.view_of()
+    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
+        let wet: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
+        host.mech.mob_exposure[mi].under_water_ticks = if wet { host.mech.mob_exposure[mi].under_water_ticks + 1 } else { 0 }
+        if host.mech.mob_exposure[mi].under_water_ticks > 20 { m.wings.deeds.push(WingDeed.Suffers { amount: 1.0f32, kind: DAMAGE_TYPE_DROWN }) }
+    }
+    let tags = mob_tags(host, mi)
+    if tag_is_on(tags, "HasStung") {
+        m.wings.bee.stung_for += 1
+        if m.wings.bee.stung_for % 5 == 0 && mob_roll(mut host, mi, std.num.clamp(1200 - m.wings.bee.stung_for, 1, 1200)) == 0 {
+            m.wings.deeds.push(WingDeed.Suffers { amount: host.mobs.mobs.view_of().health[mi], kind: DAMAGE_TYPE_GENERIC })
+        }
+    }
+    if !tag_is_on(tags, "HasNectar") { set_mob_tag(mut host, mi, "TicksSincePollination", anvil.NbtTag.Int { v: (pd_int(tags, "TicksSincePollination") ?? 0i64).to_i32() + 1 }) }
+}
+
+/// What a bee's tick does once it has moved.
+///
+/// @derived net/minecraft/world/entity/animal/Bee.aiStep
+fn bee_after(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let out: i64 = tag_said(host, mi, "CannotEnterHiveTicks")
+    if out > 0i64 { set_mob_tag(mut host, mi, "CannotEnterHiveTicks", anvil.NbtTag.Int { v: (out - 1i64).to_i32() }) }
+    let m: BeeMind = std.mem.replace(mut host.mech.minds[mi].wings.bee, BeeMind {})
+    m.hive_wait = std.num.max(0, m.hive_wait - 1)
+    m.flower_wait = std.num.max(0, m.flower_wait - 1)
+    let rolls: bool = bee_is_angry(host, mi) && !has_tag(host, mi, "HasStung") && sighted_again(slots.view_of(), host, host.mech.minds[mi].target) is .Some(at) && far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 4.0
+    let turned: bool = rolls != m.rolling
+    m.rolling = rolls
+    host.mech.minds[mi].wings.bee = move m
+    if turned { retell(mut slots, mut host, mi) }
+    if host.mobs.mobs.view_of().lived[mi] % 20u32 == 0u32 && mob_tags(host, mi).contains("hive_pos") && !hive_is_good(host, mi) { forget_tag(mut host, mi, "hive_pos") }
+    nectar_drips(mut host, mi)
+}
+
+/// Nectar falls from a bee that has it until it has helped ten plants. Only clients see it, but the dice thrown are the game's.
+///
+/// @derived net/minecraft/world/entity/animal/Bee.tick
+/// @derived net/minecraft/world/entity/animal/Bee.spawnFluidParticle
+priv fn nectar_drips(mut host: WorldHost, mi: u64) {
+    if !has_tag(host, mi, "HasNectar") || tag_said(host, mi, "CropsGrownSincePollination") >= 10i64 { return }
+    let dice = mob_dice(host, mi)
+    if next_float(mut dice) < 0.05f32 {
+        let drops: i32 = 0
+        while drops < java_next_int(mut dice, 2) + 1 {
+            for _ in 0i32..2i32 { let _ = next_double(mut host.dice) }
+            drops += 1
+        }
+    }
+    keep_dice(mut host, mi, dice)
+}
+
+/// The bee in slot `mi` is gone from the world into its hive, and the hive knows its flower.
+///
+/// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity.addOccupant
+/// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity$Occupant.of
+fn bee_goes_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hive: mc_world.BlockPos) {
+    if !is_hive(get_block_or_air(host, hive)) || hive_holds(host, hive) >= 3u64 { return }
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    let flower = place_said(host, mi, "flower_pos")
+    let nectar: bool = has_tag(host, mi, "HasNectar")
+    let bee = anvil.NbtCompound.new()
+    if mc_world.save_entity_tag(mob_record(host, mi)) is .Compound { compound: saved } {
+        for e in saved.entries.view_of() { if !NOT_THE_BEES.split(" ").contains(e.name) { bee.set(e.name.clone(), e.tag.clone()) } }
+    }
+    let one = anvil.NbtCompound.new()
+    one.set("entity_data", anvil.NbtTag.Compound { compound: move bee })
+    one.set("ticks_in_hive", anvil.NbtTag.Int { v: 0 })
+    one.set("min_ticks_in_hive", anvil.NbtTag.Int { v: if nectar { 2400 } else { 600 } })
+    let at: u64 = host.block_entities.ensure_at(hive, .Beehive)
+    let bees: Vec<anvil.NbtTag> = if host.block_entities.entries[at].named.get_view("bees") is .Some(.List { list }) { list.items.clone() } else { [] }
+    bees.push(anvil.NbtTag.Compound { compound: move one })
+    host.block_entities.entries[at].named.set("bees", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move bees) })
+    if flower is .Some(p) && (!host.block_entities.entries[at].named.contains("flower_pos") || java_next_int(mut host.dice, 2) != 0) {
+        host.block_entities.entries[at].named.set("flower_pos", anvil.NbtTag.IntArray { items: [p.x, p.y, p.z] })
+    }
+    host.block_entities.entries[at].dirty_save = true
+    block_sound(mut host, hive, sound_id("block.beehive.enter"), 1.0f32, 1.0f32, 0)
+    remove_mob(mut slots, mut host, eid)
+}

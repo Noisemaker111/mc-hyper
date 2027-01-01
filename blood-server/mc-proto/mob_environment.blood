@@ -52,8 +52,8 @@ pub struct MobExposure {
     ///
     /// @derived net/minecraft/world/entity/Entity.horizontalCollision
     pub bumped: bool = false
-    /// How far it went sideways in its last move.
-    pub went: [f64; 2] = [0.0; 2]
+    /// How far it got in its last move.
+    pub went: [f64; 3] = [0.0; 3]
 }
 
 /// Ticks of air a mob has.
@@ -262,6 +262,7 @@ pub fn step_mob_base_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] != mc_tick.MOB_GONE && mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8 {
             advance_injury(mut host, mi)
+            grudge_wanes(slots.view_of(), mut host, mi)
             strider_check_cold(mut slots, mut host, mi)
         }
     }
@@ -303,8 +304,16 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         e.fluid_depth = mob_fluid_height(host, mi, FLUID_WATER_KIND)
         let wet: bool = e.fluid_depth > 0.0
         let contact = host.mobs.mobs.view_of_mut()
+        let was_wet: bool = contact.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
         if wet { contact.wall_flags[mi] |= mc_tick.WALL_FLAG_IN_WATER }
         else { contact.wall_flags[mi] &= ~mc_tick.WALL_FLAG_IN_WATER }
+        // @derived net/minecraft/world/entity/Entity.updateInWaterStateAndDoWaterCurrentPushing
+        if wet && !was_wet && e.sampled && e.splash_pitch == 0.0f32 && !dying {
+            e.splash_pitch = splash_pitch(mut host, mi)
+            let m_in = host.mobs.mobs.view_of()
+            e.water_motion = [m_in.vx[mi], m_in.vy[mi], m_in.vz[mi]]
+        }
+        let hisses: bool = wet && !was_wet && e.fire_ticks > 0
         if e.splash_pitch > 0.0f32 || e.stroke_pitch > 0.0f32 {
             water_sounds(mut slots, mut host, mi, mut e)
         }
@@ -336,6 +345,8 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         e.flames = e.fire_ticks > 0
         // LivingEntity clears the counter after Entity has published its fire flag.
         if proof { e.fire_ticks = 0 }
+        // What goes through walls never leaves the fire or the water behind it, so what put it out stays told.
+        // @derived net/minecraft/world/entity/Entity.move
         if wet || proof { e.doused = true }
         e.previous_eyes_wet = e.eyes_wet
         e.eyes_wet = under_water(host, DIM_OVERWORLD, x, y + mob_eyes(host, mi), z)
