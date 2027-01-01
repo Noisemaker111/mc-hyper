@@ -4319,17 +4319,19 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         conn.take_completions(raw)
     } else if packet_id == S2C_RESPAWN {
         if (try decode_respawn_packet(raw)) is .Ok((new_dim, new_gm, _dk, seed)) {
+            // Coming back in the same dimension finds the level as it was; another one is a new level.
+            let moved = new_dim != world.dimension
             conn.dimension = new_dim
             if conn.game_mode != new_gm { conn.previous_game_mode = .Some(conn.game_mode) }
             conn.game_mode = new_gm
             conn.respawn_count += 1u64
-            conn.chunks_received = 0u64
+            if moved { conn.chunks_received = 0u64 }
             conn.got_pos = false
             conn.pos_synced_from_server = false
             conn.container.close()
             conn.boss_bar.active = false
             conn.boss_bar.extra_bars.clear()
-            world.reset_for_dimension(new_dim)
+            if moved { world.reset_for_dimension(new_dim) }
             world.biome_zoom_seed = seed
             world.needles.spawn = (8i32, 64i32, 8i32)
             if (try read_last_death(raw, 0u64)) is .Ok(death) { world.needles.death = death }
