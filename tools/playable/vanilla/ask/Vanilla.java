@@ -110,12 +110,20 @@ final class Vanilla {
         else if (f.getType() == int.class) UNSAFE.putInt(base, at, (Integer) value);
         else if (f.getType() == long.class) UNSAFE.putLong(base, at, (Long) value);
         else if (f.getType() == float.class) UNSAFE.putFloat(base, at, (Float) value);
+        else if (f.getType() == double.class) UNSAFE.putDouble(base, at, (Double) value);
         else UNSAFE.putObject(base, at, value);
     }
 
     static Object get(Object target, Class<?> owner, String name) {
         Field f = field(owner, name);
-        return target == null ? UNSAFE.getObject(UNSAFE.staticFieldBase(f), UNSAFE.staticFieldOffset(f)) : UNSAFE.getObject(target, UNSAFE.objectFieldOffset(f));
+        Object base = target == null ? UNSAFE.staticFieldBase(f) : target;
+        long at = target == null ? UNSAFE.staticFieldOffset(f) : UNSAFE.objectFieldOffset(f);
+        if (f.getType() == boolean.class) return UNSAFE.getBoolean(base, at);
+        if (f.getType() == int.class) return UNSAFE.getInt(base, at);
+        if (f.getType() == long.class) return UNSAFE.getLong(base, at);
+        if (f.getType() == float.class) return UNSAFE.getFloat(base, at);
+        if (f.getType() == double.class) return UNSAFE.getDouble(base, at);
+        return UNSAFE.getObject(base, at);
     }
 
     @SuppressWarnings("unchecked")

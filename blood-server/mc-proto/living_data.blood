@@ -89,24 +89,63 @@ priv fn write_absorption(mut out: std.bytes.Bytes, amount: f32) {
     write_f32_be(mut out, amount)
 }
 
-/// Health, and the hand in use and the swirls when there are any, for someone who has just come to
-/// see this player.
+/// A whole number of entity data, when it is not what every body starts with.
+///
+/// @derived net/minecraft/network/syncher/SynchedEntityData.getNonDefaultValues
+priv fn write_number(mut out: std.bytes.Bytes, place: u8, value: i32, usual: i32) {
+    if value == usual { return }
+    out.push_byte(place)
+    write_varint(mut out, 1)
+    write_varint(mut out, value)
+}
+
+/// All that is told of a player's body to someone who has just come to see them: each thing that is not as every body starts.
 ///
 /// @derived net/minecraft/server/level/ServerEntity.sendPairingData
+/// @derived net/minecraft/network/syncher/SynchedEntityData.getNonDefaultValues
 pub fn player_body_packet(conn: ConnState) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(32u64)
+    let out = std.bytes.Bytes.with_capacity(48u64)
     write_varint(mut out, conn.entity_id)
+    let flags: u8 = shared_flags(conn)
+    if flags != 0u8 {
+        out.push_byte(0u8)
+        write_varint(mut out, 0)
+        out.push_byte(flags)
+    }
+    write_number(mut out, 1u8, conn.air, MAX_AIR)
+    if conn.silent {
+        out.push_byte(4u8)
+        write_varint(mut out, 8)
+        out.push_byte(1u8)
+    }
+    let pose: i32 = if conn.sleeping { 2 } else { body_pose(conn) }
+    if pose != 0 {
+        out.push_byte(6u8)
+        write_varint(mut out, 21)
+        write_varint(mut out, pose)
+    }
+    write_number(mut out, LOOK_FROZEN, conn.frozen, 0)
     if conn.shown_using != 0u8 {
         out.push_byte(8u8)
         write_varint(mut out, 0)
         out.push_byte(conn.shown_using)
     }
-    out.push_byte(9u8)
-    write_varint(mut out, 3)
-    write_f32_be(mut out, conn.health)
-    if !visible_swirls(conn.effects.view_of()).is_empty() { write_swirls(mut out, conn.effects.view_of()) }
-    if conn.shown_ambient { write_ambience(mut out, true) }
+    if conn.health != 1.0f32 {
+        out.push_byte(9u8)
+        write_varint(mut out, 3)
+        write_f32_be(mut out, conn.health)
+    }
+    if !conn.due_swirls.is_empty() { write_swirl_list(mut out, conn.due_swirls.view_of()) }
+    if conn.due_ambient { write_ambience(mut out, true) }
+    write_number(mut out, 12u8, conn.arrows, 0)
+    if conn.sleeping {
+        out.push_byte(14u8)
+        write_varint(mut out, 11)
+        out.push_byte(1u8)
+        out.push_u64_be(pack_block_pos_1211(conn.sleep_pos.x, conn.sleep_pos.y, conn.sleep_pos.z))
+    }
     if conn.absorption != 0.0f32 { write_absorption(mut out, conn.absorption) }
+    write_number(mut out, LOOK_SCORE, conn.score, 0)
     out.push_byte(0xffu8)
     std.bytes.Bytes.into_vec(move out)
 }

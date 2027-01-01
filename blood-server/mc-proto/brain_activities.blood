@@ -45,7 +45,13 @@ priv fn choose_activity(mut host: WorldHost, mi: u64, mut b: MobBrain) {
         "warden" => "emerge dig roar fight investigate sniff idle",
         _ => return,
     }
-    for activity in order.split(" ") { if activate(mut host, mi, mut b, activity) { return } }
+    // @derived net/minecraft/world/entity/animal/axolotl/AxolotlAi.updateActivity
+    let axolotl: bool = b.kind == "axolotl"
+    if axolotl && b.active.contains("play_dead") { return }
+    let fought: bool = axolotl && b.active.contains("fight")
+    for activity in order.split(" ") { if activate(mut host, mi, mut b, activity) { break } }
+    // One that has fought leaves fish alone for a while.
+    if fought && !b.active.contains("fight") { remember_number(mut host, mi, mut b, "has_hunting_cooldown", 1i64, 2400i64) }
 }
 
 /// Read only the keys registered by this brain. Trackers and sensed entities belong to the
@@ -118,13 +124,7 @@ priv fn brain_hurt(slots: [SessionSlot], mut host: WorldHost, mi: u64, by: i32) 
         anger.set("suspects", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, [anvil.NbtTag.Compound { compound: move suspect }]) })
         set_mob_tag(mut host, mi, "anger", anvil.NbtTag.Compound { compound: move anger })
         brain_remember(mut host, mi, "minecraft:sonic_boom_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 200i64)
-        while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
-        if host.mech.minds[mi].id != mv.id[mi] {
-            let m = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
-            m.brain = brain_of(kind)
-            install_behaviors(mut m.brain, "")
-            host.mech.minds[mi] = m
-        }
+        wake_mind(mut host, mi)
         host.mech.minds[mi].target = by
         return
     }
@@ -133,13 +133,7 @@ priv fn brain_hurt(slots: [SessionSlot], mut host: WorldHost, mi: u64, by: i32) 
     let other = brain_species(host, by)
     if kind == "hoglin" && other == "hoglin" || kind == "piglin" && other == "piglin" { return }
     if kind == "hoglin" || kind == "zoglin" {
-        while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
-        if host.mech.minds[mi].id != mv.id[mi] {
-            let m = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
-            m.brain = brain_of(kind)
-            install_behaviors(mut m.brain, "")
-            host.mech.minds[mi] = m
-        }
+        wake_mind(mut host, mi)
         {
             host.mech.minds[mi].target = by
             let expires = host.mech.minds[mi].brain.now + 200i64
