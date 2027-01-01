@@ -1218,7 +1218,7 @@ priv fn run_interactive_window_client(
     if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
     if assets_path != bare_jar && std.mem.take(mut sounds.book) is .Some(book) { book.lay_over(jar_bytes.view_of()); sounds.book = .Some(move book) }
     let shown_background = ""
-    let began = std.sys.Clock.now()
+    let began = first_frame_ns
     let asked_for: Vec<u8> = []
     if (try zip.Archive.from_bytes_with(jar_bytes.view_of(), jar_zip_options())) is .Ok(jar) && (try jar.bytes("assets/minecraft/regional_compliancies.json", jar_zip_options())) is .Ok(file) { asked_for = file }
     let regional = RegionalNotices.of(asked_for.view_of(), query_country())
@@ -1241,11 +1241,11 @@ priv fn run_interactive_window_client(
         if conn.won {
             conn.won = false
             credits.show(jar_bytes.view_of(), username, assets.registry)
-            credits_ns = std.sys.Clock.now()
+            credits_ns = puppet.now(first_frame_ns)
         }
         // Rolled to the end or left with Escape, the credits ask to be put back in the world.
         if credits.open {
-            let at = std.sys.Clock.now()
+            let at = puppet.now(first_frame_ns)
             let done = credits.roll((at - credits_ns).to_f32() / 50_000_000.0f32, st.up, st.sprint, (cur_h / (if cur_h >= 960u32 { 3u32 } else { 2u32 })).to_i32())
             credits_ns = at
             if done || st.escape_pressed {
@@ -1488,7 +1488,7 @@ priv fn run_interactive_window_client(
             }
             if conn.combat.has_forced_hotbar { selected_slot = conn.combat.forced_hotbar_slot; conn.combat.has_forced_hotbar = false }
         }
-        let now = if puppet.on { first_frame_ns + puppet.ticks * 50_000_000u64 } else { std.sys.Clock.now() }; let mc_tick = (now - last_hud_ns) / 50_000_000u64 + frames_in_window
+        let now = puppet.now(first_frame_ns); let mc_tick = (now - last_hud_ns) / 50_000_000u64 + frames_in_window
         let _ = assets.tick_animations_gpu(mc_tick)
         let raw_dt = if puppet.on { 0.05 } else { ns_to_ms(now - last_frame_ns) / 1000.0 }
         last_frame_ns = now
