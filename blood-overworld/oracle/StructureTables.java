@@ -93,19 +93,31 @@ public final class StructureTables {
         }
         ClimateTables.array("SHAFT_TURNED", "u16", "For a corridor to the north, south, west, east: rails along and across it, a torch on its near and far side, and the fences on its left and right, common then badlands.", turned);
         // What each is a kind of; those of kind 0 are not ported.
-        List<String> kinds = List.of("-", "MineshaftStructure", "SwampHutStructure", "DesertPyramidStructure", "JungleTempleStructure", "BuriedTreasureStructure", "IglooStructure", "ShipwreckStructure", "OceanRuinStructure", "RuinedPortalStructure", "JigsawStructure", "NetherFortressStructure", "EndCityStructure", "NetherFossilStructure"), kind = new ArrayList<>();
+        List<String> kinds = List.of("-", "MineshaftStructure", "SwampHutStructure", "DesertPyramidStructure", "JungleTempleStructure", "BuriedTreasureStructure", "IglooStructure", "ShipwreckStructure", "OceanRuinStructure", "RuinedPortalStructure", "JigsawStructure", "NetherFortressStructure", "EndCityStructure", "NetherFossilStructure", "StrongholdStructure", "OceanMonumentStructure", "WoodlandMansionStructure"), kind = new ArrayList<>();
         for (String n : said) kind.add("" + Math.max(0, kinds.indexOf(byFile.get(n.replace("\"", "") + ".json").getClass().getSimpleName())));
         ClimateTables.source = "levelgen/structure/StructureType";
-        ClimateTables.array("STRUCTURE_KINDS", "u64", "What each is: 0 not ported yet, 1 a mineshaft, 2 a swamp hut, 3 a desert pyramid, 4 a jungle temple, 5 a buried treasure, 6 an igloo, 7 a shipwreck, 8 an ocean ruin, 9 a ruined portal, 10 one put together from pools, 11 a fortress, 12 an End city, 13 a Nether fossil.", kind);
+        ClimateTables.array("STRUCTURE_KINDS", "u64", "What each is: 0 not ported yet, 1 a mineshaft, 2 a swamp hut, 3 a desert pyramid, 4 a jungle temple, 5 a buried treasure, 6 an igloo, 7 a shipwreck, 8 an ocean ruin, 9 a ruined portal, 10 one put together from pools, 11 a fortress, 12 an End city, 13 a Nether fossil, 14 a stronghold, 15 an ocean monument, 16 a woodland mansion.", kind);
 
         Map<net.minecraft.world.level.levelgen.structure.StructureSet, String> named = new IdentityHashMap<>();
         TreeMap<String, net.minecraft.world.level.levelgen.structure.StructureSet> sets = new TreeMap<>();
         all.lookupOrThrow(Registries.STRUCTURE_SET).listElements().forEach(h -> sets.put(h.key().location().getPath() + ".json", h.value()));
         List<String> rows = new ArrayList<>(), odds = new ArrayList<>(), members = new ArrayList<>(), firsts = new ArrayList<>(), kept = new ArrayList<>();
+        String ring = null;
         for (var e : sets.entrySet()) {
             boolean here = false;
             for (var m : e.getValue().structures()) here |= said.contains('"' + m.structure().unwrapKey().get().location().getPath() + '"');
-            if (!here || !(e.getValue().placement() instanceof net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement p)) continue;
+            if (!here) continue;
+            if (e.getValue().placement() instanceof net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStructurePlacement p) {
+                // Its first number, 0, tells it from a grid.
+                kept.add(e.getKey()); firsts.add("" + members.size() / 2);
+                for (var m : e.getValue().structures()) { members.add("" + said.indexOf('"' + m.structure().unwrapKey().get().location().getPath() + '"')); members.add("" + m.weight()); }
+                for (int v : new int[]{0, p.distance(), p.spread(), p.count(), 0, -1, 0}) rows.add("" + v);
+                odds.add(ClimateTables.real((Float) TerrainGraph.get(p, "frequency")));
+                Set<String> near = new HashSet<>(); biomes(p.preferredBiomes().unwrapKey().get().location().getPath(), near);
+                ring = mask(names, near);
+                continue;
+            }
+            if (!(e.getValue().placement() instanceof net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement p)) throw new IllegalStateException(e.getKey());
             kept.add(e.getKey()); firsts.add("" + members.size() / 2);
             for (var m : e.getValue().structures()) { members.add("" + said.indexOf('"' + m.structure().unwrapKey().get().location().getPath() + '"')); members.add("" + m.weight()); }
             var zone = (Optional<?>) TerrainGraph.get(p, "exclusionZone");
@@ -117,9 +129,12 @@ public final class StructureTables {
         for (int i = 5; i < rows.size(); i += 7) if (!rows.get(i).equals("-1")) rows.set(i, "" + kept.indexOf(new ArrayList<>(sets.keySet()).get(Integer.parseInt(rows.get(i)))));
         ClimateTables.source = "levelgen/structure/placement/RandomSpreadStructurePlacement";
         ClimateTables.array("SET_NAMES", "str", "Sets of structures that share a grid.", kept.stream().map(k -> '"' + k.replace(".json", "") + '"').toList());
-        ClimateTables.array("SETS", "i32", "Structures that share a grid, seven numbers a set: spacing, separation, salt, 1 for a triangular spread, how its frequency is drawn, the set it keeps off or -1, and by how many chunks.", rows);
+        ClimateTables.array("SETS", "i32", "Structures that share a grid, seven numbers a set: spacing, separation, salt, 1 for a triangular spread, how its frequency is drawn, the set it keeps off or -1, and by how many chunks. Those with a spacing of 0 lie in rings round the middle of the world: then how far the rings are apart, how many are in the first and how many in all.", rows);
         ClimateTables.array("SET_ODDS", "f64", "How often a set's place is used.", odds);
         ClimateTables.array("SET_FIRST", "u64", "Where the members of each set begin.", firsts);
+        GroundTables.one("RING_BIOMES", "u64", "The biomes the structures in rings are moved to where one is near, a bit each.", Long.parseLong(ring));
+        Set<String> sea = new HashSet<>(); biomes("required_ocean_monument_surrounding", sea);
+        GroundTables.one("MONUMENT_ROUND", "u64", "The biomes that must be all round a monument.", Long.parseLong(mask(names, sea)));
         ClimateTables.array("SET_MEMBERS", "i32", "The structures of the sets, each with its weight.", members);
 
         ClimateTables.source = "levelgen/structure/TerrainAdjustment";
@@ -145,6 +160,8 @@ public final class StructureTables {
         for (String s : new String[]{"IGLOO_CHEST", "SHIPWRECK_MAP", "SHIPWRECK_TREASURE", "SHIPWRECK_SUPPLY", "UNDERWATER_RUIN_BIG", "UNDERWATER_RUIN_SMALL", "OCEAN_RUIN_WARM_ARCHAEOLOGY", "OCEAN_RUIN_COLD_ARCHAEOLOGY", "RUINED_PORTAL"}) PieceSteps.loot((net.minecraft.resources.ResourceKey<net.minecraft.world.level.storage.loot.LootTable>) net.minecraft.world.level.storage.loot.BuiltInLootTables.class.getField(s).get(null));
         PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.BURIED_TREASURE); PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.DESERT_PYRAMID_ARCHAEOLOGY);
         PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.SPAWN_BONUS_CHEST);
+        PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.STRONGHOLD_CORRIDOR); PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.STRONGHOLD_CROSSING);
+        PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.STRONGHOLD_LIBRARY); PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.WOODLAND_MANSION);
         ClimateTables.source = "storage/loot/BuiltInLootTables";
         ClimateTables.array("LOOTS", "str", "What chests and their like are filled from.", PieceSteps.loot.stream().map(s -> "\"minecraft:" + s + '"').toList());
         for (String s : PieceSteps.loot) GroundTables.one("LOOT_" + s.replaceAll("^chests/", "").replace('/', '_').toUpperCase(), "u64", "Its place among them.", PieceSteps.loot.indexOf(s));
@@ -154,6 +171,59 @@ public final class StructureTables {
         FeatureTables.state("CHAIN", "An upright chain.", Blocks.CHAIN.defaultBlockState());
         FeatureTables.state("DIRT_PATH", "A path.", Blocks.DIRT_PATH.defaultBlockState());
         FeatureTables.state("COBWEB", "A cobweb.", Blocks.COBWEB.defaultBlockState());
+        // What strongholds and monuments are built of.
+        FeatureTables.state("STONE_BRICKS", "Stone bricks, as put down.", Blocks.STONE_BRICKS.defaultBlockState());
+        FeatureTables.state("STONE_BRICK_SLAB", "Stone brick slab, as put down.", Blocks.STONE_BRICK_SLAB.defaultBlockState());
+        FeatureTables.state("SMOOTH_STONE_SLAB", "Smooth stone slab, as put down.", Blocks.SMOOTH_STONE_SLAB.defaultBlockState());
+        FeatureTables.state("SMOOTH_STONE_SLAB_DOUBLE", "Smooth stone slab, double.", Blocks.SMOOTH_STONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE,SlabType.DOUBLE));
+        FeatureTables.state("WALL_TORCH_SOUTH", "Wall torch, south.", Blocks.WALL_TORCH.defaultBlockState().setValue(WallTorchBlock.FACING,Direction.SOUTH));
+        FeatureTables.state("OAK_PLANKS", "Oak planks, as put down.", Blocks.OAK_PLANKS.defaultBlockState());
+        FeatureTables.state("WALL_TORCH_EAST", "Wall torch, east.", Blocks.WALL_TORCH.defaultBlockState().setValue(WallTorchBlock.FACING,Direction.EAST));
+        FeatureTables.state("WALL_TORCH_WEST", "Wall torch, west.", Blocks.WALL_TORCH.defaultBlockState().setValue(WallTorchBlock.FACING,Direction.WEST));
+        FeatureTables.state("BOOKSHELF", "Bookshelf, as put down.", Blocks.BOOKSHELF.defaultBlockState());
+        FeatureTables.state("OAK_FENCE_WEST_EAST", "Oak fence, west and east.", Blocks.OAK_FENCE.defaultBlockState().setValue(FenceBlock.WEST,true).setValue(FenceBlock.EAST,true));
+        FeatureTables.state("OAK_FENCE_NORTH_SOUTH", "Oak fence, north and south.", Blocks.OAK_FENCE.defaultBlockState().setValue(FenceBlock.NORTH,true).setValue(FenceBlock.SOUTH,true));
+        FeatureTables.state("OAK_FENCE_NORTH_EAST", "Oak fence, north and east.", Blocks.OAK_FENCE.defaultBlockState().setValue(FenceBlock.NORTH,true).setValue(FenceBlock.EAST,true));
+        FeatureTables.state("OAK_FENCE_SOUTH_EAST", "Oak fence, south and east.", Blocks.OAK_FENCE.defaultBlockState().setValue(FenceBlock.SOUTH,true).setValue(FenceBlock.EAST,true));
+        FeatureTables.state("OAK_FENCE_NORTH_WEST", "Oak fence, north and west.", Blocks.OAK_FENCE.defaultBlockState().setValue(FenceBlock.NORTH,true).setValue(FenceBlock.WEST,true));
+        FeatureTables.state("OAK_FENCE_SOUTH_WEST", "Oak fence, south and west.", Blocks.OAK_FENCE.defaultBlockState().setValue(FenceBlock.SOUTH,true).setValue(FenceBlock.WEST,true));
+        FeatureTables.state("LADDER_SOUTH", "Ladder, south.", Blocks.LADDER.defaultBlockState().setValue(LadderBlock.FACING,Direction.SOUTH));
+        FeatureTables.state("OAK_FENCE_EAST", "Oak fence, east.", Blocks.OAK_FENCE.defaultBlockState().setValue(FenceBlock.EAST,true));
+        FeatureTables.state("OAK_FENCE_WEST", "Oak fence, west.", Blocks.OAK_FENCE.defaultBlockState().setValue(FenceBlock.WEST,true));
+        FeatureTables.state("OAK_FENCE_NORTH_SOUTH_WEST_EAST", "Oak fence, north and south and west and east.", Blocks.OAK_FENCE.defaultBlockState().setValue(FenceBlock.NORTH,true).setValue(FenceBlock.SOUTH,true).setValue(FenceBlock.WEST,true).setValue(FenceBlock.EAST,true));
+        FeatureTables.state("TORCH", "Torch, as put down.", Blocks.TORCH.defaultBlockState());
+        FeatureTables.state("LAVA", "Lava, as put down.", Blocks.LAVA.defaultBlockState());
+        FeatureTables.state("IRON_BARS_NORTH_SOUTH", "Iron bars, north and south.", Blocks.IRON_BARS.defaultBlockState().setValue(IronBarsBlock.NORTH,true).setValue(IronBarsBlock.SOUTH,true));
+        FeatureTables.state("IRON_BARS_WEST_EAST", "Iron bars, west and east.", Blocks.IRON_BARS.defaultBlockState().setValue(IronBarsBlock.WEST,true).setValue(IronBarsBlock.EAST,true));
+        FeatureTables.state("STONE_BRICK_STAIRS_NORTH", "Stone brick stairs, north.", Blocks.STONE_BRICK_STAIRS.defaultBlockState().setValue(StairBlock.FACING,Direction.NORTH));
+        FeatureTables.state("END_PORTAL_FRAME_NORTH", "End portal frame, north.", Blocks.END_PORTAL_FRAME.defaultBlockState().setValue(EndPortalFrameBlock.FACING,Direction.NORTH));
+        FeatureTables.state("END_PORTAL_FRAME_SOUTH", "End portal frame, south.", Blocks.END_PORTAL_FRAME.defaultBlockState().setValue(EndPortalFrameBlock.FACING,Direction.SOUTH));
+        FeatureTables.state("END_PORTAL_FRAME_EAST", "End portal frame, east.", Blocks.END_PORTAL_FRAME.defaultBlockState().setValue(EndPortalFrameBlock.FACING,Direction.EAST));
+        FeatureTables.state("END_PORTAL_FRAME_WEST", "End portal frame, west.", Blocks.END_PORTAL_FRAME.defaultBlockState().setValue(EndPortalFrameBlock.FACING,Direction.WEST));
+        FeatureTables.state("END_PORTAL", "End portal, as put down.", Blocks.END_PORTAL.defaultBlockState());
+        FeatureTables.state("IRON_BARS_NORTH_SOUTH_EAST", "Iron bars, north and south and east.", Blocks.IRON_BARS.defaultBlockState().setValue(IronBarsBlock.NORTH,true).setValue(IronBarsBlock.SOUTH,true).setValue(IronBarsBlock.EAST,true));
+        FeatureTables.state("IRON_DOOR_WEST", "Iron door, west.", Blocks.IRON_DOOR.defaultBlockState().setValue(DoorBlock.FACING,Direction.WEST));
+        FeatureTables.state("IRON_DOOR_WEST_UPPER", "Iron door, west and upper.", Blocks.IRON_DOOR.defaultBlockState().setValue(DoorBlock.FACING,Direction.WEST).setValue(DoorBlock.HALF,DoubleBlockHalf.UPPER));
+        FeatureTables.state("WALL_TORCH_NORTH", "Wall torch, north.", Blocks.WALL_TORCH.defaultBlockState().setValue(WallTorchBlock.FACING,Direction.NORTH));
+        FeatureTables.state("WATER", "Water, as put down.", Blocks.WATER.defaultBlockState());
+        FeatureTables.state("COBBLESTONE", "Cobblestone, as put down.", Blocks.COBBLESTONE.defaultBlockState());
+        FeatureTables.state("WALL_TORCH", "Wall torch, as put down.", Blocks.WALL_TORCH.defaultBlockState());
+        FeatureTables.state("LADDER_WEST", "Ladder, west.", Blocks.LADDER.defaultBlockState().setValue(LadderBlock.FACING,Direction.WEST));
+        FeatureTables.state("COBBLESTONE_STAIRS_SOUTH", "Cobblestone stairs, south.", Blocks.COBBLESTONE_STAIRS.defaultBlockState().setValue(StairBlock.FACING,Direction.SOUTH));
+        FeatureTables.state("OAK_DOOR", "Oak door, as put down.", Blocks.OAK_DOOR.defaultBlockState());
+        FeatureTables.state("OAK_DOOR_UPPER", "Oak door, upper.", Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.HALF,DoubleBlockHalf.UPPER));
+        FeatureTables.state("IRON_BARS_WEST", "Iron bars, west.", Blocks.IRON_BARS.defaultBlockState().setValue(IronBarsBlock.WEST,true));
+        FeatureTables.state("IRON_BARS_EAST", "Iron bars, east.", Blocks.IRON_BARS.defaultBlockState().setValue(IronBarsBlock.EAST,true));
+        FeatureTables.state("IRON_DOOR", "Iron door, as put down.", Blocks.IRON_DOOR.defaultBlockState());
+        FeatureTables.state("IRON_DOOR_UPPER", "Iron door, upper.", Blocks.IRON_DOOR.defaultBlockState().setValue(DoorBlock.HALF,DoubleBlockHalf.UPPER));
+        FeatureTables.state("STONE_BUTTON_NORTH", "Stone button, north.", Blocks.STONE_BUTTON.defaultBlockState().setValue(ButtonBlock.FACING,Direction.NORTH));
+        FeatureTables.state("STONE_BUTTON_SOUTH", "Stone button, south.", Blocks.STONE_BUTTON.defaultBlockState().setValue(ButtonBlock.FACING,Direction.SOUTH));
+        FeatureTables.state("WET_SPONGE", "Wet sponge, as put down.", Blocks.WET_SPONGE.defaultBlockState());
+        FeatureTables.state("PRISMARINE", "Prismarine, as put down.", Blocks.PRISMARINE.defaultBlockState());
+        FeatureTables.state("PRISMARINE_BRICKS", "Prismarine bricks, as put down.", Blocks.PRISMARINE_BRICKS.defaultBlockState());
+        FeatureTables.state("DARK_PRISMARINE", "Dark prismarine, as put down.", Blocks.DARK_PRISMARINE.defaultBlockState());
+        FeatureTables.state("SEA_LANTERN", "Sea lantern, as put down.", Blocks.SEA_LANTERN.defaultBlockState());
+        FeatureTables.state("INFESTED_BRICKS", "Infested stone bricks, as put down.", Blocks.INFESTED_STONE_BRICKS.defaultBlockState());
         Files.writeString(Path.of(a[0]), ClimateTables.out.toString().stripTrailing() + "\n");
         System.out.println(said.size() + " structures " + said + step + order);
         System.exit(0);

@@ -71,7 +71,7 @@ fn from_to(mut r: worldgen.LegacyRandomSource, least: i32, most: i32) -> i32 { l
 /// Adds a template to a structure.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/TemplateStructurePiece.<init>
-priv fn Land.cast(mut l: Land, mut s: Start, name: str, c: Cast) {
+fn Land.cast(mut l: Land, mut s: Start, name: str, c: Cast) {
     let .Some(template) = l.template(name) else { return }
     let mine = c
     mine.template = template
@@ -91,6 +91,7 @@ fn Land.lay_cast(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
     let kind = STRUCTURE_KINDS[which]
     if kind == PORTAL { return l.lay_portal(which, cx, cz) }
     if kind == CITY { return l.lay_city(which, cx, cz) }
+    if kind == MANSION { return l.lay_mansion(which, cx, cz) }
     if kind == BONES { return l.lay_bones(which, cx, cz) }
     let x: i32 = cx * 16
     let z: i32 = cz * 16
@@ -99,7 +100,7 @@ fn Land.lay_cast(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
     let y = l.occupied(x + 8, z + 8, kind != IGLOO && !beached)
     if !l.welcomes(which, x + 8, y, z + 8) { return .None }
     let r = large_feature_random(l.seed, cx, cz)
-    let s = Start { which, cx, cz, box: Box { x0: x, y0: 90, z0: z, x1: x, y1: 90, z1: z }, pieces: [], doors: [], casts: [], placed: [], seams: [] }
+    let s = Start { which, cx, cz, box: Box { x0: x, y0: 90, z0: z, x1: x, y1: 90, z1: z }, pieces: [], doors: [], casts: [], placed: [], seams: [], sea: [] }
     let turn = any_turn(mut r)
     if kind == IGLOO {
         let deep: Vec<(u64, i32)> = []
@@ -233,7 +234,7 @@ priv fn Land.lay_portal(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Sta
     s.look = Look { stand, cold: SETUPS[setup + 5u64] == 1.0 && l.ground.warmth.at(l.climate.at_block(x, y, z), x, y, z) < 0.15f32 }
     let at: (i32, i32, i32) = (x, y, z)
     let room = s.room(at, size)
-    .Some(Start { which, cx, cz, box: room, pieces: [Piece.new(0u8, room, 2u64)], doors: [], casts: [Cast { template, at, s, large: false, setup }], placed: [], seams: [] })
+    .Some(Start { which, cx, cz, box: room, pieces: [Piece.new(0u8, room, 2u64)], doors: [], casts: [Cast { template, at, s, large: false, setup }], placed: [], seams: [], sea: [] })
 }
 
 /// Puts this chunk's part of a template of a structure down, at the height the ground gives it.
@@ -248,11 +249,11 @@ fn Land.cast_piece(mut l: Land, start: u64, piece: u64, here: Box) {
     let c = l.starts[start].casts[piece]
     let size = l.templates[c.template].size
     c.s.box = here
-    if kind == CITY || kind == BONES {
+    if kind == CITY || kind == BONES || kind == MANSION {
         // Every chunk bones reach into puts all of them.
         if kind == BONES { c.s.box = here.with(l.starts[start].pieces[piece].box) }
         l.put_template(c.template, c.at, c.s)
-        if kind == CITY { l.read_markers(c, kind) }
+        if kind != BONES { l.read_markers(c, kind) }
         return
     }
     if kind == IGLOO {
@@ -330,7 +331,7 @@ priv fn Land.read_markers(mut l: Land, c: Cast, kind: u64) {
         let (x, y, z): (i32, i32, i32) = (c.at.0 + p.0, c.at.1 + p.1, c.at.2 + p.2)
         if !(Box { x0: x, y0: y, z0: z, x1: x, y1: y, z1: z }).meets(c.s.box) { continue }
         let says = l.templates[c.template].text(cell.data, "metadata")
-        if kind == CITY { l.city_marker(says, (x, y, z), c.s.turn) } else if kind == IGLOO {
+        if kind == CITY { l.city_marker(says, (x, y, z), c.s.turn) } else if kind == MANSION { l.mansion_marker(says, (x, y, z), c.s.turn) } else if kind == IGLOO {
             l.put(x, y, z, 0u16)
             if l.has(x, y - 1, z, SET_CHEST) { l.fill_chest(x, y - 1, z, LOOT_IGLOO_CHEST) }
         } else if kind == SHIP {
