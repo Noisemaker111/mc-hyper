@@ -97,9 +97,12 @@ priv fn move_mob_range(mut host: WorldHost, riders: [SessionSlot], first: u64, s
             }
             continue
         }
-        let (way_x, way_z): (f64, f64) = (mv.way_x[mi], mv.way_z[mi])
+        // One that lies dying goes nowhere by itself.
+        // @derived net/minecraft/world/entity/LivingEntity.isImmobile
+        let dying: bool = mv.alive[mi] == mc_tick.MOB_DYING
+        let (way_x, way_z): (f64, f64) = if dying { (0.0, 0.0) } else { (mv.way_x[mi], mv.way_z[mi]) }
         let thinking: bool = mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi]
-        if !thinking { clamp_mob_velocity(mut host, mi) }
+        if !thinking || dying { clamp_mob_velocity(mut host, mi) }
         let push: [f64; 3] = [0.0, 0.0, 0.0]
         let pace: f32 = 0.0f32
         if way_x != 0.0 || way_z != 0.0 {
@@ -107,7 +110,7 @@ priv fn move_mob_range(mut host: WorldHost, riders: [SessionSlot], first: u64, s
             push = [way_x * speed * WILL, 0.0, way_z * speed * WILL]
             pace = (speed * std.f64.sqrt(way_x * way_x + way_z * way_z)).to_f32()
         }
-        if walk_push(host, mi) is .Some((legs, speed)) && way_x == 0.0 && way_z == 0.0 {
+        if !dying && walk_push(host, mi) is .Some((legs, speed)) && way_x == 0.0 && way_z == 0.0 {
             push = legs
             pace = speed
         }
@@ -230,7 +233,9 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     let ghost: bool = name == "ender_dragon" || (contact && host.mech.mob_exposure[mi].no_physics)
     // What caught it holds it back for one move, and takes the speed it had.
     // @derived net/minecraft/world/entity/Entity.move
+    let was_caught = false
     if !ghost && contact && host.mech.mob_exposure[mi].caught is .Some(held) {
+        was_caught = true
         way = [way[0u64] * held[0u64], way[1u64] * held[1u64], way[2u64] * held[2u64]]
         v = [0.0, 0.0, 0.0]
         host.mech.mob_exposure[mi].caught = .None
@@ -283,19 +288,25 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     // @derived net/minecraft/world/entity/Entity.move
     let in_snow_after: bool = !ghost && is_block(mob_block(host, x + got[0u64], y + got[1u64] + 0.001, z + got[2u64]), "powder_snow")
     if contact {
+        // It sinks where it has its feet in the snow, and is in it with any part of it.
+        // @derived net/minecraft/world/level/block/PowderSnowBlock.entityInside
         if !ghost && caught_by(host, mi, name, shifted(body, got)) is .Some(held) {
             host.mech.mob_exposure[mi].caught = .Some(held)
             host.mech.mob_exposure[mi].fallen = 0.0f32
         }
+        if in_snow_after || !ghost && touches_snow(host, shifted(body, got)) { host.mech.mob_exposure[mi].in_powder_snow = true }
         if in_snow_after {
-            host.mech.mob_exposure[mi].in_powder_snow = true
-            if snow_walk && host.mech.mob_exposure[mi].climbs_snow {
+            if snow_walk && (bumped || host.mech.mob_exposure[mi].climbs_snow) {
                 v[1u64] = 0.2
             }
         }
         host.mech.mob_exposure[mi].climbs_snow = false
         if name == "spider" || name == "cave_spider" {
             let was_climbing = host.mech.mob_exposure[mi].spider_climbing
+            host.mech.mob_exposure[mi].clung = was_climbing
+            // Whoever clings to a wall does not fall.
+            // @derived net/minecraft/world/entity/LivingEntity.handleOnClimbable
+            if was_climbing { host.mech.mob_exposure[mi].fallen = 0.0f32 }
             host.mech.mob_exposure[mi].spider_climbing = bumped
             if was_climbing && bumped { v[1u64] = 0.2 }
         }
@@ -401,7 +412,12 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
                 e.quench_pitch = water_pitch(mut host, mi, 1.6f32)
                 e.fire_ticks = 0
             }
-            e.water_motion = way
+            // What caught it takes all it had before it meets the water.
+            e.water_motion = if was_caught { [0.0; 3] } else { way }
+            if enters {
+                e.fluid_depth = mob_fluid_height(host, mi, FLUID_WATER_KIND)
+                e.lava_depth = mob_fluid_height(host, mi, FLUID_LAVA_KIND)
+            }
             e.stroke_motion = strokes_at
             host.mech.mob_exposure[mi] = e
         }
@@ -460,6 +476,9 @@ priv fn pushable_mob(host: WorldHost, mi: u64) -> Option<Shoved> {
     if !mc_world.kind_is(mc_tick.mob_kind_entity_type(mv.kind[mi]), mc_world.KIND_PUSHED) { return .None }
     // Nobody bumps into a dragon, and nobody shifts a shulker.
     if mc_tick.mob_kind_name(mv.kind[mi]) == "ender_dragon" || never_moves(mc_tick.mob_kind_name(mv.kind[mi])) { return .None }
+    // What climbs holds on.
+    // @derived net/minecraft/world/entity/LivingEntity.isPushable
+    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].clung { return .None }
     let scale: f64 = age_scale(host, mi)
     .Some(Shoved { at: mi, player: false, x: mv.x[mi], y: mv.y[mi], z: mv.z[mi], half: mob_width(mv.kind[mi]) * scale / 2.0, tall: mob_height(mv.kind[mi]) * scale })
 }
@@ -574,6 +593,11 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             let b_no_ai: bool = !b.player && host.mobs.mobs.view_of().no_ai[b.at] & mc_tick.STILL_TOLD != 0u8
             if !a.player && !a_no_ai && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[a.at]) == "warden" { warden_do_push(mut slots, mut host, a.at, b) }
             if !b.player && !b_no_ai && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[b.at]) == "warden" { warden_do_push(mut slots, mut host, b.at, a) }
+            // Who sleeps is not pushed, and pushes nobody.
+            // @derived net/minecraft/world/entity/LivingEntity.push
+            if a.player && slots[a.at].conn.sleeping || b.player && slots[b.at].conn.sleeping { continue }
+            if !a_no_ai && !a.player && !b.player { golem_bumps(mut host, a.at, b.at) }
+            if !b_no_ai && !a.player && !b.player { golem_bumps(mut host, b.at, a.at) }
             // Every active mob pushes once a tick, so two active mobs push each other twice; a player's own push is `player_shoves`, and a NoAI mob doesn't call pushEntities.
             let times: f64 = (if !a_no_ai && shoves_back(host, a, b) { 1.0 } else { 0.0 }) + (if !b_no_ai && shoves_back(host, b, a) { 1.0 } else { 0.0 })
             if times == 0.0 { continue }
@@ -599,6 +623,22 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let id: i32 = host.mobs.mobs.view_of().id[mi]
         if host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_LIVING { hurt_mob(mut slots, mut host, mi, id, 6.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_CRAMMING, 0, 0, .None) }
     }
+}
+
+/// A golem that bumps into a monster may go for it, a creeper aside.
+///
+/// @derived net/minecraft/world/entity/animal/IronGolem.doPush
+priv fn golem_bumps(mut host: WorldHost, mi: u64, other: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mc_tick.mob_kind_name(mv.kind[mi]) != "iron_golem" || !is_monster(mv.kind[other]) || mv.kind[other] == mc_tick.MOB_KIND_CREEPER { return }
+    let (id, whom): (i32, i32) = (mv.id[mi], mv.id[other])
+    let dice = mob_dice(host, mi)
+    if java_next_int(mut dice, 20) == 0 && mi < host.mech.minds.len() && host.mech.minds[mi].id == id {
+        let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind { id })
+        takes_aim(host, mi, mut m, mut dice, whom)
+        host.mech.minds[mi] = move m
+    }
+    keep_dice(mut host, mi, dice)
 }
 
 /// @derived net/minecraft/world/entity/monster/warden/Warden.doPush
@@ -766,32 +806,74 @@ pub fn move_active_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64
         if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].no_physics = false }
         let kind = mc_tick.mob_kind_name(mv.kind[mi])
         if kind == "snow_golem" { snow_trail(mut slots, mut host, mi) }
-        water_is_heard(mut slots, mut host, mi)
+        enters_heard(mut slots, mut host, mi)
         mob_settles(mut slots, mut host, mi)
         sea_after_travel(mut slots, mut host, mi, kind)
         school_thins(mut host, mi)
         // What a kind does after all else, it does once its body has turned.
         if mi < host.mech.minds.len() { turn_mobs(mut host, mi, mi + 1u64) }
         after_travel(mut slots, mut host, mi)
+        mob_chills(mut slots, mut host, mi)
     }
     jostle(mut slots, mut host)
     // What water hurts feels it once it has gone where it was going and been shoved about.
     for mi in 0u64..host.mobs.len() {
-        if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8 { water_hurts(mut slots, mut host, mi) }
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { continue }
+        water_hurts(mut slots, mut host, mi)
+        after_shoves(mut slots, mut host, mi)
     }
     moved
 }
 
-/// What a mob's own move made of splashing and swimming is heard at once.
+/// What a kind does at the very end of its tick, once it has moved and been pushed about.
 ///
-/// @derived net/minecraft/world/entity/Entity.waterSwimSound
-/// @derived net/minecraft/world/entity/Entity.doWaterSplashEffect
-priv fn water_is_heard(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+/// @derived net/minecraft/world/entity/animal/Panda.tick
+/// @derived net/minecraft/world/entity/animal/Fox.aiStep
+/// @derived net/minecraft/world/entity/animal/IronGolem.aiStep
+/// @derived net/minecraft/world/entity/animal/PolarBear.tick
+/// @derived net/minecraft/world/entity/animal/Wolf.aiStep
+fn after_shoves(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let id: i32 = mv.id[mi]
+    match mc_tick.mob_kind_name(mv.kind[mi]) {
+        "panda" => panda_after_travel(mut slots, mut host, mi),
+        "fox" => fox_after_shoves(mut slots, mut host, mi),
+        "iron_golem" | "polar_bear" | "wolf" => {
+            if mi >= host.mech.minds.len() || host.mech.minds[mi].id != id || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
+            let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind { id })
+            if m.neutral { update_anger(slots.view_of(), mut host, mut m, mi) }
+            host.mech.minds[mi] = move m
+        },
+        _ => {},
+    }
+}
+
+/// A mob is heard to fall into the water, and to swim, where it does so: before the water has hurt it or sent it elsewhere.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.checkFallDamage
+fn enters_heard(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     if mi >= host.mech.mob_exposure.len() || host.mech.mob_exposure[mi].mob_id != host.mobs.mobs.view_of().id[mi] { return }
     let e: MobExposure = host.mech.mob_exposure[mi]
     if e.splash_pitch <= 0.0f32 && e.stroke_pitch <= 0.0f32 { return }
+    // Its flames hiss a tick later, as it finds itself out of fire.
+    let hiss: f32 = e.quench_pitch
+    e.quench_pitch = 0.0f32
     water_sounds(mut slots, mut host, mi, mut e)
+    e.quench_pitch = hiss
     host.mech.mob_exposure[mi] = e
+}
+
+/// Whether powder snow is anywhere in the body.
+///
+/// @derived net/minecraft/world/entity/Entity.checkInsideBlocks
+priv fn touches_snow(host: WorldHost, body: Box) -> bool {
+    for x in floor_f64_i32(body.lo[0u64] + 1.0e-7)..=floor_f64_i32(body.hi[0u64] - 1.0e-7) {
+        for y in floor_f64_i32(body.lo[1u64] + 1.0e-7)..=floor_f64_i32(body.hi[1u64] - 1.0e-7) {
+            for z in floor_f64_i32(body.lo[2u64] + 1.0e-7)..=floor_f64_i32(body.hi[2u64] - 1.0e-7) { if is_block(get_block_or_air(host, mc_world.BlockPos { x, y, z }), "powder_snow") { return true } }
+        }
+    }
+    false
 }
 
 /// How much of its next move is left to a mob whose body is in a web, a sweet berry bush or loose snow; the last of several counts.
@@ -856,6 +938,9 @@ priv fn after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         "ravager" => ravager_after_travel(mut slots, mut host, mi),
         "silverfish" => silverfish_goes_in(mut slots, mut host, mi),
         "bee" | "parrot" | "wither" => after_flight(mut slots, mut host, mi, mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])),
+        "rabbit" => rabbit_after_travel(mut host, mi),
+        "fox" => fox_after_travel(mut slots, mut host, mi),
+        "cat" => cat_after_travel(mut slots, mut host, mi),
         _ => {},
     }
 }
@@ -908,7 +993,7 @@ priv fn strider_check_cold(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi:
     }
     if mc_tick.mob_kind_name(kind) != "strider" || no_ai & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
     while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
-    if host.mech.minds[mi].id != eid { host.mech.minds[mi] = new_mind(eid, kind, yaw, mx, mz) }
+    if host.mech.minds[mi].id != eid { host.mech.minds[mi] = fresh_mind(host, mi) }
     let tempted: bool = false
     let panicking: bool = false
     for g in host.mech.minds[mi].goals.view_of() {

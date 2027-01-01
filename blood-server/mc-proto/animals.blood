@@ -218,6 +218,7 @@ pub fn write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
     if has_mind {
         if host.mech.minds[mi].cold { say_yes(mut out, 18u8) }
         if host.mech.minds[mi].creepy { say_yes(mut out, 17u8) }
+        if host.mech.minds[mi].temper.stared { say_yes(mut out, 18u8) }
         if host.mech.minds[mi].celebrating && mc_world.entity_is(mc_tick.mob_kind_entity_type(mv.kind[mi]), "r") {
             say_yes(mut out, 16u8)
         }
@@ -275,10 +276,14 @@ pub fn write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
         write_varint(mut out, 5)
         out.push_bytes(std.bytes.of_str("brown").view_of())
     }
-    if kname == "fox" && has_tag(host, mi, "Sitting") {
-        out.push_byte(18u8)
-        write_varint(mut out, 0)
-        out.push_byte(1u8)
+    if (kname == "fox" || kname == "panda") && has_mind {
+        let t = host.mech.minds[mi].temper
+        if kname == "panda" { for (index, n) in [(17u8, t.unhappy), (18u8, t.sneezed), (19u8, t.eats)] { if n != 0 { say_int(mut out, index, n, 0) } } }
+        if t.marks != 0u8 {
+            out.push_byte(if kname == "fox" { 18u8 } else { 22u8 })
+            write_varint(mut out, 0)
+            out.push_byte(t.marks)
+        }
     }
     if kname == "villager" {
         let (vkind, vjob, vlevel, unhappy): (i32, i32, i32, i32) = if host.mech.villagers.get_view(eid) is .Some(v) {
@@ -299,6 +304,11 @@ pub fn write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
             write_varint(mut out, vlevel)
         }
     }
+    if kname == "cat" && has_mind {
+        if host.mech.minds[mi].cat_lying { say_yes(mut out, 20u8) }
+        if host.mech.minds[mi].cat_relax { say_yes(mut out, 21u8) }
+    }
+    if kname == "creeper" && has_mind { say_int(mut out, 16u8, host.mech.minds[mi].swell_dir, -1) }
     if kname == "cat" || kname == "wolf" || kname == "parrot" {
         let tags = mob_tags(host, mi)
         let sit_bit: u8 = if has_mind {

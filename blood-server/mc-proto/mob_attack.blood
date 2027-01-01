@@ -62,9 +62,11 @@ priv fn blow_pitch(mut host: WorldHost, mi: u64) -> f32 {
     1.0f32 + (a - b) * 0.2f32 + (if host.mobs.mobs.view_of().age[mi] < 0 { 0.5f32 } else { 0.0f32 })
 }
 
+/// @derived net/minecraft/world/entity/Entity.playSound
 priv fn blow_sound(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, name: str, volume: f32, pitch: f32) {
     let mv = host.mobs.mobs.view_of()
-    play_named_on(mut slots, DIM_OVERWORLD, mv.id[mi], name, SOURCE_HOSTILE, mv.x[mi], mv.y[mi], mv.z[mi], volume, pitch, 0)
+    if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(mv.kind[mi]), mv.x[mi], mv.y[mi], mv.z[mi], volume, pitch, 0)
 }
 
 /// What is heard and seen of a kind that winds up to strike, whether or not the blow lands.
@@ -128,6 +130,36 @@ pub fn mob_landed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     }
 }
 
+/// What the blow of a zombie with nothing in its hand does besides: one on fire may set alight whom it strikes, and a husk's makes
+/// hungry.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.doHurtTarget
+/// @derived net/minecraft/world/entity/monster/Husk.doHurtTarget
+fn bare_hand_lands(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, victim: i32) {
+    let kind: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    if kind != "zombie" && kind != "husk" && kind != "zombie_villager" && kind != "drowned" && kind != "zombified_piglin" || !in_hand(mut host, mi).is_empty() { return }
+    let hard: f32 = difficulty_here(host)
+    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == host.mobs.mobs.view_of().id[mi] && host.mech.mob_exposure[mi].fire_ticks > 0 {
+        let dice = mob_dice(host, mi)
+        let lights: bool = next_float(mut dice) < hard * 0.3f32
+        keep_dice(mut host, mi, dice)
+        let ticks: i32 = 2 * hard.to_i32() * 20
+        if lights { if mob_with_id(host, victim) is .Some(ti) { set_mob_alight(mut host, ti, ticks) } else if slot_of(slots, victim) is .Some(si) { slots[si].conn.fire_ticks = std.num.max(slots[si].conn.fire_ticks, ticks) } }
+    }
+    if kind != "husk" { return }
+    let hunger = ActiveEffect { id: EFFECT_HUNGER, amplifier: 0, ticks: 140 * hard.to_i32() }
+    if mob_with_id(host, victim) is .Some(ti) { add_mob_effect(mut slots, mut host, ti, hunger) } else if slot_of(slots, victim) is .Some(si) { apply_effect(mut slots, si, hunger) }
+}
+
+/// Whoever shoves somebody hard loses way by it.
+///
+/// @derived net/minecraft/world/entity/Mob.doHurtTarget
+fn shove_slows(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.vx[mi] *= 0.6
+    mv.vz[mi] *= 0.6
+}
+
 /// The mob in slot `mi` strikes the one in slot `ti`; whether it was hurt.
 ///
 /// @derived net/minecraft/world/entity/Mob.doHurtTarget
@@ -145,10 +177,26 @@ pub fn mob_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, ti: 
     let hurt: bool = strike_mob(mut slots, mut host, ti, hit, .None, true) is .Some(_)
     if hurt {
         let weapon: ItemStack = weapon_behind(slots, mut host, hit.cause_eid, hit.direct_eid)
+        let harder: f32 = shoved_by(slots, mut host, weapon, Landed { victim: hit.target_eid, by: hit.cause_eid, direct: hit.direct_eid, source: hit.source, dim: DIM_OVERWORLD })
+        if harder > 0.0f32 && mob_with_id(host, hit.cause_eid) is .Some(now) {
+            if mob_with_id(host, hit.target_eid) is .Some(there) {
+                let yaw: f32 = host.mobs.mobs.view_of().yaw[now] * (std.f64.PI.to_f32() / 180.0f32)
+                let push: f64 = 0.5 * harder.to_f64()
+                let v: [f64; 3] = knocked(mut host, there, 0.0 - game_sin(yaw).to_f64() * push, push, game_cos(yaw).to_f64() * push)
+                let far = host.mobs.mobs.view_of_mut()
+                far.vx[there] = v[0u64]
+                far.vy[there] = v[1u64]
+                far.vz[there] = v[2u64]
+            }
+            shove_slows(mut host, now)
+        }
         blow_follows(mut slots, mut host, Landed { victim: hit.target_eid, by: hit.cause_eid, direct: hit.direct_eid, source: hit.source, dim: DIM_OVERWORLD }, weapon)
         if stings && sting_poison(host) is .Some(poison) && mob_with_id(host, hit.target_eid) is .Some(stung) { add_mob_effect(mut slots, mut host, stung, poison) }
         if mob_with_id(host, hit.cause_eid) is .Some(now) {
             mob_landed(mut slots, mut host, now)
+            bare_hand_lands(mut slots, mut host, now, hit.target_eid)
+            // @derived net/minecraft/world/entity/LivingEntity.setLastHurtMob
+            if now < host.mech.mob_exposure.len() && host.mech.mob_exposure[now].mob_id == hit.cause_eid { host.mech.mob_exposure[now].struck = hit.target_eid }
             if name == "warden" {
                 warden_hear_damage(mut host, now, ti)
             }

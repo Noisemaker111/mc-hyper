@@ -163,17 +163,6 @@ pub fn show_mob_arrows(mut slots: Vec<SessionSlot>, mi: u64, eid: i32, count: i3
     send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
 }
 
-/// Ticks an evoker's fangs are there for.
-///
-/// @derived net/minecraft/world/entity/projectile/EvokerFangs.tick
-priv const FLEETING_TICKS: u32 = 22u32
-
-/// @derived net/minecraft/world/entity/projectile/EvokerFangs.tick
-priv fn is_fleeting(kind: u8) -> bool {
-    let name: str = mc_tick.mob_kind_name(kind)
-    name == "evoker_fangs"
-}
-
 /// How tall each kind stands.
 ///
 /// @derived net/minecraft/world/entity/EntityType
@@ -226,15 +215,13 @@ priv fn spawner_wakes(slots: Vec<SessionSlot>, x: f64, y: f64, z: f64) -> bool {
     false
 }
 
-/// What a thing that is not alive tells on its first tick: a spawner sets its wait, fangs snap and a rocket bursts.
+/// What a thing that is not alive tells on its first tick: a spawner sets its wait and a rocket bursts.
 ///
 /// @derived net/minecraft/world/level/BaseSpawner.delay
-/// @derived net/minecraft/world/entity/projectile/EvokerFangs.tick
 /// @derived net/minecraft/world/entity/projectile/FireworkRocketEntity.explode
 priv fn lifeless_event(kind: str) -> Option<u8> {
     match kind {
         "spawner_minecart" => .Some(EVENT_SPAWNER_WAITS),
-        "evoker_fangs" => .Some(4u8),
         "firework_rocket" => .Some(17u8),
         _ => .None,
     }
@@ -330,8 +317,12 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
                 remove_mob_at(mut slots, mut host, mi)
                 continue
             }
-            // A set of fangs is over by itself; a spawner given nothing to leave is done at once.
-            if mc_tick.mob_kind_name(kind) == "ominous_item_spawner" || mv.lived[mi] >= FLEETING_TICKS && is_fleeting(kind) { remove_mob_at(mut slots, mut host, mi) }
+            if mc_tick.mob_kind_name(kind) == "evoker_fangs" {
+                fangs_tick(mut slots, mut host, mi)
+                continue
+            }
+            // A spawner given nothing to leave is done at once.
+            if mc_tick.mob_kind_name(kind) == "ominous_item_spawner" { remove_mob_at(mut slots, mut host, mi) }
             continue
         }
         // Arms go down as each chase and each blow begins, and up again half a swing later.
@@ -351,23 +342,25 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             && (species == "piglin" || species == "piglin_brute" || species == "hoglin" || species == "zoglin")
         // What lives in water says itself when it sets upon someone.
         let up: bool = if is_seafaring(species) { mv.aggressive[mi] != 0u8 } else { brain_fights || hunting && (kind != mc_tick.MOB_KIND_ZOMBIE || raised >= 5u16 && mv.attack_cooldown[mi] < 10u8) }
+        // What no chase of players raised is the goals' to lower.
+        let chased: bool = mv.raised[mi] > 0u16 || raised > 0u16 || brain_fights || species == "piglin" || species == "piglin_brute" || species == "hoglin" || species == "zoglin"
         let shown: bool = mv.aggressive[mi] != 0u8
         let starts: bool = raised == 1u16
         mv.raised[mi] = raised
-        mv.aggressive[mi] = if up { 1u8 } else { 0u8 }
+        if chased { mv.aggressive[mi] = if up { 1u8 } else { 0u8 } }
         let told: bool = mv.lived[mi] == MOB_SPEED_TOLD_AT && host.begun_in >= VERSIONED_SINCE
         if told && kind < mc_tick.MOB_KIND_OTHERS {
             let speed = mob_attributes_packet(host, mi)
             send_to_mob_watchers(mut slots, mi, S2C_UPDATE_ATTRIBUTES, speed.view_of())
         }
-        if brain_fights && !shown && mi < host.mech.minds.len() && host.mech.minds[mi].brain.active.contains("fight") {
+        if species != "hoglin" && brain_fights && !shown && mi < host.mech.minds.len() && host.mech.minds[mi].brain.active.contains("fight") {
             host.mech.minds[mi].fight_voice = true
         }
         // @derived net/minecraft/world/entity/monster/piglin/PiglinBruteAi.maybePlayActivitySound
         if species == "piglin_brute" && next_float(mut host.dice).to_f64() < 0.0125 && brain_fights {
             mob_says(mut slots, mut host, mi, "entity.piglin_brute.angry")
         }
-        if up != shown || starts { show_aggressive(mut slots, host, mi, eid, up) }
+        if chased && up != shown || starts { show_aggressive(mut slots, host, mi, eid, up) }
         mob_footfall(mut slots, mut host, mi)
         if sits { shulker_attach_check(mut slots, mut host, mi) }
         if !lifeless { before_goals(mut slots, mut host, mi) }

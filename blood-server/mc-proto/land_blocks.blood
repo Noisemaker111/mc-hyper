@@ -1,0 +1,307 @@
+/// The goals that take a mob to a block: a cat to its bed or a warm seat, a fox to berries, a rabbit to carrots, a strider to lava
+/// and a zombie to the eggs of a turtle.
+namespace mc_proto
+
+priv fn goes_to_block(sort: u8) -> bool {
+    match sort {
+        SITS_ON | LIES_ON_BED | STAMPS_EGGS | RAIDS_GARDEN | TO_LAVA | PICKS_BERRIES => true,
+        _ => false,
+    }
+}
+
+/// How far about it such a goal looks, how far up and down and where it begins, and the pace it goes at.
+///
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal
+/// @derived net/minecraft/world/entity/Mob.registerGoals
+priv fn block_goal_made(mut g: Goal) {
+    let (pace, out, up, from): (f64, i32, i32, i32) = match g.sort {
+        SITS_ON => (0.8, 8, 1, 0),
+        LIES_ON_BED => (1.1, 8, 6, -2),
+        STAMPS_EGGS => (1.0, 24, 3, 0),
+        RAIDS_GARDEN => (0.7f32.to_f64(), 16, 1, 0),
+        PICKS_BERRIES => (1.2f32.to_f64(), 12, 1, 0),
+        _ => (1.0, 8, 2, 0),
+    }
+    g.reach = pace
+    g.interval_min = out
+    g.interval_max = up
+    g.seen = from
+}
+
+/// Whether this block is what the goal is after.
+///
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.isValidTarget
+priv fn suits(mut host: WorldHost, mut g: Goal, p: mc_world.BlockPos) -> bool {
+    let state: u32 = get_block_or_air(host, p)
+    let above: u32 = get_block_or_air(host, step(p, UP))
+    match g.sort {
+        // @derived net/minecraft/world/entity/ai/goal/CatLieOnBedGoal.isValidTarget
+        LIES_ON_BED => mc_world.is_air_state(above) && short_name(state).ends_with("_bed"),
+        // @derived net/minecraft/world/entity/ai/goal/CatSitOnBlockGoal.isValidTarget
+        SITS_ON => {
+            if !mc_world.is_air_state(above) { return false }
+            let name: str = short_name(state)
+            if name == "chest" { return lid_viewers(host, p) < 1 }
+            name == "furnace" && is_on(state, "lit") || name.ends_with("_bed") && shape_prop(state, "part") != "head"
+        },
+        // @derived net/minecraft/world/entity/ai/goal/RemoveBlockGoal.isValidTarget
+        STAMPS_EGGS => is_block(state, "turtle_egg") && mc_world.is_air_state(above) && mc_world.is_air_state(get_block_or_air(host, mc_world.BlockPos { x: p.x, y: p.y + 2, z: p.z })),
+        // @derived net/minecraft/world/entity/animal/Rabbit$RaidGardenGoal.isValidTarget
+        RAIDS_GARDEN => {
+            // Hungry for them, and not sure of any yet.
+            if !is_block(state, "farmland") || !g.right || g.back || !is_block(above, "carrots") || number_prop(above, "age") != 7 { return false }
+            g.back = true
+            true
+        },
+        // @derived net/minecraft/world/entity/animal/Fox$FoxEatBerriesGoal.isValidTarget
+        PICKS_BERRIES => is_block(state, "sweet_berry_bush") && number_prop(state, "age") >= 2 || glow_berries_on(state),
+        // @derived net/minecraft/world/entity/monster/Strider$StriderGoToLavaGoal.isValidTarget
+        TO_LAVA => is_block(state, "lava") && mc_rules.path_modes(mc_world.vanilla_state(above)) & 1u8 != 0u8,
+        _ => false,
+    }
+}
+
+priv fn glow_berries_on(state: u32) -> bool {
+    (is_block(state, "cave_vines") || is_block(state, "cave_vines_plant")) && is_on(state, "berries")
+}
+
+/// The nearest such block, level by level and ring by ring.
+///
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.findNearestBlock
+priv fn finds_block(mut host: WorldHost, mi: u64, mut g: Goal) -> bool {
+    let at = feet_of(host, mi)
+    let up: i32 = g.seen
+    while up <= g.interval_max {
+        for ring in 0i32..g.interval_min {
+            let dx: i32 = 0
+            while dx <= ring {
+                let dz: i32 = if dx < ring && dx > -ring { ring } else { 0 }
+                while dz <= ring {
+                    let p = mc_world.BlockPos { x: at.x + dx, y: at.y + up - 1, z: at.z + dz }
+                    if within_home(host, mi, p.x, p.y, p.z) && suits(mut host, mut g, p) {
+                        g.point = p
+                        return true
+                    }
+                    dz = if dz > 0 { -dz } else { 1 - dz }
+                }
+                dx = if dx > 0 { -dx } else { 1 - dx }
+            }
+        }
+        up = if up > 0 { -up } else { 1 - up }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.canUse
+/// @derived net/minecraft/world/entity/ai/goal/RemoveBlockGoal.canUse
+/// @derived net/minecraft/world/entity/animal/Rabbit$RaidGardenGoal.canUse
+priv fn seeks_block(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    match g.sort {
+        SITS_ON | LIES_ON_BED => if !is_tame(host, mi) || has_tag(host, mi, "Sitting") || g.sort == LIES_ON_BED && m.cat_lying { return false },
+        STAMPS_EGGS => if !host.rules.is_on("mobGriefing") { return false },
+        PICKS_BERRIES => if m.temper.marks & FOX_SLEEPS != 0u8 { return false },
+        TO_LAVA => if in_lava(host, mi) { return false },
+        RAIDS_GARDEN => if g.cooldown <= 0 {
+            if !host.rules.is_on("mobGriefing") { return false }
+            g.back = false
+            g.right = tag_said(host, mi, "MoreCarrotTicks") <= 0i64
+        },
+        _ => {},
+    }
+    if g.cooldown > 0 {
+        g.cooldown -= 1
+        return false
+    }
+    if g.sort == STAMPS_EGGS {
+        if finds_block(mut host, mi, mut g) {
+            g.cooldown = 10
+            return true
+        }
+        g.cooldown = (200 + java_next_int(mut dice, 200) + 1) / 2
+        return false
+    }
+    // @derived net/minecraft/world/entity/ai/goal/CatLieOnBedGoal.nextStartTick
+    g.cooldown = if g.sort == LIES_ON_BED { 40 } else { (200 + java_next_int(mut dice, 200) + 1) / 2 }
+    finds_block(mut host, mi, mut g)
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.canContinueToUse
+priv fn keeps_to_block(mut host: WorldHost, mi: u64, mut g: Goal) -> bool {
+    if g.sort == TO_LAVA { return !in_lava(host, mi) && suits(mut host, mut g, g.point) }
+    if g.sort == RAIDS_GARDEN && !g.back { return false }
+    if g.age < 0 - g.left || g.age > 1200 { return false }
+    if g.sort == RAIDS_GARDEN {
+        // Sure of one already, it takes no block for right any more.
+        return suits(mut host, mut g, g.point)
+    }
+    suits(mut host, mut g, g.point)
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.start
+priv fn sets_off_for_block(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) {
+    if g.sort == PICKS_BERRIES {
+        g.spent = 0
+        fox_marks(mut m, FOX_SITS, false)
+    }
+    let p = g.point
+    let _ = walk_to(mut host, mut m.walk, mi, [p.x.to_f64() + 0.5, (p.y + 1).to_f64(), p.z.to_f64() + 0.5], g.reach)
+    g.age = 0
+    g.left = java_next_int(mut dice, java_next_int(mut dice, 1200) + 1200) + 1200
+    if g.sort == STAMPS_EGGS { g.spent = 0 }
+    if g.sort == SITS_ON || g.sort == LIES_ON_BED { sits_down(mut m, false) }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.stop
+priv fn leaves_block(mut host: WorldHost, mi: u64, mut m: Mind, g: Goal) {
+    match g.sort {
+        SITS_ON => sits_down(mut m, false),
+        LIES_ON_BED => m.cat_lying = false,
+        // @derived net/minecraft/world/entity/ai/goal/RemoveBlockGoal.stop
+        STAMPS_EGGS => if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].fallen = 1.0f32 },
+        _ => {},
+    }
+}
+
+/// A cat sits or gets up, whatever it was ordered.
+///
+/// @derived net/minecraft/world/entity/TamableAnimal.setInSittingPose
+priv fn sits_down(mut m: Mind, down: bool) {
+    if m.sitting == down { return }
+    m.sitting = down
+    m.relook = true
+}
+
+/// One tick of going to the block, or of being at it.
+///
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.tick
+priv fn nears_block(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    let p = if g.sort == TO_LAVA { g.point } else { step(g.point, UP) }
+    let close: f64 = match g.sort { PICKS_BERRIES => 2.0, STAMPS_EGGS => 1.14, _ => 1.0 }
+    if far_apart(brain_feet(host, mi), [p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5]) < close * close {
+        g.reached = true
+        g.age -= 1
+        return
+    }
+    g.reached = false
+    g.age += 1
+    let every: i32 = match g.sort { PICKS_BERRIES => 100, TO_LAVA => 20, _ => 40 }
+    if g.age % every == 0 { let _ = walk_to(mut host, mut m.walk, mi, [p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5], g.reach) }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/CatLieOnBedGoal.tick
+/// @derived net/minecraft/world/entity/ai/goal/CatSitOnBlockGoal.tick
+/// @derived net/minecraft/world/entity/animal/Fox$FoxEatBerriesGoal.tick
+priv fn block_goal_tick(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    if g.sort == PICKS_BERRIES {
+        if g.reached {
+            if g.spent >= 40 { picks_berries(mut host, mi, mut m, g) } else { g.spent += 1 }
+        } else {
+            let dice = mob_dice(host, mi)
+            if next_float(mut dice) < 0.05f32 { utters(mut m, "entity.fox.sniff") }
+            keep_dice(mut host, mi, dice)
+        }
+    }
+    nears_block(mut host, mi, mut m, mut g)
+    match g.sort {
+        SITS_ON => sits_down(mut m, g.reached),
+        LIES_ON_BED => {
+            sits_down(mut m, false)
+            m.cat_lying = g.reached
+        },
+        RAIDS_GARDEN => robs_garden(mut host, mi, mut m, mut g),
+        STAMPS_EGGS => stamps_egg(mut host, mi, mut m, mut g),
+        _ => {},
+    }
+}
+
+/// It eats a carrot a stage back, or the last of it altogether.
+///
+/// @derived net/minecraft/world/entity/animal/Rabbit$RaidGardenGoal.tick
+priv fn robs_garden(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    look_at(mut m, g.point.x.to_f64() + 0.5, (g.point.y + 1).to_f64(), g.point.z.to_f64() + 0.5, 10.0f32, m.max_pitch)
+    if !g.reached { return }
+    let at = step(g.point, UP)
+    let crop: u32 = get_block_or_air(host, at)
+    if g.back && is_block(crop, "carrots") {
+        let age: i32 = number_prop(crop, "age")
+        if age == 0 {
+            let _ = put_state(mut host, at, mc_world.AIR_STATE, SET_CLIENTS)
+        } else {
+            let _ = put_state(mut host, at, aged(crop, age - 1), SET_CLIENTS)
+            note_level_event(mut host, 2001, at, host.books.pack.blocks.number_sent(crop).to_i32())
+        }
+        set_mob_tag(mut host, mi, "MoreCarrotTicks", anvil.NbtTag.Int { v: 40 })
+    }
+    g.back = false
+    g.cooldown = 10
+}
+
+/// The fox takes one in its mouth when that is empty, and the rest fall.
+///
+/// @derived net/minecraft/world/entity/animal/Fox$FoxEatBerriesGoal.onReachedTarget
+/// @derived net/minecraft/world/entity/animal/Fox$FoxEatBerriesGoal.pickSweetBerries
+/// @derived net/minecraft/world/level/block/CaveVines.use
+priv fn picks_berries(mut host: WorldHost, mi: u64, mut m: Mind, g: Goal) {
+    if !host.rules.is_on("mobGriefing") { return }
+    let state: u32 = get_block_or_air(host, g.point)
+    if is_block(state, "sweet_berry_bush") {
+        let age: i32 = number_prop(state, "age")
+        let many: i32 = 1 + java_next_int(mut host.dice, 2) + (if age == 3 { 1 } else { 0 })
+        if in_hand(mut host, mi).is_empty() {
+            takes_in_hand(mut host, mi, mut m, stack_named("sweet_berries", 1))
+            many -= 1
+        }
+        if many > 0 { pop_named(mut host, g.point, "sweet_berries", many) }
+        utters(mut m, "block.sweet_berry_bush.pick_berries")
+        let _ = put_state(mut host, g.point, aged(state, 1), SET_CLIENTS)
+    } else if glow_berries_on(state) {
+        pop_named(mut host, g.point, "glow_berries", 1)
+        let pitch: f32 = 0.8f32 + next_float(mut host.dice) * 0.4f32
+        block_sound(mut host, g.point, sound_id("block.cave_vines.pick_berries"), 1.0f32, pitch, 0)
+        let _ = put_state(mut host, g.point, with_flag(state, "berries", false), SET_CLIENTS)
+    }
+}
+
+/// A zombie jumps on the egg until it breaks.
+///
+/// @derived net/minecraft/world/entity/ai/goal/RemoveBlockGoal.tick
+/// @derived net/minecraft/world/entity/monster/Zombie$ZombieAttackTurtleEggGoal
+priv fn stamps_egg(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    if !g.reached { return }
+    let feet = feet_of(host, mi)
+    let found: Option<mc_world.BlockPos> = for (dx, dy, dz) in [(0i32, 0i32, 0i32), (0, -1, 0), (-1, 0, 0), (1, 0, 0), (0, 0, -1), (0, 0, 1), (0, -2, 0)] {
+        let p = mc_world.BlockPos { x: feet.x + dx, y: feet.y + dy, z: feet.z + dz }
+        if is_block(get_block_or_air(host, p), "turtle_egg") { break .Some(p) }
+    } else { .None }
+    let .Some(egg) = found else { return }
+    if g.spent > 0 {
+        let up = host.mobs.mobs.view_of_mut()
+        up.vy[mi] = 0.3
+        let dice = mob_dice(host, mi)
+        let (a, b, c): (f32, f32, f32) = (next_float(mut dice), next_float(mut dice), next_float(mut dice))
+        keep_dice(mut host, mi, dice)
+        m.temper.deeds.push(.Crumbs { at: [egg.x.to_f64() + 0.5, egg.y.to_f64() + 0.7, egg.z.to_f64() + 0.5], way: [(a - 0.5f32) * 0.08f32, (b - 0.5f32) * 0.08f32, (c - 0.5f32) * 0.08f32] })
+    }
+    if g.spent % 2 == 0 {
+        let down = host.mobs.mobs.view_of_mut()
+        down.vy[mi] = -0.3
+        if g.spent % 6 == 0 {
+            let dice = mob_dice(host, mi)
+            let pitch: f32 = 0.9f32 + next_float(mut dice) * 0.2f32
+            keep_dice(mut host, mi, dice)
+            note_sound(mut host, DIM_OVERWORLD, (g.point.x.to_f64() + 0.5, g.point.y.to_f64() + 0.5, g.point.z.to_f64() + 0.5), sound_id("entity.zombie.destroy_egg"), SOURCE_HOSTILE, (0.5f32, pitch), 0)
+        }
+    }
+    if g.spent > 60 {
+        let _ = put_state(mut host, egg, mc_world.AIR_STATE, 3u32)
+        let dice = mob_dice(host, mi)
+        for _ in 0i32..20i32 {
+            let way: [f32; 3] = [(mob_normal(mut m, mut dice) * 0.02).to_f32(), (mob_normal(mut m, mut dice) * 0.02).to_f32(), (mob_normal(mut m, mut dice) * 0.02).to_f32()]
+            m.temper.deeds.push(.Puffs { at: [egg.x.to_f64() + 0.5, egg.y.to_f64(), egg.z.to_f64() + 0.5], way })
+        }
+        keep_dice(mut host, mi, dice)
+        let pitch: f32 = 0.9f32 + next_float(mut host.dice) * 0.2f32
+        block_sound(mut host, egg, sound_id("entity.turtle.egg_break"), 0.7f32, pitch, 0)
+    }
+    g.spent += 1
+}
