@@ -9,7 +9,6 @@ namespace mc_proto
 
 pub const HOPPER_TRANSFER_COOLDOWN: i32 = 8
 pub const PISTON_PUSH_LIMIT: u64 = 12u64
-pub const MAX_MINECARTS: u64 = 256u64
 pub const MAX_PROJECTILES: u64 = 256u64
 pub const MAX_PRIMED_TNT: u64 = 128u64
 
@@ -27,15 +26,6 @@ pub struct MinecartEntity {
     pub last_sent_y: f64
     pub last_sent_z: f64
     pub active: bool
-}
-
-/// Solid-block bumper flags adjacent to a powered rail (`-X, +X, -Z, +Z`).
-@derive(Copy, Eq, Show)
-pub struct RailBumpers {
-    pub neg_x: bool
-    pub pos_x: bool
-    pub neg_z: bool
-    pub pos_z: bool
 }
 
 @derive(Copy, Eq, Show)
@@ -122,6 +112,9 @@ pub struct MechanicalState {
     pub riders: Vec<(i32, i32)> = []
     crossings: Vec<Crossing> = []
     portal_until: Map<i32, i64> = Map.new()
+    /// Carts going backwards, which still face the way they were.
+    pub carts_backwards: Set<i32> = Set.new<i32>()
+    /// Nothing is put here any more: a cart is one of the mobs. What scores the server's numbers still empties it.
     pub minecarts: Vec<MinecartEntity>
     pub arrows: Vec<ArrowEntity>
     pub primed_tnt: Vec<PrimedTntEntity>
@@ -131,7 +124,6 @@ pub struct MechanicalState {
     pub piston_moves_total: u64
     pub dispenser_fires_total: u64
     pub tnt_explosions_total: u64
-    pub minecart_ticks_total: u64
     pub rng_state: u64
     /// What the mobs carry.
     pub mob_effects: Vec<MobEffect>
@@ -163,8 +155,6 @@ pub struct MechanicalState {
     pub raid_clock: i32 = 0
     pub raid_dirty: bool = false
     /// What each entity that came with tags of its own looks like.
-    /// Minecarts nobody has been shown yet, and what else to tell of each.
-    pub carts_due: Vec<(i32, Vec<u8>)> = []
     /// Mobs that were in the world only to be shown: each with the ticks it has left.
     pub stillborn: Vec<(i32, u8)> = []
     pub looks: Map<i32, EntityLook> = Map.new<i32, EntityLook>()
@@ -174,7 +164,7 @@ pub struct MechanicalState {
 
 pub fn MechanicalState.new(seed: u64) -> MechanicalState {
     MechanicalState {
-        minecarts: Vec.with_capacity<MinecartEntity>(MAX_MINECARTS),
+        minecarts: [],
         arrows: Vec.with_capacity<ArrowEntity>(MAX_PROJECTILES),
         primed_tnt: Vec.with_capacity<PrimedTntEntity>(MAX_PRIMED_TNT),
         blasts: [],
@@ -182,7 +172,6 @@ pub fn MechanicalState.new(seed: u64) -> MechanicalState {
         piston_moves_total: 0u64,
         dispenser_fires_total: 0u64,
         tnt_explosions_total: 0u64,
-        minecart_ticks_total: 0u64,
         rng_state: if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed },
         mob_effects: [],
         health_changed: [],
@@ -540,217 +529,13 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
 // 4. Minecart Rail Physics, Arrows & Primed TNT (Zero-Alloc Inner Physics!)
 // ---------------------------------------------------------------------------
 
-/// A new minecart is shown on the tick after it was put there, as any entity is.
-///
-/// @derived net/minecraft/server/level/ServerEntity.addPairing
-priv fn show_new_cart(mut slots: Vec<SessionSlot>, mut host: WorldHost, eid: i32, looks: [u8]) {
-    for i in 0u64..host.mech.minecarts.len() {
-        let m: MinecartEntity = host.mech.minecarts[i]
-        if m.entity_id != eid { continue }
-        encode_add_entity_into(mut host.mob_pkt_scratch, eid, ENTITY_TYPE_MINECART, m.x, m.y, m.z, 0.0f32, 0.0f32, 0)
-        broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
-        if looks.is_empty() { return }
-        let own = std.bytes.Bytes.with_capacity(looks.len() + 6u64)
-        write_varint(mut own, eid)
-        own.push_bytes(looks)
-        own.push_byte(0xffu8)
-        broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, own.view_of())
-        return
-    }
-}
-
-/// Spawns a live Minecart (`ENTITY_TYPE_MINECART = 69`) at `(x, y, z)` and broadcasts `AddEntity`.
-pub fn spawn_minecart_at(
-    mut slots: Vec<SessionSlot>,
-    mut host: WorldHost,
-    x: f64,
-    y: f64,
-    z: f64,
-    vx: f64,
-    vz: f64,
-) -> Option<i32> {
-    if host.mech.minecarts.len() >= MAX_MINECARTS {
-        return .None
-    }
-    let eid: i32 = host.mobs.next_entity_id
-    host.mobs.next_entity_id += 1
-    host.mech.minecarts.push(MinecartEntity {
-        entity_id: eid,
-        x,
-        y,
-        z,
-        vx,
-        vy: 0.0,
-        vz,
-        yaw: 0.0f32,
-        last_sent_x: x,
-        last_sent_y: y,
-        last_sent_z: z,
-        active: true,
-    })
-    host.mech.carts_due.push((eid, []))
-    .Some(eid)
-}
-
-/// Pure zero-allocation single-tick Minecart physics kernel along a Vanilla rail state
-/// (`rail_state`: regular rail, powered rail, or non-rail air/ground).
-/// Handles straight tracks, 4 curved rail shapes (`south_east`, `south_west`, `north_west`,
-/// `north_east`), 4 slopes (`ascending_*`), powered-rail boost & bumper launch, and unpowered braking.
-@budget(max_heap_allocs: 0)
-pub fn step_minecart_physics_zero_alloc(
-    mut cart: MinecartEntity,
-    rail_state: u32,
-    bumpers: RailBumpers,
-) {
-    if !cart.active {
-        return
-    }
-    let max_speed: f64 = 0.4 // Exact Vanilla 8.0 blocks/second
-    if mc_world.is_rail_state(rail_state) {
-        let shape: u8 = mc_world.rail_shape(rail_state)
-        let is_pr: bool = mc_world.is_powered_rail_state(rail_state)
-        let pr_lit: bool = is_pr && mc_world.is_powered_rail_lit(rail_state)
-
-        let bx: f64 = floor_f64_i32_mech(cart.x).to_f64()
-        let by: f64 = floor_f64_i32_mech(cart.y).to_f64()
-        let bz: f64 = floor_f64_i32_mech(cart.z).to_f64()
-        let speed: f64 = std.f64.sqrt(cart.vx * cart.vx + cart.vz * cart.vz)
-
-        // Slope acceleration & Y elevation
-        if shape == 2u8 {
-            // ascending_east (+X goes up)
-            cart.vx -= 0.0078125
-            cart.y = by + (cart.x - bx) + 0.0625
-        } else if shape == 3u8 {
-            // ascending_west (-X goes up)
-            cart.vx += 0.0078125
-            cart.y = by + (1.0 - (cart.x - bx)) + 0.0625
-        } else if shape == 4u8 {
-            // ascending_north (-Z goes up)
-            cart.vz += 0.0078125
-            cart.y = by + (1.0 - (cart.z - bz)) + 0.0625
-        } else if shape == 5u8 {
-            // ascending_south (+Z goes up)
-            cart.vz -= 0.0078125
-            cart.y = by + (cart.z - bz) + 0.0625
-        } else {
-            cart.y = by + 0.0625
-        }
-        cart.vy = 0.0
-
-        // Constrain & steer velocity along rail shape (straight or 90-degree curve!)
-        if shape == 0u8 || shape == 4u8 || shape == 5u8 {
-            // north_south
-            cart.vx = 0.0
-            cart.x = bx + 0.5
-        } else if shape == 1u8 || shape == 2u8 || shape == 3u8 {
-            // east_west
-            cart.vz = 0.0
-            cart.z = bz + 0.5
-        } else if shape == 6u8 {
-            // south_east (+Z <-> +X): incoming moving north (-Z) turns east (+X); incoming west (-X) turns south (+Z)
-            if cart.vz < -0.001 {
-                cart.vx = speed
-                cart.vz = 0.0
-                cart.z = bz + 0.5
-            } else if cart.vx < -0.001 {
-                cart.vz = speed
-                cart.vx = 0.0
-                cart.x = bx + 0.5
-            }
-        } else if shape == 7u8 {
-            // south_west (+Z <-> -X): moving north (-Z) turns west (-X); moving east (+X) turns south (+Z)
-            if cart.vz < -0.001 {
-                cart.vx = -speed
-                cart.vz = 0.0
-                cart.z = bz + 0.5
-            } else if cart.vx > 0.001 {
-                cart.vz = speed
-                cart.vx = 0.0
-                cart.x = bx + 0.5
-            }
-        } else if shape == 8u8 {
-            // north_west (-Z <-> -X): moving south (+Z) turns west (-X); moving east (+X) turns north (-Z)
-            if cart.vz > 0.001 {
-                cart.vx = -speed
-                cart.vz = 0.0
-                cart.z = bz + 0.5
-            } else if cart.vx > 0.001 {
-                cart.vz = -speed
-                cart.vx = 0.0
-                cart.x = bx + 0.5
-            }
-        } else if shape == 9u8 {
-            // north_east (-Z <-> +X): moving south (+Z) turns east (+X); moving west (-X) turns north (-Z)
-            if cart.vz > 0.001 {
-                cart.vx = speed
-                cart.vz = 0.0
-                cart.z = bz + 0.5
-            } else if cart.vx < -0.001 {
-                cart.vz = -speed
-                cart.vx = 0.0
-                cart.x = bx + 0.5
-            }
-        }
-
-        // Powered rail boost / unpowered brake / normal friction
-        if is_pr && pr_lit {
-            let sp2: f64 = std.f64.sqrt(cart.vx * cart.vx + cart.vz * cart.vz)
-            if sp2 > 0.01 {
-                let boost: f64 = 0.06 / sp2
-                cart.vx += cart.vx * boost
-                cart.vz += cart.vz * boost
-            } else if shape == 1u8 || shape == 2u8 || shape == 3u8 {
-                if bumpers.neg_x && !bumpers.pos_x {
-                    cart.vx = 0.12
-                } else if bumpers.pos_x && !bumpers.neg_x {
-                    cart.vx = -0.12
-                } else {
-                    cart.vx = 0.12
-                }
-            } else {
-                if bumpers.neg_z && !bumpers.pos_z {
-                    cart.vz = 0.12
-                } else if bumpers.pos_z && !bumpers.neg_z {
-                    cart.vz = -0.12
-                } else {
-                    cart.vz = 0.12
-                }
-            }
-        } else if is_pr && !pr_lit {
-            cart.vx *= 0.5
-            cart.vz *= 0.5
-            if cart.vx > -0.003 && cart.vx < 0.003 { cart.vx = 0.0 }
-            if cart.vz > -0.003 && cart.vz < 0.003 { cart.vz = 0.0 }
-        } else {
-            cart.vx *= 0.997
-            cart.vz *= 0.997
-        }
-
-        // Clamp to Vanilla max rail speed
-        if cart.vx > max_speed { cart.vx = max_speed } else if cart.vx < -max_speed { cart.vx = -max_speed }
-        if cart.vz > max_speed { cart.vz = max_speed } else if cart.vz < -max_speed { cart.vz = -max_speed }
-
-        cart.x += cart.vx
-        cart.z += cart.vz
-    } else {
-        // Off-rail gravity & ground drag
-        cart.vy -= 0.04
-        cart.vx *= 0.5
-        cart.vz *= 0.5
-        cart.x += cart.vx
-        cart.y += cart.vy
-        cart.z += cart.vz
-    }
-}
-
 @inline(always)
 priv fn floor_f64_i32_mech(v: f64) -> i32 {
     let i: i64 = v.to_i64()
     if i.to_f64() > v { (i - 1i64).to_i32() } else { i.to_i32() }
 }
 
-/// Steps all live Minecarts, Arrows, and Primed TNT at 20 TPS and broadcasts wire updates.
+/// Steps all live Arrows, and Primed TNT at 20 TPS and broadcasts wire updates.
 pub fn step_mechanical_entities(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let doomed: u64 = 0u64
     while doomed < host.mech.stillborn.len() {
@@ -762,50 +547,6 @@ pub fn step_mechanical_entities(mut slots: Vec<SessionSlot>, mut host: WorldHost
             let _gone = try host.mech.stillborn.remove(doomed)
             remove_mob(mut slots, mut host, eid)
         }
-    }
-
-    // 1. Minecarts
-    for (eid, looks) in std.mem.replace(mut host.mech.carts_due, []) { show_new_cart(mut slots, mut host, eid, looks.view_of()) }
-    for i in 0u64..host.mech.minecarts.len() {
-        if !host.mech.minecarts[i].active {
-            continue
-        }
-        let bx: i32 = floor_f64_i32_mech(host.mech.minecarts[i].x)
-        let by: i32 = floor_f64_i32_mech(host.mech.minecarts[i].y)
-        let bz: i32 = floor_f64_i32_mech(host.mech.minecarts[i].z)
-        let rail_st: u32 = get_block_or_air_mech(host, mc_world.BlockPos { x: bx, y: by, z: bz })
-        let bumpers = RailBumpers {
-            neg_x: !mc_world.is_passable_state(get_block_or_air_mech(host, mc_world.BlockPos { x: bx - 1, y: by, z: bz })),
-            pos_x: !mc_world.is_passable_state(get_block_or_air_mech(host, mc_world.BlockPos { x: bx + 1, y: by, z: bz })),
-            neg_z: !mc_world.is_passable_state(get_block_or_air_mech(host, mc_world.BlockPos { x: bx, y: by, z: bz - 1 })),
-            pos_z: !mc_world.is_passable_state(get_block_or_air_mech(host, mc_world.BlockPos { x: bx, y: by, z: bz + 1 })),
-        }
-
-        step_minecart_physics_zero_alloc(mut host.mech.minecarts[i], rail_st, bumpers)
-        // Ground clamp if off rail
-        if !mc_world.is_rail_state(rail_st) {
-            let surf: f64 = (host.surface_y_at(floor_f64_i32_mech(host.mech.minecarts[i].x), floor_f64_i32_mech(host.mech.minecarts[i].z)) + 1).to_f64()
-            if host.mech.minecarts[i].y < surf {
-                host.mech.minecarts[i].y = surf
-                host.mech.minecarts[i].vy = 0.0
-            }
-        }
-        let dx: f64 = host.mech.minecarts[i].x - host.mech.minecarts[i].last_sent_x
-        let dy: f64 = host.mech.minecarts[i].y - host.mech.minecarts[i].last_sent_y
-        let dz: f64 = host.mech.minecarts[i].z - host.mech.minecarts[i].last_sent_z
-        if dx * dx + dy * dy + dz * dz > 0.0001 {
-            let qdx: i16 = (dx * 4096.0).to_i64().to_i16()
-            let qdy: i16 = (dy * 4096.0).to_i64().to_i16()
-            let qdz: i16 = (dz * 4096.0).to_i64().to_i16()
-            let eid: i32 = host.mech.minecarts[i].entity_id
-            let cyaw: f32 = host.mech.minecarts[i].yaw
-            encode_move_entity_pos_rot_into(mut host.mob_pkt_scratch, eid, qdx, qdy, qdz, cyaw, 0.0f32, true)
-            broadcast_to_all_play(mut slots, S2C_MOVE_ENTITY_POS_ROT, host.mob_pkt_scratch.view_of())
-            host.mech.minecarts[i].last_sent_x = host.mech.minecarts[i].x
-            host.mech.minecarts[i].last_sent_y = host.mech.minecarts[i].y
-            host.mech.minecarts[i].last_sent_z = host.mech.minecarts[i].z
-        }
-        host.mech.minecart_ticks_total += 1u64
     }
 
     // 2. Arrows, from bows and dispensers

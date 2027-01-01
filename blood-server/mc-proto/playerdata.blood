@@ -313,6 +313,7 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
     read_hidden_effects(data, books.pack.effects.view_of(), mut conn)
     conn.absorption = std.num.max(0.0f32, (pd_float(data, "AbsorptionAmount") ?? 0.0).to_f32())
     conn.unlocked = read_unlocked_recipes(data, books.recipes)
+    conn.journeys.seen_credits = (pd_int(data, "seenCredits") ?? 0i64) != 0i64
     if data.find_index("enteredNetherPosition") is .Some(_) {
         let from = compound_at(data, "enteredNetherPosition")
         conn.journeys.entered_nether = .Some([pd_float(from, "x") ?? 0.0, pd_float(from, "y") ?? 0.0, pd_float(from, "z") ?? 0.0])
@@ -694,7 +695,7 @@ priv fn stamp_stock_tags(mut data: anvil.NbtCompound, conn: ConnState) {
     if conn.burst_at is .Some(at) {
         data.set("current_explosion_impact_pos", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_DOUBLE, [anvil.NbtTag.Double { v: at[0u64] }, anvil.NbtTag.Double { v: at[1u64] }, anvil.NbtTag.Double { v: at[2u64] }]) })
     } else if data.find_index("current_explosion_impact_pos") is .Some(i) { let _ = try data.entries.remove(i) }
-    keep_or(mut data, "seenCredits", anvil.NbtTag.Byte { v: 0i8 })
+    data.set("seenCredits", nbt_flag(conn.journeys.seen_credits))
     data.set("spawn_extra_particles_on_fall", nbt_flag(conn.landing_particles))
     let brain = anvil.NbtCompound.with_capacity(1u64)
     brain.push("memories", anvil.NbtTag.Compound { compound: anvil.NbtCompound.with_capacity(0u64) })

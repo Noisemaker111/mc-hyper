@@ -39,7 +39,7 @@ priv fn leave_seat(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
     let id = slots[si].conn.seated_on
     if id == 0 { return }
     slots[si].conn.seated_on = 0
-    if host.mobs.find_index_by_id(id) is .Some(mi) { show_passengers(mut slots, host, mi) }
+    if host.mobs.find_body_by_id(id) is .Some(mi) { show_passengers(mut slots, host, mi) }
 }
 
 priv fn write_boost(mut out: std.bytes.Bytes, kind: str, length: i32) {
@@ -176,6 +176,26 @@ test "only a matching stick boosts a saddled mount and a worn one becomes a rod"
         assert item_name_1211(slots[0].conn.hotbar[0].item_id) == "fishing_rod"
         leave_seat(mut slots, 0u64, host)
     }
+    host.release()
+}
+
+test "a rider moved off a mount that lies dying is seen to get off it" {
+    let host = WorldHost.generate(0, 1u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.entity_id = 101
+    let id = host.mobs.spawn(mc_tick.MOB_KIND_PIG, 0.5, 112.0, 0.5)
+    let mi = mob_with_id(host, id) ?? 0u64
+    let v = host.mobs.mobs.view_of_mut()
+    v.saddled[mi] = 1u8
+    assert take_saddle(mut slots, 0u64, host, mi)
+    let w = host.mobs.mobs.view_of_mut()
+    w.alive[mi] = mc_tick.MOB_DYING
+    slots[0].conn.known_mobs = Vec.filled<u64>((mi >> 6u64) + 1u64, 0xffffffffffffffffu64)
+    slots[0].conn.tx.clear()
+    leave_seat(mut slots, 0u64, host)
+    assert slots[0].conn.seated_on == 0 && slots[0].conn.tx.len() > 0u64
     host.release()
 }
 

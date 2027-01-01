@@ -103,3 +103,29 @@ test "an unlinked End gateway builds a return gate and keeps both links" {
         host.release()
     }
 }
+
+test "the way into the End turns a player west, and the way out shows the credits once and then goes home" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.health = 7.0f32
+        slots[0].conn.x = 6.5
+        slots[0].conn.y = 196.0
+        slots[0].conn.z = 6.5
+        let _ = try host.set_block(mc_world.BlockPos { x: 6, y: 196, z: 6 }, mc_world.END_PORTAL_STATE)
+        check_player_portal_entry(mut slots, 0u64, mut host)
+        step_portal_cooldowns(mut slots, mut host)
+        assert slots[0].conn.dimension == DIM_END && slots[0].conn.x == 100.5 && slots[0].conn.yaw == 90.0f32
+        let _ = try host.set_block_in_dim(DIM_END, mc_world.BlockPos { x: 100, y: 49, z: 0 }, mc_world.END_PORTAL_STATE)
+        slots[0].conn.portal_cooldown_ticks = 0u16
+        check_player_portal_entry(mut slots, 0u64, mut host)
+        step_portal_cooldowns(mut slots, mut host)
+        assert slots[0].conn.journeys.won && slots[0].conn.dimension == DIM_END
+        handle_player_perform_respawn(mut slots, 0u64, mut host)
+        assert slots[0].conn.dimension == DIM_OVERWORLD && slots[0].conn.health == 7.0f32
+        assert slots[0].conn.journeys.seen_credits && !slots[0].conn.journeys.won
+        host.release()
+    }
+}

@@ -1,5 +1,5 @@
-/// Saved maps (`data/map_<id>.dat`): what the cartography table locks and scales, and the pixels a
-/// client is sent for the maps it carries. Exploring does not paint them yet.
+/// Saved maps (`data/map_<id>.dat`): what the cartography table locks and scales, and what a client is sent of the
+/// maps it carries. `map_painting.blood` paints them as they are carried around.
 ///
 /// @derived net/minecraft/world/level/saveddata/maps/MapItemSavedData
 namespace mc_proto
@@ -26,6 +26,31 @@ pub struct MapData {
     pub colors: Vec<u8> = []
     pub banners: Vec<anvil.NbtTag> = []
     pub frames: Vec<anvil.NbtTag> = []
+    /// What is marked on it now: who carries it, and what an explorer's map came with.
+    pub marks: Vec<MapMark> = []
+}
+
+/// @derived net/minecraft/world/level/saveddata/maps/MapDecoration
+@derive(Eq)
+pub struct MapMark {
+    pub key: str
+    pub kind: i32
+    pub x: i8
+    pub y: i8
+    pub turn: i8
+}
+
+/// What of one map a player has yet to be told: the part repainted since, all of it to begin with, and the marks.
+/// @derived net/minecraft/world/level/saveddata/maps/MapItemSavedData$HoldingPlayer
+@derive(Copy)
+pub struct HeldMap {
+    pub id: i32
+    pub repainted: bool = true
+    pub from: [u8; 2] = [0u8; 2]
+    pub to: [u8; 2] = [127u8; 2]
+    pub marked: bool = true
+    pub ticks: i32 = 0
+    pub step: i32 = 0
 }
 
 /// @derived net/minecraft/server/level/ServerLevel.getMapData
@@ -251,23 +276,50 @@ pub fn MapStore.finish(mut store: MapStore, mut stack: ItemStack) {
     store.register_chart(mut stack, move made)
 }
 
-/// Sends each player the pixels of every map in their inventory, once per connection.
+/// Sends each player what it has yet to be told of every map in its inventory: the part repainted, and the marks, which
+/// wait for every fifth time.
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.doTick
+/// @derived net/minecraft/world/level/saveddata/maps/MapItemSavedData$HoldingPlayer.nextUpdatePacket
 pub fn send_held_maps(mut slots: Vec<SessionSlot>, store: MapStore) {
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
-        for at in 0u64..slots[i].conn.hotbar.len() {
-            let id: i32 = slots[i].conn.hotbar[at].data.map_id - 1
-            if id < 0 || slots[i].conn.hotbar[at].is_empty() || slots[i].conn.menu.maps_sent.contains(id) { continue }
+        for at in 0u64..slots[i].conn.hotbar.len() + 1u64 {
+            let stack = if at < slots[i].conn.hotbar.len() { slots[i].conn.hotbar[at] } else { slots[i].conn.offhand }
+            let id: i32 = stack.data.map_id - 1
+            if id < 0 || stack.is_empty() { continue }
             let .Some(map) = store.maps.get_view(id) else { continue }
             if map.colors.len() != MAP_PIXELS { continue }
-            let patch = map_patch(id, map.scale, map.locked, false, 0u8, 0u8, 128u8, 128u8, map.colors.view_of())
-            let .Some(out) = patch else { continue }
+            let n = held_map(mut slots[i].conn, id)
+            let owed = slots[i].conn.menu.maps_held[n]
+            let (pixels, x, y, w, h) = if owed.repainted { map_part(map.colors.view_of(), owed.from, owed.to) } else { let none: Vec<u8> = []; (move none, 0u8, 0u8, 0u8, 0u8) }
+            let now = owed
+            now.repainted = false
+            let tells = owed.marked && owed.ticks % 5 == 0
+            if owed.marked { now.ticks += 1 }
+            if tells { now.marked = false }
+            slots[i].conn.menu.maps_held[n] = now
+            if !owed.repainted && !tells { continue }
+            let .Some(out) = map_patch(id, map.scale, map.locked, tells, x, y, w, h, pixels.view_of(), map.marks.view_of()) else { continue }
             send_packet(mut slots[i].conn, S2C_MAP_ITEM_DATA, out.view_of())
-            slots[i].conn.menu.maps_sent.push(id)
         }
     }
+}
+
+/// Where `conn` keeps what it was told of map `id`, from now on if not before.
+fn held_map(mut conn: ConnState, id: i32) -> u64 {
+    for n in 0u64..conn.menu.maps_held.len() { if conn.menu.maps_held[n].id == id { return n } }
+    conn.menu.maps_held.push(HeldMap { id })
+    conn.menu.maps_held.len() - 1u64
+}
+
+/// @derived net/minecraft/world/level/saveddata/maps/MapItemSavedData$HoldingPlayer.createPatch
+priv fn map_part(colors: [u8], from: [u8; 2], to: [u8; 2]) -> (Vec<u8>, u8, u8, u8, u8) {
+    let out = Vec.with_capacity<u8>(MAP_PIXELS)
+    for y in from[1u64].to_u64()..to[1u64].to_u64() + 1u64 {
+        for x in from[0u64].to_u64()..to[0u64].to_u64() + 1u64 { out.push(colors[x + y * 128u64]) }
+    }
+    (move out, from[0u64], from[1u64], to[0u64] + 1u8 - from[0u64], to[1u64] + 1u8 - from[1u64])
 }
 
 /// Eight sheets around a map. The crafting table checks scale and exploration markers.
@@ -321,14 +373,23 @@ priv fn take_extended_map(mut conn: ConnState, pkt: ClickContainerPacket, mut ho
 /// With clear_icons set, an empty marker list removes old markers.
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundMapItemDataPacket.write
-fn map_patch(id: i32, scale: i32, locked: bool, clear_icons: bool, x: u8, y: u8, w: u8, h: u8, colors: [u8]) -> Option<Vec<u8>> {
+fn map_patch(id: i32, scale: i32, locked: bool, clear_icons: bool, x: u8, y: u8, w: u8, h: u8, colors: [u8], marks: [MapMark] = []) -> Option<Vec<u8>> {
     if x.to_u64() + w.to_u64() > 128u64 || y.to_u64() + h.to_u64() > 128u64 { return .None }
     let out = std.bytes.Bytes.with_capacity(colors.len() + 16u64)
     write_varint(mut out, id)
     out.push_byte(scale.to_u32().to_u8())
     write_bool(mut out, locked)
     write_bool(mut out, clear_icons)
-    if clear_icons { write_varint(mut out, 0) }
+    if clear_icons {
+        write_varint(mut out, marks.len().to_i32())
+        for i in 0u64..marks.len() {
+            write_varint(mut out, marks[i].kind)
+            out.push_byte(signed_byte(marks[i].x))
+            out.push_byte(signed_byte(marks[i].y))
+            out.push_byte(signed_byte(marks[i].turn) & 15u8)
+            write_bool(mut out, false)
+        }
+    }
     out.push_byte(w)
     if w > 0u8 {
         out.push_byte(h)
@@ -339,3 +400,5 @@ fn map_patch(id: i32, scale: i32, locked: bool, clear_icons: bool, x: u8, y: u8,
     }
     .Some(std.bytes.Bytes.into_vec(move out))
 }
+
+priv fn signed_byte(v: i8) -> u8 { (v.to_i32() & 255).to_u32().to_u8() }
