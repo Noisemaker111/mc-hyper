@@ -50,6 +50,8 @@ priv fn answer_uses(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.N
         let pitch = q.int().to_f32() / 100.0f32
         let sneaking = q.byte() != 0u8
 
+        conn.tx.clear()
+        conn.wire.clear()
         for i in 0u64..USES_SLOTS { conn.container.player_slots[i] = ContainerSlotItem.empty() }
         if item != 0 {
             let held = ContainerSlotItem.empty()
@@ -78,14 +80,13 @@ priv fn answer_uses(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.N
             let _ = conn.send_release_use_item()
         } else if how == 7u8 || how == 8u8 {
             let kind = if how == 7u8 { ENTITY_TYPE_SHEEP } else { ENTITY_TYPE_PIG }
+            world.entities.insert(2, RemoteEntity { entity_id: 2, entity_type: kind, x: 9.5f64, y: 64.0f64, z: 8.5f64, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8 })
             let _ = conn.start_use(mut world, 0u32, UseAim { entity: .Some((2, kind)), yaw, pitch, feet })
         } else if how == 9u8 {
             predict_attack(mut world, 8 + x, 64 + y, 8 + z)
         } else if how < 2u8 {
             let _ = conn.start_use(mut world, 0u32, UseAim { block, sneaking, yaw, pitch, feet })
         }
-        conn.tx.clear()
-
         let after = cells_about(world)
         let changed = 0u8
         for i in 0u64..after.len() { if after[i] != before[i] { changed += 1u8 } }
@@ -115,6 +116,23 @@ priv fn answer_uses(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.N
             out.push_u32_le(now)
             out.push_byte(many)
         }
+        // What it had to say, and what it then holds on using or must rest.
+        // A use let go is asked only for what the hand then holds.
+        if how == 6u8 { conn.wire.clear() }
+        out.push_u32_le(conn.wire.len().to_u32())
+        let wire = conn.wire.view_of()
+        for i in 0u64..wire.len() { out.push_byte(wire[i]) }
+        let began: Vec<u8> = []
+        if how < 2u8 || how == 7u8 || how == 8u8 {
+            if conn.using_hand != 0u8 { began.push(9u8 + conn.using_hand) }
+            for i in 0u64..conn.combat.cooldowns.len() { if conn.combat.cooldowns[i].item_id == item { began.push(12u8); break } }
+        }
+        out.push_byte(began.len().to_u32().to_u8())
+        for i in 0u64..began.len() { out.push_byte(began[i]) }
+        conn.tx.clear()
+        conn.wire.clear()
+        conn.using_hand = 0u8
+        conn.combat.cooldowns = []
         for i in 0u64..stood.len() { let (x, y, z) = stood[i]; let _ = world.set_block(8 + x, 64 + y, 8 + z, STATE_AIR) }
         for i in 0u64..after.len() {
             if after[i] == STATE_AIR { continue }
