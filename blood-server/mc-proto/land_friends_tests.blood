@@ -1,0 +1,116 @@
+namespace mc_proto
+
+/// A wide floor of stone in the air, and nobody about.
+priv fn bare_floor(mut host: WorldHost) {
+    for x in -4i32..20i32 { for z in 0i32..15i32 { let _ = put_state(mut host, mc_world.BlockPos { x, y: 199, z }, block_named("smooth_stone"), SET_NOW) } }
+}
+
+priv fn ticks_on(mut slots: Vec<SessionSlot>, mut host: WorldHost, ticks: i32) {
+    for _ in 0i32..ticks {
+        step_mob_base_ticks(mut slots, mut host)
+        step_mob_life(mut slots, mut host)
+        think_and_move(mut slots, mut host)
+        host.world_age += 1i64
+    }
+}
+
+priv fn buyer_at(x: f64, id: i32) -> SessionSlot {
+    let slot = empty_session_slot()
+    slot.active = true
+    slot.conn.phase = ConnPhase.Play
+    slot.conn.entity_id = id
+    slot.conn.game_mode = 0
+    slot.conn.spawn_guard = 0
+    slot.conn.x = x
+    slot.conn.y = 200.0
+    slot.conn.z = 7.5
+    slot.conn.uuid = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+    slot
+}
+
+test "llamas walk one behind the other after the one on a lead, and part when it is let go" {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        bare_floor(mut host)
+        let llama: u8 = mc_tick.parse_mob_kind("llama") ?? 0u8
+        let first = host.put_mob(llama, 2.5, 200.0, 7.5, 0)
+        let second = host.put_mob(llama, 6.5, 200.0, 7.5, 0)
+        let third = host.put_mob(llama, 11.5, 200.0, 7.5, 0)
+        set_mob_tag(mut host, 0u64, "leash", anvil.NbtTag.IntArray { items: [1, 200, 7] })
+        let slots: Vec<SessionSlot> = []
+        ticks_on(mut slots, mut host, 60)
+        assert host.mech.minds[1].temper.caravan_head == first || host.mech.minds[2].temper.caravan_head == first
+        assert host.mech.minds[0].temper.caravan_tail == second || host.mech.minds[0].temper.caravan_tail == third
+        // No two walk behind the same one.
+        assert host.mech.minds[1].temper.caravan_head != host.mech.minds[2].temper.caravan_head
+        set_mob_tag(mut host, 0u64, "leash", anvil.NbtTag.Int { v: 0 })
+        ticks_on(mut slots, mut host, 8)
+        for at in 0u64..3u64 { assert host.mech.minds[at].temper.caravan_head == 0 && host.mech.minds[at].temper.caravan_tail == 0 }
+        host.release()
+    }
+}
+
+test "a silverfish that somebody hurts calls others out of the infested stone about it" {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        bare_floor(mut host)
+        for x in 3i32..6i32 { let _ = put_state(mut host, mc_world.BlockPos { x, y: 200, z: 9 }, block_named("infested_stone"), SET_NOW) }
+        let id = host.put_mob(mc_tick.parse_mob_kind("silverfish") ?? 0u8, 4.5, 200.0, 7.5, 0)
+        let slots: Vec<SessionSlot> = [buyer_at(12.5, 71000)]
+        hurt_mob(mut slots, mut host, 0u64, id, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, 0, 0, .None)
+        ticks_on(mut slots, mut host, 18)
+        assert host.mobs.len() == 1u64
+        ticks_on(mut slots, mut host, 6)
+        assert host.mobs.len() > 1u64
+        let broken: i32 = 0
+        for x in 3i32..6i32 { if get_block_or_air(host, mc_world.BlockPos { x, y: 200, z: 9 }) == mc_world.AIR_STATE { broken += 1 } }
+        assert broken.to_u64() == host.mobs.len() - 1u64
+        host.release()
+    }
+}
+
+test "a silverfish goes into the deepslate beside it, which lies as it lay" {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        bare_floor(mut host)
+        let lying: u32 = mc_world.state_with_prop(block_named("deepslate"), "axis", "x")
+        for x in -4i32..20i32 { for z in 0i32..15i32 { let _ = put_state(mut host, mc_world.BlockPos { x, y: 199, z }, lying, SET_NOW) } }
+        let _ = host.put_mob(mc_tick.parse_mob_kind("silverfish") ?? 0u8, 4.5, 200.0, 7.5, 0)
+        let slots: Vec<SessionSlot> = [buyer_at(40.5, 71000)]
+        for _ in 0i32..1200i32 {
+            ticks_on(mut slots, mut host, 1)
+            if host.mobs.len() == 0u64 || host.mobs.mobs.view_of().alive[0] == mc_tick.MOB_GONE { break }
+        }
+        let found: i32 = 0
+        for x in -4i32..20i32 { for z in 0i32..15i32 {
+            let state: u32 = get_block_or_air(host, mc_world.BlockPos { x, y: 199, z })
+            if short_name(state) != "infested_deepslate" { continue }
+            found += 1
+            assert mc_world.state_prop(state, "axis") == .Some("x")
+        } }
+        assert found == 1
+        host.release()
+    }
+}
+
+test "a trader stands still for its customer, and shuts the window on one who walks off" {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        bare_floor(mut host)
+        let id = host.put_mob(mc_tick.parse_mob_kind("wandering_trader") ?? 0u8, 5.5, 200.0, 7.5, 0)
+        let slots: Vec<SessionSlot> = [buyer_at(7.5, 71000)]
+        ticks_on(mut slots, mut host, 4)
+        slots[0].conn.open_window_id = 1u8
+        slots[0].conn.open_container_kind = CONTAINER_MERCHANT
+        slots[0].conn.open_merchant_eid = id
+        ticks_on(mut slots, mut host, 4)
+        let stood: f64 = host.mobs.mobs.view_of().x[0]
+        ticks_on(mut slots, mut host, 200)
+        assert std.f64.abs(host.mobs.mobs.view_of().x[0] - stood) < 0.2
+        assert slots[0].conn.open_container_kind == CONTAINER_MERCHANT
+        slots[0].conn.x = 14.5
+        ticks_on(mut slots, mut host, 4)
+        assert slots[0].conn.open_container_kind == CONTAINER_NONE && slots[0].conn.open_window_id == 0u8
+        host.release()
+    }
+}
