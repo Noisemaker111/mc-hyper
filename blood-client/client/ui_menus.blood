@@ -124,13 +124,12 @@ priv fn title_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidge
 }
 
 /// @derived net/minecraft/client/gui/screens/options/OptionsScreen.init
-priv fn options_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+priv fn options_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry, lines: [str]) -> Vec<UiWidget> {
     let cx = gui_w / 2
     let (left, right) = (cx - 154, cx + 4)
     let out: Vec<UiWidget> = []
     out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: 12, w: gui_w, h: 9, text: ui_lang(reg, "options.title") })
-    // The default field of view, 70, is halfway along 30 to 110.
-    out.push(UiWidget { kind: WIDGET_SLIDER, x: left, y: 29, w: 150, h: 20, text: "${ui_lang(reg, "options.fov")}: ${ui_lang(reg, "options.fov.min")}", value: 0.5f32 })
+    if setting_step(lines, "fov") is .Some(fov) { out.push(UiWidget { kind: WIDGET_SLIDER, x: left, y: 29, w: 150, h: 20, text: fov.label.clone(), value: fov.at, action: ACTION_SLIDE, opens: "fov" }) }
     out.push(button(right, 29, 150, ui_lang(reg, "options.online"), ACTION_NONE))
     let keys = ["options.skinCustomisation", "options.sounds", "options.video", "options.controls", "options.language",
         "options.chat", "options.resourcepack", "options.accessibility", "options.telemetry", "options.credits_and_attribution"]
@@ -177,7 +176,7 @@ pub const ANSWERED_NO: str = "answered:no"
 /// The widgets of screen `name` (vanilla's class name), or `.None` for one not built yet.
 pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry, video: VideoOptions = VideoOptions {}, turned: Vec<str> = []) -> Option<Vec<UiWidget>> {
     if name == "TitleScreen" { return .Some(title_widgets(gui_w, gui_h, reg)) }
-    if name == "OptionsScreen" { return .Some(options_widgets(gui_w, gui_h, reg)) }
+    if name == "OptionsScreen" { return .Some(options_widgets(gui_w, gui_h, reg, turned.view_of())) }
     // A pause that hides its menu says only that the game is paused.
     if name == "PauseScreen" && answered_no(turned.view_of()) { return .Some([layout_title(10, gui_w, ui_lang(reg, "menu.paused"), reg)]) }
     if name == "PauseScreen" { return .Some(pause_widgets(gui_w, gui_h, reg)) }
@@ -270,13 +269,18 @@ pub fn menu_click(widgets: [UiWidget], mouse_x: i32, mouse_y: i32) -> (u8, str) 
 
 /// Where the mouse takes the slider of a setting, 0 to 1; `.None` when it is not on the screen.
 /// @derived net/minecraft/client/gui/components/AbstractSliderButton.setValueFromMouse
-pub fn slider_at(widgets: [UiWidget], setting: str, mouse_x: i32) -> Option<f32> {
+pub fn slider_share(widgets: [UiWidget], setting: str, mouse_x: f64) -> Option<f64> {
     for i in 0u64..widgets.len() {
         let w = widgets[i]
         if w.kind != WIDGET_SLIDER || w.action != ACTION_SLIDE || w.opens != setting { continue }
-        let at = (mouse_x - w.x - 4).to_f32() / (w.w - 8).to_f32()
-        return .Some(if at < 0.0f32 { 0.0f32 } else if at > 1.0f32 { 1.0f32 } else { at })
+        let at = (mouse_x - (w.x + 4).to_f64()) / (w.w - 8).to_f64()
+        return .Some(if at < 0.0 { 0.0 } else if at > 1.0 { 1.0 } else { at })
     }
+    .None
+}
+
+pub fn slider_at(widgets: [UiWidget], setting: str, mouse_x: i32) -> Option<f32> {
+    if slider_share(widgets, setting, mouse_x.to_f64()) is .Some(at) { return .Some(at.to_f32()) }
     .None
 }
 
@@ -463,7 +467,7 @@ pub fn blurs_behind(name: str, widgets: [UiWidget]) -> bool {
 /// Draws screen `name` over whatever `mesh` already holds, on a window of `width` x `height` at GUI
 /// scale 2. `in_world` is whether a world is behind it.
 /// @derived net/minecraft/client/gui/screens/Screen.render & net/minecraft/client/gui/components/AbstractButton.renderWidget
-pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, height: u32, mouse_x: i32, mouse_y: i32, in_world: bool, reg: BakedRegistry, clock_ms: u64 = 0u64) {
+pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, height: u32, mouse_x: i32, mouse_y: i32, in_world: bool, reg: BakedRegistry, clock_ms: u64 = 0u64, came_through: u8 = CAME_BY_NETHER) {
     let c = MenuCanvas { sw: width.to_f32(), sh: height.to_f32(), scale: 2.0f32, clock_ms }
     let (gui_w, gui_h) = ((width / 2u32).to_i32(), (height / 2u32).to_i32())
     if name == "TitleScreen" || name == "AccessibilityOnboardingScreen" {
@@ -475,8 +479,13 @@ pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, 
         c.blit(mut mesh, gui_w / 2 - 64, 67, 128, 14, ex, ey, 256u32, 28u32)
     } else if name == "PauseScreen" && widgets.len() == 1u64 {
     } else if name == "ReceivingLevelScreen" {
-        let tile = reg.model_for_state(5_864u16).face_tile(2u32)
-        append_nether_portal_overlay(mut mesh, 1.0f32, tile)
+        // `ReceivingLevelScreen.renderBackground`: the portal it was. Black stands for the End's shimmer, as it does behind the credits.
+        if came_through == CAME_BY_NETHER {
+            let tile = reg.model_for_state(5_864u16).face_tile(2u32)
+            append_nether_portal_overlay(mut mesh, 1.0f32, tile)
+        } else if came_through == CAME_BY_END {
+            push_gradient(mut mesh.vertices, mut mesh.indices, 0xFF000000u32, 0xFF000000u32)
+        } else { c.backdrop(mut mesh, gui_w, gui_h, false) }
     } else if name == "ErrorScreen" {
         push_gradient(mut mesh.vertices, mut mesh.indices, 0xFF402020u32, 0xFF501010u32)
     } else if name == "DeathScreen$$TitleConfirmScreen" {

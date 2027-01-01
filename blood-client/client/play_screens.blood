@@ -165,19 +165,32 @@ pub fn McClientConn.send_set_creative_slot(mut conn: McClientConn, slot: i16, it
 /// Sends Play C2S `PlayerAction (0x24)` with `RELEASE_USE_ITEM (5)` for bow draw, trident, or shield release.
 /// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.releaseUsingItem
 pub fn McClientConn.send_release_use_item(mut conn: McClientConn) -> bool needs { std.sys.Net } {
+    conn.ensure_carried()
     conn.send_inventory_action(5)
 }
 
 /// Tells the server how the client is set, when that is not what it was last told.
 /// @derived net/minecraft/client/Options.broadcastOptions
 pub fn McClientConn.send_client_information(mut conn: McClientConn, said: ClientSettings) -> bool needs { std.sys.Net } {
-    let id = if conn.phase == ClientPhase.Play { C2S_CLIENT_INFORMATION_PLAY } else if conn.phase == ClientPhase.Config { 0x00 } else { return false }
     let body = client_information_body(said)
+    conn.as_set = said.clone()
+    // Before the server has let the player in, it is told of it as it does.
+    let id = if conn.phase == ClientPhase.Play { C2S_CLIENT_INFORMATION_PLAY } else if conn.phase == ClientPhase.Config { 0x00 } else { return true }
     let told: [u8] = conn.told_settings.view_of()
     let now: [u8] = body.view_of()
     if told == now { return true }
     queue_packet(mut conn.tx, id, now, conn.threshold, mut conn.packets_out)
     conn.told_settings = move body
+    conn.flush()
+}
+
+/// Tells the server how the client is set, as often as vanilla does: every time the settings are saved, changed or not.
+/// @derived net/minecraft/client/Options.broadcastOptions
+pub fn McClientConn.broadcast_settings(mut conn: McClientConn, said: ClientSettings, times: u32 = 1u32) -> bool needs { std.sys.Net } {
+    conn.as_set = said.clone()
+    if conn.phase != ClientPhase.Play { return true }
+    conn.told_settings = client_information_body(said)
+    for _ in 0u32..times { queue_packet(mut conn.tx, C2S_CLIENT_INFORMATION_PLAY, conn.told_settings.view_of(), conn.threshold, mut conn.packets_out) }
     conn.flush()
 }
 
@@ -323,9 +336,12 @@ impl mc_rules.MenuStack for ContainerSlotItem {
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
 pub fn predict_container_slot_click(mut cont: ContainerScreenState, slot_idx: i32, button: u8, mode: i32, creative: bool = false) {
     let click = mc_rules.MenuClick { slot: slot_idx, button: button.to_i32(), mode, creative }
+    let own = cont.window_id == 0u8
+    let had = if slot_idx < 0 { ContainerSlotItem.empty() } else if own { if slot_idx.to_u64() < cont.player_slots.len() { cont.player_slots[slot_idx.to_u64()] } else { ContainerSlotItem.empty() } } else if slot_idx.to_u64() < cont.open_slots.len() { cont.open_slots[slot_idx.to_u64()] } else { ContainerSlotItem.empty() }
     if cont.window_id == 0u8 {
         let menu = mc_rules.MenuLayout { kind: mc_rules.PLAYER_MENU, first: 9u64, slots: cont.player_slots.len() }
         let _ = mc_rules.transact(menu, mut cont.player_slots, mut cont.carried, mut cont.drag_slots, click)
+        if slot_idx >= 0 && slot_idx.to_u64() < cont.player_slots.len() { let now = cont.player_slots[slot_idx.to_u64()]; let _ = cont.after_click(slot_idx, had, now) }
         return
     }
     let kind = cont.menu_type
@@ -342,7 +358,16 @@ pub fn predict_container_slot_click(mut cont: ContainerScreenState, slot_idx: i3
     if lectern && cont.open_slots.len() > slots {
         for i in 0u64..9u64 { cont.player_slots[i + 36u64] = cont.open_slots[slots + i] }
         cont.open_slots.truncate(slots)
-    } else { cont.mirror_inventory() }
+    } else {
+        // Goods moved by shift go on being bought for as long as they can be.
+        let more = slot_idx >= 0 && slot_idx.to_u64() < cont.open_slots.len()
+        while more {
+            let now = cont.open_slots[slot_idx.to_u64()]
+            more = cont.after_click(slot_idx, had, now) && mode == 1 && cont.open_slots[2] == had
+            if more { let _ = mc_rules.transact(menu, mut cont.open_slots, mut cont.carried, mut cont.drag_slots, click); more = cont.open_slots[2] != had }
+        }
+        cont.mirror_inventory()
+    }
 }
 
 /// Decodes Protocol 767 `S2C_SET_ENTITY_DATA (0x58)` index-0 shared entity flags byte

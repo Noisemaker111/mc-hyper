@@ -1,0 +1,122 @@
+/// What the screens work out for themselves, against what 1.21.1's own menus make of the same clicks.
+namespace voxel_client
+
+priv fn some(item_id: i32, count: i32) -> ContainerSlotItem { ContainerSlotItem { item_id, count } }
+
+priv const PICKAXE: i32 = 835
+priv const MILK: i32 = 914
+priv const WHEAT: i32 = 854
+priv const CAKE: i32 = 963
+priv const EMERALD: i32 = 806
+priv const INGOT: i32 = 811
+
+test "a cake taken leaves the three buckets its milk came in" {
+    let c = ContainerScreenState.new()
+    c.open_server_window(1u8, WINDOW_TYPE_CRAFTING_TABLE, "Crafting")
+    for i in 1u64..4u64 { c.open_slots[i] = some(MILK, 1) }
+    for i in 7u64..10u64 { c.open_slots[i] = some(WHEAT, 2) }
+    c.open_slots[0] = some(CAKE, 1)
+    predict_container_slot_click(mut c, 0, 0u8, 0)
+    assert c.carried.item_id == CAKE && c.open_slots[0].is_empty()
+    assert c.open_slots[1] == some(ITEM_ID_BUCKET, 1)
+    assert c.open_slots[9] == some(WHEAT, 1)
+}
+
+test "an offer picked fills its price in, and its goods taken pay it until it runs out" {
+    let c = ContainerScreenState.new()
+    c.open_server_window(1u8, WINDOW_TYPE_MERCHANT, "Farmer")
+    c.merchant_offers = [MerchantOfferEntry { cost_a_id: WHEAT, cost_a_count: 20, cost_b_id: 0, cost_b_count: 0, result_id: EMERALD, result_count: 1, out_of_stock: false, uses: 15, max_uses: 16 }]
+    c.open_slots[30] = some(WHEAT, 50)
+    c.pick_offer(0u64)
+    assert c.open_slots[0] == some(WHEAT, 50) && c.open_slots[30].is_empty()
+    assert c.open_slots[2] == some(EMERALD, 1)
+    predict_container_slot_click(mut c, 2, 0u8, 0)
+    assert c.carried == some(EMERALD, 1)
+    assert c.open_slots[0] == some(WHEAT, 30)
+    assert c.merchant_offers[0].out_of_stock && c.open_slots[2].is_empty()
+}
+
+test "two worn pickaxes make one, and naming it costs a level more" {
+    let pool = SlotComponents {}
+    // 200 of its 250 gone: a damage of 200 takes two bytes.
+    let worn = pool.with(some(PICKAXE, 1), [(3, [200u8, 1u8])])
+    let less = pool.with(some(PICKAXE, 1), [(3, [150u8, 1u8])])
+    assert worn.damage == 200 && less.damage == 150
+    let .Some((made, cost, units)) = pool.worked(worn, less, "", "Iron Pickaxe", false) else { assert false; return }
+    assert made.damage == 70 && cost == 2 && units == 0
+    assert pool.of(made, 16) == [1u8]
+    let .Some((named, dearer, _)) = pool.worked(worn, less, "Digger", "Iron Pickaxe", false) else { assert false; return }
+    assert named.damage == 70 && dearer == 3
+    assert pool.of(named, 5) == [8u8, 0u8, 6u8, 68u8, 105u8, 103u8, 103u8, 101u8, 114u8]
+    // Work done before is charged again, and the name comes off where none is asked for.
+    let .Some((bare, again, _)) = pool.worked(named, ContainerSlotItem.empty(), "", "Digger", false) else { assert false; return }
+    assert again == 2 && pool.of(bare, 5).is_empty() && pool.of(bare, 16) == [1u8]
+}
+
+test "ingots mend a quarter each, and no more of them are used than it takes" {
+    let pool = SlotComponents {}
+    let worn = pool.with(some(PICKAXE, 1), [(3, [100u8])])
+    let .Some((made, cost, units)) = pool.worked(worn, some(INGOT, 5), "", "Iron Pickaxe", false) else { assert false; return }
+    assert made.damage == 0 && made.patch != 0u64 && cost == 2 && units == 2
+    assert pool.of(made, 3).is_empty()
+    let .Some((nothing, free, _)) = pool.worked(some(PICKAXE, 1), some(INGOT, 5), "", "Iron Pickaxe", false) else { assert false; return }
+    assert nothing.is_empty() && free == 0
+    // What an enchantment costs is the server's to say.
+    let sharp = pool.with(some(PICKAXE, 1), [(9, [1u8, 8u8, 3u8, 1u8])])
+    assert pool.worked(worn, sharp, "", "Iron Pickaxe", false).is_none()
+}
+
+priv fn a_word(name: str, next: Vec<i32>) -> CommandNode { CommandNode { kind: NODE_WORD, name: name.clone(), next: next.clone() } }
+priv fn an_argument(name: str, parser: i32, next: Vec<i32>) -> CommandNode { CommandNode { kind: NODE_ARGUMENT, name: name.clone(), parser, next: next.clone() } }
+
+/// `/me <action>`, `/msg <targets> <message>`, `/give <targets> <item> [<count>]` and `/execute as <targets> run …`.
+priv fn some_commands() -> Vec<CommandNode> {
+    [
+        CommandNode { next: [1, 3, 6, 9] },
+        a_word("me", [2]), an_argument("action", 19, []),
+        a_word("msg", [4]), an_argument("targets", 6, [5]), an_argument("message", 19, []),
+        a_word("give", [7]), an_argument("targets", 6, [8]), an_argument("item", 14, []),
+        a_word("execute", [10, 12]), a_word("as", [11]), an_argument("targets", 6, [9]),
+        CommandNode { kind: NODE_WORD, name: "run", goes_to: 0 },
+        CommandNode { goes_to: 0 },
+    ]
+}
+
+test "only a command that says something to others is signed" {
+    let tree = some_commands()
+    tree[11].next = [10, 12]
+    assert command_says_words(tree.view_of(), "me waves")
+    assert command_says_words(tree.view_of(), "msg @a[tag=a b] hello there")
+    assert !command_says_words(tree.view_of(), "give Steve stone")
+    assert command_says_words(tree.view_of(), "execute as @a run me waves")
+    assert !command_says_words(tree.view_of(), "execute as @a run give Steve stone")
+    assert !command_says_words(tree.view_of(), "nothing of the kind")
+}
+
+test "a slider keeps the place it was let go at, and a button steps on to the next choice" {
+    assert setting_slid_to("soundCategory_music", 0.5) == "soundCategory_music:0.5"
+    assert is_late_setting("renderDistance") && !is_late_setting("fov")
+    let late = LateSetting { line: "renderDistance:5" }
+    let kept: Vec<str> = ["renderDistance:12"]
+    assert (setting_value(late.shown(kept.view_of()).view_of(), "renderDistance") ?? "") == "5"
+    assert setting_pressed(kept.view_of(), "guiScale:3") == "guiScale:3"
+}
+
+test "a sneak key that toggles stays down until the next press, and not by one made in a screen" {
+    let lines: Vec<str> = ["toggleCrouch:true"]
+    let keys = ToggleKeys {}
+    let down = WindowPollState {}
+    down.down = true
+    let up = WindowPollState {}
+    assert !keys.held(up, lines.view_of(), false).down
+    assert keys.held(down, lines.view_of(), false).down
+    assert keys.held(up, lines.view_of(), false).down
+    let _ = keys.held(down, lines.view_of(), true)
+    assert keys.held(up, lines.view_of(), false).down
+    assert !keys.held(down, lines.view_of(), false).down
+}
+
+test "a click's changed slots come in the order of vanilla's table" {
+    let slots: Vec<u64> = [0u64, 1u64, 2u64]
+    assert as_hashed(slots.view_of()) == [0u64, 2u64, 1u64]
+}

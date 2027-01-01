@@ -226,6 +226,8 @@ pub fn tick_own(
     st: WindowPollState, mut cam: Camera, hand: u32, busy: bool, auto_jump: bool,
 ) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play || world.loaded_chunks.len() == 0u64 { return true }
+    // `LocalPlayer.tickDeath`: a second after dying the body is gone, and says nothing until there is a new one.
+    if conn.combat.player_dead && conn.combat.dead_ticks > 20u32 { return true }
     p.follow_turn(mut cam, 1.0f32)
     let on = conn.combat.riding_vehicle_eid
     if on == 0 { p.get_off(mut world) } else if world.entities.lookup(on) is .Some(e) {
@@ -245,8 +247,8 @@ pub fn tick_own(
     p.mover.traits = own_traits(conn, world, reg.biomes, p.mover.at, tall, auto_jump)
     p.room.set_border(conn.combat.border_sides())
     let helpless = world.self_sleeping || conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32)
-    // A screen over the game lets go of every key; the player goes on falling.
-    let keys = if busy || helpless { MoveKeys {} } else { MoveKeys { up: st.forward, down: st.backward, left: st.left, right: st.right, jump: st.up, sneak: st.down, sprint: st.sprint } }
+    // A screen over the game lets go of every key but those a press keeps down; the player goes on falling.
+    let keys = if helpless { MoveKeys {} } else if busy { MoveKeys { sneak: st.down, sprint: st.sprint } } else { MoveKeys { up: st.forward, down: st.backward, left: st.left, right: st.right, jump: st.up, sneak: st.down, sprint: st.sprint } }
     if world.mounted != 0 {
         p.ride(mut world, keys, [conn.container.hotbar_item(hand).item_id, conn.container.off_hand_item().item_id], p.mover.traits.rained_on)
     } else { p.tick(world, keys) }
