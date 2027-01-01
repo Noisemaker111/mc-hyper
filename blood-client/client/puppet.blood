@@ -17,6 +17,12 @@ pub fn Puppet.off() -> Puppet { Puppet { on: false, held: Puppet.idle(), chat: [
 
 pub fn Puppet.on_stdin() -> Puppet { Puppet { on: true, held: Puppet.idle(), chat: [], read: std.bytes.Bytes.new() } }
 
+/// The one clock the game's loop goes by, whose first reading was `first`: a puppet's stands still between its ticks,
+/// so nothing may be dated by the machine's clock and then read against this one.
+pub fn Puppet.now(p: Puppet, first: u64) -> u64 needs { std.sys.Clock } {
+    if p.on { first + p.ticks * 50_000_000u64 } else { std.sys.Clock.now() }
+}
+
 priv fn Puppet.idle() -> WindowPollState { WindowPollState { open: true, captured: true } }
 
 /// The next line of input, `.None` when there is no more.
@@ -111,6 +117,64 @@ priv fn Puppet.key(mut p: Puppet, name: str, held: bool, pressed: bool) {
 
 /// The chat keys typed since the last tick.
 pub fn Puppet.typed(mut p: Puppet) -> Vec<u8> { std.mem.take(mut p.chat) }
+
+/// Text as it stands inside a line of JSON.
+priv fn quoted(text: str) -> str {
+    let out: Vec<u8> = []
+    let all: [u8] = text
+    let i = 0u64
+    while i < all.len() {
+        // What it is drawn in is no part of the words.
+        if all[i] == 0xc2u8 && i + 2u64 < all.len() && all[i + 1u64] == 0xa7u8 { i = std.num.max(format_code(all, i + 2u64).1, i + 3u64); continue }
+        if all[i] == 34u8 || all[i] == 92u8 { out.push(92u8) }
+        out.push(if all[i] < 32u8 { 32u8 } else { all[i] })
+        i += 1u64
+    }
+    let said = try std.text.from_utf8(out)
+    "\"${if said is .Ok(s) { s.clone() } else { "" }}\""
+}
+
+priv fn spaced(parts: [str]) -> str {
+    let out = ""
+    for i in 0u64..parts.len() { out = if i == 0u64 { parts[i].clone() } else { "${out} ${parts[i]}" } }
+    out
+}
+
+/// One number for what a map shows, and what is marked on it: kind, place and turn.
+priv fn map_line(maps: MapStore, id: i32) -> str {
+    for i in 0u64..maps.maps.len() {
+        if maps.maps[i].id != id { continue }
+        let sum = 2166136261u32
+        for c in 0u64..maps.maps[i].colours.len() { sum = (sum ^ maps.maps[i].colours[c].to_u32()).wrapping_mul(16777619u32) }
+        let marks: Vec<str> = []
+        for m in 0u64..maps.maps[i].marks.len() {
+            let mark = maps.maps[i].marks[m]
+            marks.push("${mark.kind}@${mark.x},${mark.y},${mark.turn}")
+        }
+        return "${sum} ${spaced(marks.view_of())}"
+    }
+    "none"
+}
+
+/// What the client holds beyond where its player stands: the level, the seat, every stack, what works on the player and
+/// what was last said, each as vanilla's own client is asked for it.
+pub fn puppet_holds(conn: McClientConn, world: VoxelWorld, own: OwnPlayer, selected: u32, lang: Map<str, str>) -> str {
+    let dim = if world.dimension == DIM_NETHER { "the_nether" } else if world.dimension == DIM_END { "the_end" } else { "overworld" }
+    let ride = if world.entities.lookup(conn.combat.riding_vehicle_eid) is .Some(seat) { ENTITY_TYPE_NAMES.split(" ")[seat.entity_type.to_u64()].clone() } else { "" }
+    let items: Vec<str> = []
+    let slots = conn.container.player_slots
+    for i in 0u64..slots.len() { if i < 46u64 && !slots[i].is_empty() { items.push("${i}:${item_name_of(slots[i])}x${slots[i].count}") } }
+    let effects: Vec<str> = []
+    for i in 0u64..40u64 { if (conn.mob_effects.mask >> i) & 1u64 != 0u64 { effects.push("${i}x${conn.mob_effects.amplifier[i]}") } }
+    let said = ""
+    for i in 0u64..conn.chat_messages.len() {
+        let line = conn.chat_messages[i]
+        // The client's own records of what the screens need stand among what was said.
+        if !(line.starts_with("[Death] ") || line.starts_with("[XP] ") || line.starts_with("[Villager] ")) { said = line.clone() }
+    }
+    let map = conn.container.hotbar_item(selected).map
+    "\"dim\":\"${dim}\",\"ride\":\"${ride}\",\"items\":\"${spaced(items.view_of())}\",\"carried\":\"${item_name_of(conn.container.carried)}\",\"effects\":\"${spaced(effects.view_of())}\",\"glide\":${own.mover.gliding},\"hook\":${has_hook(world, conn.entity_id)},\"level\":${conn.xp_level},\"said\":${quoted(translate_chat_line(said, lang))},\"title\":${quoted(if conn.combat.title_left > 0 { translate_chat_line(conn.combat.title, lang) } else { "" })},\"map\":\"${if map < 0 { "" } else { map_line(world.maps, map) }}\""
+}
 
 /// The name of vanilla's screen class for the container that is open, by its `MenuType` number.
 /// @derived net/minecraft/client/gui/screens/MenuScreens

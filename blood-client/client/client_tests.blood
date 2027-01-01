@@ -931,13 +931,19 @@ test "protocol 767 SetHealth, SetExperience, SystemChat NBT, and PlayerChat deco
     let .Ok((txt, ov)) = try decode_system_chat_packet(ch_b.view_of()) else { assert false; return }
     assert txt == msg && !ov
 
-    // PlayerChat (0x39): UUID (16B) + index(0) + has_sig(false) + plain_message
+    // PlayerChat (0x39): UUID (16B), index, no signature, the words, when and the salt, nothing seen before it, no
+    // other words, no filter, and a way of saying it that the client holds none of.
     let pc_b = std.bytes.Bytes.new()
     for _ in 0u64..16u64 { pc_b.push_byte(1u8) }
     mc_write_varint(mut pc_b, 0)
     pc_b.push_byte(0u8)
     mc_write_string(mut pc_b, "Hello from Vanilla 1.21.1!")
-    let .Ok(ptxt) = try decode_player_chat_packet(pc_b.view_of()) else { assert false; return }
+    for _ in 0u64..16u64 { pc_b.push_byte(0u8) }
+    for _ in 0u64..3u64 { mc_write_varint(mut pc_b, 0) }
+    mc_write_varint(mut pc_b, 1)
+    pc_b.push_byte(8u8); pc_b.push_u16_be(5u16); pc_b.push_str("Steve")
+    pc_b.push_byte(0u8)
+    let .Ok(ptxt) = try read_player_chat(pc_b.view_of(), Map.new()) else { assert false; return }
     assert ptxt == "Hello from Vanilla 1.21.1!"
 }
 
