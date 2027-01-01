@@ -235,9 +235,8 @@ priv fn phantom_select_next(mut host: WorldHost, mi: u64, mut w: Walk) {
 /// @derived net/minecraft/world/entity/ai/goal/ClimbOnTopOfPowderSnowGoal.canUse
 priv fn climbs_snow(host: WorldHost, mi: u64) -> bool {
     let p = feet_of(host, mi)
-    let in_now: bool = short_name(get_block_or_air(host, p)) == "powder_snow"
     let was_in: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == host.mobs.mobs.view_of().id[mi] && (host.mech.mob_exposure[mi].in_powder_snow || host.mech.mob_exposure[mi].was_in_powder_snow)
-    if !in_now && !was_in { return false }
+    if !was_in { return false }
     let above = get_block_or_air(host, step(p, UP))
     short_name(above) == "powder_snow" || !walk_solid(above)
 }
@@ -737,34 +736,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         if ok { g.left = 32 }
         return ok
     }
-    if g.sort == SILVERFISH_MERGE {
-        if g.running { return g.seen == 0 && !walk_done(m.walk) }
-        if m.target != 0 || !walk_done(m.walk) { return false }
-        if host.rules.is_on("mobGriefing") && java_next_int(mut dice, 10) == 0 {
-            let dir: i32 = java_next_int(mut dice, 6)
-            let p = feet_of(host, mi)
-            let adj = match dir {
-                0 => mc_world.BlockPos { x: p.x, y: p.y - 1, z: p.z },
-                1 => mc_world.BlockPos { x: p.x, y: p.y + 1, z: p.z },
-                2 => mc_world.BlockPos { x: p.x, y: p.y, z: p.z - 1 },
-                3 => mc_world.BlockPos { x: p.x, y: p.y, z: p.z + 1 },
-                4 => mc_world.BlockPos { x: p.x - 1, y: p.y, z: p.z },
-                _ => mc_world.BlockPos { x: p.x + 1, y: p.y, z: p.z },
-            }
-            let bname = short_name(get_block_or_air(host, adj))
-            if bname == "stone" || bname == "cobblestone" || bname == "stone_bricks" || bname == "mossy_stone_bricks" || bname == "cracked_stone_bricks" || bname == "chiseled_stone_bricks" || bname == "deepslate" {
-                g.point = adj
-                g.seen = 1
-                return true
-            }
-        }
-        g.seen = 0
-        if java_next_int(mut dice, 5) != 0 { return false }
-        let .Some(who) = walker_of(mut host, mi) else { return false }
-        let .Some(to) = random_place(mut host, mut dice, mi, who, 10, 7, false) else { return false }
-        let _ = walk_to(mut host, mut m.walk, mi, to, 1.0)
-        return true
-    }
     if g.sort == FOLLOW_MOB {
         let mv = host.mobs.mobs.view_of()
         if g.running {
@@ -821,9 +792,7 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         return true
     }
     if g.sort == CLIMB_SNOW {
-        if climbs_snow(host, mi) { return true }
-        let mv_cs = host.mobs.mobs.view_of()
-        return g.running && mv_cs.on_ground[mi] == 0u8 && mv_cs.vy[mi] > 0.0
+        return climbs_snow(host, mi)
     }
     if g.sort == BUCK {
         let rider = rider_id(slots, host, m.id)
@@ -1032,21 +1001,6 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
     }
     if g.sort == USE_ITEM {
         if g.left > 0 { g.left -= 1 }
-        return
-    }
-    if g.sort == SILVERFISH_MERGE {
-        if g.seen == 1 {
-            let bname = short_name(get_block_or_air(host, g.point))
-            let infested: str = "minecraft:infested_${bname}"
-            if mc_world.block_default_state(infested) is .Some(ist) {
-                set_block_dim_best_effort(mut host, DIM_OVERWORLD, g.point, ist)
-            }
-            let in_water_sf: bool = mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
-            let _ = mob_travel(mut host, mi, [0.0, 0.0, 0.0], 0.0f32)
-            if in_water_sf && mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].doused = true }
-            let mv_sf = host.mobs.mobs.view_of_mut()
-            mv_sf.alive[mi] = mc_tick.MOB_GONE
-        }
         return
     }
     if g.sort == PHANTOM_ATTACK {
