@@ -18,6 +18,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          filter: blob:none # every commit, but only the files of this one: 200 MB less, 9 s to 1
           persist-credentials: false
       - name: The branch as it is once merged
         # Two that each pass alone can break trunk together. One that conflicts is checked as it is, and the queue says so.
@@ -41,33 +42,32 @@ jobs:
         with:
           path: ~/.mmt/mc-hyper/vanilla/1.21.1
           key: minecraft-server-1.21.1
+      - id: client
+        run: git diff --quiet origin/hyper-v1...HEAD -- blood-client .github/workflows/checks.yml .github/client-tests.sh || echo yes=1 >> "$GITHUB_OUTPUT"
+      - if: steps.client.outputs.yes
+        uses: actions/cache/restore@v4 # lists.yml saves it on trunk
+        with:
+          path: blood-client/.blood
+          key: client-tests-${{ github.sha }}
+          restore-keys: client-tests-
       - name: Tools, recorded results and Blood tests
         run: |
-          (
-            bun run check tools && bun tools/parity-diff.ts --check-guard origin/hyper-v1...HEAD
-          ) > "$RUNNER_TEMP/tools.log" 2>&1 & tools=$!
           changed() { ! git diff --quiet origin/hyper-v1...HEAD -- "$@"; }
+          (
+            # The tools' tests read nothing of these, so there they say what they said on trunk. A folder that is new at the top is one they look at.
+            tests=
+            changed . ':!blood-*' ':!docs' ':!*.md' ':!truth-pack/client-numbers' ':!truth-pack/server-numbers' && tests=1
+            for d in */; do git cat-file -e "origin/hyper-v1:${d%/}" 2>/dev/null || git check-ignore -q "$d" || tests=1; done
+            if [ -n "$tests" ]; then bun run check tools || exit $?; else echo "nothing the tools' tests read was changed"; fi
+            bun tools/parity-diff.ts --check-guard origin/hyper-v1...HEAD
+          ) > "$RUNNER_TEMP/tools.log" 2>&1 & tools=$!
           blood=0
           if changed 'blood-*' ':!blood-client' workspace.blood package.lock .github/blood-tests.sh .github/workflows/checks.yml; then bash .github/blood-tests.sh || blood=$?
           elif changed truth-pack/server-numbers; then bash .github/blood-tests.sh asked || blood=$?; fi
           client=0
           # Not for blood-rules: the client builds with the commit of it that blood-client/client/package.blood names.
-          if changed blood-client .github/workflows/checks.yml; then
-            (
-              set -uo pipefail
-              command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
-              if [ ! -x ~/.blood/bin/blood ]; then
-                curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
-                sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
-              fi
-              export PATH="$HOME/.blood/bin:$PATH"
-              cd blood-client && blood pkg fetch && timeout 120 blood check || exit $?
-              mapfile -t client_tests < <(blood test --list | sed -n 's/ (depth .*//p' | grep -vxF -e "voxel_client.the client starts and draws one frame" -e "voxel_client.a pack's own effect runs as it is written, and one that cannot run leaves the picture alone")
-              BLOOD_TEST_TIMEOUT_MS=60000 timeout 120 blood test "${client_tests[@]}"
-            )
-            client=$?
-          fi
-          wait $tools; fail=$?
+          if [ -n "${{ steps.client.outputs.yes }}" ]; then bash .github/client-tests.sh || client=$?; fi
+          fail=0; wait $tools || fail=$?
           cat "$RUNNER_TEMP/tools.log"
           exit $((fail | blood | client))
   # The client against what Mojang's own client answered (truth-pack/client-numbers): what trunk has right may not be lost.
@@ -75,13 +75,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - id: names
+        # Two pushes in three leave the client alone: GitHub says so in a second, and the machine is free again. Past 300 files it names no more: then the next step looks.
+        run: |
+          files=$(gh api "repos/$GITHUB_REPOSITORY/compare/hyper-v1...$GITHUB_SHA" --jq '.files[] | .filename, .previous_filename // empty') || files=
+          [ -n "$files" ] && [ "$(wc -l <<<"$files")" -lt 300 ] && ! grep -qE '^(blood-client/|truth-pack/client-numbers/|\.github/workflows/checks\.yml$)' <<<"$files" || echo look=1 >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - if: steps.names.outputs.look
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          filter: blob:none # every commit, but only the files of this one: 200 MB less, 9 s to 1
           persist-credentials: false
-      - name: The branch as it is once merged
+      - if: steps.names.outputs.look
+        name: The branch as it is once merged
         run: git -c user.name=checks -c user.email=checks@localhost merge -q --no-edit origin/hyper-v1 || git merge --abort
-      - id: touched
+      - if: steps.names.outputs.look
+        id: touched
         run: git diff --quiet origin/hyper-v1...HEAD -- blood-client truth-pack/client-numbers .github/workflows/checks.yml || echo yes=1 >> "$GITHUB_OUTPUT"
       - if: steps.touched.outputs.yes
         uses: oven-sh/setup-bun@v2
@@ -93,6 +104,7 @@ jobs:
           path: |
             ~/.blood
             ~/.cache/blood
+            ~/.cache/mc-hyper/client-numbers/work
           key: client-list-${{ github.sha }}
           restore-keys: client-list-
       - if: steps.touched.outputs.yes

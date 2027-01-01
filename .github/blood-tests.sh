@@ -26,7 +26,8 @@ echo "6f7d1184e17a90788797e3b9b2e34b87ff9e02bd623851052d78709071c3bb82  $lib" | 
 
 blood pkg fetch || exit 1
 total_timeout=${BLOOD_TEST_TOTAL_TIMEOUT:-240}
-# First whether it compiles, in a second or two where trunk's proofs were kept: `blood test` hangs without a word on code that does not.
+# First whether everything compiles, in a second or two where trunk's proofs were kept: `blood test` stands still without a word on
+# code that does not, and looks only at what a test reaches. The two cannot run side by side: the second is refused.
 timeout 120 blood check || exit $?
 asked > "$RUNNER_TEMP/asked.log" 2>&1 & asking=$!
 BLOOD_TEST_TIMEOUT_MS=90000 timeout "$total_timeout" blood test; failed=$?

@@ -68,6 +68,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      actions: write # to delete old builds
     steps:
       - uses: actions/checkout@v5
         with:
@@ -87,6 +88,7 @@ jobs:
           path: |
             ~/.blood
             ~/.cache/blood
+            ~/.cache/mc-hyper/client-numbers/work
           key: client-list-${{ hashFiles('blood-client/**') }}
           restore-keys: client-list-
       - if: steps.made.outputs.yes
@@ -98,6 +100,9 @@ jobs:
             sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
           fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - if: steps.made.outputs.yes
+        name: Made from nothing once it has grown # as the server's: a store carried on through many builds only grows
+        run: '[ "$(du -sm ~/.cache/mc-hyper/client-numbers/work 2>/dev/null | cut -f1)" -lt 1200 ] || rm -rf ~/.cache/mc-hyper/client-numbers/work'
       - if: steps.made.outputs.yes
         run: |
           set -o pipefail
@@ -116,3 +121,20 @@ jobs:
           git fetch -q origin client-list && parent=$(git rev-parse FETCH_HEAD) || parent=
           new=$(git -c user.name=client-list -c user.email=client-list@users.noreply.github.com commit-tree "$tree" ${parent:+-p "$parent"} -m "Client, whole list: $said at ${commit:0:9}")
           git push -q origin "$new:refs/heads/client-list"
+      # What the client's own tests came to on trunk, so that a branch's checks prove only what it changed.
+      - if: steps.made.outputs.yes
+        name: Date each file by its content # as checks.yml does, and for the same reason
+        run: |
+          git ls-files -sz | perl -0ne 'chomp; utime hex $1, hex $1, $2 if /^\d+ (\w{7})\w* 0\t(.*)/s'
+      - if: steps.made.outputs.yes
+        run: bash .github/client-tests.sh
+      - if: steps.made.outputs.yes
+        uses: actions/cache/save@v4
+        with:
+          path: blood-client/.blood
+          key: client-tests-${{ github.run_id }}
+      - if: steps.made.outputs.yes
+        name: Make room
+        run: for k in client-tests- client-list-; do gh cache list --key $k --sort created_at --json id --jq '.[1:][].id' | xargs -rn1 gh cache delete; done
+        env:
+          GH_TOKEN: ${{ github.token }}
