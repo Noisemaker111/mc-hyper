@@ -130,11 +130,22 @@ fn Asking.changes(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, 
     asked_quiet(mut host)
 }
 
+/// A world as vanilla's asker starts one: the flat ground of stock's own preset, far below what is asked.
+fn flat_world() -> WorldHost needs { std.sys.Fs } {
+    let host = WorldHost.generate(-1, 42u64)
+    host.chunk_radius = 2
+    host.rules.flat = true
+    for name in ["bedrock", "dirt", "dirt", "grass_block"] { host.rules.layers.push(mc_world.block_default_state("minecraft:$name") ?? mc_world.AIR_STATE) }
+    // As far as an enderman gets in two jumps.
+    for z in -4i32..=6i32 { for x in -4i32..=6i32 { let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x, z }) } }
+    host
+}
+
 /// One line for each question of the file at `asked`, into `said`; `jar` is the game's own, for the data the server reads from it.
 pub fn answer_questions(jar: str, asked: str, said: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     let text = std.sys.Fs.read(asked) catch { std.sys.IoError { .. } => { return 1u8 } }
     let a = Asking { text: move text, laid: Map.new<mc_world.BlockPos, u32>() }
-    let host = WorldHost.generate(2, 42u64)
+    let host = flat_world()
     let slots: Vec<SessionSlot> = []
     host.day_time = 6000i64
     host.use_recipes(RecipeBook.stock())

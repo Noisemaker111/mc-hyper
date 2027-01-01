@@ -74,6 +74,26 @@ priv fn goal_max_mob_id(host: WorldHost) -> i32 {
 priv fn goal_inc_lived(mut host: WorldHost, mi: u64) {
     let mv = host.mobs.mobs.view_of_mut()
     mv.lived[mi] += 1u32
+    if mv.alive[mi] == mc_tick.MOB_DYING { mv.dying[mi] += 1u8 }
+}
+
+/// Vanilla's asker ticks nobody but the one it asks about, so time does not pass for the others: how long each is yet safe from a
+/// second blow stays what the last blow made it.
+priv fn goal_others_wait(mut host: WorldHost, mi: u64, safe: [(u8, u8)]) {
+    let mv = host.mobs.mobs.view_of_mut()
+    for i in 0u64..safe.len() {
+        if i == mi { continue }
+        mv.invulnerable_time[i] = safe[i].0
+        mv.hurt_cooldown[i] = safe[i].1
+    }
+}
+
+/// How long each is yet safe.
+priv fn goal_safe(host: WorldHost) -> Vec<(u8, u8)> {
+    let mv = host.mobs.mobs.view_of()
+    let out: Vec<(u8, u8)> = []
+    for i in 0u64..host.mobs.len() { out.push((mv.invulnerable_time[i], mv.hurt_cooldown[i])) }
+    out
 }
 
 /// Marks newly spawned companion mobs as NoAI so only the subject mob ticks (matching AskGoals.java).
@@ -532,7 +552,9 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         host.world_age = 240000i64 + tick.to_i64()
         if is_brain { step_brain(mut slots, mut host, mi) }
         goal_inc_lived(mut host, mi)
+        let safe: Vec<(u8, u8)> = goal_safe(host)
         step_mob_base_ticks(mut slots, mut host)
+        goal_others_wait(mut host, mi, safe.view_of())
         step_turning(mut slots, mut host)
         step_mob_effects(mut slots, mut host)
         step_freezing(mut slots, mut host)
@@ -545,7 +567,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         if goal_mob_gone(host, mi) { break }
     }
     let seen: Map<str, str> = Map.new<str, str>()
-    let now = asked_state(host, mi)
+    let now = asked_state_of(host, mi, true)
     // One that was never alight says nothing of fire.
     let f_now: str = now.lookup("Fire") ?? ""
     let f_was: str = before.lookup("Fire") ?? ""
@@ -554,7 +576,6 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         let _ = before.remove("Fire")
     }
     for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
-    if now.contains("removed") && name == "creeper" { seen.insert("removed", "discarded") }
     if !now.contains("removed") { for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } } }
     let spans: Vec<str> = []
     let from: u64 = 0u64
@@ -608,6 +629,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
 }
 
 fn Asking.route_goals(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
     a.answer_goal(mut host, mut slots, mut out, thing)
 }
 
