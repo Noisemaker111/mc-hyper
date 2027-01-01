@@ -49,6 +49,8 @@ pub fn mob_attribute(mut host: WorldHost, mi: u64, attribute: i32) -> f64 {
         if !held.is_empty() && !held[0u64].is_empty() { stack_changes(mut changes, held[0u64], "mainhand"); spells_change(mut changes, host.loot, held[0u64], "mainhand") }
         if held.len() > 1u64 { spells_change(mut changes, host.loot, held[1u64], "offhand") }
         if own_attribute(tags, attribute, mut changes) is .Some(own) { base = own }
+        // @derived net/minecraft/world/entity/monster/Phantom.updatePhantomSizeInfo
+        else if attribute == ATTR_ATTACK_DAMAGE && mc_tick.mob_kind_name(mv.kind[mi]) == "phantom" { base = 6.0 + std.num.clamp(pd_int(tags, "Size") ?? 0i64, 0i64, 64i64).to_f64() }
         young_changes(mut changes, mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]), tags)
     }
     if attribute == ATTR_MOVEMENT_SPEED {
@@ -123,12 +125,12 @@ pub fn mob_reduced(mut host: WorldHost, mi: u64, damage: f32, source: i32, pierc
 /// @derived net/minecraft/world/entity/LivingEntity.actuallyHurt
 pub fn mob_loses(mut host: WorldHost, mi: u64, damage: f32, source: i32) -> f32 { mob_loses_to(mut host, mi, damage, source, UNPIERCED) }
 
-/// The same for a blow whose weapon may get through armour.
+/// The same for a blow whose weapon may get through armour; nothing is proof against its own fire `returned`.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.actuallyHurt
-pub fn mob_loses_to(mut host: WorldHost, mi: u64, damage: f32, source: i32, pierced: (f32, f32)) -> f32 {
+pub fn mob_loses_to(mut host: WorldHost, mi: u64, damage: f32, source: i32, pierced: (f32, f32), returned: bool = false) -> f32 {
     let eid: i32 = host.mobs.mobs.view_of().id[mi]
-    if mc_world.kind_is_proof(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[mi]), source) { return 0.0f32 }
+    if !returned && mc_world.kind_is_proof(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[mi]), source) { return 0.0f32 }
     let left: f32 = mob_reduced(mut host, mi, damage, source, pierced)
     if !host.preserved_entity_nbt.contains(eid) { return left }
     let tags = mob_tags(host, mi)
@@ -423,8 +425,7 @@ pub fn vehicle_attachment_y(name: str) -> f64 {
 /// @derived net/minecraft/world/entity/ambient/Bat.customServerAiStep
 pub fn mob_custom_server_ai_step(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let mv = host.mobs.mobs.view_of()
-    let (kind, x, y, z): (u8, f64, f64, f64) = (mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
-    let name: str = mc_tick.mob_kind_name(kind)
+    let name: str = mc_tick.mob_kind_name(mv.kind[mi])
     match name {
         "armadillo" | "camel" | "frog" | "sniffer" => step_brain(mut slots, mut host, mi),
         "hoglin" | "piglin" | "piglin_brute" => {
@@ -434,35 +435,12 @@ pub fn mob_custom_server_ai_step(mut slots: Vec<SessionSlot>, mut host: WorldHos
                 set_mob_tag(mut host, mi, "TimeInOverworld", anvil.NbtTag.Int { v: n })
             }
         },
-        "bee" => {
-            if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
-                if mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 {
-                    host.mech.mob_exposure[mi].under_water_ticks += 1
-                } else {
-                    host.mech.mob_exposure[mi].under_water_ticks = 0
-                }
-                if host.mech.mob_exposure[mi].under_water_ticks > 20 {
-                    scorch(mut slots, mut host, mi, mv.id[mi], 1.0f32, DAMAGE_TYPE_DROWN)
-                }
-            }
-            let tags = mob_tags(host, mi)
-            let n: i32 = (pd_int(tags, "TicksSincePollination") ?? 0i64).to_i32() + 1
-            set_mob_tag(mut host, mi, "TicksSincePollination", anvil.NbtTag.Int { v: n })
-        },
-        "bat" => {
-            if bat_hangs(host, mi) {
-                let above = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y) + 1, z: floor_f64_i32(z) }
-                if !fact(host, get_block_or_air(host, above), FACT_CONDUCTOR) {
-                    bat_lets_go(mut slots, mut host, mi)
-                    if has_tag(host, mi, "Silent") { return }
-                    let ev = std.bytes.Bytes.with_capacity(17u64)
-                    write_i32_be(mut ev, 1025)
-                    ev.push_u64_be(pack_block_pos_1211(floor_f64_i32(x), floor_f64_i32(y), floor_f64_i32(z)))
-                    write_i32_be(mut ev, 0)
-                    ev.push_byte(0u8)
-                    broadcast_to_all_play(mut slots, S2C_LEVEL_EVENT, ev.view_of())
-                }
-            }
+        "bee" | "bat" | "wither" => {
+            mind_made(mut host, mi)
+            let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
+            wing_commands(slots.view_of(), mut host, mi, mut m, name)
+            host.mech.minds[mi] = move m
+            finish_wings(mut slots, mut host, mi)
         },
         _ => {},
     }
