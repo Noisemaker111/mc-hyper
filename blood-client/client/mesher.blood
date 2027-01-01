@@ -574,6 +574,20 @@ priv fn section_job_get_state(job: SectionMeshJob, x: i64, y: i64, z: i64) -> u1
     job.states[job_index(x, y, z)]
 }
 
+/// Which slices of the section hold anything but air, a bit each, by the way a face looks: up and down, east and west, south and north.
+/// Most of a section is often air, and a block drawn by itself is one cell in 4,096: the rest need not be walked for every face.
+priv fn section_job_filled(job: SectionMeshJob) -> [u32; 3] {
+    let (xs, ys, zs) = (0u32, 0u32, 0u32)
+    for y in 0i64..16i64 { for z in 0i64..16i64 {
+        let row = job_index(0i64, y, z)
+        for x in 0u64..16u64 {
+            if is_air_state(job.states[row + x]) { continue }
+            xs = xs | (1u32 << x.to_u32()); ys = ys | (1u32 << y.to_u32()); zs = zs | (1u32 << z.to_u32())
+        }
+    } }
+    [ys, xs, zs]
+}
+
 @inline
 priv fn section_job_get_light(job: SectionMeshJob, x: i64, y: i64, z: i64) -> (u8, u8) {
     let l = job.light[job_index(x, y, z)]
@@ -1246,6 +1260,8 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
     let tr_raw: u64 = 0u64
     let tr_quads: u64 = 0u64
 
+    let filled = section_job_filled(job)
+
     // 1. Greedy-meshed OPAQUE full cubes across all 6 face directions.
     let mask: Vec<CellMask> = Vec.with_capacity(256u64)
     for _ in 0u64..256u64 {
@@ -1254,6 +1270,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
 
     for face_dir in 0u32..6u32 {
         for slice in 0i64..16i64 {
+            if (filled[(face_dir / 2u32).to_u64()] >> slice.to_u32()) & 1u32 == 0u32 { continue }
             let any_in_slice = false
             for vi in 0i64..16i64 {
                 for ui in 0i64..16i64 {
@@ -1565,6 +1582,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
 
     for face_dir in 0u32..6u32 {
         for slice in 0i64..16i64 {
+            if (filled[(face_dir / 2u32).to_u64()] >> slice.to_u32()) & 1u32 == 0u32 { continue }
             let any_s = false
             for vi in 0i64..16i64 {
                 for ui in 0i64..16i64 {
@@ -1789,6 +1807,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
     //    (stairs, slabs, doors, wall torches, snow layers, rails), and Mojang JSON multipart models
     //    (fences, cobblestone walls, glass panes, iron bars)!
     for by in 0i64..16i64 {
+        if (filled[0u64] >> by.to_u32()) & 1u32 == 0u32 { continue }
         let wy = oy + by.to_f32()
         for bz in 0i64..16i64 {
             let wz = oz + bz.to_f32()
