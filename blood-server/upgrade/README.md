@@ -1,48 +1,60 @@
-# Opening an old world
+# Opening an old world (`blood-server/upgrade/`)
 
-The server converts a world of an older release once, before it opens it, with Minecraft 1.21.1's own
-DataFixerUpper run on the Blood JVM (`WorldUpgrade.java`, started by `../mc-proto/world_upgrade.blood`). The old
-folder is kept beside the new one as `<world>.before-upgrade-<data version>`; a conversion that cannot finish
-leaves the world as it was, read-only. It needs a Java 21 class library and Mojang's 1.21.1 server jar, which it
-takes from the server's folder or fetches. A 1.8.9 world of 1,760 chunks takes about five minutes, once.
+Minecraft 1.21.1 can convert the worlds of older releases. This server uses that same code, Mojang's DataFixerUpper, instead of a rewrite of it. `WorldUpgrade.java` hands each file of the world to the game's own fixer for its kind, and runs on [`blood-jvm`](../../blood-jvm/README.md) inside the server. `../mc-proto/world_upgrade.blood` decides when and starts it.
 
-After a change to `WorldUpgrade.java`: `bun blood-server/upgrade/build.ts`.
+## What happens
 
-## Proof
+Before the server opens a world it checks `level.dat`. If an older release than 1.21.1 wrote it and the world holds a block entity, an entity or a player, it is converted once:
 
-Stock releases make the worlds, stock 1.21.1 says what they should become:
+1. The server finds Mojang's 1.21.1 `server.jar`: the one in the server folder, one it fetched before, or a fresh download made with `curl`. It is checked by hash. With no connection, put the file at `mchyper-upgrade/bundle.jar` in the server folder.
+2. The world is copied to `<world>.upgrading` and the copy is converted.
+3. Only if every file converted do the two change names. The old world stays beside the new one as `<world>.before-upgrade-<data version>`, or `-1.8` when it names no version.
+
+If a single thing fails, nothing is swapped. The log lists each failure as `UPGRADE_FAILED`, and the world is served read-only as it was. The conversion also stops if the `.before-upgrade` folder already exists, because that is somebody's only copy of the old world.
+
+It needs room for a second copy of the world and a JDK 21, found as for [plugins](../README.md#plugins). A large world takes a while; progress shows as `UPGRADE_AT` lines.
+
+The converted `level.dat` carries a note of our own, `mchyper_begun_in`, with the old data version. The server uses it to go on taking commands as that release spelled them and answering in its words (`../mc-proto/old_release.blood`). Minecraft drops the note if it saves the world.
+
+An old world that holds only blocks is not converted. Its chunks are read as they are by `../mc-world/old_chunks.blood`.
+
+## What is converted
+
+Chunks, entities and points of interest in the three standard dimensions, `level.dat`, `playerdata/`, and these files under `data/`: maps, `idcounts.dat`, raids, the scoreboard, command storage, `chunks.dat` and random sequences.
+
+Not converted:
+
+- Advancement and statistics files are copied as they are.
+- Structure data that worlds before 1.13 keep in files such as `data/Village.dat` is copied but not moved into the chunks, where 1.21.1 looks for it.
+- Dimensions other than the Overworld, the Nether and the End.
+
+## Working on it
+
+The server holds the compiled class as data. After changing `WorldUpgrade.java`:
 
 ```sh
-bun blood-server/upgrade/worlds.ts 1.12.2 /var/tmp/uw/1.12.2   # every block entity, item and entity kind
-bun blood-server/upgrade/compare.ts stock <world> <dir>        # stock 1.21.1 loads and saves a copy
-bun blood-server/upgrade/compare.ts diff <world> <world>
+bun blood-server/upgrade/build.ts      # needs a JDK 21 or newer and unzip; rewrites mc-proto/world_upgrade_jar.blood
 ```
 
-Run `stock` on the old world and on the converted one, then `diff` the two.
+The server JAR is obfuscated, so the Java names the game's classes by their short names from Mojang's 1.21.1 mappings.
 
-Things that are the same, of all block entities, entities, players and saved files:
+## Checking it
 
-| Release | Same | Release | Same | Release | Same |
-| --- | --- | --- | --- | --- | --- |
-| 1.8.9 | 268 of 271 | 1.13.2 | 229 of 232 | 1.18.2 | 302 of 304 |
-| 1.9.4 | 2291 of 2293 | 1.14.4 | 260 of 263 | 1.19.4 | 318 of 320 |
-| 1.10.2 | 2301 of 2303 | 1.15.2 | 265 of 268 | 1.20.4 | 359 of 363 |
-| 1.11.2 | 2170 of 2172 | 1.16.5 | 267 of 270 | 1.20.6 | 359 of 362 |
-| 1.12.2 | 194 of 196 | 1.17.1 | 300 of 302 | | |
+`prove.ts` runs the whole comparison for one release. It has that release make a world with every kind of block entity, item and entity it knows, converts it, lets Mojang's 1.21.1 server load and save both the old world and the converted one, and lists every difference.
 
-What differs is random in stock too (a player's enchantment seed, a skin's fetched signature or whole profile, the
-profession given a villager that had none), a tick's timing, where the joining player stood, or a file stock read and
-did not write again (`chunks.dat`, 1.20.1's `random_sequences.dat`).
-These runs converted with HotSpot running the same class; its output on the Blood JVM was identical on a 1,155 chunk
-world.
+```sh
+bun blood-server/upgrade/prove.ts 1.12.2                           # the same class, run on a JDK
+bun blood-server/upgrade/prove.ts 1.12.2 --server <mchyper-blood>  # converted and saved by the Blood server
+```
 
-After the Blood server has opened a converted 1.8.9 world, had a player in it and saved, stock reads the same
-things from it, chance aside (37 of 39); of a 1.20.6 world, all but what moved in the seconds it ran.
+Run `build.ts` first. Releases 1.9 to 1.11 borrow the names 1.12.2 reported, so do 1.12.2 before them. Worlds and results are kept under `~/.cache/mc-hyper/upgrade-proof`; the report is `<release>.txt`, or `<release>.server.txt`.
 
-Known gaps:
+The steps can also be run alone. The first two delete `<dir>` before they write to it.
 
-- The Blood server lets items, arrows and experience orbs marked `NoGravity` fall.
-- Villages, temples and other structures of worlds before 1.13 are not carried over.
-- Advancements and statistics files are not converted.
-- Stock cannot upgrade a chunk that holds a flower pot or note block *item* carrying a tile entity; neither can this,
-  and the world then stays as it was.
+```sh
+bun blood-server/upgrade/worlds.ts <release> <dir>             # make the world
+bun blood-server/upgrade/compare.ts stock <old world> <dir>    # Mojang's 1.21.1 loads and saves a copy
+bun blood-server/upgrade/compare.ts diff <world> <world>       # list the differences
+```
+
+Two runs of Mojang's own server do not agree on everything either: random choices, the timing of a tick and where the joining player stood can all show up as differences.
