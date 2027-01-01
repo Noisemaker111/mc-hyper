@@ -53,6 +53,7 @@ jobs:
         with:
           ref: hyper-v1
           fetch-depth: 0
+          filter: blob:none # every commit, and only the files it has to look into: this runs for every merge
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
@@ -184,12 +185,33 @@ jobs:
             ~/.cache/mc-hyper/truth/stock-1.21.1
           key: server-numbers-${{ github.sha }}
           restore-keys: server-numbers-
+      - uses: actions/cache/restore@v4
+        # What the queue has scored, under the hash of everything a score is made from: server, scorer and recordings. A scorer change
+        # is scored on trunk before it merges, and then is trunk: that used to be played all over again, 4 to 6 minutes each time.
+        with:
+          path: ~/.cache/merge-queue/verdicts
+          key: verdicts-${{ github.run_id }}-${{ strategy.job-index }}
+          restore-keys: verdicts-
       - name: Blood
         run: |
           command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
-          curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
-          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+            sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: node .queue-tools/tools/merge-queue.mjs hyper-v1 ${{ matrix.run.find }} ${{ matrix.run.job }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - if: ${{ !cancelled() }}
+        run: find ~/.cache/merge-queue/verdicts -name '*.json' -printf '%T@ %p\n' 2>/dev/null | sort -rn | tail -n +25 | cut -d' ' -f2- | xargs -r rm --
+      - if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/merge-queue/verdicts
+          key: verdicts-${{ github.run_id }}-${{ strategy.job-index }}
+      - if: ${{ !cancelled() }}
+        name: Make room
+        run: gh cache list --key verdicts- --sort created_at --json id --jq '.[2:][].id' | xargs -rn1 gh cache delete
         env:
           GH_TOKEN: ${{ github.token }}
