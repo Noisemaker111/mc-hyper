@@ -264,7 +264,10 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     let got: [f64; 3] = if ghost { way } else { moved_among(host, DIM_OVERWORLD, body, way, grounded, step_up, snow_walk) }
     // Entity.move resets an extinguished counter to the negative fire immunity interval
     // once the entity is outside fire and lava, including a zero-length move (unless noPhysics).
-    if !ghost && !wet && contact && host.mech.mob_exposure[mi].lava_depth == 0.0 && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = false }
+    // One that is out of the world already has its move end there: nothing it came to or was in counts.
+    // @derived net/minecraft/world/entity/Entity.isRemoved
+    let gone: bool = name == "silverfish" && mi < host.mech.minds.len() && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] && host.mech.minds[mi].temper.sinks
+    if !ghost && !wet && !gone && contact && host.mech.mob_exposure[mi].lava_depth == 0.0 && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = false }
     if ghost && name == "vex" && contact && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = true }
     // At rest nothing about it changes but the water it may come to stand in.
     if grounded && !steers && goes != COASTS && way[0u64] == 0.0 && way[2u64] == 0.0 && way[1u64] < 0.0 && got[1u64] == 0.0 && way[1u64] == RESTING_FALL {
@@ -392,13 +395,13 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
         }
         if enters || wet {
             let e = host.mech.mob_exposure[mi]
-            e.doused = false
+            if !gone { e.doused = false }
             e.fallen = if got[1u64] < 0.0 && counts_fall(name) { (0.0 - got[1u64]).to_f32() } else { 0.0f32 }
             if enters && e.sampled {
                 e.splash_pitch = splash_pitch(mut host, mi)
             }
             let strokes = host.mobs.mobs.view_of_mut()
-            if strokes.walked[mi] > strokes.next_step[mi] && !lands && (mob_step(kind) != .Some(("", 0.0f32)) || is_fish(name)) {
+            if !gone && strokes.walked[mi] > strokes.next_step[mi] && !lands && (mob_step(kind) != .Some(("", 0.0f32)) || is_fish(name)) {
                 strokes.next_step[mi] = floor_f64_i32(strokes.walked[mi].to_f64()).to_f32() + 1.0f32
                 e.stroke_pitch = water_pitch(mut host, mi, 1.0f32)
             }
@@ -803,6 +806,9 @@ fn after_shoves(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let id: i32 = mv.id[mi]
     match mc_tick.mob_kind_name(mv.kind[mi]) {
         "panda" => panda_after_travel(mut slots, mut host, mi),
+        // One that went into the wall has its last tick out first.
+        // @derived net/minecraft/world/entity/Entity.discard
+        "silverfish" => if mi < host.mech.minds.len() && host.mech.minds[mi].id == id && host.mech.minds[mi].temper.sinks { remove_mob_at(mut slots, mut host, mi) },
         "fox" => fox_after_shoves(mut slots, mut host, mi),
         "iron_golem" | "polar_bear" | "wolf" | "bee" => {
             if mi >= host.mech.minds.len() || host.mech.minds[mi].id != id || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }

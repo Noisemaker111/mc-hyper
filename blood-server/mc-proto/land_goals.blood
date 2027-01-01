@@ -40,7 +40,11 @@ priv const TO_LAVA: u8 = 182u8
 priv const OPENS_DOOR: u8 = 183u8
 priv const BREAKS_DOOR: u8 = 184u8
 priv const RELAXES: u8 = 185u8
-priv const LAND_LAST: u8 = 185u8
+priv const IN_CARAVAN: u8 = 186u8
+priv const WAKES_FRIENDS: u8 = 187u8
+priv const TRADES: u8 = 188u8
+priv const EYES_CUSTOMER: u8 = 189u8
+priv const LAND_LAST: u8 = 189u8
 
 /// What a land mob holds besides its goals: how it is set to look, the clocks of its kind and what it is about to do.
 ///
@@ -80,6 +84,13 @@ pub struct Temper {
     pub alert_in: i32 = 0
     /// Who called a vex up, by entity id.
     pub master: i32 = 0
+    /// The llama it walks behind and the one that walks behind it, by entity id.
+    ///
+    /// @derived net/minecraft/world/entity/animal/horse/Llama.caravanHead
+    pub caravan_head: i32 = 0
+    pub caravan_tail: i32 = 0
+    /// Whether it is in the wall at the end of this tick.
+    pub sinks: bool = false
     pub deeds: Vec<Deed> = []
 }
 
@@ -101,6 +112,11 @@ pub enum Deed {
     Carries,
     /// A cat has something for who it belongs to.
     Gives,
+    /// It lets whoever is in an infested block out.
+    Opens { at: mc_world.BlockPos },
+    /// It is gone into the wall with a puff.
+    Sinks,
+    StopsTrading,
     /// The synched byte or flag at `index` is now this.
     Shows { index: u8, kind: i32, value: u8 },
 }
@@ -141,6 +157,10 @@ priv fn land_goal(class: str) -> u8 {
         "Zombie$$ZombieAttackTurtleEggGoal" => STAMPS_EGGS,
         "Rabbit$$RaidGardenGoal" => RAIDS_GARDEN,
         "Strider$$StriderGoToLavaGoal" => TO_LAVA,
+        "LlamaFollowCaravanGoal" => IN_CARAVAN,
+        "Silverfish$$SilverfishWakeUpFriendsGoal" => WAKES_FRIENDS,
+        "TradeWithPlayerGoal" => TRADES,
+        "LookAtTradingPlayerGoal" => EYES_CUSTOMER,
         "AbstractIllager$$RaiderOpenDoorGoal" => OPENS_DOOR,
         "Vindicator$$VindicatorBreakDoorGoal" | "BreakDoorGoal" => BREAKS_DOOR,
         _ => 0u8,
@@ -163,6 +183,8 @@ priv fn land_goal_made(name: str, class: str, sort: u8, priority: i32) -> Goal {
         SHELTERS => g.cooldown = 50,
         // In a raid, and no sooner than hard.
         BREAKS_DOOR => { g.right = name == "vindicator"; g.left = -1 },
+        // @derived net/minecraft/world/entity/animal/horse/Llama.registerGoals
+        IN_CARAVAN => g.reach = 2.1f32.to_f64(),
         _ if goes_to_block(sort) => block_goal_made(mut g),
         _ => {},
     }
@@ -180,7 +202,9 @@ priv fn land_holds(sort: u8) -> u8 {
         STALKS | PERCHES | FLOWER => MOVES | LOOKS,
         FACE_DOWN | SLEEPS | PANDA_ROLLS => MOVES | LOOKS | JUMPS,
         TO_VILLAGE | NIGHT_VILLAGE | FOX_VILLAGE | SHELTERS | SEEKS_ITEMS | PANDA_SITS => MOVES,
-        BREAKS_DOOR => MOVES,
+        BREAKS_DOOR | IN_CARAVAN => MOVES,
+        TRADES => MOVES | JUMPS,
+        EYES_CUSTOMER => LOOKS,
         _ if goes_to_block(sort) => MOVES | JUMPS,
         _ => 0u8,
     }
@@ -222,6 +246,11 @@ priv fn land_begins(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
             meets_door(mut host, mi, m, mut g) && host.rules.is_on("mobGriefing") && hard_on_doors(host, g) && !door_is_open(host, mut g)
         },
         CASTS => casts_now(host, mi),
+        IN_CARAVAN => joins_caravan(mut host, mi, mut m),
+        // @derived net/minecraft/world/entity/monster/Silverfish$SilverfishWakeUpFriendsGoal.canUse
+        WAKES_FRIENDS => g.left > 0,
+        TRADES => stands_to_trade(slots, host, mi),
+        EYES_CUSTOMER => eyes_customer(slots, host, mi, mut g),
         RELAXES => joins_sleeper(slots, host, mi, mut g),
         _ if is_spell(g.sort) => wants_spell(slots, host, mi, mut m, g, mut dice),
         _ if is_pandas(g.sort) => panda_begins(mut host, mi, m, g, mut dice),
@@ -264,6 +293,10 @@ priv fn land_goes_on(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: 
         // @derived net/minecraft/world/entity/ai/goal/BreakDoorGoal.canContinueToUse
         BREAKS_DOOR => (!g.right || raid_goes_on(host, mi)) && g.age <= 240 && !door_is_open(host, mut g) && at_point(host, mi, g.point, 2.0) && hard_on_doors(host, g),
         CASTS => casts_now(host, mi),
+        IN_CARAVAN => stays_in_caravan(host, mi, m, mut g),
+        WAKES_FRIENDS => g.left > 0,
+        TRADES => stands_to_trade(slots, host, mi),
+        EYES_CUSTOMER => keeps_eyeing(slots, host, mi, g),
         RELAXES => stays_by_sleeper(slots, host, mi, g),
         _ if is_spell(g.sort) => keeps_casting(slots, host, m, g),
         _ if is_pandas(g.sort) => panda_goes_on(host, mi, g, mut dice),
@@ -304,6 +337,11 @@ priv fn land_starts(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         },
         // @derived net/minecraft/world/entity/monster/SpellcasterIllager$SpellcasterCastingSpellGoal.start
         CASTS => walk_stop(mut m.walk),
+        IN_CARAVAN | WAKES_FRIENDS => {},
+        // @derived net/minecraft/world/entity/ai/goal/TradeWithPlayerGoal.start
+        TRADES => walk_stop(mut m.walk),
+        // @derived net/minecraft/world/entity/ai/goal/LookAtPlayerGoal.start
+        EYES_CUSTOMER => g.left = (40 + java_next_int(mut dice, 40) + 1) / 2,
         RELAXES => goes_to_bed(mut host, mi, mut m, g),
         _ if is_spell(g.sort) => begins_spell(mut host, mi, mut m, mut g),
         _ if is_pandas(g.sort) => panda_starts(mut host, mi, mut m, mut g),
@@ -339,6 +377,10 @@ priv fn land_ends(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Min
         BREAKS_DOOR => m.temper.deeds.push(.Cracks { at: g.point, stage: -1 }),
         // @derived net/minecraft/world/entity/monster/SpellcasterIllager$SpellcasterCastingSpellGoal.stop
         CASTS => raises_arms(mut m, 0u8),
+        IN_CARAVAN => leaves_caravan(mut host, mut m, mut g),
+        WAKES_FRIENDS => {},
+        TRADES => m.temper.deeds.push(.StopsTrading),
+        EYES_CUSTOMER => g.seen = 0,
         RELAXES => leaves_sleeper(slots, mut host, mut m, mut g),
         // @derived net/minecraft/world/entity/monster/Evoker$EvokerWololoSpellGoal.stop
         SPELL_WOLOLO => m.temper.wololo = 0,
@@ -369,6 +411,14 @@ priv fn land_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Min
         OPENS_DOOR => passes_door(host, mi, mut g),
         BREAKS_DOOR => breaks_door(mut host, mi, mut m, mut g),
         CASTS => watches_spell(slots, host, mut m),
+        IN_CARAVAN => walks_in_caravan(mut host, mi, mut m, g),
+        WAKES_FRIENDS => wakes_friends(mut host, mi, mut m, mut g),
+        TRADES => {},
+        // @derived net/minecraft/world/entity/ai/goal/LookAtPlayerGoal.tick
+        EYES_CUSTOMER => if sighted_again(slots, host, g.seen) is .Some(at) {
+            look_at(mut m, at.x, at.y + at.eyes, at.z, 10.0f32, m.max_pitch)
+            g.left -= 1
+        },
         RELAXES => curls_up(slots, mut host, mi, mut m, mut g),
         _ if is_spell(g.sort) => spell_tick(mut m, mut g),
         _ if is_pandas(g.sort) => panda_tick(mut host, mi, mut m, g),
@@ -628,6 +678,12 @@ fn land_deeds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             .Holds => shows_hand(mut slots, mut host, mi),
             .Carries => shows_carried(mut slots, mut host, mi),
             .Casts { spell } => spell_lands(mut slots, mut host, mi, spell),
+            .Opens { at } => opens_block(mut host, at),
+            .Sinks => {
+                send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(eid, ENTITY_EVENT_SPAWN_PUFF).view_of())
+                host.mech.minds[mi].temper.sinks = true
+            },
+            .StopsTrading => ends_trade(mut slots, host, mi),
             .Gives => brings_gift(slots, mut host, mi),
             .Shows { index, kind: wire, value } => show_animal(mut slots, host, mi, index, wire, value),
         }

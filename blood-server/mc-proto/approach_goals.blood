@@ -13,7 +13,6 @@ priv const FLOCK: u8 = 32u8
 priv const SWELL: u8 = 35u8
 priv const SQUID_SWIM: u8 = 36u8
 priv const SQUID_FLEE: u8 = 37u8
-priv const CARAVAN: u8 = 39u8
 priv const SHOULDER: u8 = 41u8
 priv const BREATH_AIR: u8 = 45u8
 priv const FIND_WATER: u8 = 46u8
@@ -25,10 +24,7 @@ priv const BEG: u8 = 55u8
 priv const TRIDENT: u8 = 56u8
 priv const DROWNED_BEACH: u8 = 57u8
 priv const DROWNED_SWIM_UP: u8 = 58u8
-priv const TRADE_PLAYER: u8 = 62u8
-priv const LOOK_TRADER: u8 = 63u8
 priv const SWIM_PLAYER: u8 = 64u8
-priv const SILVERFISH_WAKE: u8 = 70u8
 priv const GUARDIAN_BEAM: u8 = 75u8
 priv const BLAZE_ATTACK: u8 = 76u8
 priv const GHAST_FIREBALL: u8 = 77u8
@@ -75,7 +71,6 @@ priv fn approach_goal(class: str) -> u8 {
         "SwellGoal" => SWELL,
         "Squid$$SquidRandomMovementGoal" => SQUID_SWIM,
         "Squid$$SquidFleeGoal" => SQUID_FLEE,
-        "LlamaFollowCaravanGoal" => CARAVAN,
         "LandOnOwnersShoulderGoal" => SHOULDER,
         "BreathAirGoal" => BREATH_AIR,
         "TryFindWaterGoal" => FIND_WATER,
@@ -87,11 +82,8 @@ priv fn approach_goal(class: str) -> u8 {
         "Drowned$$DrownedTridentAttackGoal" => TRIDENT,
         "Drowned$$DrownedGoToBeachGoal" => DROWNED_BEACH,
         "Drowned$$DrownedSwimUpGoal" => DROWNED_SWIM_UP,
-        "TradeWithPlayerGoal" => TRADE_PLAYER,
-        "LookAtTradingPlayerGoal" => LOOK_TRADER,
         "Dolphin$$DolphinSwimWithPlayerGoal" => SWIM_PLAYER,
         "FollowMobGoal" => FOLLOW_MOB,
-        "Silverfish$$SilverfishWakeUpFriendsGoal" => SILVERFISH_WAKE,
         "Guardian$$GuardianAttackGoal" => GUARDIAN_BEAM,
         "Blaze$$BlazeAttackGoal" => BLAZE_ATTACK,
         "Ghast$$GhastShootFireballGoal" => GHAST_FIREBALL,
@@ -234,30 +226,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         }
         return false
     }
-    if g.sort == CARAVAN {
-        let tags = mob_tags(host, mi)
-        if tags.contains("leash") { return false }
-        let mv = host.mobs.mobs.view_of()
-        let me = [mv.x[mi], mv.y[mi], mv.z[mi]]
-        if g.running {
-            let .Some(at) = sighted_again(slots, host, g.seen) else { return false }
-            let d2 = far_apart(me, [at.x, at.y, at.z])
-            return d2 <= 676.0
-        }
-        let best: i32 = 0
-        let best_d: f64 = 81.0
-        for oi in 0u64..host.mobs.len() {
-            if oi == mi || mv.alive[oi] != mc_tick.MOB_LIVING { continue }
-            let oname = mc_tick.mob_kind_name(mv.kind[oi])
-            if oname != "llama" && oname != "trader_llama" { continue }
-            if !mob_tags(host, oi).contains("leash") { continue }
-            let d2 = far_apart(me, [mv.x[oi], mv.y[oi], mv.z[oi]])
-            if d2 < best_d && d2 > 4.0 { best_d = d2; best = mv.id[oi] }
-        }
-        if best == 0 { return false }
-        g.seen = best
-        return true
-    }
     if g.sort == SHOULDER {
         if !mob_tags(host, mi).contains("Owner") && !has_tag(host, mi, "Tame") { return false }
         if has_tag(host, mi, "Sitting") { return false }
@@ -332,16 +300,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         let mv = host.mobs.mobs.view_of()
         return host.day_time % 24000i64 >= 12000i64 && (mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8) && mv.y[mi] < 61.0
     }
-    if g.sort == TRADE_PLAYER || g.sort == LOOK_TRADER {
-        let eid: i32 = host.mobs.mobs.view_of().id[mi]
-        for si in 0u64..slots.len() {
-            if slots[si].active && slots[si].conn.open_container_kind == CONTAINER_MERCHANT && slots[si].conn.open_merchant_eid == eid {
-                g.seen = slots[si].conn.entity_id
-                return true
-            }
-        }
-        return false
-    }
     if g.sort == SWIM_PLAYER {
         let me = brain_feet(host, mi)
         for si in 0u64..slots.len() {
@@ -352,11 +310,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             }
         }
         return false
-    }
-    if g.sort == SILVERFISH_WAKE {
-        let mv = host.mobs.mobs.view_of()
-        if mv.hurt_by[mi] == 0 || mv.lived[mi] - mv.hurt_at[mi] > 20u32 { return false }
-        return true
     }
     if g.sort == GUARDIAN_BEAM {
         if m.target == 0 { return false }
@@ -533,34 +486,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             }
         }
         return false
-    }
-    if g.sort == SILVERFISH_MERGE {
-        if g.running { return g.seen == 0 && !walk_done(m.walk) }
-        if m.target != 0 || !walk_done(m.walk) { return false }
-        if host.rules.is_on("mobGriefing") && java_next_int(mut dice, 10) == 0 {
-            let dir: i32 = java_next_int(mut dice, 6)
-            let p = feet_of(host, mi)
-            let adj = match dir {
-                0 => mc_world.BlockPos { x: p.x, y: p.y - 1, z: p.z },
-                1 => mc_world.BlockPos { x: p.x, y: p.y + 1, z: p.z },
-                2 => mc_world.BlockPos { x: p.x, y: p.y, z: p.z - 1 },
-                3 => mc_world.BlockPos { x: p.x, y: p.y, z: p.z + 1 },
-                4 => mc_world.BlockPos { x: p.x - 1, y: p.y, z: p.z },
-                _ => mc_world.BlockPos { x: p.x + 1, y: p.y, z: p.z },
-            }
-            let bname = short_name(get_block_or_air(host, adj))
-            if bname == "stone" || bname == "cobblestone" || bname == "stone_bricks" || bname == "mossy_stone_bricks" || bname == "cracked_stone_bricks" || bname == "chiseled_stone_bricks" || bname == "deepslate" {
-                g.point = adj
-                g.seen = 1
-                return true
-            }
-        }
-        g.seen = 0
-        if java_next_int(mut dice, 5) != 0 { return false }
-        let .Some(who) = walker_of(mut host, mi) else { return false }
-        let .Some(to) = random_place(mut host, mut dice, mi, who, 10, 7, false) else { return false }
-        let _ = walk_to(mut host, mut m.walk, mi, to, 1.0)
-        return true
     }
     if g.sort == DOLPHIN_JUMP {
         if g.running {
@@ -789,19 +714,6 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         }
         return
     }
-    if g.sort == CARAVAN {
-        if sighted_again(slots, host, g.seen) is .Some(at) {
-            let me = brain_feet(host, mi)
-            let (dx, dz): (f64, f64) = (at.x - me[0], at.z - me[2])
-            let dist: f64 = std.f64.sqrt(dx * dx + dz * dz)
-            if dist > 2.0 {
-                let to_x: f64 = me[0] + dx * (dist - 2.0) / dist
-                let to_z: f64 = me[2] + dz * (dist - 2.0) / dist
-                let _ = walk_to(mut host, mut m.walk, mi, [to_x, at.y, to_z], 2.1)
-            }
-        }
-        return
-    }
     if g.sort == FIND_WATER {
         let p = feet_of(host, mi)
         for dx in -2i32..3i32 {
@@ -832,29 +744,8 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         }
         return
     }
-    if g.sort == LOOK_TRADER {
-        if sighted_again(slots, host, g.seen) is .Some(at) {
-            look_at(mut m, at.x, at.y + at.eyes, at.z, 10.0f32, m.max_pitch)
-        }
-        return
-    }
     if g.sort == USE_ITEM {
         if g.left > 0 { g.left -= 1 }
-        return
-    }
-    if g.sort == SILVERFISH_MERGE {
-        if g.seen == 1 {
-            let bname = short_name(get_block_or_air(host, g.point))
-            let infested: str = "minecraft:infested_${bname}"
-            if mc_world.block_default_state(infested) is .Some(ist) {
-                set_block_dim_best_effort(mut host, DIM_OVERWORLD, g.point, ist)
-            }
-            let in_water_sf: bool = mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
-            let _ = mob_travel(mut host, mi, [0.0, 0.0, 0.0], 0.0f32)
-            if in_water_sf && mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].doused = true }
-            let mv_sf = host.mobs.mobs.view_of_mut()
-            mv_sf.alive[mi] = mc_tick.MOB_GONE
-        }
         return
     }
     if g.sort == DROWNED_WATER { return }
@@ -979,7 +870,7 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         nz_crossbow_tick(slots, mut host, mi, mut m, mut g)
         return
     }
-    if g.sort == SHOULDER || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT || g.sort == BEE_HIVE || g.sort == BEE_FLOWER || g.sort == WITHER_IDLE || g.sort == TRIDENT || g.sort == DROWNED_BEACH || g.sort == DROWNED_SWIM_UP || g.sort == TRADE_PLAYER || g.sort == SWIM_PLAYER || g.sort == SILVERFISH_WAKE || g.sort == GHAST_FIREBALL || g.sort == DOLPHIN_TREASURE || g.sort == DOLPHIN_PLAY || g.sort == BEE_POLLINATE || g.sort == BEE_LOCATE_HIVE || g.sort == BEE_WANDER || g.sort == BEE_HIVE_GO || g.sort == BEE_CROP || g.sort == VEX_CHARGE || g.sort == PHANTOM_ATTACK || g.sort == TURTLE_EGG || g.sort == TURTLE_WATER || g.sort == TURTLE_HOME || g.sort == TURTLE_TRAVEL || g.sort == PUFFER_PUFF { return }
+    if g.sort == SHOULDER || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT || g.sort == BEE_HIVE || g.sort == BEE_FLOWER || g.sort == WITHER_IDLE || g.sort == TRIDENT || g.sort == DROWNED_BEACH || g.sort == DROWNED_SWIM_UP || g.sort == SWIM_PLAYER || g.sort == GHAST_FIREBALL || g.sort == DOLPHIN_TREASURE || g.sort == DOLPHIN_PLAY || g.sort == BEE_POLLINATE || g.sort == BEE_LOCATE_HIVE || g.sort == BEE_WANDER || g.sort == BEE_HIVE_GO || g.sort == BEE_CROP || g.sort == VEX_CHARGE || g.sort == PHANTOM_ATTACK || g.sort == TURTLE_EGG || g.sort == TURTLE_WATER || g.sort == TURTLE_HOME || g.sort == TURTLE_TRAVEL || g.sort == PUFFER_PUFF { return }
     if g.sort == GHAST_LOOK {
         let yaw_deg: f32 = if m.target != 0 && sighted_again(slots, host, m.target) is .Some(at) && far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 4096.0 {
             let mv_l = host.mobs.mobs.view_of()
