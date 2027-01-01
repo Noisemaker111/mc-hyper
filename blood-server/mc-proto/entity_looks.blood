@@ -28,6 +28,22 @@ priv fn horse_flags(kind: str, tags: anvil.NbtCompound) -> u8 {
     (if (kind != "camel" && tag_is_on(tags, "Tame")) || (kind == "camel" && tags.contains("Owner")) { 2u8 } else { 0u8 }) | (if tags.contains("SaddleItem") { 4u8 } else { 0u8 }) | (if tag_is_on(tags, "Bred") { 8u8 } else { 0u8 }) | (if tag_is_on(tags, "EatingHaystack") { 16u8 } else { 0u8 })
 }
 
+/// The rows of `TOLD_TAGS` a `kind` has whose tags say the usual, for clients that were told otherwise before.
+///
+/// @derived net/minecraft/network/syncher/SynchedEntityData.packDirty
+priv fn say_usual(mut out: std.bytes.Bytes, kind: str, tags: anvil.NbtCompound) {
+    for row in TOLD_TAGS.split("|").view_of() {
+        let part = row.split(" ")
+        if part[0u64] != kind || part.len() > 5u64 || !tags.contains(part[1u64]) { continue }
+        let v: i32 = (pd_int(tags, part[1u64]) ?? 0i64).to_i32()
+        if v != row_number(part[4u64]).to_i64().to_i32() { continue }
+        let serializer: i32 = row_number(part[3u64]).to_i64().to_i32()
+        out.push_byte(row_number(part[2u64]).to_i64().to_u64().to_u8())
+        write_varint(mut out, serializer)
+        if serializer == 0 || serializer == 8 { out.push_byte((v & 255).to_u32().to_u8()) } else { write_varint(mut out, v) }
+    }
+}
+
 /// What `TOLD_TAGS` has for the tags of a `kind`, and the few it holds in one number or as a place.
 ///
 /// @derived net/minecraft/network/syncher/SynchedEntityData.getNonDefaultValues
