@@ -1,19 +1,22 @@
 # MC Hyper
 
-A 1:1 playable Minecraft server and client rewrite in pure Blood, derived from the real game's bytecode, data, and assets so any client can play without Java.
+The goal is a Minecraft 1.21.1 server and client, rewritten in Blood from the real game's bytecode, data and assets, that play like the original and need no Java to play vanilla. Both are unfinished. What works is what the published scores and the checks show, never what a doc says.
 
 ## Invariants
 
 - Derive behavior from Minecraft's own bytecode, `.nbt`/`.mca` data, Jigsaw templates, and assets. Never invent gameplay, hand-code stand-ins, or commit copyrighted Mojang/mod assets or JARs.
-- Keep product code and tooling in pure Blood with no hidden C or Rust. Shared loader/version tooling lives in `../modding-accelerator` (MMT).
+- No stubs, hardcoded answers, answer tables, filters that hide differences, or silent skips. If something cannot be done honestly, stop and say what is needed. Known dead ends are in [`docs/rejected-fixes.md`](docs/rejected-fixes.md).
+- Write new code in Blood. C exists in two places, and both are linked into what we ship: the bridges in `blood-jvm/*.c` (with zlib), which every server build links, and `blood-client/client/c/` over the prebuilt `wgpu-native` library. Do not add to it without need, and do not call the server or client free of C. Shared loader/version tooling lives in `../modding-accelerator` (MMT).
 - Fix shared root causes in the generator, engine, or compiler rather than hand-patching individual entries. Recordings are regression alarms only, never the target list.
-- Leave `truth-pack/**`, locked scorers, replay drivers, and `.github/workflows/**` untouched in builder changes; only the recorder lane updates them.
+- Leave `truth-pack/**`, locked scorers, replay drivers, and `.github/workflows/**` untouched in builder changes; only the recorder lane updates them. `checks` fails a pull request that changes them together with product code.
+- Mods, modpacks and the Java drop-in (`agent/`, `blood-dropin/`, `blood-mixin/`, `blood-mod-aot/`, `door-two/`) are paused. Keep their code, and start no work or runs there unless asked. `blood-engine/` and the terrain kernels in `blood-dropin/` are also used by the server.
 
 ## Working in this repo
 
-- Run `blood test <pkg>` and `blood build <entry>` from the repository root so commands share the single root `.blood` store. Keep `package.lock` at the root.
+- Run `blood check`, `blood test <pkg>` and `blood build <entry>` from the repository root so commands share the single root `.blood` store. Keep `package.lock` at the root. `blood-client/` is a workspace of its own: run its commands from there. Use the Blood version that `.github/workflows/checks.yml` installs.
 - Verify real changes against unmodified real inputs and compare outputs with stock HotSpot Java. Reserve `blood check --all-errors`, `blood lint`, and `BLOOD_RT_SCRUB=1 blood test --release` for memory, FFI, or unsafe changes and releases.
 - Put large scratch files in `/var/tmp`. Leave live game servers untouched.
+- In docs, link a published score and never copy its number, give no speed or frame-rate figures until the rewrite is finished, and say how to check a claim instead of asserting it.
 - Commit cleanly and land via `land` (or a PR when branch rules require one). Generated blocks below are refreshed by `door-blood docs --write` and verified by `door-blood docs --check`.
 
 ## Repo metadata

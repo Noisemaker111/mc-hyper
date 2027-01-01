@@ -1,24 +1,37 @@
-# Shared block and inventory rules
+# blood-rules
 
-`mc_rules` is the common, dependency-free Blood package for the server and the client. It takes protocol 767 state, item and menu numbers. Directions are down, up, north, south, west, east in that order. The caller owns the world, the clock and network updates.
+The package `mc_rules` holds the block and inventory rules of Minecraft 1.21.1 that the server and the client both need, so that what the client guesses and what the server decides come from the same code. It is Blood and depends on nothing. `blood-server`, `blood-worldgen` and `blood-client` use it. The client takes it from Git at the revision in `blood-client/client/package.blood`, so a change here reaches the client only when that revision is moved.
 
-* `properties.blood` reads and changes one property using the original world generation tables. A missing property or invalid value leaves the state unchanged.
-* `connected_1211` reads vanilla neighbours. `connected` also accepts the face facts supplied by mods. Both recompute walls, stairs, fences, gates, panes and bars. Pass a direction for one changed neighbour or omit it in `connected_1211` for all sides.
-* `can_push` decides the push from height bounds, direction, and the state's push reaction, immovability and block entity bits. `landed` drains water on completion. `arrival_1211` applies the client's support check before drying. The server handles breakage and drops in its own world.
-* `weak_signal` reads the playback state of a jukebox through `BlockAccess.playing`. The server tracks elapsed ticks. A client can supply the signal it observed in `WorldHost.signals`.
-* `block_sounds` returns the five sound event IDs and their volume and pitch. `path_modes` returns land, water and air traversal flags. `blood-server/oracle/BlockMaterials.java` reads those registries, block items, speed and jump factors from the named game jar.
-* `pick_item` resolves the item of a block, including the plant in a pot, seeds of attached stems and the kind of a piston head. The server adds the level of a light and the container component of an empty decorated pot in `picked_stack`.
-* `find_path` is the game's walking path search: what each place is to a body of a given size, and the cheapest way over it. `blood-server/oracle/Paths.java` records ways vanilla's own navigation finds over random ground, and `blood test -k vanilla` here compares them node for node.
-* `lands_at` chooses a cell and `put_down` computes the state for all 925 placeable items. `supported_at`, `fallen_state` and `updated_shape` read the same neighbours on both ends through `BlockAccess`. The server adapter reads the live dimension and mod facts. The client fills a local `WorldHost` and calls `predict_placing`. Its level ignores requests for scheduled server ticks.
-* `hand_change` applies immediate clicks to doors, gates, trapdoors, buttons, repeaters and comparators. The server also handles sound, later ticks and inventory changes.
-* `shape_boxes` returns a range of collision or outline boxes in world coordinates. Read each with `at_box` or use `push_boxes` to collect them. The server supplies its own shapes for modded blocks.
-* `Placing.java`, `Boxes.java`, `Updates.java`, `Light.java` and `use.cjs` in `blood-server/oracle` produce the corresponding shared tables.
-* The existing generators in `blood-server/oracle` write `shapes_1211.blood` and `support_1211.blood` here. `Digging.java` writes `digging_1211.blood`: each state's hardness and how fast and well each tool digs it. Keep game jars outside the repository.
+Rules take protocol 767 state, item and menu numbers. Directions are numbered down, up, north, south, west, east. The caller owns the world, the clock and what is sent over the network.
+
+## The world behind a rule
+
+A rule reads the world through the `BlockAccess` trait in `access.blood`. The server implements it over the live dimension, with facts about modded blocks. The client fills a `WorldHost`, a small local copy. That copy ignores requests to schedule a tick, because only the server runs those. What the client knows of a jukebox, comparator or the like goes into `WorldHost.signals`.
+
+## Blocks
+
+- `properties.blood` and `cells.blood` read and change one property of a state. A property the block does not have, or a value it cannot take, leaves the state as it was.
+- `connections.blood`: how walls, stairs, fences, gates, panes and bars join. `connected_1211` reads vanilla neighbours; `connected` also takes facts about modded ones. Give a direction when one neighbour changed.
+- `placing.blood`: `lands_at` chooses the cell and `put_down` the state. `prediction.blood` wraps them for the client as `predict_placing`.
+- `support.blood`, `support_reach.blood` and `adjacent.blood`: whether a block can stay (`supported_at`), what is left when it cannot (`fallen_state`), and its shape after a neighbour changed (`updated_shape`).
+- `hand.blood`: what a click does at once to doors, gates, buttons and the like (`hand_change`). Sound and later ticks are the server's.
+- `pistons.blood`: what can be pushed (`can_push`), and what a block is when it arrives. `arrival_1211` is the client's version: a block that lost its support stays as it is until the server says what broke.
+- `power.blood` (redstone signals), `boxes.blood` (collision and outline boxes), `materials.blood` (sounds, path types, the item of a block) and `paths.blood` (`find_path`, the game's search for a walking route).
 
 ## Inventory
 
-`transact` applies pickup, shift-click, hotbar swap, creative clone, throw, drag and double-click gathering. Both callers provide the visible slots in wire order and keep drag state between packets. A lectern has its nine private hotbar slots after the visible book. The crafter preview follows the hotbar. The caller commits the returned drop once, after accepting the slot changes. The server still owns trade payments, crafted output and plugin cancellation.
+`transact` in `menu.blood` applies one click: pick up, shift-click, hotbar swap, clone, throw, drag or double-click. Both callers pass the slots in the order the network has them, and keep the state of a drag between clicks. `transact` returns the stack that was thrown; the caller drops it once, after it has accepted the slots.
 
-`MenuStack` leaves the stack's components with its caller. `stack_limit` reads stock defaults generated by `blood-server/oracle/recipes.ts`. `MenuSlots.java` queries slot predicates and recipe eligibility from the named game with the headless recorder harness. It emits runs of flags by item id in `menu_slots_1211.blood`. A server recipe book can override the input flags for a data pack.
+- A stack's components stay with the caller, which implements `MenuStack`.
+- In a lectern's window the nine hotbar slots come straight after the book.
+- In a crafter's window the preview comes after the hotbar.
+- `MenuLayout.inputs` lets a server whose data pack adds recipes say which input slots take an item.
+- Trades, crafted results and plugins that cancel a click are the server's.
 
-Run `blood test -k 'placement reads support and the local collision shape'` here. Server integration is checked with the block updates, block words and placement questions. The client's piston questions check both the moving state and the state left behind.
+## Generated tables
+
+Files ending in `_1211.blood`, and `paths_cases.blood`, are written by programs in [`blood-server/oracle`](../blood-server/oracle/README.md), which read Minecraft's own classes. Each file names its generator at the top. Change that and run it again rather than editing the file. Keep game jars outside the repository.
+
+## Tests
+
+`blood test mc_rules` from the repository root. The path test compares `find_path` with routes the game's own navigation found. A change here also affects the server and its generated world, so run the scorers in the [truth pack](../truth-pack/README.md) for what you touched, and the client's own tests once its revision is moved.

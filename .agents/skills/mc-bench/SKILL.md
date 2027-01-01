@@ -1,30 +1,33 @@
 ---
 name: mc-bench
-description: Runs preflighted Minecraft benchmarks, profiles, parity checks, and quiet A/B jobs for the pure-Blood server and stock baselines.
+description: Picks the right check for a change to the Blood server or client, from one unit test to comparison with the real game. Also says what timing tools exist and why not to report speed yet.
 ---
 
-# MC Hyper benchmark and proof workflow
+# Checking MC Hyper
 
-Use this when running Blood checks/benchmarks, verifying real 1:1 parity on real worlds/JARs, or running quiet stock timing jobs. The active stack is **pure Blood (`v0.0.19`)** (`blood-anvil/`, `blood-server/`, `blood-jvm/`, `blood-mod-aot/`, `blood-client/`), plus the active drop-in (`agent/` + `blood-dropin/`) for existing Java modpacks. The legacy Rust crates (`crates/mchyper-*`) have been removed.
+Use this to decide how to check a change. Run everything from the repository root, except the client's own tests.
 
-## Pick the right tier
+**No speed figures yet.** The owner wants no speed, frame-rate or memory claims until the rewrite is finished. Do not benchmark to support a change, and do not put a figure in a doc, a commit or a pull request.
 
-- Edit loop: one `blood test`. Only for memory, FFI, unsafe or release changes, add `blood check --all-errors` and `BLOOD_RT_SCRUB=1 blood test --release`.
-- Real `.mca` Anvil/NBT benchmark (Vanilla 1.21.1 & Modded ATM10 `r.0.0.mca`): `blood build anvil_bench.main -o ./bench-anvil && BLOOD_RT_SCRUB=1 BLOOD_THREADS=8 ./bench-anvil`.
-- Real unmodified Mojang/mod JAR bytecode proof (`blood-jvm/`): `cd blood-jvm && blood test && blood build -o ./blood-jvm && ./blood-jvm mc-proof <extracted_server.jar> <server.jar>`.
-- Fast Bun tool checks (`<1s` on Windows or Linux): `bun run test:fast` (lint, map finders, profile, density summary, status, tool unit checks).
-- Live protocol-bot probes against `mchyper-blood` (partial wire/persistence check, **not** stock desktop-client proof): `bun tools/client-probe.ts --host 127.0.0.1 --port 25565 --mode play --protocol 767 --test-move`, `bun blood-server/test_world_persistence_live.ts`, `bun blood-server/test_multiplayer_live.ts`.
-- Recorded real-game parity proof (locked truth pack; never boot stock Minecraft yourself — only the recorder does): `bun truth-pack/server/score.ts --family <round or family>` while building, or `bun truth-pack/server/score.ts` for the full pack.
-- Quiet timed stock baseline jobs (receipts in `results/`): run via `compute --need quiet,cpu:16g -- tools/job.sh <recipe>`; list recipes with `bun tools/job.ts --list`.
+## Pick the smallest check that can fail
 
-## Adding inputs or recipes
+1. **Does it compile?** `blood check`. Run it first: `blood test` can hang without a word on code that does not compile.
+2. **The package's tests:** `blood test <package>`, with `-k <text>` for some of them. For memory, FFI or unsafe changes add `BLOOD_RT_SCRUB=1 blood test --release <package>`.
+3. **The client:** `cd blood-client && blood pkg fetch && blood check && blood test`. It is a workspace of its own.
+4. **Bun tools:** `bun run check`.
+5. **Server behaviour against Minecraft's own code:** `bun truth-pack/server-numbers/score.ts <name>` for one thing, `--family <family>` for a kind. It shows our answer beside the game's.
+6. **Server behaviour against recorded play:** `bun truth-pack/server/score.ts --family <round or family>`; with no arguments, everything.
+7. **Client against the real client:** `bun tools/playable/step.ts <ours|stock> <step>`, or `bun tools/playable/playable.ts` for every step. Read [what a pass does not mean](../../../tools/playable/README.md#what-a-pass-does-not-mean).
+8. **Does a server answer at all?** `bun tools/client-probe.ts --host 127.0.0.1 --port 25565 --mode play --protocol 767 --test-move`. This is a packet player. It proves the connection, not that the game is playable.
 
-- Add new timed or CI jobs as committed recipes in `tools/jobs.ts` and invoke via `tools/job.sh <recipe>`; preflight checks every step before acquiring locks or downloading (exit `2` on missing requirements).
-- Pin new game jars, JDKs, loaders, or modpacks with checksums via `bun tools/pin.ts` (`tools/manifest.toml`).
-- Compare only JSONL rows produced by the same job id in `results/`.
+## Rules
 
-## Real 1:1 parity and profiling rules
+- `truth-pack/**` and `blood-server/mc-proto/replay.blood` are locked. Never change a recording, an expected answer or a scorer in the same pull request as product code, and never to make a change pass.
+- Do not start Mojang's server to see what it does when a recording already says so. Recording is the recorder's job.
+- Say exactly what was run and what it showed. A packet player's run, a made-up world or a test that skipped itself for want of a file is not proof that the game plays right.
+- Published scores are on the branches [`server-list`](https://github.com/Noisemaker111/mc-hyper/tree/server-list) and [`score`](https://github.com/Noisemaker111/mc-hyper/tree/score). Link them; do not copy a number.
+- Pin a new game jar, JDK, loader or pack with `bun tools/pin.ts`, so that its checksum lands in `tools/manifest.toml`.
 
-- Name the exact real Vanilla 1.21.1 / Modded ATM10 `.mca` world, real Mojang server/`client.jar`, or real Fabric/NeoForge mod JAR used in every benchmark and scoreboard entry. Never count synthetic toy mob/island benchmarks or headless protocol-bot runs as playable modpack parity.
-- Verify behavioral parity against stock HotSpot on the same real world or JAR before claiming any speedup.
-- Hard-link pack directories (`tools/lib/proc.ts` `linkTree`), keeping `mods/` and `libraries/` real files so NeoForge mixin configs load cleanly.
+## Timing tools
+
+`tools/bench.ts`, `tools/chunks.ts` and the recipes in `tools/jobs.ts` (`bun tools/job.ts --list`) time real Java servers and the Java drop-in. That work is paused. Their old output in `results/` says nothing about the Blood server or client.

@@ -184,8 +184,11 @@ fn send_play_state(mut conn: ConnState, cfg: ServerConfig, mut host: WorldHost) 
     send_packet(mut conn, S2C_SERVER_DATA, encode_server_data(cfg.motd).view_of())
     enter_end_fight(mut conn, mut host)
 
-    // 12. PlayKeepAliveS2C (0x26)
-    if conn.common.challenge.is_none() { challenge_player(mut conn, PLAY_KEEP_ALIVE_ID_BASE) }
+    // The fifteen seconds to the first keep alive begin with play. One sent at once reaches the game's own client while
+    // it is still changing protocols, and its answer then ends the connection.
+    // @derived net/minecraft/server/network/ServerCommonPacketListenerImpl.ServerCommonPacketListenerImpl
+    conn.common.elapsed_ns = 0u64
+    conn.common.challenge = .None
 }
 
 /// Streams newly entered chunks (`SetChunkCacheCenter` + `ChunkBatchStart` + `ChunkData` +

@@ -14,19 +14,21 @@ bun truth-pack/server/score.ts --door-two        # Hyper MC door two: the same f
 
 No game and no client runs, and no Java but the class files door two's mods need. It runs on Linux and Windows and gives the same score on both. It needs `bun`, `blood`, `git`, `curl` and a `tar` that knows xz (Windows has one); the first run on a machine fetches the servers, mods and plugins it plays on (each checked by hash), lets their own installers unpack them, fetches the Blood packages the server's lock names, and compiles the server from nothing, some minutes. Every run builds the server from its sources into a folder of its own: only what changed is compiled, and no finished server or old result is ever taken from a cache. Trunk has a build folder of its own, so it is compiled once when trunk changes, and never twice at a time. Each part of the work says its name and how long it took, and a run that fails or passes 285 seconds says which part it was in.
 
-The merge queue runs the whole score for every change and publishes its own result on the [`score` branch](https://github.com/Noisemaker111/mc-hyper/blob/score/README.md); nobody types one. A round that ran out of time among the others is played once more by itself, and then counts as it is. A server gets 20 seconds to begin its recording and 110 to play a session. One with plugins gets three minutes to begin and one with mods four, for a first start, which is compiled and kept. The limits are the same for a quick check and for the whole score. How long each such server took to begin and to play is printed, and is `times` in the JSON; one that ran out of time says in which of the two.
+The merge queue plays the newest trunk, at most every 20 minutes and not once for each merge, and publishes its own result on the [`score` branch](https://github.com/Noisemaker111/mc-hyper/blob/score/README.md); nobody types one. A round that ran out of time among the others is played once more by itself, and then counts as it is. A server gets 20 seconds to begin its recording and 110 to play a session. One with plugins gets three minutes to begin and one with mods four, for a first start, which is compiled and kept. The limits are the same for a quick check and for the whole score. How long each such server took to begin and to play is printed, and is `times` in the JSON; one that ran out of time says in which of the two.
 
 **The pack is still too small to report a percentage from.** It is scripted play on quiet worlds, and it has no part builders cannot see. See [what is missing](#what-is-missing).
 
 ## What is in it
 
-| Family | Recorded on | Features | Matched when added, 2026-12-25 |
-|---|---|---|---|
-| Vanilla 1.21.1 | 32 rounds with Mojang's own client code | 931 | 867 to 881, by the server's version that day |
-| Clients of other releases, joining a 1.21.1 server | 1.8.9, 1.12.2, 1.16.5, 1.18.2, 1.20.1, 1.21.4, 1.21.11, 26.4.1 | 210 | 33 |
-| Servers of other releases | the same eight, and 1.21.1 | 459 | 14, all on 1.21.1: the server refuses the other releases' folders |
-| Plugins | Paper 1.21.1 with 15 plugins | 52 | 3 |
-| Mods (door two, its own product and number) | Fabric 1.21.1 with 7 mods and with 9 and what they need, NeoForge 1.21.1 with 9 and what they need | 249 | no score yet, see below |
+| Family | Recorded on |
+|---|---|
+| Vanilla 1.21.1 | Rounds with Mojang's own client code |
+| Clients of other releases, joining a 1.21.1 server | 1.8.9, 1.12.2, 1.16.5, 1.18.2, 1.20.1, 1.21.4, 1.21.11, 26.4.1 |
+| Servers of other releases | The same eight, and 1.21.1 |
+| Plugins | Paper 1.21.1 with plugins |
+| Mods (door two, its own product and number; paused) | Fabric 1.21.1 with two sets of mods, NeoForge 1.21.1 with one |
+
+How many features each has, and how many match, is on the [`score` branch](https://github.com/Noisemaker111/mc-hyper/blob/score/README.md). The exact files of every server are in `server/stacks.json`.
 
 A client of another release is asked only for steps in which its script and 1.21.1's name the same things. Its pages of blocks, items and mobs mostly differ from 1.21.1's, so apart from 1.20.1 those are not checked for clients: that needs stock 1.21.1 recorded playing each release's pages.
 
@@ -38,17 +40,17 @@ The rounds of the last four families (`server/wide.ts`) are played by our own pa
 
 The rounds with mods are door two's score, and count nowhere else. The number of matches says nothing of whose code produced them, so the scorer also measures that, from outside: while a recording is played it stops the server 200 times a second and reads each running thread's stack (`server/engines.ts`). A sample is the Blood server's only if neither compiled Java nor the Blood JVM is anywhere on that stack. Compiled Java is Mojang's classes, the mods and Java's own library together. The time a pack takes to start is not in it.
 
-**There is no door two score yet.** NeoForge packs are refused, the larger Fabric pack stops in a mod's start code, and the small one takes longer than the scorer's four minutes to install and start on the busy build machine. One earlier build of the server got through the small pack's first session: 44% of processor time in the Blood server, 9% in compiled Java and 47% in the Blood JVM on its behalf (572 samples). `door` does not run this score.
+**Paused.** Work on mods and modpacks is on hold, no score of door two is published, and nothing here says that a pack works. Its rounds are played only when somebody starts [`door-two.yml`](../.github/workflows/door-two.yml) by hand or passes `--door-two`.
 
 The compiled mods are kept between runs in `~/.cache/mc-hyper/truth/installed`, as a host keeps them, and compiled again when the weaver or compiler changes. That folder is the builders' own, so on this point the scorer takes their word.
 
 ## For builders
 
-This is the alarm: work is picked from the whole list (`server-list` branch), not from here. When a merge lost a feature, change the server and run its round with `--family`. That check builds in your own checkout, so no other builder's build holds it up, and it plays the same server again without building it. With three builders at once, each with a fresh edit, on a machine at load 24, it took 11 to 12 s where the shared build took 16 to 32 s (2026-12-25); with nothing to build it takes 2 to 4 s. The first build in a new checkout takes about 50 s, once. It is not the score: a total for a part does not add up with others, because the same feature asked for in two rounds counts once in the full score.
+This is the alarm: work is picked from the whole list (`server-list` branch), not from here. When a merge lost a feature, change the server and run its round with `--family`. That check builds in your own checkout, so no other builder's build holds it up, and it plays the same server again without building it. It is not the score: a total for a part does not add up with others, because the same feature asked for in two rounds counts once in the full score.
 
 You cannot change what is here:
 
-- `truth-pack/**`, `blood-server/mc-proto/replay.blood` (the driver that plays recordings into the server), the drop-in's [recorded sessions](../agent/session/README.md) and the `truthPack` block of `door.json` are locked. `door` refuses a commit that touches them unless `server/MANIFEST` lists every locked file's hash and carries the recorder's signature.
+- `truth-pack/**`, `blood-server/mc-proto/replay.blood` (the driver that plays recordings into the server), the drop-in's [recorded sessions](../agent/session/README.md) and the `truthPack` block of `door.json` are locked. `door` refuses a commit that touches them unless `server/MANIFEST` lists every locked file's hash and carries the recorder's signature. Later scorer changes were merged without signing it again, so its hashes do not match every file today.
 - `door` scores every commit that touches the Blood packages beside trunk itself. If one feature trunk matches is lost, the commit is refused, even if the total went up.
 
 A recording that looks wrong is for the recorder: say so, do not work around it.
@@ -82,7 +84,7 @@ Everything stock did every time has to happen in the same order, as often, and a
 | Lists stock keeps in no order (effect swirls, attributes) | Compared as sets | They are ordered by memory address |
 | Animals' idle voices, rain fading in, breath, burning and cooking counters | Not asked for | They run by chance or by the tick |
 
-Stock's own takes, each scored against the rest before the unreliable features were left out, matched 92% of features. Against the finished pack every kept take has to pass in full: a demand one of them does not meet is dropped, and what one of them did beyond it is allowed. Taking any kind of packet away from a stock take lowers its score: movement, rotation, velocity, time and light are all counted.
+Stock's own takes do not match each other in everything; features that are unreliable between them were left out. Against the finished pack every kept take has to pass in full: a demand one of them does not meet is dropped, and what one of them did beyond it is allowed. Taking any kind of packet away from a stock take lowers its score: movement, rotation, velocity, time and light are all counted.
 
 Where the recorded client waited for a blow, the replay waits for yours, as long as the client would have, and then goes on from the recorded moment. Where it acted on seeing its food bar fall, its potion burst or something go, the act waits for yours, by half a second at most; where it only waited to arrive in a world or for the night to end, likewise (a second and a half for the night). An answer given at once is dated to the moment it was asked, not to the start of that tick. An old client's round is its own acts with 1.21.1's commands, so where the two recordings differ in how often a thing happens, anything between passes, the next step clears what the page before it left standing, whichever release's page that was, and the old client's take played is the one that kept closest to 1.21.1's pace. A replayed client cannot otherwise react: if MC Hyper goes wrong early in a round, later steps of that round can fail for it. It draws nothing, so nothing here is about how the game looks.
 

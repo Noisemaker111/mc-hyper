@@ -31,7 +31,8 @@ fn walking_speed(mut host: WorldHost, mi: u64) -> f64 {
     } else {
         mv.own_speed[mi].to_f64() * mv.speed_scale[mi].to_f64()
     }
-    if mc_tick.mob_kind_name(mv.kind[mi]) == "zombified_piglin" && mv.age[mi] >= 0 && tag_said(host, mi, "AngerTime") > 0i64 {
+    // @derived net/minecraft/world/entity/monster/ZombifiedPiglin.SPEED_MODIFIER_ATTACKING
+    if mc_tick.mob_kind_name(mv.kind[mi]) == "zombified_piglin" && mv.age[mi] >= 0 && mob_target(host, mi) != 0 {
         return base + 0.05
     }
     base
@@ -252,14 +253,23 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     let ghost: bool = name == "ender_dragon" || (contact && host.mech.mob_exposure[mi].no_physics)
     let step_up: f64 = mc_world.kind_attribute(mc_tick.mob_kind_entity_type(kind), ATTR_STEP_HEIGHT) ?? 0.6
     let snow_walk: bool = name == "endermite" || name == "fox" || name == "rabbit" || name == "silverfish"
-    let body: Box = box_at(x, y, z, mob_width(kind) / 2.0, mob_height(kind))
+    let in_snow: bool = !ghost && !snow_walk && is_block(peek(host, DIM_OVERWORLD, falling_place(x, y + 0.001, z)), "powder_snow")
+    if in_snow {
+        way = [way[0u64] * 0.8999999761581421, way[1u64] * 1.5, way[2u64] * 0.8999999761581421]
+        v = [0.0, 0.0, 0.0]
+    }
+    let puff_scale: f64 = if name == "pufferfish" {
+        let ps: i64 = pd_int(mob_tags(host, mi), "PuffState") ?? 0i64
+        if ps == 0i64 { 0.5 } else if ps == 1i64 { 0.7 } else { 1.0 }
+    } else { 1.0 }
+    let body: Box = box_at(x, y, z, mob_width(kind) * puff_scale / 2.0, mob_height(kind) * puff_scale)
     let got: [f64; 3] = if ghost { way } else { moved_among(host, DIM_OVERWORLD, body, way, grounded, step_up, snow_walk) }
     // Entity.move resets an extinguished counter to the negative fire immunity interval
     // once the entity is outside fire and lava, including a zero-length move (unless noPhysics).
-    if !ghost && contact && host.mech.mob_exposure[mi].lava_depth == 0.0 && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = false }
+    if !ghost && !wet && contact && host.mech.mob_exposure[mi].lava_depth == 0.0 && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = false }
     if ghost && name == "vex" && contact && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = true }
     // At rest nothing about it changes but the water it may come to stand in.
-    if grounded && !steers && way[0u64] == 0.0 && way[2u64] == 0.0 && way[1u64] < 0.0 && got[1u64] == 0.0 && way[1u64] == RESTING_FALL {
+    if grounded && !steers && goes != COASTS && way[0u64] == 0.0 && way[2u64] == 0.0 && way[1u64] < 0.0 && got[1u64] == 0.0 && way[1u64] == RESTING_FALL {
         let about: u8 = water_about(host, x, y, z)
         let mv_rest = host.mobs.mobs.view_of_mut()
         mv_rest.moved[mi] = 0u8
@@ -273,8 +283,27 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     let flags: u8 = 0u8
     if std.f64.abs(got[0u64] - way[0u64]) > 1.0e-5 { v[0u64] = 0.0 }
     if std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5 { v[2u64] = 0.0 }
-    if got[1u64] != way[1u64] { v[1u64] = if lands { mc_rules.landing_speed(landing_surface(state_around(host.books.pack.facts, under)), way[1u64], false, true) } else { 0.0 } }
-    if lands && state_around(host.books.pack.facts, under) & FACT_SLIME != 0u16 { step_on_slime(mut v, false) }
+    let landed_on: u32 = if lands {
+        let lx: f64 = x + got[0u64]
+        let ly: f64 = y + got[1u64]
+        let lz: f64 = z + got[2u64]
+        let direct: u32 = peek(host, DIM_OVERWORLD, falling_place(lx, ly - 0.20000000298023224, lz))
+        if state_around(host.books.pack.facts, direct) & (FACT_BED | FACT_SLIME) != 0u16 {
+            direct
+        } else {
+            let hw: f64 = mob_width(kind) / 2.0
+            let found_sup: u32 = direct
+            for sx in [-hw, hw] {
+                for sz in [-hw, hw] {
+                    let cand: u32 = peek(host, DIM_OVERWORLD, falling_place(lx + sx, ly - 0.01, lz + sz))
+                    if state_around(host.books.pack.facts, cand) & (FACT_BED | FACT_SLIME) != 0u16 { found_sup = cand }
+                }
+            }
+            found_sup
+        }
+    } else { under }
+    if got[1u64] != way[1u64] { v[1u64] = if lands { mc_rules.landing_speed(landing_surface(state_around(host.books.pack.facts, landed_on)), way[1u64], false, true) } else { 0.0 } }
+    if lands && state_around(host.books.pack.facts, landed_on) & FACT_SLIME != 0u16 { step_on_slime(mut v, false) }
     let in_snow_after: bool = is_block(mob_block(host, x + got[0u64], y + got[1u64] + 0.001, z + got[2u64]), "powder_snow")
     if contact {
         if in_snow_after {
@@ -292,7 +321,8 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
         }
     }
     if goes != COASTS {
-        let keep: f64 = if swimming { 0.9 } else if wet { 0.800000011920929 } else if lava { 0.5 } else if goes == HOVERS { 0.91f32.to_f64() } else { hold.to_f64() }
+        let water_slow: f64 = if name == "polar_bear" { 0.9800000190734863 } else { 0.800000011920929 }
+        let keep: f64 = if swimming { 0.9 } else if wet { water_slow } else if lava { 0.5 } else if goes == HOVERS { 0.91f32.to_f64() } else { hold.to_f64() }
         v[0u64] *= keep
         v[2u64] *= keep
         v[1u64] = if swimming {
@@ -315,7 +345,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
         } else {
             (v[1u64] - 0.08) * 0.9800000190734863
         }
-        // Wings slow a hen's or a parrot's fall.
+        // Wings slow a hen's or a parrot's fall (even in water — Chicken/Parrot.aiStep do not check isInWater).
         if !lands && v[1u64] < 0.0 && (kind == mc_tick.MOB_KIND_CHICKEN || kind == mc_tick.MOB_KIND_PARROT) { v[1u64] *= 0.6 }
     }
     if steers && bumped && (lands || wet) {
@@ -574,14 +604,15 @@ priv fn warden_do_push(mut slots: Vec<SessionSlot>, mut host: WorldHost, wi: u64
     }
     let total: i32 = warden_add_anger(mut host, wi, words, 35)
     let mv_w = host.mobs.mobs.view_of()
-    if mv_w.no_ai[wi] & mc_tick.STILL_SILENT == 0u8 {
+    let roaring: bool = host.mech.minds[wi].brain.pose_change == "roaring"
+    if mv_w.no_ai[wi] & mc_tick.STILL_SILENT == 0u8 && !roaring {
         let sound: str = if total >= 40 { "entity.warden.listening_angry" } else { "entity.warden.listening" }
         play_named(mut slots, DIM_OVERWORLD, sound, SOURCE_HOSTILE, mv_w.x[wi], mv_w.y[wi], mv_w.z[wi], 10.0f32, blow_pitch(mut host, wi), 0)
     }
     let now = host.mech.minds[wi].brain.now
     host.mech.minds[wi].brain.known.insert("touch_cooldown", Recollection { value: 1i64, until: now + 21i64 })
     brain_remember(mut host, wi, "minecraft:touch_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 21i64)
-    if !host.mech.minds[wi].brain.known.contains("attack_target") {
+    if total < 80 && !host.mech.minds[wi].brain.known.contains("attack_target") {
         let ox: i32 = floor_f64_i32(other.x)
         let oy: i32 = floor_f64_i32(other.y)
         let oz: i32 = floor_f64_i32(other.z)
@@ -726,7 +757,24 @@ priv fn after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         "bat" => bat_after_travel(mut host, mi),
         "dolphin" => dolphin_after_travel(mut slots, mut host, mi),
         "vex" => vex_after_travel(mut host, mi),
+        "strider" => strider_after_travel(mut host, mi),
         _ => {},
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/Strider.floatStrider
+priv fn strider_after_travel(mut host: WorldHost, mi: u64) {
+    if mob_fluid_height(host, mi, FLUID_LAVA_KIND) <= 0.0 { return }
+    let p = feet_of(host, mi)
+    let y: f64 = host.mobs.mobs.view_of().y[mi]
+    let above_lava: bool = fluid_of(get_block_or_air(host, step(p, UP))).kind == FLUID_LAVA
+    let mv = host.mobs.mobs.view_of_mut()
+    if !above_lava && y >= p.y.to_f64() + 0.5 - 1.0e-5 {
+        mv.on_ground[mi] = 1u8
+    } else {
+        mv.vx[mi] *= 0.5
+        mv.vy[mi] = mv.vy[mi] * 0.5 + 0.05
+        mv.vz[mi] *= 0.5
     }
 }
 
@@ -758,11 +806,31 @@ priv fn strider_float(mut host: WorldHost, mi: u64) {
 
 /// @derived net/minecraft/world/entity/monster/Strider.tick
 priv fn strider_check_cold(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
-    let mv = host.mobs.mobs.view_of()
-    if mc_tick.mob_kind_name(mv.kind[mi]) != "strider" || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
+    let (kind, no_ai, eid, yaw, mx, my, mz): (u8, u8, i32, f32, f64, f64, f64) = {
+        let mv = host.mobs.mobs.view_of()
+        (mv.kind[mi], mv.no_ai[mi], mv.id[mi], mv.yaw[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    }
+    if mc_tick.mob_kind_name(kind) != "strider" || no_ai & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
     while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
-    if host.mech.minds[mi].id != mv.id[mi] { host.mech.minds[mi] = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi]) }
-    let cold: bool = !mc_world.is_lava_state(mob_block(host, mv.x[mi], mv.y[mi] - 0.2, mv.z[mi])) && mob_fluid_height(host, mi, FLUID_LAVA_KIND) == 0.0
+    if host.mech.minds[mi].id != eid { host.mech.minds[mi] = new_mind(eid, kind, yaw, mx, mz) }
+    let tempted: bool = false
+    let panicking: bool = false
+    for g in host.mech.minds[mi].goals.view_of() {
+        if g.running && g.sort == TEMPT { tempted = true }
+        if g.running && g.sort == PANIC { panicking = true }
+    }
+    if tempted {
+        let dice = mob_dice(host, mi)
+        let happy: bool = java_next_int(mut dice, 140) == 0
+        keep_dice(mut host, mi, dice)
+        if happy { mob_says(mut slots, mut host, mi, "entity.strider.happy") }
+    } else if panicking {
+        let dice = mob_dice(host, mi)
+        let retreat: bool = java_next_int(mut dice, 60) == 0
+        keep_dice(mut host, mi, dice)
+        if retreat { mob_says(mut slots, mut host, mi, "entity.strider.retreat") }
+    }
+    let cold: bool = !mc_world.is_lava_state(mob_block(host, mx, my - 0.2, mz)) && mob_fluid_height(host, mi, FLUID_LAVA_KIND) == 0.0
     if cold != host.mech.minds[mi].cold {
         host.mech.minds[mi].cold = cold
         show_animal(mut slots, host, mi, 18u8, 8, if cold { 1u8 } else { 0u8 })
