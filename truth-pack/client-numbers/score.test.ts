@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { mark, notProven, things, type Feature, type Thing } from "./list/list";
+import { beginnings, mark, notProven, things, type Feature, type Thing } from "./list/list";
 import { clientItems, itemsOf, used } from "./live";
 import { Report } from "./report";
 import { compareSends } from "./compare-sends";
@@ -62,4 +62,15 @@ test("what a shader or a comment says is not a call", () => {
   const [a] = itemsOf("x.blood", "fn a() {\n  // b()\n  c()\n}\n");
   expect([a!.names.has("b"), a!.names.has("c")]).toEqual([false, true]);
   expect(clientItems(client).some((i) => i.name === "main")).toBe(true);
+});
+
+test("a pattern is tried on every check it could match", () => {
+  expect(beginnings("^a-b\\.stone/colour$")).toEqual(["a-b.stone/colour"]);
+  expect(beginnings("^(slots|hands)\\.oak_door[ /]")).toEqual(["slots.oak_door", "hands.oak_door"]);
+  expect(beginnings("^a\\.b |^c\\..*d$")).toEqual(["a.b ", "c."]);
+  expect(beginnings("^ab?c")).toEqual(["a"]);
+  expect(beginnings("^(a|b)?c")).toEqual([""]);
+  expect(beginnings("charTyped,")).toEqual([""]);
+  const every = [...new Set(things().map((t) => t.proof).filter(Boolean))], of = (p: string) => p.replace(/^\^|\$$/g, "").replace(/\\(.)/g, "$1");
+  for (const p of every.filter((p) => !/[*+?()[\]{}|]/.test(p))) expect(beginnings(p).some((b) => of(p).startsWith(b))).toBe(true);
 });

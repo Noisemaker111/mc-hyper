@@ -126,7 +126,8 @@ export function used(client: string, answers: string): Use {
     const fields = [...new Set([...text.matchAll(/\b(?:conn|world|c|proto|combat)((?:\.[a-z_]\w*\b(?!\s*\())+)/g)].map(([, chain]) => chain!.split(".").filter((w) => w && !["combat", "proto", "len"].includes(w))[0]).filter((w): w is string => !!w))];
     if (fields.length && !fields.some(read)) packets.set(`handles ${name.includes("/") ? name : `play/${name}`}`, `kept as ${fields.join(", ")}, which nothing in the client reads`);
   }
-  return { functions, packets, registries: (kind) => source.includes(`"minecraft:${kind}"`) };
+  const named = new Map<string, boolean>(), registries = (kind: string) => { let is = named.get(kind); if (is === undefined) named.set(kind, (is = source.includes(`"minecraft:${kind}"`))); return is; };
+  return { functions, packets, registries };
 }
 
 if (import.meta.main) {
