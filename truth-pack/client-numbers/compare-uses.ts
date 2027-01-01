@@ -2,7 +2,7 @@
 import { Reader } from "./reader";
 import type { Report } from "./report";
 
-const ACTS = ["", "use on", "use", "swing", "interact", "holds on using", "rests"];
+const ACTS = ["", "use on", "use", "swing", "interact", "holds on using", "rests", "opens"];
 const told = (did: number[]) => did.map((d) => `${ACTS[d >> 1]}${d & 1 ? " (other hand)" : ""}`).join(", ") || "nothing";
 
 /** The packets of a use among the frames written, as the recording names them; one it knows nothing of is told by its number. */
