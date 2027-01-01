@@ -1,0 +1,43 @@
+name: speed-measure
+on:
+  push:
+    branches: [speed-measure]
+permissions:
+  contents: read
+jobs:
+  blood:
+    strategy:
+      fail-fast: false
+      matrix:
+        how: [scoped, full]
+        with: [server-finish-fly, server-finish-water]
+    name: blood ${{ matrix.how }} ${{ matrix.with }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with: {fetch-depth: 0, persist-credentials: false}
+      - run: |
+          git checkout -q origin/${{ matrix.with }}
+          git -c user.name=checks -c user.email=checks@localhost merge -q --no-edit origin/hyper-v1 || git merge --abort
+          git ls-files -sz | perl -0ne 'chomp; utime hex $1, hex $1, $2 if /^\d+ (\w{7})\w* 0\t(.*)/s'
+          git diff --stat origin/hyper-v1...HEAD | tail -1
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+            .blood
+          key: blood-for-${{ github.sha }}
+          restore-keys: blood-for-
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.mmt/mc-hyper/vanilla/1.21.1
+          key: minecraft-server-1.21.1
+      - run: |
+          command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
+          lib=~/.mmt/mc-hyper/libraries/jar-relocator-1.7.jar; mkdir -p "$(dirname "$lib")"
+          curl -fsSL --retry 6 https://repo1.maven.org/maven2/me/lucko/jar-relocator/1.7/jar-relocator-1.7.jar -o "$lib"
+          export PATH="$HOME/.blood/bin:$PATH"; blood pkg fetch
+          t() { echo "== $1"; s=$(date +%s%N); BLOOD_TEST_TIMEOUT_MS=90000 timeout 400 blood test "${@:2}" --self-profile > out.txt 2>&1; echo "TIME $1 rc=$? $(( ($(date +%s%N)-s)/1000000 )) ms"; grep -E '^ok|^(test_run|select|dispatch|check|emit|link|stage) |refused|fail' out.txt | cut -c1-200; }
+          if [ ${{ matrix.how }} = full ]; then t full; t full-again; else t scoped mc_proto mchyper_blood; fi
