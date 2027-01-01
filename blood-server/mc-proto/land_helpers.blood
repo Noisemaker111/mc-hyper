@@ -18,7 +18,29 @@ fn in_lava(host: WorldHost, mi: u64) -> bool {
 fn own_box(host: WorldHost, mi: u64) -> Box {
     let mv = host.mobs.mobs.view_of()
     let grown: f64 = age_scale(host, mi)
-    box_at(mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]) * grown / 2.0, mob_height(mv.kind[mi]) * grown)
+    box_at(mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]) * grown / 2.0, mob_height_now(host, mi) * grown)
+}
+
+/// How tall a grown one of its kind stands as this one does now: one that digs is down in its hole.
+///
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer.DIGGING_DIMENSIONS
+/// @derived net/minecraft/world/entity/monster/warden/Warden.getDefaultDimensions
+fn mob_height_now(host: WorldHost, mi: u64) -> f64 {
+    let tall: f64 = mob_height(host.mobs.mobs.view_of().kind[mi])
+    match digs_now(host, mi) { "sniffer" => (tall.to_f32() - 0.4f32).to_f64(), "warden" => 1.0, _ => tall }
+}
+
+/// The kind of one that is digging, or coming up out of the ground; empty for every other.
+///
+/// @derived net/minecraft/world/entity/monster/warden/Warden.isDiggingOrEmerging
+fn digs_now(host: WorldHost, mi: u64) -> str {
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { return "" }
+    let m = host.mech.minds[mi]
+    match m.brain.kind {
+        "sniffer" => if m.sniffs == SNIFFER_DIGS { "sniffer" } else { "" },
+        "warden" => if m.stance == STANCE_DIGGING || m.stance == STANCE_EMERGING { "warden" } else { "" },
+        _ => "",
+    }
 }
 
 /// @derived net/minecraft/world/phys/AABB.inflate
@@ -167,6 +189,8 @@ fn mob_eyes(host: WorldHost, mi: u64) -> f64 {
     let grown: f32 = mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)).to_f32()
     let eyes: f32 = match name {
         "slime" | "magma_cube" => grown * cube_size(host, id).to_f32(),
+        "sniffer" if digs_now(host, mi) == "sniffer" => if young { 0.81f32 * 0.5f32 } else { 0.81f32 },
+        "warden" if digs_now(host, mi) == "warden" => 0.85f32,
         "pufferfish" => {
             let puffed: i64 = pd_int(mob_tags(host, mi), "PuffState") ?? 0i64
             row_number(mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 9u64)).to_f32() * (if puffed == 0i64 { 0.5f32 } else if puffed == 1i64 { 0.7f32 } else { 1.0f32 })
