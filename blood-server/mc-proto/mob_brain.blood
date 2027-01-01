@@ -328,6 +328,42 @@ priv fn remember_walk(mut b: MobBrain, target: Recollection, speed: f64, close: 
     b.known.insert("walk_target", Recollection { entity: target.entity, at: target.at, speed, close })
 }
 
+/// The nearest dry block a swimmer can climb onto, or the nearest one on a shore; `BlockPos.withinManhattan` gives the order.
+///
+/// @derived net/minecraft/core/BlockPos.withinManhattan
+/// @derived net/minecraft/world/entity/ai/behavior/TryFindLand.create
+/// @derived net/minecraft/world/entity/ai/behavior/TryFindLandNearWater.create
+priv fn land_to_reach(host: WorldHost, from: mc_world.BlockPos, reach: i32, near_water: bool) -> Option<mc_world.BlockPos> {
+    for ring in 0i32..reach * 3 + 1 {
+        let wide: i32 = if ring < reach { ring } else { reach }
+        for dx in 0i32 - wide..wide + 1 {
+            let left: i32 = ring - abs_i32(dx)
+            let high: i32 = if left < reach { left } else { reach }
+            for dy in 0i32 - high..high + 1 {
+                let deep: i32 = left - abs_i32(dy)
+                if deep > reach { continue }
+                for side in 0i32..(if deep == 0 { 1i32 } else { 2i32 }) {
+                    let at = mc_world.BlockPos { x: from.x + dx, y: from.y + dy, z: from.z + (if side == 0 { deep } else { 0 - deep }) }
+                    if at.x == from.x && at.z == from.z { continue }
+                    let here: u32 = get_block_or_air(host, at)
+                    if walk_solid(here) { continue }
+                    let under: u32 = get_block_or_air(host, step(at, DOWN))
+                    if !near_water {
+                        if !mc_world.is_fluid_state(here) && sturdy(host, under, UP) { return .Some(at) }
+                        continue
+                    }
+                    if !walk_solid(under) { continue }
+                    for way in [NORTH, EAST, SOUTH, WEST] {
+                        let beside = step(at, way)
+                        if mc_world.is_air_state(get_block_or_air(host, beside)) && is_block(get_block_or_air(host, step(beside, DOWN)), "water") { return .Some(at) }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
 priv fn behavior_arg(n: Behavior, at: u64) -> f64 {
     if at >= n.args.len() || n.args[at].is_empty() { return 0.0 }
     row_number(n.args[at])
@@ -543,26 +579,19 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             return false
         },
         "TriggerGate" => return true,
-        "TryFindLand" => {
-            let mv = host.mobs.mobs.view_of()
-            let (mx, my, mz): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
-            if !is_block(mob_block(host, mx, my, mz), "water") || m.brain.known.contains("walk_target") { return false }
-            if m.brain.now < n.until { return false }
-            let (bx, by, bz): (i32, i32, i32) = (floor_f64_i32(mx), floor_f64_i32(my), floor_f64_i32(mz))
-            let found_land: bool = false
-            for dx in -6i32..7i32 {
-                if found_land { break }
-                for dz in -6i32..7i32 {
-                    if abs_i32(dx) + abs_i32(dz) > 6 { continue }
-                    let below = walk_block(host, bx + dx, by - 1, bz + dz)
-                    let here = walk_block(host, bx + dx, by, bz + dz)
-                    if walk_solid(below) && !walk_solid(here) && !mc_world.is_fluid_state(here) {
-                        found_land = true
-                        break
-                    }
-                }
+        // @derived net/minecraft/world/entity/ai/behavior/TryFindLand.create
+        // @derived net/minecraft/world/entity/ai/behavior/TryFindLandNearWater.create
+        "TryFindLand" | "TryFindLandNearWater" => {
+            let near_water: bool = n.action == "TryFindLandNearWater"
+            let pause: i64 = if near_water { 40i64 } else { 60i64 }
+            let p = feet_of(host, mi)
+            if (fluid_of(get_block_or_air(host, p)).kind == FLUID_WATER) == near_water { return false }
+            if m.brain.now >= n.until && land_to_reach(host, p, behavior_arg(n, 1u64).to_i32(), near_water) is .Some(to) {
+                let at = Recollection { at: [to.x.to_f64() + 0.5, to.y.to_f64() + 0.5, to.z.to_f64() + 0.5] }
+                m.brain.known.insert("look_target", at)
+                remember_walk(mut m.brain, at, behavior_arg(n, 2u64), if near_water { 0 } else { 1 })
             }
-            n.until = m.brain.now + 60i64
+            n.until = m.brain.now + pause
             return true
         },
         "TryFindWater" => {
@@ -704,12 +733,6 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
                 }
             }
             return false
-        },
-        "TryFindLandNearWater" => {
-            if mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 || m.brain.known.contains("walk_target") { return false }
-            if m.brain.now < n.until { return false }
-            n.until = m.brain.now + 60i64
-            return true
         },
         "TryLaySpawnOnWaterNearLand" => {
             if !m.brain.known.contains("is_pregnant") || host.mobs.mobs.view_of().on_ground[mi] == 0u8 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 { return false }
@@ -1023,7 +1046,7 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
                 let in_fluid: bool = mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 || mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0
                 if in_fluid {
                     m.brain.pose_change = "agitated_discard"
-                } else if !m.alone && host.mobs.mobs.view_of().on_ground[mi] == 0u8 {
+                } else if host.mobs.mobs.view_of().on_ground[mi] == 0u8 {
                     return false
                 } else {
                     m.brain.pose_change = "digging"
