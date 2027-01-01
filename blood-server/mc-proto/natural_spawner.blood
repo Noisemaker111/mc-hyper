@@ -227,18 +227,6 @@ priv fn is_slime_chunk(cx: i32, cz: i32, world_seed: i64) -> bool {
     java_next_int(mut r, 10) == 0
 }
 
-/// Effective sky darkening (`Level.skyDarken`) from `day_time` in clear weather.
-priv fn sky_darken_for_time(day_time: i64) -> i32 {
-    let t: i64 = day_time % 24000i64
-    if t >= 13000i64 && t <= 23000i64 { 11 } else { 0 }
-}
-
-/// Raw brightness (`LevelReader.getRawBrightness(pos, 0)`): `max(block, sky - skyDarken)`.
-priv fn raw_brightness(mut host: WorldHost, pos: mc_world.BlockPos) -> i32 needs { std.sys.Fs } {
-    let (block, sky) = lit_at(mut host, pos)
-    std.num.max(block, sky - sky_darken_for_time(host.day_time))
-}
-
 /// `Monster.isDarkEnoughToSpawn` using precomputed `(block_l, sky_l)`.
 priv fn is_dark_enough_lit(block_l: i32, sky_l: i32, sky_dark: i32, mut r: JavaRandom) -> bool {
     if sky_l > java_next_int(mut r, 32) { return false }
@@ -374,7 +362,7 @@ pub fn can_natural_spawn(mut host: WorldHost, biome: str, mob: str, pos: mc_worl
     check_spawn_rules_lit(
         host, host.rules.difficulty, biome, mob, pos, pos.y + y_shift,
         here, below, spawn_block_id(below), mc_world.state_name(below), above,
-        block_l, sky_l, above_sky_l, sky_darken_for_time(host.day_time), world_seed, mut r,
+        block_l, sky_l, above_sky_l, sky_dimmed(host), world_seed, mut r,
     )
 }
 
@@ -396,7 +384,7 @@ pub fn count_natural_spawns(mut host: WorldHost, biome: str, mob: str, pos: mc_w
     let below_name: str = mc_world.state_name(below)
     let (block_l, sky_l) = lit_at(mut host, pos)
     let above_sky_l: i32 = if mob == "stray" { lit_at(mut host, above_pos).1 } else { 0 }
-    let sky_dark: i32 = sky_darken_for_time(host.day_time)
+    let sky_dark: i32 = sky_dimmed(host)
     let ly: i32 = pos.y + y_shift
     // Most mobs do not roll the RNG in checkSpawnRules; evaluate them once instead of `seeds` times.
     let uses_rng: bool = match mob {

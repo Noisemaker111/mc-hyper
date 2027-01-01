@@ -1,11 +1,10 @@
 /// Real Vanilla Minecraft 1.21.1 Random Block Ticks (`randomTickSpeed`, default `3` blocks per
-/// non-empty section per tick, zero-alloc sampling) and Natural Weather Cycle (`clear`/`rain`/
+/// non-empty section per tick) and Natural Weather Cycle (`clear`/`rain`/
 /// `thunder` with Protocol-767 `GameEvent 0x22` broadcasts).
 ///
 /// What each block does with its tick is in `growth.blood`.
 namespace mc_proto
 
-pub const RANDOM_TICK_SAMPLE_CAP: u64 = 256u64
 pub const RANDOM_TICK_ACTIVE_CHUNK_RADIUS: i32 = 8i32
 
 /// Exact Vanilla weather state (`Clear`, `Rain`, or `Thunder`).
@@ -23,7 +22,6 @@ pub struct RandomTickState {
     pub rain_ticks: i32
     pub thunder_ticks: i32
     pub total_random_ticks: u64
-    pub sample_buf: Vec<mc_world.RandomTickSample>
 }
 
 @overflow(wrap)
@@ -38,21 +36,12 @@ priv fn rt_next_u64(state: u64) -> u64 {
 pub fn RandomTickState.new(seed: u64) -> RandomTickState {
     let s0: u64 = rt_next_u64(seed ^ 0x5241_4E44_5449_434Bu64)
     let clear_ticks: i32 = 24_000 + (s0 % 120_000u64).to_i32()
-    let samples = Vec.with_capacity<mc_world.RandomTickSample>(RANDOM_TICK_SAMPLE_CAP)
-    let dummy = mc_world.RandomTickSample {
-        pos: mc_world.BlockPos { x: 0, y: 0, z: 0 },
-        state_id: mc_world.AIR_STATE,
-    }
-    for _ in 0u64..RANDOM_TICK_SAMPLE_CAP {
-        samples.push(dummy)
-    }
     RandomTickState {
         rng_state: rt_next_u64(s0),
         clear_weather_ticks: clear_ticks,
         rain_ticks: 0,
         thunder_ticks: 0,
         total_random_ticks: 0u64,
-        sample_buf: move samples,
     }
 }
 
@@ -205,27 +194,20 @@ fn tick_chunk(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, cp: mc_
     if dim == DIM_OVERWORLD { weather_chunk(mut slots, mut host, cp, speed) }
     if speed == 0u32 { return 0u64 }
     let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else { return 0u64 }
-    let (next_rng, drawn, hits): (u64, u64, u64) = Shared.with_mutex(bucket.handle) { mut r =>
-        r.sample_chunk_random_ticks_zero_alloc(
-            cp,
-            speed,
-            host.random_ticks.rng_state,
-            mut host.random_ticks.sample_buf.slice_mut(0u64, RANDOM_TICK_SAMPLE_CAP),
-            0u64,
-        )
-    }
-    bucket.release()
-    host.random_ticks.rng_state = next_rng
-    host.random_ticks.total_random_ticks += drawn
+    let walk = mc_world.RandomTickWalk { row: host.random_ticks.rng_state }
     let done: u64 = 0u64
-    for i in 0u64..hits {
-        let hit = host.random_ticks.sample_buf[i]
-        // An earlier one may have changed it.
-        let now: u32 = get_block_or_air(host, hit.pos)
-        if now != hit.state_id && !mc_world.is_random_tickable_state(now) { continue }
-        random_tick(mut host, hit.pos, now)
+    loop {
+        let next: Option<mc_world.RandomTickSample> = Shared.with_mutex(bucket.handle) { mut r => r.next_random_tick(cp, speed, mut walk) }
+        let .Some(hit) = next else { break }
+        // What a tick does may draw places of its own.
+        host.random_ticks.rng_state = walk.row
+        random_tick(mut host, hit.pos, hit.state_id)
+        walk.row = host.random_ticks.rng_state
         done += 1u64
     }
+    bucket.release()
+    host.random_ticks.rng_state = walk.row
+    host.random_ticks.total_random_ticks += walk.drawn
     done
 }
 
@@ -234,7 +216,7 @@ fn tick_chunk(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, cp: mc_
 ///
 /// @derived net/minecraft/server/level/ServerChunkCache.tickChunks
 priv fn random_ticks_here(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8) -> u64 needs { std.sys.Fs } {
-    let speed: u32 = std.num.min(host.rules.number("randomTickSpeed"), 4096u64).to_u32()
+    let speed: u32 = std.num.min(host.rules.number("randomTickSpeed"), 2147483647u64).to_u32()
     if host.chunk_cache.len() == 0u64 { return 0u64 }
 
     let done: u64 = 0u64

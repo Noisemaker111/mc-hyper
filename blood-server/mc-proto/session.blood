@@ -1343,6 +1343,8 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
 /// @derived net/minecraft/server/level/ServerLevel.tick
 priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     step_functions(mut slots, mut host, false)
+    let _weather_changed: bool = step_weather_cycle(mut slots, mut host)
+    dim_the_sky(mut host)
     host.advance_day_time()
     if !host.functions.pending.is_empty() { step_functions(mut slots, mut host, true) }
     let _mod_ticks: u64 = host.mods.fire_world_tick(host.world_age)
@@ -1357,7 +1359,6 @@ priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) nee
     run_block_events(mut host)
     swing_lids(mut slots, mut host)
     host.updates.in_tick = false
-    let _weather_changed: bool = step_weather_cycle(mut slots, mut host)
     let _active_furnaces: u64 = step_furnace_ticks(mut slots, mut host)
     for dim in 0u8..3u8 {
         host.swap_dim(dim)
@@ -1429,6 +1430,7 @@ pub fn step_server_tick(
         step_running_world(mut slots, mut host)
     } else {
         // `/tick freeze` stops the world, not the players, and what is made meanwhile still shows.
+        dim_the_sky(mut host)
         step_portal_cooldowns(mut slots, mut host)
         step_hurt_cooldowns(mut slots)
         let _seen: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)
