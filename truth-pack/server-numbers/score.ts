@@ -508,6 +508,29 @@ function partial(askedText: string, reference: Buffer, said: string) {
   return [...local.entries()];
 }
 
+/** An answer's words by their names, `Motion.1=-0.07` under `Motion`. */
+function words(line: string): Map<string, string[]> {
+  const by = new Map<string, string[]>();
+  for (const w of line.split(" ").filter(Boolean)) { const name = w.split("=")[0]!.replace(/[.\d-]+$/, ""); by.set(name, [...(by.get(name) ?? []), w]); }
+  return by;
+}
+/** What in two answers is not the same, by its name, and both sides of it. */
+export function apart(vanilla: string, ours: string): { what: string; vanilla: string; ours: string } {
+  const v = words(vanilla), o = words(ours), names = [...new Set([...v.keys(), ...o.keys()])].filter((k) => !v.get(k)?.some((w) => w.endsWith("=?")) && v.get(k)?.join(" ") !== o.get(k)?.join(" ")), of = (m: Map<string, string[]>) => names.flatMap((k) => m.get(k) ?? []).join(" ") || "nothing";
+  return { what: names.sort().join(" and ") || "its order", vanilla: of(v), ours: of(o) };
+}
+/** Many things that go wrong in the same words usually have one cause: those most share come first, each with one question to look at. */
+export function byCause(wrong: [string, Result][]): string {
+  const groups = new Map<string, { things: string[]; first: Wrong; told: ReturnType<typeof apart> }>();
+  for (const [thing, { first }] of wrong) {
+    const w = first[0], told = w ? apart(w.vanilla, w.ours) : { what: "no answer", vanilla: "", ours: "" }, g = groups.get(told.what);
+    if (g) g.things.push(thing); else groups.set(told.what, { things: [thing], first: w ?? { scene: "", asked: "", vanilla: "", ours: "" }, told });
+  }
+  const cut = (t: string, n = 200) => (t.length > n ? `${t.slice(0, n)}...` : t), all = [...groups.values()].sort((a, b) => b.things.length - a.things.length);
+  return all.slice(0, 12).map((g) => `\n${g.things.length} ${g.things.length === 1 ? "thing differs" : "things differ"} in ${cut(g.told.what, 90)}: ${g.things.slice(0, 6).join(", ")}${g.things.length > 6 ? ", ..." : ""}\n  asked   ${cut(g.first.asked)}\n  vanilla ${cut(g.told.vanilla)}\n  ours    ${cut(g.told.ours)}`).join("\n")
+    + (all.length > 12 ? `\n\nand ${all.slice(12).reduce((n, g) => n + g.things.length, 0)} more in ${all.length - 12} other ways` : "");
+}
+
 async function main() {
   if (onlyCheck) { await build(); console.log("the answering program compiles over this server"); return; }
   mkdirSync(WORK, { recursive: true });
@@ -579,14 +602,19 @@ async function main() {
       k.all++;
       if (r) { k.asked++; if (!r.wrong) k.right++; }
     }
-    for (const [kind, k] of kinds) if (k.asked) console.log(`${kind.padEnd(28)} ${String(k.right).padStart(5)} right of ${String(k.asked).padStart(5)} asked of ${String(k.all).padStart(5)}`);
+    const whole = [...kinds].filter(([, k]) => k.asked && k.right === k.all);
+    console.log(`${whole.length} kinds are right from end to end, ${whole.reduce((n, [, k]) => n + k.all, 0)} things; the others:`);
+    for (const [kind, k] of kinds) if (k.asked && k.right !== k.all) console.log(`${kind.padEnd(28)} ${String(k.right).padStart(5)} right of ${String(k.asked).padStart(5)} asked of ${String(k.all).padStart(5)}`);
   }
   // What the last run in this checkout had otherwise is what the change between touched.
   if (!filtered) {
     const last = join(WORK, "last.json"), before: Record<string, boolean> = existsSync(last) ? JSON.parse(readFileSync(last, "utf8")) : {};
     const gained = [...out.keys()].filter((t) => features[t] && before[t] === false), lost = [...out.keys()].filter((t) => !features[t] && before[t]);
     if (gained.length) console.log(`\nright since the last run: ${gained.length}: ${gained.slice(0, 30).join(", ")}`);
-    if (lost.length) console.log(`\nWRONG since the last run: ${lost.length}: ${lost.slice(0, 30).join(", ")}`);
+    const now = lost.length ? new Set(lost) : null, wrong = [...out].filter(([t, r]) => r.wrong && (!now || now.has(t)));
+    if (now) console.log(`\nWRONG since the last run: ${lost.length}, by what is wrong with them:`);
+    else if (wrong.length) console.log(`\nstill wrong: ${wrong.length}, by what is wrong with them:`);
+    if (wrong.length) console.log(byCause(wrong));
     const tmp = `${last}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(features));
     renameSync(tmp, last);
