@@ -430,6 +430,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     if mc_tick.mob_kind_name(mob_kind) != "ender_dragon" && !returned && mc_world.kind_is_proof(mc_tick.mob_kind_entity_type(mob_kind), hit.source) { return .None }
     if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { return strike_thing(mut slots, mut host, mi, hit, killer) }
     let name: str = mc_tick.mob_kind_name(mob_kind)
+    if name == "silverfish" { silverfish_hurt(mut host, mi, hit) }
     let mx: f64 = host.mobs.mobs.view_of().x[mi]
     let my: f64 = host.mobs.mobs.view_of().y[mi]
     let mz: f64 = host.mobs.mobs.view_of().z[mi]
@@ -493,7 +494,6 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         play_sound(mut slots, DIM_OVERWORLD, sound_id("entity.enderman.teleport"), 5, mx, my, mz, 1.0f32, 1.0f32)
     }
     let mv_hit = host.mobs.mobs.view_of_mut()
-    if hit.cause_eid != 0 && mv_hit.engaged[mi] == 0u8 { mv_hit.engaged[mi] = mc_tick.MOB_TARGETING }
 
     let blow: Strike = if killer is .Some(who) { see_strike(slots[who].conn, mut host, hit, taken) } else { Strike {} }
     if killer is .Some(who) {
@@ -631,78 +631,6 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
     step_shoulders(mut slots, mut host)
     step_turning(mut slots, mut host)
     step_mob_life(mut slots, mut host)
-}
-
-/// Monsters strike whoever is in reach from where they stand, before they take their next step.
-///
-/// @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.checkAndPerformAttack
-pub fn strike_from_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
-    let n_mobs: u64 = host.mobs.len()
-    if n_mobs == 0u64 {
-        return
-    }
-    for mi in 0u64..n_mobs {
-        let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.hostile[mi] == 0u8 || mv.engaged[mi] < mc_tick.MOB_HUNTING || mv.attack_cooldown[mi] > 0u8 {
-            continue
-        }
-        let mx: f64 = mv.x[mi]
-        let my: f64 = mv.y[mi]
-        let mz: f64 = mv.z[mi]
-        let mkind: u8 = mv.kind[mi]
-        let fuse: u16 = mv.fuse_ticks[mi]
-
-        // Find closest alive survival player within attack range
-        let range_sq: f64 = if mkind == mc_tick.MOB_KIND_SKELETON {
-            144.0 // 12 blocks
-        } else if mkind == mc_tick.MOB_KIND_CREEPER {
-            12.25 // 3.5 blocks
-        } else {
-            4.1 // as far as two bodies a hair under 1.43 blocks apart each way
-        }
-        let best_si: u64 = slots.len()
-        let best_d2: f64 = range_sq
-        for si in 0u64..slots.len() {
-            if !slots[si].active
-                || slots[si].conn.phase != ConnPhase.Play
-                || slots[si].conn.dimension != DIM_OVERWORLD
-                || slots[si].conn.game_mode == 1
-                || slots[si].conn.game_mode == 3
-                || slots[si].conn.is_dead
-            {
-                continue
-            }
-            let dx: f64 = slots[si].conn.x - mx
-            let dy: f64 = slots[si].conn.y - my
-            let dz: f64 = slots[si].conn.z - mz
-            let d2: f64 = dx * dx + dy * dy + dz * dz
-            // A zombie reaches a player its own box, wider by 0.83, touches.
-            let near: bool = mkind != mc_tick.MOB_KIND_ZOMBIE
-                || abs_f64(dx) < mc_tick.MELEE_REACH && abs_f64(dz) < mc_tick.MELEE_REACH && dy > -1.8 && dy < 1.95
-            if near && d2 <= best_d2 || mkind == mc_tick.MOB_KIND_ZOMBIE && near && best_si == slots.len() {
-                best_d2 = d2
-                best_si = si
-            }
-        }
-        if best_si >= slots.len() {
-            continue
-        }
-
-        if mkind == mc_tick.MOB_KIND_CREEPER {
-            if fuse >= 30u16 {
-                creeper_bursts(mut slots, mut host, mi)
-            }
-        } else if mkind == mc_tick.MOB_KIND_SKELETON {
-            let shot: f32 = scaled_damage(host.rules.difficulty, 2.0f32)
-            mob_strikes(mut slots, best_si, mut host, mi, shot, DAMAGE_TYPE_ARROW)
-            let mobs = host.mobs.mobs.view_of_mut()
-            mobs.attack_cooldown[mi] = 40u8
-        } else {
-            strike_player_in_reach(mut slots, mut host, mi, best_si)
-            let mobs = host.mobs.mobs.view_of_mut()
-            mobs.attack_cooldown[mi] = 20u8
-        }
-    }
 }
 
 /// @derived net/minecraft/world/entity/Mob.doHurtTarget
