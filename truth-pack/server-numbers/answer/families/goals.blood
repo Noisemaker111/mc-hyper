@@ -98,10 +98,7 @@ priv fn asked_village(mut host: WorldHost) -> bool {
             let .Some(vi) = host.mobs.find_index_by_id(eid) else { return false }
             let mv = host.mobs.mobs.view_of_mut()
             mv.no_ai[vi] |= mc_tick.STILL_SILENT | mc_tick.STILL_TOLD
-            let place = anvil.NbtCompound.new()
-            place.push("dimension", nbt_word("minecraft:overworld"))
-            place.push("pos", anvil.NbtTag.IntArray { items: [p.x, p.y, p.z] })
-            brain_remember(mut host, vi, "minecraft:$key", anvil.NbtTag.Compound { compound: move place }, 0i64)
+            brain_remember_pos(mut host, vi, key, p.x, p.y, p.z)
         }
     }
     true
@@ -124,6 +121,8 @@ priv fn asked_follows(mut host: WorldHost, fish: i32, leader: i32) -> bool {
     done
 }
 
+priv fn asked_spot(at: mc_world.BlockPos) -> str { "${at.x - ASKED_X},${at.y - ASKED_Y},${at.z - ASKED_Z}" }
+
 /// What the mob's brain has in mind under each of these names, as `AskGoals.knows` words it.
 priv fn asked_knows(slots: [SessionSlot], host: WorldHost, mi: u64, names: [str]) -> Map<str, str> {
     let out: Map<str, str> = Map.new<str, str>()
@@ -131,7 +130,7 @@ priv fn asked_knows(slots: [SessionSlot], host: WorldHost, mi: u64, names: [str]
     let b = host.mech.minds[mi].brain
     for name in names {
         let .Some(r) = b.known.lookup(name) else { continue }
-        let spot: str = if tracked(slots, host, r, false) is .Some(at) { "${floor_f64_i32(at[0u64]) - ASKED_X},${floor_f64_i32(at[1u64]) - ASKED_Y},${floor_f64_i32(at[2u64]) - ASKED_Z}" } else { "nowhere" }
+        let spot: str = asked_spot(block_of_kept(slots, host, r))
         let said: str = match name {
             "walk_target" => "$spot~${asked_number(r.speed.to_f32().to_f64())}~${r.close}",
             "look_target" | "home" | "job_site" | "potential_job_site" | "meeting_point" | "hiding_place" | "celebrate_location" | "disturbance_location" | "breeze_jump_target" | "sniffer_sniffing_target" | "ram_target" | "liked_noteblock" => spot,
@@ -142,9 +141,7 @@ priv fn asked_knows(slots: [SessionSlot], host: WorldHost, mi: u64, names: [str]
                 else if name.starts_with("is_") && r.value == 0i64 { "no" }
                 else { "yes" },
         }
-        // Vanilla's brain counts a memory down once more at the end of the very tick in which its asker let the behaviour set it.
-        // @derived net/minecraft/world/entity/ai/Brain.forgetOutdatedMemories
-        let ends: str = if r.until > 0i64 { "~for:${r.until - b.now - 1i64}" } else { "" }
+        let ends: str = if r.until > 0i64 { "~for:${r.until - b.now}" } else { "" }
         out.insert("knows.$name", "$said$ends")
     }
     out
@@ -679,6 +676,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
                 let way = std.mem.replace(mut host.mech.minds[mi].walk, Walk {})
                 let _ = walk_to(mut host, mut way, mi, [ASKED_X.to_f64() + 0.5, ASKED_Y.to_f64(), ASKED_Z.to_f64() + 5.5], 1.0)
                 host.mech.minds[mi].walk = way
+                if is_brain { brain_remember_int(mut host, mi, "path", 1i64) }
             },
             // Every raid our server holds is one of the world's.
             "raid-here" => {},
@@ -725,7 +723,12 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         asked_clear(mut host, mut slots)
         return false
     }
-    if is_brain { step_brain_sensors(slots.view_of(), mut host, mi) }
+    // The asker has every sense look once before it says what else is in mind.
+    if is_brain {
+        host.mech.sense_dice = JavaRandom.from_long(seed)
+        for i in 0u64..host.mech.minds[mi].brain.wakes.len() { host.mech.minds[mi].brain.wakes[i] = 1 }
+        step_brain_sensors(slots.view_of(), mut host, mi)
+    }
     let mem_raw: str = asked_word(words, "memory")
     if !mem_raw.is_empty() {
         let toks = mem_raw.split(",")
@@ -748,7 +751,9 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
                 let dx: i32 = (std.num.parse_i64(mval) catch { _ => 0i64 }).to_i32()
                 let dy: i32 = (std.num.parse_i64(toks[ti + 1u64]) catch { _ => 0i64 }).to_i32()
                 let dz: i32 = (std.num.parse_i64(toks[ti + 2u64]) catch { _ => 0i64 }).to_i32()
-                brain_remember_pos(mut host, mi, mkey, ASKED_X + dx, ASKED_Y + dy, ASKED_Z + dz)
+                // Whom a goat rams it has in mind by where they stand, and not by the block.
+                if mkey == "ram_target" { brain_keeps(mut host, mi, mkey, Recollection { at: [(ASKED_X + dx).to_f64() + 0.5, (ASKED_Y + dy).to_f64(), (ASKED_Z + dz).to_f64() + 0.5] }) }
+                else { brain_remember_pos(mut host, mi, mkey, ASKED_X + dx, ASKED_Y + dy, ASKED_Z + dz) }
                 ti += 3u64
             } else {
                 let n: i64 = std.num.parse_i64(mval) catch { _ => 0i64 }
@@ -760,6 +765,9 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     keep_dice(mut host, mi, JavaRandom.from_long(seed))
     host.dice = JavaRandom.from_long(seed)
     host.chance = JavaRandom.from_long(seed)
+    host.mech.sense_dice = JavaRandom.from_long(seed)
+    // Each choice among behaviours has dice of its own, and the asker sets those too.
+    if is_brain { for i in 0u64..host.mech.minds[mi].brain.nodes.len() { host.mech.minds[mi].brain.nodes[i].random = JavaRandom.from_long(seed) } }
     let before = asked_lived(mut host, slots, mi, false)
     let tells: Vec<str> = asked_word(words, "tell").split(",")
     for (k, v) in asked_pairs(asked_knows(slots.view_of(), host, mi, tells.view_of())).view_of() { before.insert(k.clone(), v.clone()) }
@@ -781,7 +789,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         step_mob_effects(mut slots, mut host)
         step_freezing(mut slots, mut host)
         step_mob_life(mut slots, mut host)
-        step_minds(slots.view_of(), mut host)
+        step_minds(mut slots, mut host)
         after_minds(mut slots, mut host)
         goal_freeze_spawned(mut host, max_mob_id_before)
         ran.push(mind_runs(host, mi))
