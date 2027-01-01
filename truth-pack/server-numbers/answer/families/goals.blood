@@ -14,6 +14,9 @@ fn asked_somebody(mut host: WorldHost, mut slots: Vec<SessionSlot>, one: str, yo
         write_i64_be(mut u, 9i64)
         write_i64_be(mut u, idx.to_i64())
         slots[1].conn.uuid = std.bytes.Bytes.into_vec(move u)
+        // Players are counted among the others as they come.
+        slots[1].conn.entity_id = host.mobs.next_entity_id
+        host.mobs.next_entity_id += 1
         slots[1].conn.game_mode = 0
         // The others in the scene are turned about, the player with them.
         slots[1].conn.yaw = 180.0f32
@@ -295,6 +298,8 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
             "snowed" => {
                 let origin = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
                 let _ = try host.set_block(origin, block_named("powder_snow"))
+                // It has been in it, as vanilla's asker tells it.
+                if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].in_powder_snow = true; host.mech.mob_exposure[mi].was_in_powder_snow = true }
             },
             "rain" => {
                 host.weather_rain = true
@@ -470,6 +475,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     }
     host.world_age = 240000i64
     host.day_time = if night { 18000i64 } else { 1000i64 }
+    dim_the_sky(mut host)
     if !known {
         let discard = std.bytes.Bytes.new()
         a.changes(mut host, mut discard, false)
@@ -515,7 +521,8 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     // Vanilla shows it alight only once it has ticked.
     if asked_word(words, "is").split(",").contains("fire") { let _ = before.remove("told.0") }
     let held: str = asked_target(host, slots, mi)
-    let drops_before: u64 = host.drops.items.len()
+    let drops_before: Vec<i32> = []
+    for d in host.drops.items.view_of() { drops_before.push(d.entity_id) }
     let orbs_before: u64 = host.mech.orbs.len()
     let arrows_before: u64 = host.mech.arrows.len()
     let max_mob_id_before: i32 = goal_max_mob_id(host)
@@ -535,17 +542,11 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         goal_freeze_spawned(mut host, max_mob_id_before)
         ran.push(mind_runs(host, mi))
         let _ = move_active_mobs(mut slots, mut host)
+        step_bodies_in_blocks(mut slots, mut host)
         if goal_mob_gone(host, mi) { break }
     }
     let seen: Map<str, str> = Map.new<str, str>()
     let now = asked_state(host, mi)
-    // One that was never alight says nothing of fire.
-    let f_now: str = now.lookup("Fire") ?? ""
-    let f_was: str = before.lookup("Fire") ?? ""
-    if (f_now == "-1" && (f_was == "0" || f_was == "-1")) || (f_now == "0" && f_was == "0") {
-        let _ = now.remove("Fire")
-        let _ = before.remove("Fire")
-    }
     for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
     if now.contains("removed") && name == "creeper" { seen.insert("removed", "discarded") }
     if !now.contains("removed") { for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } } }
@@ -561,10 +562,11 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     }
     let holds: str = asked_target(host, slots, mi)
     if holds != held { seen.insert("target", if holds == "" { "gone" } else { holds }) }
-    if drops_before > 0u64 && host.drops.items.len() < drops_before { seen.insert("went", "item") }
+    // Each by its number: one may be taken and another come in its place.
+    for was in drops_before.view_of() { if !(for d in host.drops.items.view_of() { if d.entity_id == was { break true } } else { false }) { seen.insert("went", "item") } }
     let came: Vec<str> = []
-    for di in drops_before..host.drops.items.len() {
-        let d = host.drops.items[di]
+    for d in host.drops.items.view_of() {
+        if drops_before.contains(d.entity_id) { continue }
         came.push("${asked_stack(ItemStack { item_id: d.item_id, count: d.count, data: d.data }, host.books.extras)}@${asked_number(d.x - ASKED_X.to_f64() - 0.5)},${asked_number(d.y - ASKED_Y.to_f64())},${asked_number(d.z - ASKED_Z.to_f64() - 0.5)}~${asked_number(d.vx)},${asked_number(d.vy)},${asked_number(d.vz)}")
     }
     for oi in orbs_before..host.mech.orbs.len() { came.push("orb*${host.mech.orbs[oi].value}") }
@@ -601,6 +603,8 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
 }
 
 fn Asking.route_goals(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    // What looks far about it, as a turtle on its travels, finds the asker's flat world loaded.
+    if thing.starts_with("goal/") { asked_flat_world(mut host, false) }
     a.answer_goal(mut host, mut slots, mut out, thing)
 }
 

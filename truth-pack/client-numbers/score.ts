@@ -83,8 +83,12 @@ function build(client: string): string {
 
 /** Every check of these families, and for those that prove nothing however they came out, why. */
 export function features(reports: Report[], client: string): Feature[] {
-  const { functions, packets, registries } = used(path.join(client, "client"), path.join(import.meta.dir, "answer"));
-  const unread = (family: string, check: string) => { const kind = check.slice(0, check.lastIndexOf("/")); return family === "registries" && !registries(kind) ? `kept, and nothing in the client looks up minecraft:${kind}` : undefined; };
+  const { functions, packets, registries, packKinds } = used(path.join(client, "client"), path.join(import.meta.dir, "answer"));
+  const unread = (family: string, check: string) => {
+    const kind = check.slice(0, check.lastIndexOf("/"));
+    if (family === "registries" && !registries(kind)) return `kept, and nothing in the client looks up minecraft:${kind}`;
+    if (family === "packs" && !packKinds(kind)) return `nothing in the client opens assets/minecraft/${kind}`;
+  };
   return reports.flatMap((r) => {
     const idle = (functions.get(r.family.replaceAll("_", "-")) ?? []).filter((f) => !BRIDGES[f]);
     return [...r.checks].map(([check, wrong]) => ({ id: `${r.family}.${check}`, pass: wrong === 0, told: r.told.has(check),

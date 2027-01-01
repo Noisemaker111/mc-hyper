@@ -58,6 +58,18 @@ test("a send the client stops making no longer counts", () => {
   } finally { fs.rmSync(copy, { recursive: true, force: true }); }
 });
 
+test("a kind of pack file counts only while live code opens it", () => {
+  const copy = fs.mkdtempSync(path.join(os.tmpdir(), "live-"));
+  try {
+    for (const f of fs.readdirSync(client).filter((f) => /.\.blood$/.test(f))) fs.copyFileSync(path.join(client, f), path.join(copy, f));
+    const opens = () => { const { packKinds } = used(copy, path.join(here, "answer")); return ["lang", "textures/map", "shaders/core", "font/include", "gpu_warnlist.json", "textures/nothing"].map(packKinds); };
+    expect(opens()).toEqual([true, true, true, true, fs.readdirSync(copy).some((f) => !/_tests\.blood$/.test(f) && f !== "resource_packs.blood" && fs.readFileSync(path.join(copy, f), "utf8").includes("read_gpu_warnlist(")), false]);
+    const at = path.join(copy, "terrain_shaders.blood");
+    fs.writeFileSync(at, fs.readFileSync(at, "utf8").replaceAll('"core/', '"gone/'));
+    expect(opens()[2]).toBe(false);
+  } finally { fs.rmSync(copy, { recursive: true, force: true }); }
+});
+
 test("what a shader or a comment says is not a call", () => {
   const [a] = itemsOf("x.blood", "fn a() {\n  // b()\n  c()\n}\n");
   expect([a!.names.has("b"), a!.names.has("c")]).toEqual([false, true]);

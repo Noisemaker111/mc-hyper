@@ -1,0 +1,755 @@
+/// The goals of what flies: a vex charging, a ghast and a blaze throwing fire, a phantom circling and swooping down, and what every
+/// one of them shares with the bees, the parrots and the wither, whose own goals are in `bees`, `parrots` and `wither`.
+namespace mc_proto
+
+/// Something a goal has done that everyone has to be told of, kept until all mobs have thought.
+pub enum WingDeed {
+    /// A blow struck without a swing of the arm.
+    Hits { id: i32 }
+    /// Harm that comes to the mob itself.
+    Suffers { amount: f32, kind: i32 }
+    Shoots { shot: ArrowEntity }
+    /// A cat hisses at it.
+    Scared { cat: i32 }
+    /// A bee goes into its hive.
+    Hides { hive: mc_world.BlockPos }
+    /// A parrot sits down on a shoulder.
+    Perches { on: i32 }
+    /// A bat takes hold of the ceiling, or lets go of it.
+    Hangs { on: bool }
+}
+
+/// What a flying mob has in mind beside its goals.
+pub struct Wings {
+    pub deeds: Vec<WingDeed> = []
+    /// A vex charges, a ghast is about to spit fire, a blaze burns.
+    pub charging: bool = false
+    pub charging_told: bool = false
+    /// Who called a vex up, by entity id.
+    ///
+    /// @derived net/minecraft/world/entity/monster/Vex.owner
+    pub owner: i32 = 0
+    /// A phantom is on its way down.
+    ///
+    /// @derived net/minecraft/world/entity/monster/Phantom$AttackPhase
+    pub swoops: bool = false
+    pub cats_sought: i32 = 0
+    /// The block a bat flies for.
+    ///
+    /// @derived net/minecraft/world/entity/ambient/Bat.targetPosition
+    pub bat_goal: Option<mc_world.BlockPos> = .None
+    pub bee: BeeMind = BeeMind {}
+    pub wither: WitherMind = WitherMind {}
+    pub parrot: ParrotMind = ParrotMind {}
+}
+
+/// Whether the kind is moved by its own goals and controls alone, the older pursuit having no part in it.
+fn on_wings(name: str) -> bool {
+    match name {
+        "allay" | "bat" | "bee" | "blaze" | "ghast" | "parrot" | "phantom" | "vex" | "wither" => true,
+        _ => false,
+    }
+}
+
+/// Whether the goal is one of those here, or of the bees, the parrots or the wither.
+fn wing_goal(sort: u8) -> bool {
+    match sort {
+        BEE_HIVE | BEE_FLOWER | BEE_POLLINATE | BEE_HIVE_GO | BEE_CROP | BEE_LOCATE_HIVE | BEE_WANDER => true,
+        VEX_CHARGE | VEX_RANDOM | GHAST_FLOAT | GHAST_LOOK | GHAST_FIREBALL | BLAZE_ATTACK => true,
+        PHANTOM_ATTACK | PHANTOM_SWEEP | PHANTOM_CIRCLE => true,
+        SHOULDER | FOLLOW_MOB | WITHER_IDLE => true,
+        _ => false,
+    }
+}
+
+/// Whether the goal is ticked between the selector's turns as well.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.requiresUpdateEveryTick
+fn wing_every_tick(sort: u8) -> bool { sort == BEE_POLLINATE || sort == VEX_CHARGE || sort == GHAST_LOOK || sort == GHAST_FIREBALL || sort == BLAZE_ATTACK }
+
+/// Whether the goal may begin, or while it runs go on.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.canUse
+/// @derived net/minecraft/world/entity/ai/goal/Goal.canContinueToUse
+fn wing_ready(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    match g.sort {
+        BEE_HIVE | BEE_FLOWER | BEE_POLLINATE | BEE_HIVE_GO | BEE_CROP | BEE_LOCATE_HIVE | BEE_WANDER => bee_ready(mut host, mi, mut m, g, mut dice),
+        VEX_CHARGE => {
+            if g.running { return m.walk.op == MOVE_TO && m.wings.charging && sighted_again(slots, host, m.target).is_some() }
+            if m.target == 0 || m.walk.op == MOVE_TO { return false }
+            let .Some(at) = sighted_again(slots, host, m.target) else { return false }
+            java_next_int(mut dice, 4) == 0 && far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) > 4.0
+        },
+        VEX_RANDOM => !g.running && m.walk.op != MOVE_TO && java_next_int(mut dice, 4) == 0,
+        GHAST_LOOK => true,
+        GHAST_FIREBALL => m.target != 0,
+        GHAST_FLOAT => {
+            if g.running { return false }
+            if m.walk.op != MOVE_TO { return true }
+            let far: f64 = far_apart(m.walk.wanted, brain_feet(host, mi))
+            far < 1.0 || far > 3600.0
+        },
+        BLAZE_ATTACK => m.target != 0 && sighted_again(slots, host, m.target).is_some() && may_attack(slots, host, m.target),
+        PHANTOM_ATTACK => phantom_may_attack(slots, host, mi, m),
+        PHANTOM_SWEEP => {
+            if m.target == 0 || !m.wings.swoops { return false }
+            if !g.running { return true }
+            phantom_keeps_at_it(slots, host, mi, mut m, mut g)
+        },
+        PHANTOM_CIRCLE => m.target == 0 || !m.wings.swoops,
+        SHOULDER => parrot_may_perch(slots, host, mi, m, g),
+        FOLLOW_MOB => parrot_has_company(host, mi, m, mut g),
+        WITHER_IDLE => wither_rises(host, mi),
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/Goal.start
+fn wing_starts(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    match g.sort {
+        BEE_HIVE | BEE_FLOWER | BEE_POLLINATE | BEE_HIVE_GO | BEE_CROP | BEE_LOCATE_HIVE | BEE_WANDER => bee_starts(mut host, mi, mut m, mut g),
+        VEX_CHARGE => {
+            if sighted_again(slots, host, m.target) is .Some(at) { fly_at(mut m.walk, [at.x, at.y + at.eyes, at.z], 1.0) }
+            m.wings.charging = true
+            wing_says(mut host, mi, "entity.vex.charge", 1.0f32, 1.0f32)
+        },
+        GHAST_FIREBALL => g.left = 0,
+        GHAST_FLOAT => {
+            let here = brain_feet(host, mi)
+            let dice = mob_dice(host, mi)
+            let x: f64 = here[0u64] + ((next_float(mut dice) * 2.0f32 - 1.0f32) * 16.0f32).to_f64()
+            let y: f64 = here[1u64] + ((next_float(mut dice) * 2.0f32 - 1.0f32) * 16.0f32).to_f64()
+            let z: f64 = here[2u64] + ((next_float(mut dice) * 2.0f32 - 1.0f32) * 16.0f32).to_f64()
+            keep_dice(mut host, mi, dice)
+            fly_at(mut m.walk, [x, y, z], 1.0)
+        },
+        BLAZE_ATTACK => g.age = 0,
+        PHANTOM_ATTACK => {
+            g.left = 5
+            m.wings.swoops = false
+            phantom_anchors_above(slots, mut host, mi, m)
+        },
+        PHANTOM_CIRCLE => {
+            let dice = mob_dice(host, mi)
+            m.walk.phantom_dist = 5.0f32 + next_float(mut dice) * 10.0f32
+            m.walk.phantom_height = -4.0f32 + next_float(mut dice) * 9.0f32
+            m.walk.phantom_cw = if java_next_int(mut dice, 2) != 0 { 1.0f32 } else { -1.0f32 }
+            keep_dice(mut host, mi, dice)
+            phantom_select_next(mut host, mi, mut m.walk)
+        },
+        SHOULDER => parrot_sets_out(slots, mut host, mi, mut m, mut g),
+        FOLLOW_MOB => { g.left = 0; m.walk.wades = true },
+        _ => {},
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/Goal.stop
+fn wing_ends(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    match g.sort {
+        BEE_HIVE_GO | BEE_FLOWER | BEE_POLLINATE => bee_ends(mut host, mi, mut m, mut g),
+        VEX_CHARGE | GHAST_FIREBALL => m.wings.charging = false,
+        BLAZE_ATTACK => { m.wings.charging = false; g.seen = 0 },
+        PHANTOM_ATTACK => {
+            let was = phantom_anchor(host, mi)
+            let top: i32 = host.surface_y_at(was.x, was.z) + 1
+            phantom_drops_anchor(mut host, mi, mc_world.BlockPos { x: was.x, y: top + 10 + mob_roll(mut host, mi, 20), z: was.z })
+        },
+        PHANTOM_SWEEP => { m.target = 0; m.wings.swoops = false },
+        FOLLOW_MOB => { g.seen = 0; walk_stop(mut m.walk); m.walk.wades = false },
+        _ => {},
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/Goal.tick
+fn wing_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    match g.sort {
+        BEE_HIVE | BEE_FLOWER | BEE_POLLINATE | BEE_HIVE_GO | BEE_CROP | BEE_LOCATE_HIVE | BEE_WANDER => bee_tick(mut host, mi, mut m, mut g),
+        VEX_CHARGE => vex_charges(slots, mut host, mi, mut m),
+        VEX_RANDOM => vex_strays(mut host, mi, mut m),
+        GHAST_LOOK => ghast_faces(slots, mut host, mi, mut m),
+        GHAST_FIREBALL => ghast_spits(slots, mut host, mi, mut m, mut g),
+        BLAZE_ATTACK => blaze_attacks(slots, mut host, mi, mut m, mut g),
+        PHANTOM_ATTACK => phantom_waits(slots, mut host, mi, mut m, mut g),
+        PHANTOM_SWEEP => phantom_sweeps(slots, mut host, mi, mut m),
+        PHANTOM_CIRCLE => phantom_circles(mut host, mi, mut m),
+        SHOULDER => parrot_perches(slots, mut host, mi, mut m, mut g),
+        FOLLOW_MOB => parrot_keeps_company(mut host, mi, mut m, mut g),
+        _ => {},
+    }
+}
+
+/// A sound the mob makes where it is, unless it was told to be silent.
+///
+/// @derived net/minecraft/world/entity/Entity.playSound
+fn wing_says(mut host: WorldHost, mi: u64, name: str, loud: f32, pitch: f32) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+    note_sound(mut host, DIM_OVERWORLD, (x, y, z), sound_id(name), mob_sound_source(kind), (loud, pitch), 0)
+}
+
+/// What a silent mob leaves out: an event the clients make the sound and the smoke of.
+///
+/// @derived net/minecraft/world/level/Level.levelEvent
+fn wing_event(mut host: WorldHost, mi: u64, event: i32) {
+    if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_SILENT == 0u8 { note_level_event(mut host, event, feet_of(host, mi), 0) }
+}
+
+/// How tall someone is, by entity id.
+///
+/// @derived net/minecraft/world/entity/Entity.getBbHeight
+fn tall_of(host: WorldHost, at: Sighted) -> f64 {
+    let .Some(ti) = host.mobs.find_index_by_id(at.id) else { return if at.eyes < 0.3 { 0.2 } else if at.eyes < 0.5 { 0.6 } else if at.eyes < 1.6 { 1.5 } else { 1.8 } }
+    mob_height(host.mobs.mobs.view_of().kind[ti]) * age_scale(host, ti)
+}
+
+/// The room someone takes up.
+///
+/// @derived net/minecraft/world/entity/Entity.getBoundingBox
+fn body_about(host: WorldHost, at: Sighted) -> Box {
+    let wide: f64 = if host.mobs.find_index_by_id(at.id) is .Some(ti) { mob_width(host.mobs.mobs.view_of().kind[ti]) * age_scale(host, ti) } else if at.eyes < 0.3 { 0.2 } else { 0.6 }
+    box_at(at.x, at.y, at.z, wide / 2.0, tall_of(host, at))
+}
+
+/// The room the mob in slot `mi` takes up, `wider` on every side.
+fn own_body(host: WorldHost, mi: u64, wider: f64) -> Box {
+    let mv = host.mobs.mobs.view_of()
+    let grown: f64 = age_scale(host, mi)
+    let b: Box = box_at(mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]) * grown / 2.0, mob_height(mv.kind[mi]) * grown)
+    Box { lo: [b.lo[0u64] - wider, b.lo[1u64] - wider, b.lo[2u64] - wider], hi: [b.hi[0u64] + wider, b.hi[1u64] + wider, b.hi[2u64] + wider] }
+}
+
+/// Which way something lies that is `dx` east and `dz` south, as a yaw.
+fn bearing(dx: f64, dz: f64) -> f32 { (0.0f32 - game_atan2(dx, dz).to_f32()) * 57.295776f32 }
+
+/// A vex turns bodily.
+fn turned_bodily(mut host: WorldHost, mi: u64, mut m: Mind, yaw: f32) {
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.yaw[mi] = yaw
+    m.body = yaw
+}
+
+// ---- The vex ----
+
+/// @derived net/minecraft/world/entity/monster/Vex$VexChargeAttackGoal.tick
+priv fn vex_charges(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    let .Some(at) = sighted_again(slots, host, m.target) else { return }
+    if overlaps(own_body(host, mi, 0.0), body_about(host, at)) {
+        m.wings.deeds.push(WingDeed.Hits { id: at.id })
+        m.wings.charging = false
+    } else if far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 9.0 {
+        fly_at(mut m.walk, [at.x, at.y + at.eyes, at.z], 1.0)
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/Vex$VexRandomMoveGoal.tick
+priv fn vex_strays(mut host: WorldHost, mi: u64, mut m: Mind) {
+    let tags = mob_tags(host, mi)
+    let about = feet_of(host, mi)
+    if tags.contains("BoundX") {
+        about = mc_world.BlockPos { x: (pd_int(tags, "BoundX") ?? 0i64).to_i32(), y: (pd_int(tags, "BoundY") ?? 0i64).to_i32(), z: (pd_int(tags, "BoundZ") ?? 0i64).to_i32() }
+    }
+    let dice = mob_dice(host, mi)
+    for _ in 0i32..3i32 {
+        let x: i32 = about.x + java_next_int(mut dice, 15) - 7
+        let y: i32 = about.y + java_next_int(mut dice, 11) - 5
+        let z: i32 = about.z + java_next_int(mut dice, 15) - 7
+        if !mc_world.is_air_state(walk_block(host, x, y, z)) { continue }
+        let to: [f64; 3] = [x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5]
+        fly_at(mut m.walk, to, 0.25)
+        if m.target == 0 { look_at(mut m, to[0u64], to[1u64], to[2u64], 180.0f32, 20.0f32) }
+        break
+    }
+    keep_dice(mut host, mi, dice)
+}
+
+/// @derived net/minecraft/world/entity/monster/Vex$VexMoveControl.tick
+fn vex_steer(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    if m.walk.op != MOVE_TO { return }
+    let here = brain_feet(host, mi)
+    let way: [f64; 3] = [m.walk.wanted[0u64] - here[0u64], m.walk.wanted[1u64] - here[1u64], m.walk.wanted[2u64] - here[2u64]]
+    let far: f64 = std.f64.sqrt(way[0u64] * way[0u64] + way[1u64] * way[1u64] + way[2u64] * way[2u64])
+    let body: Box = own_body(host, mi, 0.0)
+    let size: f64 = (body.hi[0u64] - body.lo[0u64] + (body.hi[1u64] - body.lo[1u64]) + (body.hi[2u64] - body.lo[2u64])) / 3.0
+    let mv = host.mobs.mobs.view_of_mut()
+    if far < size {
+        m.walk.op = MOVE_WAITS
+        mv.vx[mi] *= 0.5
+        mv.vy[mi] *= 0.5
+        mv.vz[mi] *= 0.5
+        return
+    }
+    let push: f64 = m.walk.drive * 0.05 / far
+    mv.vx[mi] += way[0u64] * push
+    mv.vy[mi] += way[1u64] * push
+    mv.vz[mi] += way[2u64] * push
+    let yaw: f32 = if m.target == 0 { bearing(mv.vx[mi], mv.vz[mi]) } else if sighted_again(slots, host, m.target) is .Some(at) { bearing(at.x - here[0u64], at.z - here[2u64]) } else { return }
+    turned_bodily(mut host, mi, mut m, yaw)
+}
+
+/// A vex called up to fight starves once its time is over, a little every second.
+///
+/// @derived net/minecraft/world/entity/monster/Vex.tick
+fn vex_wanes(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let tags = mob_tags(host, mi)
+    if !tags.contains("LifeTicks") { return }
+    let left: i32 = (pd_int(tags, "LifeTicks") ?? 0i64).to_i32() - 1
+    set_mob_tag(mut host, mi, "LifeTicks", anvil.NbtTag.Int { v: if left <= 0 { 20 } else { left } })
+    if left <= 0 { scorch(mut slots, mut host, mi, host.mobs.mobs.view_of().id[mi], 1.0f32, DAMAGE_TYPE_STARVE) }
+}
+
+// ---- The ghast ----
+
+/// @derived net/minecraft/world/entity/monster/Ghast$GhastLookGoal.tick
+priv fn ghast_faces(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    let mv = host.mobs.mobs.view_of()
+    if m.target == 0 {
+        turned_bodily(mut host, mi, mut m, bearing(mv.vx[mi], mv.vz[mi]))
+        return
+    }
+    let .Some(at) = sighted_again(slots, host, m.target) else { return }
+    let here = brain_feet(host, mi)
+    if far_apart(here, [at.x, at.y, at.z]) < 4096.0 { turned_bodily(mut host, mi, mut m, bearing(at.x - here[0u64], at.z - here[2u64])) }
+}
+
+/// @derived net/minecraft/world/entity/monster/Ghast$GhastShootFireballGoal.tick
+priv fn ghast_spits(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    let .Some(at) = sighted_again(slots, host, m.target) else { return }
+    let here = brain_feet(host, mi)
+    if far_apart(here, [at.x, at.y, at.z]) < 4096.0 && aim_sees(host, mi, m.eyes, at) {
+        g.left += 1
+        if g.left == 10 { wing_event(mut host, mi, 1015) }
+        if g.left == 20 {
+            let ahead: [f64; 3] = view_way(host, mi, m.head)
+            let middle: f64 = here[1u64] + mob_height(host.mobs.mobs.view_of().kind[mi]) * 0.5
+            let way: [f64; 3] = [at.x - (here[0u64] + ahead[0u64] * 4.0), at.y + tall_of(host, at) * 0.5 - (0.5 + middle), at.z - (here[2u64] + ahead[2u64] * 4.0)]
+            wing_event(mut host, mi, 1016)
+            let tags = mob_tags(host, mi)
+            let power: f32 = (if tags.contains("ExplosionPower") { pd_int(tags, "ExplosionPower") ?? 1i64 } else { 1i64 }).to_i32().to_f32()
+            if fire_shot(host, mi, "fireball", [here[0u64] + ahead[0u64] * 4.0, middle + 0.5, here[2u64] + ahead[2u64] * 4.0], way, power) is .Some(shot) { m.wings.deeds.push(WingDeed.Shoots { shot }) }
+            g.left = -40
+        }
+    } else if g.left > 0 {
+        g.left -= 1
+    }
+    m.wings.charging = g.left > 10
+}
+
+/// Fire thrown from `from` along `way`.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractHurtingProjectile.assignDirectionalMovement
+fn fire_shot(host: WorldHost, mi: u64, name: str, from: [f64; 3], way: [f64; 3], power: f32) -> Option<ArrowEntity> {
+    let .Some(thrown) = mc_world.entity_number(name) else { return .None }
+    let shot = ArrowEntity {
+        entity_id: 0, owner: host.mobs.mobs.view_of().id[mi], x: from[0u64], y: from[1u64], z: from[2u64],
+        vx: way[0u64], vy: way[1u64], vz: way[2u64], age_ticks: 0u16, active: true, pickup: ARROW_PICKUP_NONE, thrown, explosion_power: power,
+    }
+    fireball_speed(mut shot, 0.1)
+    .Some(shot)
+}
+
+/// @derived net/minecraft/world/entity/monster/Ghast$GhastMoveControl.tick
+fn ghast_steer(mut host: WorldHost, mi: u64, mut w: Walk) {
+    if w.op != MOVE_TO { return }
+    let due: bool = w.float_wait <= 0
+    w.float_wait -= 1
+    if !due { return }
+    w.float_wait += mob_roll(mut host, mi, 5) + 2
+    let here = brain_feet(host, mi)
+    let way: [f64; 3] = [w.wanted[0u64] - here[0u64], w.wanted[1u64] - here[1u64], w.wanted[2u64] - here[2u64]]
+    let far: f64 = std.f64.sqrt(way[0u64] * way[0u64] + way[1u64] * way[1u64] + way[2u64] * way[2u64])
+    // Anything shorter has no direction.
+    way = if far < 1.0e-4 { [0.0; 3] } else { [way[0u64] / far, way[1u64] / far, way[2u64] / far] }
+    let body: Box = own_body(host, mi, 0.0)
+    for _ in 1i32..std.f64.ceil(far).to_i64().to_i32() {
+        body = shifted(body, way)
+        if !solids_in(host, DIM_OVERWORLD, body).is_empty() {
+            w.op = MOVE_WAITS
+            return
+        }
+    }
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.vx[mi] += way[0u64] * 0.1
+    mv.vy[mi] += way[1u64] * 0.1
+    mv.vz[mi] += way[2u64] * 0.1
+}
+
+// ---- The blaze ----
+
+/// `left` is the time to its next attack, `age` how far it is through its volley, `seen` how long its target has been out of sight.
+///
+/// @derived net/minecraft/world/entity/monster/Blaze$BlazeAttackGoal.tick
+priv fn blaze_attacks(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    g.left -= 1
+    let .Some(at) = sighted_again(slots, host, m.target) else { return }
+    let sees: bool = aim_sees(host, mi, m.eyes, at)
+    g.seen = if sees { 0 } else { g.seen + 1 }
+    let here = brain_feet(host, mi)
+    let to: [f64; 3] = [at.x, at.y, at.z]
+    let far: f64 = far_apart(here, to)
+    let reach: f64 = mob_attribute(mut host, mi, ATTR_FOLLOW_RANGE)
+    if far < 4.0 {
+        if !sees { return }
+        if g.left <= 0 {
+            g.left = 20
+            m.wings.deeds.push(WingDeed.Hits { id: at.id })
+        }
+        fly_at(mut m.walk, to, 1.0)
+        m.walk.pace = 1.0
+    } else if far < reach * reach && sees {
+        if g.left <= 0 {
+            g.age += 1
+            if g.age == 1 {
+                g.left = 60
+                m.wings.charging = true
+            } else if g.age <= 4 {
+                g.left = 6
+            } else {
+                g.left = 100
+                g.age = 0
+                m.wings.charging = false
+            }
+            if g.age > 1 { blaze_throws(mut host, mi, mut m, at, far) }
+        }
+        look_at(mut m, at.x, at.y + at.eyes, at.z, 10.0f32, 10.0f32)
+    } else if g.seen < 5 {
+        fly_at(mut m.walk, to, 1.0)
+        m.walk.pace = 1.0
+    }
+}
+
+/// A small ball of fire, the further off the wider of the mark.
+///
+/// @derived net/minecraft/world/entity/monster/Blaze$BlazeAttackGoal.tick
+/// @derived net/minecraft/util/RandomSource.triangle
+priv fn blaze_throws(mut host: WorldHost, mi: u64, mut m: Mind, at: Sighted, far: f64) {
+    let here = brain_feet(host, mi)
+    let middle: f64 = here[1u64] + mob_height(host.mobs.mobs.view_of().kind[mi]) * 0.5
+    let wide: f64 = 2.297 * (std.f64.sqrt(std.f64.sqrt(far)) * 0.5)
+    wing_event(mut host, mi, 1018)
+    let dice = mob_dice(host, mi)
+    let dx: f64 = at.x - here[0u64] + wide * (next_double(mut dice) - next_double(mut dice))
+    let dz: f64 = at.z - here[2u64] + wide * (next_double(mut dice) - next_double(mut dice))
+    keep_dice(mut host, mi, dice)
+    let way: [f64; 3] = [dx, at.y + tall_of(host, at) * 0.5 - middle, dz]
+    if fire_shot(host, mi, "small_fireball", [here[0u64], middle + 0.5, here[2u64]], way, 1.0f32) is .Some(shot) { m.wings.deeds.push(WingDeed.Shoots { shot }) }
+}
+
+// ---- The phantom ----
+
+/// What the phantom circles above.
+///
+/// @derived net/minecraft/world/entity/monster/Phantom.anchorPoint
+fn phantom_anchor(host: WorldHost, mi: u64) -> mc_world.BlockPos {
+    let tags = mob_tags(host, mi)
+    mc_world.BlockPos { x: (pd_int(tags, "AX") ?? 0i64).to_i32(), y: (pd_int(tags, "AY") ?? 0i64).to_i32(), z: (pd_int(tags, "AZ") ?? 0i64).to_i32() }
+}
+
+fn phantom_drops_anchor(mut host: WorldHost, mi: u64, at: mc_world.BlockPos) {
+    for (key, v) in [("AX", at.x), ("AY", at.y), ("AZ", at.z)] { set_mob_tag(mut host, mi, key, anvil.NbtTag.Int { v }) }
+}
+
+/// @derived net/minecraft/world/entity/monster/Phantom$PhantomAttackStrategyGoal.canUse
+priv fn phantom_may_attack(slots: [SessionSlot], host: WorldHost, mi: u64, m: Mind) -> bool {
+    if m.target == 0 || !may_attack(slots, host, m.target) { return false }
+    let .Some(at) = sighted_again(slots, host, m.target) else { return false }
+    aim_sees(host, mi, m.eyes, at)
+}
+
+/// @derived net/minecraft/world/entity/monster/Phantom$PhantomAttackStrategyGoal.setAnchorAboveTarget
+priv fn phantom_anchors_above(slots: [SessionSlot], mut host: WorldHost, mi: u64, m: Mind) {
+    let .Some(at) = sighted_again(slots, host, m.target) else { return }
+    let y: i32 = floor_f64_i32(at.y) + 20 + mob_roll(mut host, mi, 20)
+    if y < SEA_LEVEL { y = SEA_LEVEL + 1 }
+    phantom_drops_anchor(mut host, mi, mc_world.BlockPos { x: floor_f64_i32(at.x), y, z: floor_f64_i32(at.z) })
+}
+
+/// @derived net/minecraft/world/entity/monster/Phantom$PhantomAttackStrategyGoal.tick
+priv fn phantom_waits(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    if m.wings.swoops { return }
+    g.left -= 1
+    if g.left > 0 { return }
+    m.wings.swoops = true
+    phantom_anchors_above(slots, mut host, mi, m)
+    let dice = mob_dice(host, mi)
+    // Asked only every other tick, it counts half.
+    g.left = (8 + java_next_int(mut dice, 4)) * 10
+    let pitch: f32 = 0.95f32 + next_float(mut dice) * 0.1f32
+    keep_dice(mut host, mi, dice)
+    wing_says(mut host, mi, "entity.phantom.swoop", 10.0f32, pitch)
+}
+
+/// It gives up on one it may not hurt, and while a cat is about.
+///
+/// @derived net/minecraft/world/entity/monster/Phantom$PhantomSweepAttackGoal.canContinueToUse
+priv fn phantom_keeps_at_it(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) -> bool {
+    if sighted_again(slots, host, m.target).is_none() { return false }
+    for s in slots { if s.conn.entity_id == m.target && s.conn.game_mode == 1 { return false } }
+    let mv = host.mobs.mobs.view_of()
+    let now: i32 = mv.lived[mi].to_i32()
+    if now > m.wings.cats_sought {
+        m.wings.cats_sought = now + 20
+        g.level = false
+        let about: Box = own_body(host, mi, 16.0)
+        for ci in 0u64..host.mobs.len() {
+            if mv.alive[ci] != mc_tick.MOB_LIVING || mc_tick.mob_kind_name(mv.kind[ci]) != "cat" || !overlaps(about, own_body(host, ci, 0.0)) { continue }
+            g.level = true
+            m.wings.deeds.push(WingDeed.Scared { cat: mv.id[ci] })
+        }
+    }
+    !g.level
+}
+
+/// @derived net/minecraft/world/entity/monster/Phantom$PhantomSweepAttackGoal.tick
+priv fn phantom_sweeps(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    let .Some(at) = sighted_again(slots, host, m.target) else { return }
+    m.walk.phantom_target = [at.x, at.y + tall_of(host, at) * 0.5, at.z]
+    if overlaps(own_body(host, mi, 0.2f32.to_f64()), body_about(host, at)) {
+        m.wings.deeds.push(WingDeed.Hits { id: at.id })
+        m.wings.swoops = false
+        wing_event(mut host, mi, 1039)
+    } else if hit_a_wall(host, mi) || host.mobs.mobs.view_of().hurt_cooldown[mi] > 0u8 {
+        m.wings.swoops = false
+    }
+}
+
+/// Whether something to the side stopped the mob when it last moved.
+///
+/// @derived net/minecraft/world/entity/Entity.horizontalCollision
+fn hit_a_wall(host: WorldHost, mi: u64) -> bool {
+    mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == host.mobs.mobs.view_of().id[mi] && host.mech.mob_exposure[mi].bumped
+}
+
+/// @derived net/minecraft/world/entity/monster/Phantom$PhantomCircleAroundAnchorGoal.tick
+priv fn phantom_circles(mut host: WorldHost, mi: u64, mut m: Mind) {
+    // The odds are of 350, 250 and 450, halved for a goal asked every other tick.
+    if mob_roll(mut host, mi, 175) == 0 {
+        let dice = mob_dice(host, mi)
+        m.walk.phantom_height = -4.0f32 + next_float(mut dice) * 9.0f32
+        keep_dice(mut host, mi, dice)
+    }
+    if mob_roll(mut host, mi, 125) == 0 {
+        m.walk.phantom_dist += 1.0f32
+        if m.walk.phantom_dist > 15.0f32 {
+            m.walk.phantom_dist = 5.0f32
+            m.walk.phantom_cw = 0.0f32 - m.walk.phantom_cw
+        }
+    }
+    if mob_roll(mut host, mi, 225) == 0 {
+        let dice = mob_dice(host, mi)
+        m.walk.phantom_angle = next_float(mut dice) * 2.0f32 * std.f64.PI.to_f32()
+        keep_dice(mut host, mi, dice)
+        phantom_select_next(mut host, mi, mut m.walk)
+    }
+    let here = brain_feet(host, mi)
+    let feet = feet_of(host, mi)
+    if far_apart(m.walk.phantom_target, here) < 4.0 { phantom_select_next(mut host, mi, mut m.walk) }
+    if m.walk.phantom_target[1u64] < here[1u64] && !mc_world.is_air_state(walk_block(host, feet.x, feet.y - 1, feet.z)) {
+        m.walk.phantom_height = std.f32.max(1.0f32, m.walk.phantom_height)
+        phantom_select_next(mut host, mi, mut m.walk)
+    }
+    if m.walk.phantom_target[1u64] > here[1u64] && !mc_world.is_air_state(walk_block(host, feet.x, feet.y + 1, feet.z)) {
+        m.walk.phantom_height = std.f32.min(-1.0f32, m.walk.phantom_height)
+        phantom_select_next(mut host, mi, mut m.walk)
+    }
+}
+
+/// The next point of the circle.
+///
+/// @derived net/minecraft/world/entity/monster/Phantom$PhantomCircleAroundAnchorGoal.selectNext
+priv fn phantom_select_next(mut host: WorldHost, mi: u64, mut w: Walk) {
+    let about = phantom_anchor(host, mi)
+    if about == (mc_world.BlockPos { x: 0, y: 0, z: 0 }) {
+        about = feet_of(host, mi)
+        phantom_drops_anchor(mut host, mi, about)
+    }
+    w.phantom_angle += w.phantom_cw * 15.0f32 * (std.f64.PI.to_f32() / 180.0f32)
+    w.phantom_target = [
+        about.x.to_f64() + (w.phantom_dist * game_cos(w.phantom_angle)).to_f64(),
+        about.y.to_f64() + (-4.0f32 + w.phantom_height).to_f64(),
+        about.z.to_f64() + (w.phantom_dist * game_sin(w.phantom_angle)).to_f64(),
+    ]
+}
+
+/// `from` brought nearer `to` by as much as `by`.
+///
+/// @derived net/minecraft/util/Mth.approach
+priv fn nearer(from: f32, to: f32, by: f32) -> f32 { if from < to { std.num.clamp(from + by, from, to) } else { std.num.clamp(from - by, to, from) } }
+
+/// @derived net/minecraft/world/entity/monster/Phantom$PhantomMoveControl.tick
+fn phantom_steer(mut host: WorldHost, mi: u64, mut m: Mind) {
+    let rad: f32 = std.f64.PI.to_f32() / 180.0f32
+    let yaw: f32 = host.mobs.mobs.view_of().yaw[mi]
+    if hit_a_wall(host, mi) {
+        yaw += 180.0f32
+        m.walk.phantom_speed = 0.1f32
+        let turned = host.mobs.mobs.view_of_mut()
+        turned.yaw[mi] = yaw
+    }
+    let here = brain_feet(host, mi)
+    let (dx, dy, dz): (f64, f64, f64) = (m.walk.phantom_target[0u64] - here[0u64], m.walk.phantom_target[1u64] - here[1u64], m.walk.phantom_target[2u64] - here[2u64])
+    let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
+    if std.f64.abs(flat) <= 1.0e-5f32.to_f64() { return }
+    let part: f64 = 1.0 - std.f64.abs(dy * 0.7f32.to_f64()) / flat
+    dx *= part
+    dz *= part
+    flat = std.f64.sqrt(dx * dx + dz * dz)
+    let far: f64 = std.f64.sqrt(dx * dx + dz * dz + dy * dy)
+    let wanted: f32 = wrap_degrees(game_atan2(dz, dx).to_f32() * 57.295776f32)
+    let next: f32 = turned_towards(wrap_degrees(yaw + 90.0f32), wanted, 4.0f32) - 90.0f32
+    let speed: f32 = m.walk.phantom_speed
+    m.walk.phantom_speed = if std.f32.abs(wrap_degrees(next - yaw)) < 3.0f32 { nearer(speed, 1.8f32, 0.005f32 * (1.8f32 / speed)) } else { nearer(speed, 0.2f32, 0.025f32) }
+    speed = m.walk.phantom_speed
+    let pitch: f32 = (0.0 - game_atan2(0.0 - dy, flat) * 57.2957763671875).to_f32()
+    let ahead: f32 = next + 90.0f32
+    let px: f64 = (speed * game_cos(ahead * rad)).to_f64() * std.f64.abs(dx / far)
+    let pz: f64 = (speed * game_sin(ahead * rad)).to_f64() * std.f64.abs(dz / far)
+    let py: f64 = (speed * game_sin(pitch * rad)).to_f64() * std.f64.abs(dy / far)
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.yaw[mi] = next
+    mv.pitch[mi] = pitch
+    mv.vx[mi] += (px - mv.vx[mi]) * 0.2
+    mv.vy[mi] += (py - mv.vy[mi]) * 0.2
+    mv.vz[mi] += (pz - mv.vz[mi]) * 0.2
+    m.body = next
+}
+
+// ---- The bat ----
+
+/// Asleep it turns its head now and then, and wakes when someone comes near or its ceiling goes; awake it flits from one place to
+/// the next, and hangs itself up again once in a while.
+///
+/// @derived net/minecraft/world/entity/ambient/Bat.customServerAiStep
+priv fn bat_flutters(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    let here = brain_feet(host, mi)
+    let feet = feet_of(host, mi)
+    let roof: bool = fact(host, walk_block(host, feet.x, feet.y + 1, feet.z), FACT_CONDUCTOR)
+    if bat_hangs(host, mi) {
+        let wakes: bool = !roof
+        if roof {
+            if mob_roll(mut host, mi, 200) == 0 { m.head = mob_roll(mut host, mi, 360).to_f32() }
+            for si in 0u64..slots.len() { if sighted_player(slots, si) is .Some(s) && aim_reaches(host, mi, m.eyes, s, 4.0, true) { wakes = true } }
+        }
+        if wakes {
+            m.wings.deeds.push(WingDeed.Hangs { on: false })
+            wing_event(mut host, mi, 1025)
+        }
+        return
+    }
+    if m.wings.bat_goal is .Some(p) && (!mc_world.is_air_state(walk_block(host, p.x, p.y, p.z)) || p.y <= -64) { m.wings.bat_goal = .None }
+    let dice = mob_dice(host, mi)
+    let another: bool = m.wings.bat_goal is .None || java_next_int(mut dice, 30) == 0
+    let goal: mc_world.BlockPos = m.wings.bat_goal ?? feet
+    if another || far_apart([goal.x.to_f64() + 0.5, goal.y.to_f64() + 0.5, goal.z.to_f64() + 0.5], here) < 4.0 {
+        let x: f64 = here[0u64] + java_next_int(mut dice, 7).to_f64() - java_next_int(mut dice, 7).to_f64()
+        let y: f64 = here[1u64] + java_next_int(mut dice, 6).to_f64() - 2.0
+        let z: f64 = here[2u64] + java_next_int(mut dice, 7).to_f64() - java_next_int(mut dice, 7).to_f64()
+        goal = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
+        m.wings.bat_goal = .Some(goal)
+    }
+    let tenth: f64 = 0.1f32.to_f64()
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.vx[mi] += (sign_of(goal.x.to_f64() + 0.5 - here[0u64]) * 0.5 - mv.vx[mi]) * tenth
+    mv.vy[mi] += (sign_of(goal.y.to_f64() + 0.1 - here[1u64]) * 0.7f32.to_f64() - mv.vy[mi]) * tenth
+    mv.vz[mi] += (sign_of(goal.z.to_f64() + 0.5 - here[2u64]) * 0.5 - mv.vz[mi]) * tenth
+    let wanted: f32 = (game_atan2(mv.vz[mi], mv.vx[mi]) * 57.2957763671875).to_f32() - 90.0f32
+    mv.yaw[mi] += wrap_degrees(wanted - mv.yaw[mi])
+    let settles: bool = java_next_int(mut dice, 100) == 0 && roof
+    keep_dice(mut host, mi, dice)
+    if settles { m.wings.deeds.push(WingDeed.Hangs { on: true }) }
+}
+
+/// @derived java/lang/Math.signum
+priv fn sign_of(v: f64) -> f64 { if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 } }
+
+/// @derived net/minecraft/world/entity/ambient/Bat.setResting
+priv fn bat_holds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, on: bool) {
+    if !on { bat_lets_go(mut slots, mut host, mi); return }
+    set_mob_tag(mut host, mi, "BatFlags", anvil.NbtTag.Byte { v: 1i8 })
+    show_animal(mut slots, host, mi, 16u8, 0, 1u8)
+}
+
+// ---- Once every mob has thought ----
+
+/// Does what the mob's goals left to do, and tells of what changed about it.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+fn finish_wings(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    for deed in std.mem.replace(mut host.mech.minds[mi].wings.deeds, []) {
+        match deed {
+            .Hits { id } => {
+                if host.mobs.find_index_by_id(id) is .Some(ti) { let _ = mob_hurts(mut slots, mut host, mi, ti) }
+                else if slot_of(slots, id) is .Some(si) { strike_player_in_reach(mut slots, mut host, mi, si, false) }
+            },
+            .Suffers { amount, kind } => scorch(mut slots, mut host, mi, eid, amount, kind),
+            .Shoots { shot } => shoot_arrow(mut slots, mut host, shot),
+            .Scared { cat } => if host.mobs.find_index_by_id(cat) is .Some(ci) { mob_says(mut slots, mut host, ci, "entity.cat.hiss") },
+            .Hides { hive } => { bee_goes_in(mut slots, mut host, mi, hive); return },
+            .Perches { on } => if parrot_sits_down(mut slots, mut host, mi, on) { return },
+            .Hangs { on } => bat_holds(mut slots, mut host, mi, on),
+        }
+    }
+    // What it said is heard before anything else happens to it.
+    if !host.updates.notes.is_empty() { send_world_notes(mut slots, mut host) }
+    if host.mech.minds[mi].walk.lift_changed {
+        host.mech.minds[mi].walk.lift_changed = false
+        show_animal(mut slots, host, mi, 5u8, 8, if has_tag(host, mi, "NoGravity") { 1u8 } else { 0u8 })
+    }
+    let charging: bool = host.mech.minds[mi].wings.charging
+    if charging != host.mech.minds[mi].wings.charging_told {
+        host.mech.minds[mi].wings.charging_told = charging
+        let ghast: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "ghast"
+        show_animal(mut slots, host, mi, 16u8, if ghast { 8 } else { 0 }, if charging { 1u8 } else { 0u8 })
+    }
+    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "wither" { tell_wither(mut slots, mut host, mi) }
+}
+
+/// What someone who first sees the mob is told beside its tags.
+///
+/// @derived net/minecraft/network/syncher/SynchedEntityData.getNonDefaultValues
+fn write_wing_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64, name: str) {
+    if host.mech.minds[mi].wings.charging {
+        out.push_byte(16u8)
+        write_varint(mut out, if name == "ghast" { 8 } else { 0 })
+        out.push_byte(1u8)
+    }
+    if name == "wither" { write_wither_data(mut out, host, mi) }
+}
+
+/// What the kind does between following its way and steering.
+///
+/// @derived net/minecraft/world/entity/Mob.customServerAiStep
+fn wing_commands(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, name: str) {
+    match name {
+        "bee" => bee_wears_on(mut host, mi, mut m),
+        "wither" => wither_commands(slots, mut host, mi, mut m),
+        "bat" => bat_flutters(slots, mut host, mi, mut m),
+        _ => {},
+    }
+}
+
+/// The mob in slot `mi` has a mind of its own from here on, if it had none yet: one told to do nothing still beats its wings.
+///
+/// @derived net/minecraft/world/entity/Mob.Mob
+fn mind_made(mut host: WorldHost, mi: u64) {
+    while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+    let mv = host.mobs.mobs.view_of()
+    if host.mech.minds[mi].id == mv.id[mi] { return }
+    let fresh: Mind = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
+    if mc_tick.mob_kind_name(mv.kind[mi]) == "bee" { fresh.wings.bee = new_bee(host, mi) }
+    host.mech.minds[mi] = move fresh
+}
+
+/// What a flyer still does after it has moved.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.aiStep
+fn after_flight(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: str) {
+    mind_made(mut host, mi)
+    match name {
+        "bee" => bee_after(mut slots, mut host, mi),
+        "parrot" => parrot_after(mut host, mi),
+        "wither" => wither_after(slots.view_of(), mut host, mi),
+        _ => {},
+    }
+}

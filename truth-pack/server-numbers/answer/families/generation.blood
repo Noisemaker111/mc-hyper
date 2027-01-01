@@ -42,7 +42,7 @@ fn Asking.answer_feature(mut a: Asking, mut host: WorldHost, jar: str, mut out: 
     let by: i32 = if height.is_empty() { 0 } else { made_int(height).to_i32() - ASKED_Y }
     let side: i32 = made_int(a.said("side")).to_i32()
     let y: i32 = made_int(a.said("y")).to_i32()
-    made_ground(mut host)
+    made_ground(mut host, true)
     if name.starts_with("fossil") { made_learn(mut host, jar) }
     if by != 0 { a.move_scene(mut host, by) }
     host.dice = JavaRandom.from_long(made_int(a.said("seed")))
@@ -69,7 +69,7 @@ fn Asking.answer_feature(mut a: Asking, mut host: WorldHost, jar: str, mut out: 
 }
 
 fn Asking.answer_places(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, name: str) {
-    made_ground(mut host)
+    made_ground(mut host, false)
     // The ground is laid once for all the questions about it.
     if a.place != "land" {
         lay_chunks(mut host, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z })
@@ -93,14 +93,17 @@ fn Asking.answer_places(mut a: Asking, mut host: WorldHost, mut out: std.bytes.B
 fn made_world(name: str) -> u64 { if name == "nether" { overworld.NETHER } else if name == "end" { overworld.END } else { overworld.OVERWORLD } }
 
 /// Vanilla was asked over the flat ground of a test: bedrock, two of dirt and grass, and nothing else as far as anything reaches.
-priv fn made_ground(mut host: WorldHost) {
-    let low = mc_world.BlockPos { x: 0, y: -63, z: 0 }
-    if get_block_or_air(host, low) == 10u32 && get_block_or_air(host, mc_world.BlockPos { x: 47, y: -61, z: 47 }) == 9u32 { return }
+/// Features were asked with the scene's own four chunks emptied to the bottom (`Scene.flat(264, 38)` has `Scene.clear` take all of them
+/// away), so there the flat ground is only round about: `open` leaves those four without it.
+priv fn made_ground(mut host: WorldHost, open: bool) {
+    let here: u32 = if open { 0u32 } else { 10u32 }
+    if get_block_or_air(host, mc_world.BlockPos { x: 0, y: -63, z: 0 }) == here && get_block_or_air(host, mc_world.BlockPos { x: 47, y: -61, z: 47 }) == 9u32 { return }
     for y in -64i32..320 {
-        let ground: u32 = if y == -64 { 79u32 } else if y < -61 { 10u32 } else if y == -61 { 9u32 } else { 0u32 }
+        let flat: u32 = if y == -64 { 79u32 } else if y < -61 { 10u32 } else if y == -61 { 9u32 } else { 0u32 }
         for z in 0i32..48 { for x in 0i32..48 {
             let p = mc_world.BlockPos { x, y, z }
             if y > 150 && x > 2 && z > 2 && x < 30 && z < 30 { continue }
+            let ground: u32 = if open && x < 32 && z < 32 { 0u32 } else { flat }
             if get_block_or_air(host, p) != ground { let _ = try host.set_block(p, ground) }
         } }
     }

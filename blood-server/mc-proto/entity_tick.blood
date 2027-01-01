@@ -11,6 +11,7 @@ pub fn step_entity_base_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
     let eid = mv.id[mi]
     expose_mobs(mut slots, mut host, mi, mi + 1u64)
     advance_injury(mut host, mi)
+    grudge_wanes(slots.view_of(), mut host, mi)
     let after = host.mobs.mobs.view_of_mut()
     if after.alive[mi] == mc_tick.MOB_DYING {
         after.dying[mi] += 1u8
@@ -62,6 +63,7 @@ pub fn step_entity_ai(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
     }
     water_hurts(mut slots, mut host, mi)
     if kind == "snow_golem" { snow_trail(mut slots, mut host, mi) }
+    if !enabled { tires(mut host, mi, false) }
     if !enabled && (kind == "chicken" || is_grazer(kind) || kind == "llama" || kind == "trader_llama") {
         let rest = Mind {}
         habits(mut host, mut rest, mi)
@@ -100,6 +102,7 @@ pub fn step_entity_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
         dying.way_z[mi] = 0.0
         clamp_mob_velocity(mut host, mi)
         let _ = mob_travel(mut host, mi, [0.0; 3], 0.0f32)
+        after_travel(mut slots, mut host, mi)
         return
     }
     if !turns_in_overworld(kind) { turning_mobs(mut slots, mut host, mi, mi + 1u64) }
@@ -115,7 +118,7 @@ pub fn step_entity_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
         let mv_v = host.mobs.mobs.view_of_mut()
         mv_v.on_ground[mi] = was_ground
     }
-    if (kind == "vex" || kind == "ender_dragon") && mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].fire_ticks == 0 {
+    if kind == "ender_dragon" && mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].fire_ticks == 0 {
         host.mech.mob_exposure[mi].doused = true
     }
     after_travel(mut slots, mut host, mi)
@@ -182,6 +185,12 @@ priv fn water_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     if !hates_water(mc_tick.mob_kind_name(mv.kind[mi])) || mv.alive[mi] != mc_tick.MOB_LIVING { return }
     let id = mv.id[mi]
     if mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || rained_on(host, feet_of(host, mi)) {
+        // It is heard to fall in before it is heard to mind.
+        if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == id && (host.mech.mob_exposure[mi].splash_pitch > 0.0f32 || host.mech.mob_exposure[mi].stroke_pitch > 0.0f32) {
+            let e: MobExposure = host.mech.mob_exposure[mi]
+            water_sounds(mut slots, mut host, mi, mut e)
+            host.mech.mob_exposure[mi] = e
+        }
         scorch(mut slots, mut host, mi, id, 1.0f32, DAMAGE_TYPE_DROWN)
     }
 }
