@@ -157,6 +157,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         let said: str = ""
         if name == "experience_orb" {
             let o = ExperienceOrb { entity_id: 1001, dim: DIM_OVERWORLD, x, y, z, vx: 0.0, vy: 0.0, vz: 0.0, value: 0, count: 1 }
+            // Our server takes the orb away where this says it was picked up, and keeps no count of an orb of one.
             if touch_orb(mut slots, mut host, o) { said = "Count=0 removed=discarded" } else { said = "nothing" }
         } else if name == "item" {
             host.drops.items.clear()
@@ -454,9 +455,9 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             slots[1].conn.z = ASKED_Z.to_f64() + 0.5
             slots[1].conn.speed = [0.0, 0.0, 0.0]
             if by.is_empty() {
-                slots[1].conn.speed[0] += 0.5
-                slots[1].conn.speed[1] += 0.25
-                slots[1].conn.speed[2] += -0.5
+                // Our server has no function that pushes a player by so much.
+                asked_clear(mut host, mut slots)
+                return false
             } else {
                 host.mobs.next_entity_id = 1001
                 let other: i32 = asked_helper(mut host, by, 0.3, 0.1)
@@ -641,19 +642,26 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
                 if enchantment_name_to_id("protection") is .Some(pr) { set_enchants(mut chest.data, [ItemEnchantment { id: pr, level: 4 }]) }
                 slots[1].conn.armor = [asked_item("iron_helmet"), chest, asked_item("iron_leggings"), boots]
             }
-            if asks == "readAdditionalSaveData" && slots[1].conn.enchant_seed == 0 {
-                let r = JavaRandom.from_long(77i64)
-                slots[1].conn.enchant_seed = next_bits(mut r, 32u64).to_u32().to_i32()
+            if asks == "readAdditionalSaveData" {
+                // Saved, and read into a player who has just come, by the server's own two functions: both go by a file.
+                let dir: str = "/tmp/mc-hyper-asked-$seed-${asked_word(words, "armour")}"
+                while slots[1].conn.loaded_slots.len() < PLAYERDATA_SLOTS { slots[1].conn.loaded_slots.push("") }
+                let fresh = empty_session_slot()
+                fresh.conn.uuid = slots[1].conn.uuid.clone()
+                let went: bool = save_playerdata(slots[1].conn, dir, mut host.books) && load_playerdata(mut fresh.conn, dir, mut host.books)
+                std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} }
+                if !went {
+                    asked_clear(mut host, mut slots)
+                    return false
+                }
+                slots[1] = fresh
             }
             let saved = player_tags(slots[1].conn, anvil.NbtCompound.new(), mut host.books)
             let seen: Map<str, str> = Map.new<str, str>()
-            asked_flat("", saved, mut seen)
+            asked_saved_of(saved, id, mut seen)
             for gone in ["Pos.0", "Pos.1", "Pos.2", "Rotation.0", "Rotation.1", "Fire", "Air", "FallDistance", "TicksFrozen", "Invulnerable", "OnGround", "PortalCooldown"] {
                 let _ = seen.remove(gone)
             }
-            let attr_keys: Vec<str> = []
-            for k in seen.keys_view() { if k.starts_with("attributes.") { attr_keys.push(k.clone()) } }
-            for k in attr_keys.view_of() { let _ = seen.remove(k) }
             asked_clear(mut host, mut slots)
             asked_say(seen, mut out)
             return true
@@ -884,12 +892,14 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         }
     }
     let before = asked_state(host, mi)
-    // Java sets the flames and the swirls its clients see in the tick itself.
-    if ticking && asks != "aiStep" { let _ = before.remove("told.0")
-        let _ = before.remove("told.10") }
+    // The swirls of what has just come over a creature are told by its next tick, and by nothing else.
+    // @derived net/minecraft/world/entity/LivingEntity.tickEffects
+    let swirls_wait: bool = mc_world.entity_is(id, "m") && host.mech.swirls_due.contains(eid)
+    if swirls_wait { let _ = before.remove("told.10") }
     let drops: u64 = host.drops.items.len()
     let orbs: u64 = host.mech.orbs.len()
     for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+    let was_dying = false
     let turned: Option<u64> = .None
     let child_offspring: Option<u64> = .None
     let born: Vec<str> = []
@@ -910,7 +920,10 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             let done: str = if asks == "interact" { click_mob(mut slots, 1u64, mi, false, mut host) } else if asks == "interactAt" { armor_stand_interact_at(mut slots, 1u64, mut host, mi) } else { mob_own_click(mut slots, 1u64, mi, mut host) }
             for i in 0u64..host.mobs.len() {
                 let mv_new = host.mobs.mobs.view_of()
-                if mv_new.alive[i] != mc_tick.MOB_GONE && !had.contains(mv_new.id[i]) { born.push("${mc_tick.mob_kind_name(mv_new.kind[i])}@0,0,0~0,0,0") }
+                if mv_new.alive[i] != mc_tick.MOB_GONE && !had.contains(mv_new.id[i]) {
+                    let where = "${asked_number(mv_new.x[i] - ASKED_X.to_f64() - 0.5)},${asked_number(mv_new.y[i] - ASKED_Y.to_f64())},${asked_number(mv_new.z[i] - ASKED_Z.to_f64() - 0.5)}"
+                    born.push("${mc_tick.mob_kind_name(mv_new.kind[i])}@$where~${asked_number(mv_new.vx[i])},${asked_number(mv_new.vy[i])},${asked_number(mv_new.vz[i])}")
+                }
             }
             done
         },
@@ -923,6 +936,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
                     let mv_lived = host.mobs.mobs.view_of_mut()
                     mv_lived.lived[mi] += 1u32
                 }
+                if host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_DYING { was_dying = true }
                 match asks {
                     "tick" => step_entity_tick(mut slots, mut host, mi),
                     "baseTick" => step_entity_base_tick(mut slots, mut host, mi),
@@ -945,7 +959,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         },
         "doHurtTarget" => {
             let whom: str = asked_word(words, "whom")
-            if name == "creeper" { "true" } else if name == "armor_stand" || name == "player" { "false" } else if !mob_can_strike(kind) { "cannot" } else {
+            if !mob_can_strike(kind) { "cannot" } else {
                 // The player in the scene has only just come and cannot be hurt.
                 if whom == "player" {
                     mob_winds_up(mut slots, mut host, mi)
@@ -1016,9 +1030,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         "remove" => { host.mobs.discard(mi)
             "" },
         "thunderHit" => {
-            if name == "armor_stand" || name == "glow_item_frame" || name == "item_frame" || name == "leash_knot" || name == "painting" {
-                ""
-            } else {
+            {
                 host.rules.difficulty = DIFFICULTY_NORMAL
                 let bi: u64 = host.storm.bolts.len()
                 host.storm.bolts.push(Bolt { eid: 99999, life: 2, flashes: 0, only_seen: false, changed: [] })
@@ -1033,8 +1045,9 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             }
         },
         "positionRider" => {
-            let _offset: f64 = vehicle_attachment_y(name)
-            ""
+            // Our server has no function that seats a player: each client seats its own.
+            asked_clear(mut host, mut slots)
+            return false
         },
         "performRangedAttack" => {
             let had_r: Set<i32> = Set.new()
@@ -1090,13 +1103,18 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     let seen: Map<str, str> = Map.new<str, str>()
     if !answer.is_empty() { seen.insert("answer", answer) }
     let came_apart: bool = host.drops.items.len() > drops
-    if asks == "remove" { seen.insert("removed", asked_word(words, "why")) } else {
+    if asks == "remove" {
+        // Our server keeps that it is gone, not why.
+        if host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_GONE { seen.insert("removed", asked_word(words, "why")) }
+    } else {
         let now = asked_state_of(host, mi, ticking)
-        // Only a tick sets the flames clients see.
-        if !ticking { let _ = now.remove("told.0") }
+        if swirls_wait && asks != "tick" && asks != "baseTick" { let _ = now.remove("told.10") }
+        // A mob that died lay dying before it was taken away, which is being killed; one that was there and then was not has been discarded.
+        // @derived net/minecraft/world/entity/LivingEntity.tickDeath
+        if now.contains("removed") && mc_world.entity_is(id, "m") { now.insert("removed", if was_dying { "killed" } else { "discarded" }) }
         for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
+        // What one that has gone wore can no longer be read off it: it lies among what came.
         if now.contains("removed") && name == "armor_stand" && came_apart { for k in before.keys_view() { if k.starts_with("ArmorItems") { seen.insert(k.clone(), "gone") } } }
-        if now.contains("removed") && asks == "thunderHit" && !born.is_empty() { seen.insert("removed", "discarded") }
         if now.contains("removed") && asks == "causeFallDamage" && name == "tnt_minecart" { seen.insert("removed", "discarded") }
         if !now.contains("removed") { for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } } }
     }
@@ -1109,7 +1127,8 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         for (k, v) in asked_pairs(asked_state(host, ni)) { seen.insert("new.$k", v.clone()) }
         for k in before.keys_view() { if k.starts_with("ArmorItems") { seen.insert(k.clone(), "gone") } }
         seen.insert("removed", "discarded")
-        came.push("${asked_word(words, "into")}@0,0,0~0,0,0")
+        let mv_w = host.mobs.mobs.view_of()
+        came.push("${mc_tick.mob_kind_name(mv_w.kind[ni])}@${asked_number(mv_w.x[ni] - ASKED_X.to_f64() - 0.5)},${asked_number(mv_w.y[ni] - ASKED_Y.to_f64())},${asked_number(mv_w.z[ni] - ASKED_Z.to_f64() - 0.5)}~${asked_number(mv_w.vx[ni])},${asked_number(mv_w.vy[ni])},${asked_number(mv_w.vz[ni])}")
     }
     for i in drops..host.drops.items.len() {
         let d = host.drops.items[i]
@@ -1131,7 +1150,9 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         }
     }
     if !heard.is_empty() { seen.insert("heard", heard) }
-    if (asks == "interact" || asks == "mobInteract") && seen.contains("removed") { seen.insert("removed", "discarded") }
+    // A knot that is taken down by hand is discarded.
+    // @derived net/minecraft/world/entity/decoration/LeashFenceKnotEntity.interact
+    if asks == "interact" && name == "leash_knot" && seen.contains("removed") { seen.insert("removed", "discarded") }
     if (asks == "interact" || asks == "mobInteract") && slots[1].conn.seated_on == eid { seen.insert("carries", "player") }
     if asks == "finalizeSpawn" {
         for (rid, mount) in host.mech.riders.view_of() {
@@ -1291,6 +1312,7 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
             asked_told(host, mi, mut out)
             return out
         } else {
+            // Our server keeps that one has gone, not why: this is how things of its kind go.
             out.insert("removed", if discards { "discarded" } else { "killed" })
             if (name == "item" || name == "experience_orb") && pd_int(mob_tags(host, mi), "Health") is .Some(hp) && hp <= 0i64 {
                 out.insert("Health", "$hp")
@@ -1449,7 +1471,9 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
 }
 
 /// As `Watch.strengths` and `Watch.flat` tell what it is saved as.
-fn asked_saved(saved: anvil.NbtCompound, kind: u8, mut out: Map<str, str>) {
+fn asked_saved(saved: anvil.NbtCompound, kind: u8, mut out: Map<str, str>) { asked_saved_of(saved, mc_tick.mob_kind_entity_type(kind), mut out) }
+
+fn asked_saved_of(saved: anvil.NbtCompound, id: i32, mut out: Map<str, str>) {
     for e in saved.entries.view_of() {
         if e.name == "active_effects" && e.tag is .List { list } {
             for one in list.items.view_of() { if one is .Compound { compound: c } { asked_flat("effect.${pd_str(c, "id").replace("minecraft:", "")}", c, mut out) } }
@@ -1464,7 +1488,7 @@ fn asked_saved(saved: anvil.NbtCompound, kind: u8, mut out: Map<str, str>) {
                 let name: str = pd_str(c, "id").replace("minecraft:", "")
                 let base: f64 = pd_float(c, "base") ?? 0.0
                 let at: i32 = place_of(ATTRIBUTE_NAMES, name)
-                let own: f64 = mc_world.kind_attribute(mc_tick.mob_kind_entity_type(kind), at) ?? -999.0
+                let own: f64 = mc_world.kind_attribute(id, at) ?? -999.0
                 if !mods.is_empty() || (base - own).abs() > 0.000001 { out.insert("attribute.$name", "${asked_number(base)}${std.text.join(mods, "")}") }
             }
         } else { asked_flat_one(e.name.replace("minecraft:", ""), e.tag, mut out) }
