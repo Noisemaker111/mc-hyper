@@ -66,3 +66,58 @@ jobs:
           wait $tools; fail=$?
           cat "$RUNNER_TEMP/tools.log"
           exit $((fail | blood | client))
+  # The client against what Mojang's own client answered (truth-pack/client-numbers): what trunk has right may not be lost.
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The branch as it is once merged
+        run: git -c user.name=checks -c user.email=checks@localhost merge -q --no-edit origin/hyper-v1 || git merge --abort
+      - id: touched
+        run: git diff --quiet origin/hyper-v1...HEAD -- blood-client truth-pack/client-numbers .github/workflows/checks.yml || echo yes=1 >> "$GITHUB_OUTPUT"
+      - if: steps.touched.outputs.yes
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - if: steps.touched.outputs.yes
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: client-list-${{ github.sha }}
+          restore-keys: client-list-
+      - if: steps.touched.outputs.yes
+        name: Blood
+        run: |
+          command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+            sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - if: steps.touched.outputs.yes
+        name: The scorer's own tests
+        run: bun test ./truth-pack/client-numbers
+      - if: steps.touched.outputs.yes
+        name: Trunk's score
+        # The published one, if this very scorer made it. Another scorer's cannot be compared: then trunk's client is scored here.
+        run: |
+          set -o pipefail
+          trunk="$RUNNER_TEMP/trunk"; mkdir -p "$trunk"
+          if git fetch -q origin client-list; then
+            for f in score.json marks.tsv checks.txt.gz; do git show "FETCH_HEAD:$f" > "$trunk/$f"; done
+          fi
+          if [ "$(jq -r .scorer "$trunk/score.json" 2>/dev/null)" != "$(bun truth-pack/client-numbers/score.ts --scorer)" ]; then
+            git worktree add -q "$RUNNER_TEMP/trunk-source" origin/hyper-v1
+            bun truth-pack/client-numbers/score.ts --client "$RUNNER_TEMP/trunk-source/blood-client" --out "$trunk" | tail -2
+          fi
+      - if: steps.touched.outputs.yes
+        name: This branch's score, and what it loses
+        run: |
+          set -o pipefail
+          bun truth-pack/client-numbers/score.ts --against "$RUNNER_TEMP/trunk" | tee -a "$GITHUB_STEP_SUMMARY"
