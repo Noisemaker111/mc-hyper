@@ -327,7 +327,8 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let sits: bool = species == "shulker"
         let brain_fights = mi < host.mech.minds.len() && host.mech.minds[mi].id == eid && host.mech.minds[mi].brain.known.contains("attack_target")
             && (species == "piglin" || species == "piglin_brute" || species == "hoglin" || species == "zoglin")
-        let up: bool = brain_fights || hunting && (kind != mc_tick.MOB_KIND_ZOMBIE || raised >= 5u16 && mv.attack_cooldown[mi] < 10u8)
+        // What lives in water says itself when it sets upon someone.
+        let up: bool = if is_seafaring(species) { mv.aggressive[mi] != 0u8 } else { brain_fights || hunting && (kind != mc_tick.MOB_KIND_ZOMBIE || raised >= 5u16 && mv.attack_cooldown[mi] < 10u8) }
         let shown: bool = mv.aggressive[mi] != 0u8
         let starts: bool = raised == 1u16
         mv.raised[mi] = raised
@@ -362,7 +363,7 @@ priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
     if !down { return }
     let mv = host.mobs.mobs.view_of_mut()
     let kname: str = mc_tick.mob_kind_name(mv.kind[mi])
-    mv.next_step[mi] = if kname == "warden" { mv.walked[mi] + 0.55f32 } else if kname == "strider" { mv.walked[mi] + 0.6f32 } else { floor_f64_i32(mv.walked[mi].to_f64()).to_f32() + 1.0f32 }
+    mv.next_step[mi] = if kname == "warden" { mv.walked[mi] + 0.55f32 } else if kname == "strider" { mv.walked[mi] + 0.6f32 } else if kname == "turtle" { mv.walked[mi] + 0.15f32 } else { floor_f64_i32(mv.walked[mi].to_f64()).to_f32() + 1.0f32 }
     let quiet = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
     let (x, y, z, kind, eid): (f64, f64, f64, u8, i32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi], mv.id[mi])
     if down && !host.block_entities.sensors.is_empty() && mc_tick.mob_kind_name(kind) != "warden" {

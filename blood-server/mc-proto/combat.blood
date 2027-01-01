@@ -436,6 +436,9 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         .Over { struck } => return struck,
         .Goes { damage } => damage,
     }
+    // Whatever it was, the mob is no longer idle.
+    let roused = host.mobs.mobs.view_of_mut()
+    roused.idle[mi] = 0u16
     let had: f32 = host.mobs.mobs.view_of().health[mi]
     if mc_world.harm_is(hit.source, mc_world.HARM_IS_FREEZING_1211) && mc_world.kind_is(id, mc_world.KIND_FROST_HURTS_MORE) { dealt *= 5.0f32 }
     if mc_world.harm_is(hit.source, mc_world.HARM_DAMAGES_HELMET_1211) && host.preserved_entity_nbt.contains(target_eid) {
@@ -456,7 +459,6 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         let mv_by = host.mobs.mobs.view_of_mut()
         mv_by.hurt_by[mi] = hit.cause_eid
         mv_by.hurt_at[mi] = mv_by.lived[mi]
-        mv_by.idle[mi] = 0u16
         brain_hurt(slots.view_of(), mut host, mi, hit.cause_eid)
     }
     host.entities_dirty = true
@@ -696,8 +698,15 @@ pub fn strike_from_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 
 /// @derived net/minecraft/world/entity/Mob.doHurtTarget
 priv fn strike_player_in_reach(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, best_si: u64) {
+    mob_swings(mut slots, mi, host.mobs.mobs.view_of().id[mi])
+    strike_player(mut slots, mut host, mi, best_si)
+}
+
+/// The blow alone, without the swing of an arm.
+///
+/// @derived net/minecraft/world/entity/Mob.doHurtTarget
+priv fn strike_player(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, best_si: u64) {
     let meid = host.mobs.mobs.view_of().id[mi]
-    mob_swings(mut slots, mi, meid)
     if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "fox" {
         blow_sound(mut slots, host, mi, "entity.fox.bite", 1.0f32, 1.0f32)
     }

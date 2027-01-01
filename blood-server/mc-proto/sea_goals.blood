@@ -1,0 +1,1402 @@
+/// What those that live in water are after: a turtle's way home and its eggs, a dolphin's games, a fish's school, a drowned's
+/// walk ashore, a guardian's beam, a squid's drifting. How they move is in sea_moves.
+namespace mc_proto
+
+/// What a goal does among the players, who are out of its reach while it runs: done as soon as the mob has thought.
+pub enum SeaDeed {
+    /// An entity event all who see it are told of.
+    Event { code: u8 }
+    /// A sound it makes itself, unless it is silent.
+    Sound { name: str, volume: f32, pitch: f32 }
+    /// A yes or no, and a number, clients are told of how it looks.
+    Flag { index: u8, on: bool }
+    Number { index: u8, value: i32 }
+    Place { index: u8, at: mc_world.BlockPos }
+    /// A hand put to use, or taken from it again.
+    Hand { used: bool }
+    Egg { on: mc_world.BlockPos, eggs: i32, pitch: f32 }
+    Breeds { with: i32 }
+    Grace { player: i32 }
+    Beam { at: i32, harm: f32 }
+    Weary
+    Drop { turn: f32, push: f32 }
+}
+
+/// Whether a goal is one of this file's.
+priv fn sea_goal(sort: u8) -> bool {
+    match sort {
+        FLOCK | SQUID_SWIM | SQUID_FLEE | BREATH_AIR | FIND_WATER | FOLLOW_BOAT | TRIDENT | DROWNED_BEACH | DROWNED_SWIM_UP | DROWNED_WATER | SWIM_PLAYER
+            | GUARDIAN_BEAM | DOLPHIN_TREASURE | DOLPHIN_PLAY | DOLPHIN_JUMP | TURTLE_EGG | TURTLE_WATER | TURTLE_HOME | TURTLE_TRAVEL | PUFFER_PUFF => true,
+        _ => false,
+    }
+}
+
+/// Whether nothing makes a goal give way once it runs.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.isInterruptable
+/// @derived net/minecraft/world/entity/ai/goal/BreathAirGoal.isInterruptable
+/// @derived net/minecraft/world/entity/ai/goal/JumpGoal.isInterruptable
+/// @derived net/minecraft/world/entity/animal/Dolphin$DolphinSwimToTreasureGoal.isInterruptable
+priv fn stubborn(sort: u8) -> bool { sort == BREATH_AIR || sort == DOLPHIN_TREASURE || sort == DOLPHIN_JUMP }
+
+/// Whether a goal of this file wants every tick, and not every other.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.requiresUpdateEveryTick
+priv fn sea_restless(sort: u8) -> bool {
+    match sort {
+        TURTLE_EGG | TURTLE_WATER | DROWNED_BEACH | SQUID_FLEE | TRIDENT | GUARDIAN_BEAM => true,
+        _ => false,
+    }
+}
+
+/// The air the mob in slot `mi` has left.
+///
+/// @derived net/minecraft/world/entity/Entity.getAirSupply
+priv fn air_left(host: WorldHost, mi: u64) -> i32 {
+    let mv = host.mobs.mobs.view_of()
+    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] { host.mech.mob_exposure[mi].air } else { most_air(mv.kind[mi]) }
+}
+
+/// Whether an unarmed or dry target is worth a drowned's while: by day only one that is in the water.
+///
+/// @derived net/minecraft/world/entity/monster/Drowned.okTarget
+priv fn drowned_ok(slots: [SessionSlot], host: WorldHost, target: i32) -> bool { target != 0 && (!is_day(host) || someone_wet(slots, host, target)) }
+
+/// The fish in slot `mi` has others after it.
+///
+/// @derived net/minecraft/world/entity/animal/AbstractSchoolingFish.hasFollowers
+priv fn is_followed(host: WorldHost, mi: u64) -> bool { sea_of(host, mi).school > 1 }
+
+/// @derived net/minecraft/world/entity/animal/AbstractSchoolingFish.isFollower
+priv fn is_follower(host: WorldHost, sea: Sea) -> bool {
+    sea.leader != 0 && host.mobs.find_index_by_id(sea.leader) is .Some(li) && host.mobs.mobs.view_of().alive[li] == mc_tick.MOB_LIVING
+}
+
+/// How many a school of this kind holds.
+///
+/// @derived net/minecraft/world/entity/animal/AbstractSchoolingFish.getMaxSchoolSize
+/// @derived net/minecraft/world/entity/animal/Salmon.getMaxSchoolSize
+/// @derived net/minecraft/world/entity/animal/AbstractFish.getMaxSpawnClusterSize
+priv fn school_room(name: str) -> i32 { if name == "salmon" { 5 } else { 8 } }
+
+/// Ticks a goal that is asked every other tick waits before it looks again.
+///
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.nextStartTick
+priv fn looks_again_in(mut dice: JavaRandom) -> i64 { ((200 + java_next_int(mut dice, 200) + 1) / 2).to_i64() }
+
+/// The block a goal of walking to one would settle for, nearest ring by ring.
+///
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.findNearestBlock
+/// @derived net/minecraft/world/entity/animal/Turtle$TurtleGoToWaterGoal.isValidTarget
+/// @derived net/minecraft/world/entity/animal/Turtle$TurtleLayEggGoal.isValidTarget
+/// @derived net/minecraft/world/entity/monster/Drowned$DrownedGoToBeachGoal.isValidTarget
+priv fn block_wanted(host: WorldHost, mi: u64, sort: u8) -> Option<mc_world.BlockPos> {
+    let (reach, climb, first): (i32, i32, i32) = if sort == TURTLE_WATER { (24, 1, -1) } else if sort == TURTLE_EGG { (16, 1, 0) } else { (8, 2, 0) }
+    let here = feet_of(host, mi)
+    let y: i32 = first
+    while y <= climb {
+        for ring in 0i32..reach {
+            let x: i32 = 0
+            while x <= ring {
+                let z: i32 = if x < ring && x > -ring { ring } else { 0 }
+                while z <= ring {
+                    let at = mc_world.BlockPos { x: here.x + x, y: here.y + y - 1, z: here.z + z }
+                    if within_bounds(host, mi, at) && block_suits(host, sort, at) { return .Some(at) }
+                    z = if z > 0 { -z } else { 1 - z }
+                }
+                x = if x > 0 { -x } else { 1 - x }
+            }
+        }
+        y = if y > 0 { -y } else { 1 - y }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/Mob.isWithinRestriction
+priv fn within_bounds(host: WorldHost, mi: u64, at: mc_world.BlockPos) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let strays: i32 = mv.home_reach[mi]
+    if strays < 0 { return true }
+    let (dx, dy, dz): (i32, i32, i32) = (at.x - mv.home_x[mi], at.y - mv.home_y[mi], at.z - mv.home_z[mi])
+    dx * dx + dy * dy + dz * dz < strays * strays
+}
+
+priv fn block_suits(host: WorldHost, sort: u8, at: mc_world.BlockPos) -> bool {
+    let own: u32 = walk_block(host, at.x, at.y, at.z)
+    if sort == TURTLE_WATER { return is_block(own, "water") }
+    if !mc_world.is_air_state(walk_block(host, at.x, at.y + 1, at.z)) { return false }
+    if sort == TURTLE_EGG { return is_sand(own) }
+    mc_world.is_air_state(walk_block(host, at.x, at.y + 2, at.z)) && sturdy(host, own, UP)
+}
+
+/// Sets off to a place, and is at a loss when there is no way to look for one.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.moveTo
+priv fn sets_off(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace: f64) {
+    if !walk_to(mut host, mut w, mi, to, pace) { walk_stop(mut w) }
+}
+
+/// On top of the block a goal is after, at the pace of that goal.
+///
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.moveMobToBlock
+priv fn sets_off_to_block(mut host: WorldHost, mut m: Mind, g: Goal, mi: u64) {
+    let young: bool = host.mobs.mobs.view_of().age[mi] < 0
+    let pace: f64 = if g.sort == TURTLE_WATER && young { 2.0 } else { 1.0 }
+    sets_off(mut host, mut m.walk, mi, [g.point.x.to_f64() + 0.5, (g.point.y + 1).to_f64(), g.point.z.to_f64() + 0.5], pace)
+}
+
+/// A place towards another one: `reach` to the side, `climb` up or down, at most `spread` off the straight way.
+///
+/// @derived net/minecraft/world/entity/ai/util/DefaultRandomPos.getPosTowards
+priv fn place_on_way(mut host: WorldHost, mut dice: JavaRandom, mi: u64, to: [f64; 3], reach: i32, climb: i32, spread: f64) -> Option<[f64; 3]> {
+    let .Some(who) = walker_of(mut host, mi) else { return .None }
+    place_towards(mut host, mut dice, mi, who, reach, climb, false, .Some((to[0u64] - who.x, to[2u64] - who.z)), spread)
+}
+
+/// A tenth and an eighth of half a turn, as floats.
+priv const TENTH_TURN: f64 = 0.3141592741012573
+priv const EIGHTH_TURN: f64 = 0.39269909262657166
+
+/// Where a dolphin thinks the treasure is.
+///
+/// @derived net/minecraft/world/entity/animal/Dolphin.getTreasurePos
+priv fn treasure_of(host: WorldHost, mi: u64) -> mc_world.BlockPos { tagged_place(mob_tags(host, mi), "TreasurePos") }
+
+/// Whether the dolphin in slot `mi` swims about above or below it.
+priv fn by_treasure(host: WorldHost, mi: u64) -> bool {
+    let at = treasure_of(host, mi)
+    let here = brain_feet(host, mi)
+    near_middle(mc_world.BlockPos { x: at.x, y: floor_f64_i32(here[1u64]), z: at.z }, here, 4.0)
+}
+
+/// The nearest wreck or ruin under the sea a dolphin knows the way to.
+///
+/// @derived net/minecraft/tags/StructureTags.DOLPHIN_LOCATED
+/// @derived net/minecraft/server/level/ServerLevel.findNearestMapStructure
+priv fn sunken_near(host: WorldHost, from: mc_world.BlockPos) -> Option<mc_world.BlockPos> {
+    if host.rules.flat { return .None }
+    let best: Option<mc_world.BlockPos> = .None
+    let least: i64 = 0i64
+    for kind in ["ocean_ruin_cold", "ocean_ruin_warm", "shipwreck", "shipwreck_beached"] {
+        let there: Option<(i32, i32, i32)> = Shared.with_mutex(host.ground.land) { mut eng => eng.locate_structure(kind, from.x, from.z) }
+        let .Some((x, y, z)) = there else { continue }
+        let at = mc_world.BlockPos { x, y, z }
+        let far: i64 = far_squared(from, at)
+        if best.is_none() || far < least { best = .Some(at); least = far }
+    }
+    best
+}
+
+/// The things in the water by a dolphin that it may play with.
+///
+/// @derived net/minecraft/world/entity/animal/Dolphin.ALLOWED_ITEMS
+priv fn toy_near(host: WorldHost, mi: u64) -> Option<[f64; 3]> {
+    let mv = host.mobs.mobs.view_of()
+    let half: f64 = mob_width(mv.kind[mi]) * age_scale(host, mi) / 2.0 + 8.0
+    let tall: f64 = mob_tall(host, mi)
+    for d in host.drops.items.view_of() {
+        if d.count <= 0 || d.pickup_delay > 0u16 || d.dimension != DIM_OVERWORLD { continue }
+        if std.f64.abs(d.x - mv.x[mi]) >= half + 0.125 || std.f64.abs(d.z - mv.z[mi]) >= half + 0.125 || d.y >= mv.y[mi] + tall + 8.0 || d.y + 0.25 <= mv.y[mi] - 8.0 { continue }
+        if facts_at(host, DIM_OVERWORLD, d.x, d.y + 0.001, d.z) & FACT_WATER == 0u16 { continue }
+        return .Some([d.x, d.y, d.z])
+    }
+    .None
+}
+
+/// Someone who steers the boat they sit in, by the boat in slot `bi`: the player's slot.
+///
+/// @derived net/minecraft/world/entity/vehicle/Boat.getControllingPassenger
+priv fn rower_of(slots: [SessionSlot], host: WorldHost, bi: u64) -> Option<u64> {
+    let boat: i32 = host.mobs.mobs.view_of().id[bi]
+    for si in 0u64..slots.len() { if slots[si].active && slots[si].conn.seated_on == boat { return .Some(si) } }
+    .None
+}
+
+/// The slot of the player with this entity number.
+priv fn seat_of(slots: [SessionSlot], id: i32) -> Option<u64> {
+    for si in 0u64..slots.len() { if slots[si].active && slots[si].conn.entity_id == id { return .Some(si) } }
+    .None
+}
+
+/// @derived net/minecraft/server/level/ServerPlayer.setPlayerInput
+priv fn rows(conn: ConnState) -> bool { conn.riding_input.0 != 0.0f32 || conn.riding_input.1 != 0.0f32 }
+
+/// The slots of the boats within `reach` of the body of the mob in slot `mi`.
+priv fn boats_near(host: WorldHost, mi: u64, reach: f64) -> Vec<u64> {
+    let mv = host.mobs.mobs.view_of()
+    let half: f64 = mob_width(mv.kind[mi]) * age_scale(host, mi) / 2.0 + reach
+    let tall: f64 = mob_tall(host, mi)
+    let found: Vec<u64> = []
+    for oi in 0u64..host.mobs.len() {
+        let name: str = mc_tick.mob_kind_name(mv.kind[oi])
+        if oi == mi || mv.alive[oi] == mc_tick.MOB_GONE || name != "boat" && name != "chest_boat" { continue }
+        let wide: f64 = mob_width(mv.kind[oi]) / 2.0 + half
+        if std.f64.abs(mv.x[oi] - mv.x[mi]) < wide && std.f64.abs(mv.z[oi] - mv.z[mi]) < wide && mv.y[oi] < mv.y[mi] + tall + reach && mv.y[oi] + mob_height(mv.kind[oi]) > mv.y[mi] - reach { found.push(oi) }
+    }
+    found
+}
+
+/// Whom a puffer fish is afraid of: anyone alive close by but its own kind of people.
+///
+/// @derived net/minecraft/world/entity/animal/Pufferfish$PufferfishPuffGoal.canUse
+/// @derived net/minecraft/world/entity/animal/Pufferfish.SCARY_MOB
+/// @derived net/minecraft/tags/EntityTypeTags.NOT_SCARY_FOR_PUFFERFISH
+priv fn scares_puffer(name: str) -> bool {
+    match name {
+        "turtle" | "guardian" | "elder_guardian" | "cod" | "pufferfish" | "salmon" | "tropical_fish" | "dolphin" | "squid" | "glow_squid" | "tadpole" => false,
+        _ => true,
+    }
+}
+
+priv fn puffer_scared(slots: [SessionSlot], host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let half: f64 = mob_width(mv.kind[mi]) * age_scale(host, mi) / 2.0 + 2.0
+    let tall: f64 = mob_tall(host, mi)
+    for si in 0u64..slots.len() {
+        let .Some(s) = sighted_player(slots, si) else { continue }
+        if slots[si].conn.game_mode == 1 || slots[si].conn.is_dead { continue }
+        if std.f64.abs(s.x - x) < half + 0.3 && std.f64.abs(s.z - z) < half + 0.3 && s.y < y + tall + 2.0 && s.y + 1.8 > y - 2.0 { return true }
+    }
+    for oi in 0u64..host.mobs.len() {
+        if oi == mi || mv.alive[oi] != mc_tick.MOB_LIVING || mv.no_ai[oi] & mc_tick.STILL_LIFELESS != 0u8 || !scares_puffer(mc_tick.mob_kind_name(mv.kind[oi])) { continue }
+        let wide: f64 = mob_width(mv.kind[oi]) * age_scale(host, oi) / 2.0 + half
+        if std.f64.abs(mv.x[oi] - x) < wide && std.f64.abs(mv.z[oi] - z) < wide && mv.y[oi] < y + tall + 2.0 && mv.y[oi] + mob_tall(host, oi) > y - 2.0 { return true }
+    }
+    false
+}
+
+/// The way a body moves, one of the four: the longer of its two ways.
+///
+/// @derived net/minecraft/world/entity/Entity.getMotionDirection
+/// @derived net/minecraft/core/Direction.fromYRot
+priv fn way_faced(yaw: f32) -> (i32, i32) {
+    match floor_f64_i32(yaw.to_f64() / 90.0 + 0.5) & 3 {
+        0 => (0, 1),
+        1 => (-1, 0),
+        2 => (0, -1),
+        _ => (1, 0),
+    }
+}
+
+/// Whether a dolphin has room to leap: water to swim in and air above it, all the way.
+///
+/// @derived net/minecraft/world/entity/ai/goal/DolphinJumpGoal.canUse
+priv fn leap_is_clear(host: WorldHost, mi: u64) -> bool {
+    let (dx, dz): (i32, i32) = way_faced(host.mobs.mobs.view_of().yaw[mi])
+    let p = feet_of(host, mi)
+    for k in [0i32, 1, 4, 5, 6, 7] {
+        let (x, z): (i32, i32) = (p.x + dx * k, p.z + dz * k)
+        let own: u32 = walk_block(host, x, p.y, z)
+        if fluid_of(own).kind != FLUID_WATER || walk_solid(own) { return false }
+        if !mc_world.is_air_state(walk_block(host, x, p.y + 1, z)) || !mc_world.is_air_state(walk_block(host, x, p.y + 2, z)) { return false }
+    }
+    true
+}
+
+/// Whether a goal of this file may begin; what it found on the way is kept in it.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.canUse
+priv fn sea_begins(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut g: Goal, mut dice: JavaRandom, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let wet: bool = wet_by(host, mi)
+    let name: str = mc_tick.mob_kind_name(mv.kind[mi])
+    match g.sort {
+        // @derived net/minecraft/world/entity/ai/goal/FollowFlockLeaderGoal.canUse
+        FLOCK => {
+            if m.sea.school > 1 { return false }
+            if is_follower(host, m.sea) { return true }
+            if g.left == 0 {
+                // @derived net/minecraft/world/entity/ai/goal/FollowFlockLeaderGoal.FollowFlockLeaderGoal
+                let own = JavaRandom.from_long(m.id.to_i64())
+                g.left = 1
+                g.next_try = ((200 + java_next_int(mut own, 200) % 20 + 1) / 2).to_i64()
+            }
+            if g.next_try > 0i64 { g.next_try -= 1i64; return false }
+            g.next_try = ((200 + java_next_int(mut dice, 200) % 20 + 1) / 2).to_i64()
+            joins_school(mut host, mut m, mi, name)
+            is_follower(host, m.sea)
+        },
+        // @derived net/minecraft/world/entity/animal/Squid$SquidRandomMovementGoal.canUse
+        SQUID_SWIM => true,
+        // @derived net/minecraft/world/entity/animal/Squid$SquidFleeGoal.canUse
+        SQUID_FLEE => {
+            let by: i32 = mv.hurt_by[mi]
+            wet && by != 0 && sighted_again(slots, host, by) is .Some(at) && far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 100.0
+        },
+        // @derived net/minecraft/world/entity/ai/goal/BreathAirGoal.canUse
+        BREATH_AIR => air_left(host, mi) < 140,
+        // @derived net/minecraft/world/entity/ai/goal/TryFindWaterGoal.canUse
+        FIND_WATER => mv.on_ground[mi] != 0u8 && fluid_of(get_block_or_air(host, feet_of(host, mi))).kind != FLUID_WATER,
+        // @derived net/minecraft/world/entity/ai/goal/FollowBoatGoal.canUse
+        FOLLOW_BOAT => {
+            if g.seen != 0 && seat_of(slots, g.seen) is .Some(si) && rows(slots[si].conn) { return true }
+            for bi in boats_near(host, mi, 5.0).view_of() { if rower_of(slots, host, bi) is .Some(si) && rows(slots[si].conn) { return true } }
+            false
+        },
+        // @derived net/minecraft/world/entity/monster/Drowned$DrownedTridentAttackGoal.canUse
+        TRIDENT => {
+            if m.target == 0 || sighted_again(slots, host, m.target).is_none() { return false }
+            g.seen = m.target
+            holds_trident(mut host, mi)
+        },
+        // @derived net/minecraft/world/entity/monster/Drowned$DrownedGoToBeachGoal.canUse
+        DROWNED_BEACH => looks_for_block(host, mut g, mut dice, mi) && !is_day(host) && wet && mv.y[mi] >= (SEA_LEVEL - 3).to_f64(),
+        // @derived net/minecraft/world/entity/monster/Drowned$DrownedSwimUpGoal.canUse
+        DROWNED_SWIM_UP => !is_day(host) && wet && mv.y[mi] < (SEA_LEVEL - 2).to_f64(),
+        // @derived net/minecraft/world/entity/monster/Drowned$DrownedGoToWaterGoal.canUse
+        DROWNED_WATER => {
+            if !is_day(host) || wet { return false }
+            let p = feet_of(host, mi)
+            for _ in 0i32..10i32 {
+                let x: i32 = p.x + java_next_int(mut dice, 20) - 10
+                let y: i32 = p.y + 2 - java_next_int(mut dice, 8)
+                let z: i32 = p.z + java_next_int(mut dice, 20) - 10
+                if !is_block(walk_block(host, x, y, z), "water") { continue }
+                m.stroll_to = [x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5]
+                return true
+            }
+            false
+        },
+        // @derived net/minecraft/world/entity/animal/Dolphin$DolphinSwimWithPlayerGoal.canUse
+        SWIM_PLAYER => {
+            let here = brain_feet(host, mi)
+            g.seen = 0
+            let least: f64 = 0.0
+            let with: u64 = 0u64
+            for si in 0u64..slots.len() {
+                let .Some(s) = sighted_player(slots, si) else { continue }
+                let far: f64 = far_apart(here, [s.x, s.y, s.z])
+                let reach: f64 = std.num.max(10.0 * s.plain, 2.0)
+                if far > reach * reach || g.seen != 0 && far >= least { continue }
+                g.seen = s.id
+                least = far
+                with = si
+            }
+            g.seen != 0 && is_swimming(host, slots[with].conn) && m.target != g.seen
+        },
+        // @derived net/minecraft/world/entity/monster/Guardian$GuardianAttackGoal.canUse
+        GUARDIAN_BEAM => m.target != 0 && sighted_again(slots, host, m.target).is_some(),
+        // @derived net/minecraft/world/entity/animal/Dolphin$DolphinSwimToTreasureGoal.canUse
+        DOLPHIN_TREASURE => has_tag(host, mi, "GotFish") && air_left(host, mi) >= 100,
+        // @derived net/minecraft/world/entity/animal/Dolphin$PlayWithItemsGoal.canUse
+        DOLPHIN_PLAY => g.cooldown <= mv.lived[mi].to_i32() && (toy_near(host, mi).is_some() || !mob_gear_in(mob_tags(host, mi), 0u64).is_empty()),
+        // @derived net/minecraft/world/entity/ai/goal/DolphinJumpGoal.canUse
+        DOLPHIN_JUMP => java_next_int(mut dice, 5) == 0 && leap_is_clear(host, mi),
+        // @derived net/minecraft/world/entity/animal/Turtle$TurtleLayEggGoal.canUse
+        TURTLE_EGG => has_tag(host, mi, "HasEgg") && near_middle(turtle_home(host, mi), brain_feet(host, mi), 9.0) && looks_for_block(host, mut g, mut dice, mi),
+        // @derived net/minecraft/world/entity/animal/Turtle$TurtleGoToWaterGoal.canUse
+        TURTLE_WATER => !wet && (mv.age[mi] < 0 || !m.sea.homing && !has_tag(host, mi, "HasEgg")) && looks_for_block(host, mut g, mut dice, mi),
+        // @derived net/minecraft/world/entity/animal/Turtle$TurtleGoHomeGoal.canUse
+        TURTLE_HOME => mv.age[mi] >= 0 && (has_tag(host, mi, "HasEgg") || java_next_int(mut dice, 350) == 0 && !near_middle(turtle_home(host, mi), brain_feet(host, mi), 64.0)),
+        // @derived net/minecraft/world/entity/animal/Turtle$TurtleTravelGoal.canUse
+        TURTLE_TRAVEL => !m.sea.homing && !has_tag(host, mi, "HasEgg") && wet,
+        // @derived net/minecraft/world/entity/animal/Pufferfish$PufferfishPuffGoal.canUse
+        PUFFER_PUFF => puffer_scared(slots, host, mi),
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.canUse
+priv fn looks_for_block(host: WorldHost, mut g: Goal, mut dice: JavaRandom, mi: u64) -> bool {
+    if g.next_try > 0i64 { g.next_try -= 1i64; return false }
+    g.next_try = looks_again_in(mut dice)
+    let .Some(at) = block_wanted(host, mi, g.sort) else { return false }
+    g.point = at
+    true
+}
+
+/// @derived net/minecraft/world/entity/monster/Drowned$DrownedTridentAttackGoal.canUse
+priv fn holds_trident(mut host: WorldHost, mi: u64) -> bool {
+    let hand = read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books)
+    !hand.is_empty() && hand.item_id == (item_id_1211("trident") ?? -1)
+}
+
+/// Looks for a school with room, or gathers those about into one of its own.
+///
+/// @derived net/minecraft/world/entity/ai/goal/FollowFlockLeaderGoal.canUse
+/// @derived net/minecraft/world/entity/animal/AbstractSchoolingFish.addFollowers
+/// @derived net/minecraft/world/entity/animal/AbstractSchoolingFish.startFollowing
+priv fn joins_school(mut host: WorldHost, mut m: Mind, mi: u64, name: str) {
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+    let (wide, tall): (f64, f64) = (mob_width(kind), mob_height(kind))
+    let room: i32 = school_room(name)
+    let near: Vec<u64> = []
+    for oi in 0u64..host.mobs.len() {
+        if mv.alive[oi] != mc_tick.MOB_LIVING || mv.kind[oi] != kind { continue }
+        if std.f64.abs(mv.x[oi] - x) >= wide + 8.0 || std.f64.abs(mv.z[oi] - z) >= wide + 8.0 || std.f64.abs(mv.y[oi] - y) >= tall + 8.0 { continue }
+        let sea: Sea = sea_of(host, oi)
+        if sea.school > 1 && sea.school < room || !is_follower(host, sea) { near.push(oi) }
+    }
+    let leader: u64 = mi
+    for oi in near.view_of() {
+        let sea: Sea = sea_of(host, oi)
+        if sea.school > 1 && sea.school < room { leader = oi; break }
+    }
+    let lead: Sea = if leader == mi { m.sea } else { sea_of(host, leader) }
+    let left: i32 = room - lead.school
+    let lead_id: i32 = host.mobs.mobs.view_of().id[leader]
+    for oi in near.view_of() {
+        let sea: Sea = if oi == mi { m.sea } else { sea_of(host, oi) }
+        if left <= 0 { break }
+        if is_follower(host, sea) { continue }
+        left -= 1
+        if oi == leader { continue }
+        sea.leader = lead_id
+        lead.school += 1
+        if oi == mi { keep_sea(mut host, mut m, mi, sea) } else { lends_sea(mut host, oi, sea) }
+    }
+    if leader == mi {
+        let own: Sea = m.sea
+        own.school = lead.school
+        keep_sea(mut host, mut m, mi, own)
+    } else { lends_sea(mut host, leader, lead) }
+}
+
+/// Changes what another one keeps, that does not think just now.
+priv fn lends_sea(mut host: WorldHost, oi: u64, sea: Sea) {
+    while host.mech.minds.len() <= oi { host.mech.minds.push(Mind {}) }
+    let mv = host.mobs.mobs.view_of()
+    if host.mech.minds[oi].id != mv.id[oi] { host.mech.minds[oi] = new_mind(mv.id[oi], mv.kind[oi], mv.yaw[oi], mv.x[oi], mv.z[oi]) }
+    host.mech.minds[oi].sea = sea
+}
+
+/// Leaves the school it follows.
+///
+/// @derived net/minecraft/world/entity/animal/AbstractSchoolingFish.stopFollowing
+priv fn leaves_school(mut host: WorldHost, mut m: Mind, mi: u64) {
+    if host.mobs.find_index_by_id(m.sea.leader) is .Some(li) {
+        let lead: Sea = sea_of(host, li)
+        lead.school -= 1
+        lends_sea(mut host, li, lead)
+    }
+    let sea: Sea = m.sea
+    sea.leader = 0
+    keep_sea(mut host, mut m, mi, sea)
+}
+
+/// Whether a goal of this file goes on.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.canContinueToUse
+priv fn sea_goes_on(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut g: Goal, mut dice: JavaRandom, mi: u64) -> bool {
+    let here = brain_feet(host, mi)
+    match g.sort {
+        // @derived net/minecraft/world/entity/ai/goal/FollowFlockLeaderGoal.canContinueToUse
+        FLOCK => is_follower(host, m.sea) && host.mobs.find_index_by_id(m.sea.leader) is .Some(li) && far_apart(here, brain_feet(host, li)) <= 121.0,
+        // @derived net/minecraft/world/entity/ai/goal/FollowBoatGoal.canContinueToUse
+        FOLLOW_BOAT => g.seen != 0 && seat_of(slots, g.seen) is .Some(si) && slots[si].conn.seated_on != 0 && rows(slots[si].conn),
+        // @derived net/minecraft/world/entity/ai/goal/RangedAttackGoal.canContinueToUse
+        TRIDENT => sea_begins(slots, mut host, mut m, mut g, mut dice, mi) || sighted_again(slots, host, g.seen).is_some() && !walk_done(m.walk),
+        // @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.canContinueToUse
+        DROWNED_BEACH => stays_by_block(host, g),
+        // @derived net/minecraft/world/entity/monster/Drowned$DrownedSwimUpGoal.canContinueToUse
+        DROWNED_SWIM_UP => sea_begins(slots, mut host, mut m, mut g, mut dice, mi) && !g.level,
+        // @derived net/minecraft/world/entity/monster/Drowned$DrownedGoToWaterGoal.canContinueToUse
+        DROWNED_WATER => !walk_done(m.walk),
+        // @derived net/minecraft/world/entity/animal/Dolphin$DolphinSwimWithPlayerGoal.canContinueToUse
+        SWIM_PLAYER => seat_of(slots, g.seen) is .Some(si) && is_swimming(host, slots[si].conn) && far_apart(here, [slots[si].conn.x, slots[si].conn.y, slots[si].conn.z]) < 256.0,
+        // @derived net/minecraft/world/entity/monster/Guardian$GuardianAttackGoal.canContinueToUse
+        GUARDIAN_BEAM => {
+            let elder: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "elder_guardian"
+            m.target != 0 && sighted_again(slots, host, m.target) is .Some(at) && (elder || far_apart(here, [at.x, at.y, at.z]) > 9.0)
+        },
+        // @derived net/minecraft/world/entity/animal/Dolphin$DolphinSwimToTreasureGoal.canContinueToUse
+        DOLPHIN_TREASURE => !by_treasure(host, mi) && !g.level && air_left(host, mi) >= 100,
+        // @derived net/minecraft/world/entity/ai/goal/DolphinJumpGoal.canContinueToUse
+        DOLPHIN_JUMP => {
+            let mv = host.mobs.mobs.view_of()
+            let (up, tilt): (f64, f32) = (mv.vy[mi], mv.pitch[mi])
+            (up * up >= 0.029999999329447746 || tilt == 0.0f32 || std.f32.abs(tilt) >= 10.0f32 || !wet_by(host, mi)) && mv.on_ground[mi] == 0u8
+        },
+        // @derived net/minecraft/world/entity/animal/Turtle$TurtleLayEggGoal.canContinueToUse
+        TURTLE_EGG => stays_by_block(host, g) && has_tag(host, mi, "HasEgg") && near_middle(turtle_home(host, mi), here, 9.0),
+        // @derived net/minecraft/world/entity/animal/Turtle$TurtleGoToWaterGoal.canContinueToUse
+        TURTLE_WATER => !wet_by(host, mi) && g.age <= 1200 && block_suits(host, g.sort, g.point),
+        // @derived net/minecraft/world/entity/animal/Turtle$TurtleGoHomeGoal.canContinueToUse
+        TURTLE_HOME => !near_middle(turtle_home(host, mi), here, 7.0) && !g.level && g.age <= 300,
+        // @derived net/minecraft/world/entity/animal/Turtle$TurtleTravelGoal.canContinueToUse
+        TURTLE_TRAVEL => !walk_done(m.walk) && !g.level && !m.sea.homing && host.mobs.mobs.view_of().in_love[mi] == 0u16 && !has_tag(host, mi, "HasEgg"),
+        _ => sea_begins(slots, mut host, mut m, mut g, mut dice, mi),
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.canContinueToUse
+priv fn stays_by_block(host: WorldHost, g: Goal) -> bool { g.age >= -g.left && g.age <= 1200 && block_suits(host, g.sort, g.point) }
+
+/// What a goal of this file does as it begins.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.start
+priv fn sea_starts(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut g: Goal, mut dice: JavaRandom, mi: u64) {
+    match g.sort {
+        FLOCK => g.age = 0,
+        SQUID_FLEE => g.age = 0,
+        BREATH_AIR => seeks_air(mut host, mut m, mi),
+        // @derived net/minecraft/world/entity/ai/goal/TryFindWaterGoal.start
+        FIND_WATER => {
+            let mv = host.mobs.mobs.view_of()
+            let (lx, ly, lz): (i32, i32, i32) = (floor_f64_i32(mv.x[mi] - 2.0), floor_f64_i32(mv.y[mi] - 2.0), floor_f64_i32(mv.z[mi] - 2.0))
+            let (hx, hy, hz): (i32, i32, i32) = (floor_f64_i32(mv.x[mi] + 2.0), floor_f64_i32(mv.y[mi]), floor_f64_i32(mv.z[mi] + 2.0))
+            for z in lz..=hz { for y in ly..=hy { for x in lx..=hx {
+                if fluid_of(walk_block(host, x, y, z)).kind != FLUID_WATER { continue }
+                m.walk.wanted = [x.to_f64(), y.to_f64(), z.to_f64()]
+                m.walk.pace = 1.0
+                if m.walk.op != MOVE_JUMPS { m.walk.op = MOVE_TO }
+                return
+            } } }
+        },
+        // @derived net/minecraft/world/entity/ai/goal/FollowBoatGoal.start
+        FOLLOW_BOAT => {
+            for bi in boats_near(host, mi, 5.0).view_of() { if rower_of(slots, host, bi) is .Some(si) { g.seen = slots[si].conn.entity_id; break } }
+            g.age = 0
+            g.level = false
+        },
+        // @derived net/minecraft/world/entity/monster/Drowned$DrownedTridentAttackGoal.start
+        TRIDENT => {
+            g.cooldown = -1
+            g.age = 0
+            show_attack(mut host, mi, mut m, true)
+            m.deeds.push(.Hand { used: true })
+        },
+        // @derived net/minecraft/world/entity/monster/Drowned$DrownedGoToBeachGoal.start
+        DROWNED_BEACH => {
+            seeks_land(mut host, mut m, mi, false)
+            drowned_changes_way(mut host, mut m, mi, false)
+            goes_to_block(mut host, mut m, mut g, mut dice, mi)
+        },
+        // @derived net/minecraft/world/entity/monster/Drowned$DrownedSwimUpGoal.start
+        DROWNED_SWIM_UP => {
+            seeks_land(mut host, mut m, mi, true)
+            g.level = false
+        },
+        // @derived net/minecraft/world/entity/monster/Drowned$DrownedGoToWaterGoal.start
+        DROWNED_WATER => {
+            let to = m.stroll_to
+            sets_off(mut host, mut m.walk, mi, to, 1.0)
+        },
+        // @derived net/minecraft/world/entity/animal/Dolphin$DolphinSwimWithPlayerGoal.start
+        SWIM_PLAYER => m.deeds.push(.Grace { player: g.seen }),
+        // @derived net/minecraft/world/entity/monster/Guardian$GuardianAttackGoal.start
+        GUARDIAN_BEAM => {
+            g.age = -10
+            walk_stop(mut m.walk)
+            if sighted_again(slots, host, m.target) is .Some(at) { look_at(mut m, at.x, at.y + at.eyes, at.z, 90.0f32, 90.0f32) }
+        },
+        // @derived net/minecraft/world/entity/animal/Dolphin$DolphinSwimToTreasureGoal.start
+        DOLPHIN_TREASURE => {
+            g.level = false
+            walk_stop(mut m.walk)
+            if sunken_near(host, feet_of(host, mi)) is .Some(at) {
+                for (key, v) in [("TreasurePosX", at.x), ("TreasurePosY", at.y), ("TreasurePosZ", at.z)] { set_mob_tag(mut host, mi, key, anvil.NbtTag.Int { v }) }
+                m.deeds.push(.Place { index: 16u8, at })
+                m.deeds.push(.Event { code: 38u8 })
+            } else { g.level = true }
+        },
+        // @derived net/minecraft/world/entity/animal/Dolphin$PlayWithItemsGoal.start
+        DOLPHIN_PLAY => {
+            if toy_near(host, mi) is .Some(to) {
+                let _ = walk_to(mut host, mut m.walk, mi, to, 1.2000000476837158)
+                m.deeds.push(.Sound { name: "entity.dolphin.play", volume: 1.0f32, pitch: 1.0f32 })
+            }
+            g.cooldown = 0
+        },
+        // @derived net/minecraft/world/entity/ai/goal/DolphinJumpGoal.start
+        DOLPHIN_JUMP => {
+            let (dx, dz): (i32, i32) = way_faced(host.mobs.mobs.view_of().yaw[mi])
+            let leap = host.mobs.mobs.view_of_mut()
+            leap.vx[mi] += dx.to_f64() * 0.6
+            leap.vy[mi] += 0.7
+            leap.vz[mi] += dz.to_f64() * 0.6
+            walk_stop(mut m.walk)
+        },
+        TURTLE_EGG | TURTLE_WATER => goes_to_block(mut host, mut m, mut g, mut dice, mi),
+        // @derived net/minecraft/world/entity/animal/Turtle$TurtleGoHomeGoal.start
+        TURTLE_HOME => {
+            let sea: Sea = m.sea
+            sea.homing = true
+            keep_sea(mut host, mut m, mi, sea)
+            m.deeds.push(.Flag { index: 21u8, on: true })
+            g.level = false
+            g.age = 0
+        },
+        // @derived net/minecraft/world/entity/animal/Turtle$TurtleTravelGoal.start
+        TURTLE_TRAVEL => {
+            let east: i32 = java_next_int(mut dice, 1025) - 512
+            let up: i32 = java_next_int(mut dice, 9) - 4
+            let south: i32 = java_next_int(mut dice, 1025) - 512
+            let here = brain_feet(host, mi)
+            if up.to_f64() + here[1u64] > (SEA_LEVEL - 1).to_f64() { up = 0 }
+            let at = mc_world.BlockPos { x: floor_f64_i32(east.to_f64() + here[0u64]), y: floor_f64_i32(up.to_f64() + here[1u64]), z: floor_f64_i32(south.to_f64() + here[2u64]) }
+            for (key, v) in [("TravelPosX", at.x), ("TravelPosY", at.y), ("TravelPosZ", at.z)] { set_mob_tag(mut host, mi, key, anvil.NbtTag.Int { v }) }
+            m.deeds.push(.Place { index: 20u8, at })
+            turtle_travels(mut host, mut m, mi, true)
+            g.level = false
+        },
+        // @derived net/minecraft/world/entity/animal/Pufferfish$PufferfishPuffGoal.start
+        PUFFER_PUFF => {
+            let sea: Sea = m.sea
+            sea.swells = 1
+            sea.calms = 0
+            keep_sea(mut host, mut m, mi, sea)
+        },
+        _ => {},
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Turtle.setTravelling
+priv fn turtle_travels(mut host: WorldHost, mut m: Mind, mi: u64, on: bool) {
+    let sea: Sea = m.sea
+    sea.travels = on
+    keep_sea(mut host, mut m, mi, sea)
+    m.deeds.push(.Flag { index: 22u8, on })
+}
+
+/// @derived net/minecraft/world/entity/monster/Drowned.setSearchingForLand
+priv fn seeks_land(mut host: WorldHost, mut m: Mind, mi: u64, on: bool) {
+    let sea: Sea = m.sea
+    sea.seeks_land = on
+    keep_sea(mut host, mut m, mi, sea)
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.start
+priv fn goes_to_block(mut host: WorldHost, mut m: Mind, mut g: Goal, mut dice: JavaRandom, mi: u64) {
+    sets_off_to_block(mut host, mut m, g, mi)
+    g.age = 0
+    let most: i32 = java_next_int(mut dice, 1200) + 1200
+    g.left = java_next_int(mut dice, most) + 1200
+}
+
+/// Up to the nearest place with air in it, or just up.
+///
+/// @derived net/minecraft/world/entity/ai/goal/BreathAirGoal.findAirPosition
+/// @derived net/minecraft/world/entity/ai/goal/BreathAirGoal.givesAir
+priv fn seeks_air(mut host: WorldHost, mut m: Mind, mi: u64) {
+    let (fx, fy, fz): (f64, f64, f64) = { let p = brain_feet(host, mi); (p[0u64], p[1u64], p[2u64]) }
+    let to: [i32; 3] = [floor_f64_i32(fx), floor_f64_i32(fy + 8.0), floor_f64_i32(fz)]
+    let met: bool = false
+    for z in floor_f64_i32(fz - 1.0)..=floor_f64_i32(fz + 1.0) {
+        for y in floor_f64_i32(fy)..=floor_f64_i32(fy + 8.0) {
+            for x in floor_f64_i32(fx - 1.0)..=floor_f64_i32(fx + 1.0) {
+                if met { continue }
+                let state: u32 = walk_block(host, x, y, z)
+                if (fluid_of(state).kind == 0u8 || is_block(state, "bubble_column")) && mc_rules.path_modes(mc_rules.vanilla_state(state)) & 1u8 != 0u8 {
+                    to = [x, y, z]
+                    met = true
+                }
+            }
+        }
+    }
+    sets_off(mut host, mut m.walk, mi, [to[0u64].to_f64(), (to[1u64] + 1).to_f64(), to[2u64].to_f64()], 1.0)
+}
+
+/// What a goal of this file leaves behind when it ends.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.stop
+priv fn sea_ends(mut host: WorldHost, mut m: Mind, mut g: Goal, mut dice: JavaRandom, mi: u64) {
+    match g.sort {
+        // @derived net/minecraft/world/entity/ai/goal/FollowFlockLeaderGoal.stop
+        FLOCK => leaves_school(mut host, mut m, mi),
+        FOLLOW_BOAT => g.seen = 0,
+        // @derived net/minecraft/world/entity/monster/Drowned$DrownedTridentAttackGoal.stop
+        TRIDENT => {
+            g.seen = 0
+            g.age = 0
+            g.cooldown = -1
+            show_attack(mut host, mi, mut m, false)
+            m.deeds.push(.Hand { used: false })
+        },
+        // @derived net/minecraft/world/entity/monster/Drowned$DrownedSwimUpGoal.stop
+        DROWNED_SWIM_UP => seeks_land(mut host, mut m, mi, false),
+        // @derived net/minecraft/world/entity/animal/Dolphin$DolphinSwimWithPlayerGoal.stop
+        SWIM_PLAYER => {
+            g.seen = 0
+            walk_stop(mut m.walk)
+        },
+        // @derived net/minecraft/world/entity/monster/Guardian$GuardianAttackGoal.stop
+        GUARDIAN_BEAM => {
+            m.guardian_target = 0
+            m.deeds.push(.Number { index: 17u8, value: 0 })
+            m.target = 0
+            for at in 0u64..m.goals.len() { if m.goals[at].sort == STROLL { m.goals[at].forced = true } }
+        },
+        // @derived net/minecraft/world/entity/animal/Dolphin$DolphinSwimToTreasureGoal.stop
+        DOLPHIN_TREASURE => if by_treasure(host, mi) || g.level {
+            set_mob_tag(mut host, mi, "GotFish", nbt_flag(false))
+            m.deeds.push(.Flag { index: 17u8, on: false })
+        },
+        // @derived net/minecraft/world/entity/animal/Dolphin$PlayWithItemsGoal.stop
+        DOLPHIN_PLAY => if !mob_gear_in(mob_tags(host, mi), 0u64).is_empty() {
+            drops_toy(mut m, mut dice)
+            g.cooldown = host.mobs.mobs.view_of().lived[mi].to_i32() + java_next_int(mut dice, 100)
+        },
+        // @derived net/minecraft/world/entity/ai/goal/DolphinJumpGoal.stop
+        DOLPHIN_JUMP => {
+            let level = host.mobs.mobs.view_of_mut()
+            level.pitch[mi] = 0.0f32
+        },
+        // @derived net/minecraft/world/entity/animal/Turtle$TurtleGoHomeGoal.stop
+        TURTLE_HOME => {
+            let sea: Sea = m.sea
+            sea.homing = false
+            keep_sea(mut host, mut m, mi, sea)
+            m.deeds.push(.Flag { index: 21u8, on: false })
+        },
+        TURTLE_TRAVEL => turtle_travels(mut host, mut m, mi, false),
+        // @derived net/minecraft/world/entity/animal/Pufferfish$PufferfishPuffGoal.stop
+        PUFFER_PUFF => {
+            let sea: Sea = m.sea
+            sea.swells = 0
+            keep_sea(mut host, mut m, mi, sea)
+        },
+        _ => {},
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Dolphin$PlayWithItemsGoal.drop
+priv fn drops_toy(mut m: Mind, mut dice: JavaRandom) {
+    let turn: f32 = next_float(mut dice) * (std.f64.PI.to_f32() * 2.0f32)
+    let push: f32 = 0.02f32 * next_float(mut dice)
+    m.deeds.push(.Drop { turn, push })
+}
+
+/// One tick of a goal of this file.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.tick
+priv fn sea_ticks(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut g: Goal, mi: u64) {
+    let here = brain_feet(host, mi)
+    let dice = mob_dice(host, mi)
+    match g.sort {
+        // @derived net/minecraft/world/entity/ai/goal/FollowFlockLeaderGoal.tick
+        // @derived net/minecraft/world/entity/animal/AbstractSchoolingFish.pathToLeader
+        FLOCK => {
+            g.age -= 1
+            if g.age <= 0 {
+                g.age = 5
+                if is_follower(host, m.sea) && host.mobs.find_index_by_id(m.sea.leader) is .Some(li) {
+                    let to = brain_feet(host, li)
+                    let _ = walk_to(mut host, mut m.walk, mi, to, 1.0)
+                }
+            }
+        },
+        // @derived net/minecraft/world/entity/animal/Squid$SquidRandomMovementGoal.tick
+        SQUID_SWIM => {
+            let sea: Sea = m.sea
+            if host.mobs.mobs.view_of().idle[mi] > 100u16 { sea.way = [0.0f32; 3] }
+            else if java_next_int(mut dice, 25) == 0 || !wet_by(host, mi) || sea.way == [0.0f32; 3] {
+                let angle: f32 = next_float(mut dice) * 6.2831855f32
+                let up: f32 = -0.1f32 + next_float(mut dice) * 0.2f32
+                sea.way = [game_cos(angle) * 0.2f32, up, game_sin(angle) * 0.2f32]
+            }
+            keep_sea(mut host, mut m, mi, sea)
+        },
+        SQUID_FLEE => squid_flees(slots, mut host, mut m, mut g, mi),
+        // @derived net/minecraft/world/entity/ai/goal/BreathAirGoal.tick
+        BREATH_AIR => {
+            seeks_air(mut host, mut m, mi)
+            sea_shoves(mut host, mut m.walk, mi, 0.02f32)
+        },
+        FOLLOW_BOAT => follows_boat(slots, mut host, mut m, mut g, mi),
+        // @derived net/minecraft/world/entity/ai/goal/RangedAttackGoal.tick
+        TRIDENT => if sighted_again(slots, host, g.seen) is .Some(at) {
+            let far: f64 = far_apart(here, [at.x, at.y, at.z])
+            let sees: bool = aim_sees(host, mi, m.eyes, at)
+            g.age = if sees { g.age + 1 } else { 0 }
+            if far <= 100.0 && g.age >= 5 { walk_stop(mut m.walk) } else { let _ = walk_to(mut host, mut m.walk, mi, [at.x, at.y, at.z], 1.0) }
+            look_at(mut m, at.x, at.y + at.eyes, at.z, 30.0f32, 30.0f32)
+            g.cooldown -= 1
+            if g.cooldown == 0 {
+                if sees {
+                    m.fire_at = at.id
+                    m.fire_power = std.num.clamp(std.f64.sqrt(far).to_f32() / 10.0f32, 0.1f32, 1.0f32)
+                    g.cooldown = 40
+                }
+            } else if g.cooldown < 0 { g.cooldown = 40 }
+        },
+        DROWNED_BEACH | TURTLE_WATER => nears_block(mut host, mut m, mut g, mi),
+        // @derived net/minecraft/world/entity/monster/Drowned$DrownedSwimUpGoal.tick
+        DROWNED_SWIM_UP => if here[1u64] < (SEA_LEVEL - 1).to_f64() && (walk_done(m.walk) || drowned_close(m.walk, here)) {
+            if place_on_way(mut host, mut dice, mi, [here[0u64], (SEA_LEVEL - 1).to_f64(), here[2u64]], 4, 8, QUARTER_TURN) is .Some(to) { sets_off(mut host, mut m.walk, mi, to, 1.0) }
+            else { g.level = true }
+        },
+        // @derived net/minecraft/world/entity/animal/Dolphin$DolphinSwimWithPlayerGoal.tick
+        SWIM_PLAYER => if seat_of(slots, g.seen) is .Some(si) && sighted_player(slots, si) is .Some(at) {
+            let (turn, tilt): (f32, f32) = (m.max_yaw + 20.0f32, m.max_pitch)
+            look_at(mut m, at.x, at.y + at.eyes, at.z, turn, tilt)
+            if far_apart(here, [at.x, at.y, at.z]) < 6.25 { walk_stop(mut m.walk) } else { let _ = walk_to(mut host, mut m.walk, mi, [at.x, at.y, at.z], 4.0) }
+            if is_swimming(host, slots[si].conn) && java_next_int(mut host.dice, 6) == 0 { m.deeds.push(.Grace { player: g.seen }) }
+        },
+        GUARDIAN_BEAM => guardian_beams(slots, mut host, mut m, mut g, mi),
+        DOLPHIN_TREASURE => seeks_treasure(mut host, mut m, mut g, mut dice, mi),
+        // @derived net/minecraft/world/entity/animal/Dolphin$PlayWithItemsGoal.tick
+        DOLPHIN_PLAY => if !mob_gear_in(mob_tags(host, mi), 0u64).is_empty() { drops_toy(mut m, mut dice) }
+            else if toy_near(host, mi) is .Some(to) { let _ = walk_to(mut host, mut m.walk, mi, to, 1.2000000476837158) },
+        // @derived net/minecraft/world/entity/ai/goal/DolphinJumpGoal.tick
+        DOLPHIN_JUMP => {
+            if !g.level && fluid_of(get_block_or_air(host, feet_of(host, mi))).kind == FLUID_WATER {
+                g.level = true
+                m.deeds.push(.Sound { name: "entity.dolphin.jump", volume: 1.0f32, pitch: 1.0f32 })
+            }
+            let mv = host.mobs.mobs.view_of_mut()
+            let (vx, vy, vz): (f64, f64, f64) = (mv.vx[mi], mv.vy[mi], mv.vz[mi])
+            if vy * vy < 0.029999999329447746 && mv.pitch[mi] != 0.0f32 {
+                mv.pitch[mi] = mv.pitch[mi] + 0.2f32 * wrap_degrees(0.0f32 - mv.pitch[mi])
+            } else if std.f64.sqrt(vx * vx + vy * vy + vz * vz) > 9.999999747378752e-6 {
+                mv.pitch[mi] = (std.f64.atan2(0.0 - vy, std.f64.sqrt(vx * vx + vz * vz)) * 180.0 / 3.1415927410125732).to_f32()
+            }
+        },
+        TURTLE_EGG => turtle_lays(mut host, mut m, mut g, mut dice, mi),
+        // @derived net/minecraft/world/entity/animal/Turtle$TurtleGoHomeGoal.tick
+        TURTLE_HOME => {
+            let home = turtle_home(host, mi)
+            let close: bool = near_middle(home, here, 16.0)
+            if close { g.age += 1 }
+            if walk_done(m.walk) {
+                let to: [f64; 3] = [home.x.to_f64() + 0.5, home.y.to_f64(), home.z.to_f64() + 0.5]
+                let next = place_on_way(mut host, mut dice, mi, to, 16, 3, TENTH_TURN)
+                if next.is_none() { next = place_on_way(mut host, mut dice, mi, to, 8, 7, QUARTER_TURN) }
+                if next is .Some(p) && !close && !is_block(walk_block(host, floor_f64_i32(p[0u64]), floor_f64_i32(p[1u64]), floor_f64_i32(p[2u64])), "water") {
+                    next = place_on_way(mut host, mut dice, mi, to, 16, 5, QUARTER_TURN)
+                }
+                if next is .Some(p) { sets_off(mut host, mut m.walk, mi, p, 1.0) } else { g.level = true }
+            }
+        },
+        // @derived net/minecraft/world/entity/animal/Turtle$TurtleTravelGoal.tick
+        TURTLE_TRAVEL => if walk_done(m.walk) {
+            let far = tagged_place(mob_tags(host, mi), "TravelPos")
+            let to: [f64; 3] = [far.x.to_f64() + 0.5, far.y.to_f64(), far.z.to_f64() + 0.5]
+            let next = place_on_way(mut host, mut dice, mi, to, 16, 3, TENTH_TURN)
+            if next.is_none() { next = place_on_way(mut host, mut dice, mi, to, 8, 7, QUARTER_TURN) }
+            if next is .Some(p) && ground_about(host, floor_f64_i32(p[0u64]), floor_f64_i32(p[2u64]), 34) { sets_off(mut host, mut m.walk, mi, p, 1.0) } else { g.level = true }
+        },
+        _ => {},
+    }
+    keep_dice(mut host, mi, dice)
+}
+
+/// @derived net/minecraft/world/level/LevelReader.hasChunksAt
+priv fn ground_about(host: WorldHost, x: i32, z: i32, reach: i32) -> bool {
+    for cx in mc_world.floor_div_16(x - reach)..=mc_world.floor_div_16(x + reach) {
+        for cz in mc_world.floor_div_16(z - reach)..=mc_world.floor_div_16(z + reach) {
+            if host.chunk_index.lookup(mc_world.ChunkPos { x: cx, z: cz }).is_none() { return false }
+        }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/entity/monster/Drowned.closeToNextPos
+priv fn drowned_close(w: Walk, here: [f64; 3]) -> bool {
+    !w.path.is_empty() && far_apart(here, [w.target[0u64].to_f64(), w.target[1u64].to_f64(), w.target[2u64].to_f64()]) < 4.0
+}
+
+/// One tick on the way to a block.
+///
+/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.tick
+/// @derived net/minecraft/world/entity/animal/Turtle$TurtleGoToWaterGoal.shouldRecalculatePath
+priv fn nears_block(mut host: WorldHost, mut m: Mind, mut g: Goal, mi: u64) {
+    let top = mc_world.BlockPos { x: g.point.x, y: g.point.y + 1, z: g.point.z }
+    g.level = near_middle(top, brain_feet(host, mi), 1.0)
+    if g.level { g.age -= 1; return }
+    g.age += 1
+    if g.age % (if g.sort == TURTLE_WATER { 160 } else { 40 }) == 0 { sets_off_to_block(mut host, mut m, g, mi) }
+}
+
+/// A turtle by the sand it chose: it digs for a while, and there are eggs.
+///
+/// @derived net/minecraft/world/entity/animal/Turtle$TurtleLayEggGoal.tick
+priv fn turtle_lays(mut host: WorldHost, mut m: Mind, mut g: Goal, mut dice: JavaRandom, mi: u64) {
+    nears_block(mut host, mut m, mut g, mi)
+    if wet_by(host, mi) || !g.level { return }
+    let sea: Sea = m.sea
+    if sea.laid_for < 1 {
+        if !sea.lays { m.deeds.push(.Flag { index: 19u8, on: true }) }
+        sea.lays = true
+        sea.laid_for = 1
+    } else if sea.laid_for > 200 {
+        let pitch: f32 = 0.9f32 + next_float(mut host.dice) * 0.2f32
+        let eggs: i32 = java_next_int(mut dice, 4) + 1
+        m.deeds.push(.Egg { on: g.point, eggs, pitch })
+        set_mob_tag(mut host, mi, "HasEgg", nbt_flag(false))
+        m.deeds.push(.Flag { index: 18u8, on: false })
+        m.deeds.push(.Flag { index: 19u8, on: false })
+        sea.lays = false
+        sea.laid_for = 0
+        let loving = host.mobs.mobs.view_of_mut()
+        loving.in_love[mi] = 600u16
+    }
+    if sea.lays { sea.laid_for += 1 }
+    keep_sea(mut host, mut m, mi, sea)
+}
+
+/// @derived net/minecraft/world/entity/animal/Squid$SquidFleeGoal.tick
+priv fn squid_flees(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut g: Goal, mi: u64) {
+    g.age += 1
+    let by: i32 = host.mobs.mobs.view_of().hurt_by[mi]
+    let .Some(from) = sighted_again(slots, host, by) else { return }
+    let here = brain_feet(host, mi)
+    let way: [f64; 3] = [here[0u64] - from.x, here[1u64] - from.y, here[2u64] - from.z]
+    let ahead: u32 = walk_block(host, floor_f64_i32(here[0u64] + way[0u64]), floor_f64_i32(here[1u64] + way[1u64]), floor_f64_i32(here[2u64] + way[2u64]))
+    let air: bool = mc_world.is_air_state(ahead)
+    if fluid_of(ahead).kind != FLUID_WATER && !air { return }
+    let long: f64 = std.f64.sqrt(way[0u64] * way[0u64] + way[1u64] * way[1u64] + way[2u64] * way[2u64])
+    if long > 0.0 {
+        let fast: f64 = if long > 5.0 { 3.0 - (long - 5.0) / 5.0 } else { 3.0 }
+        if fast > 0.0 { way = [way[0u64] * fast, way[1u64] * fast, way[2u64] * fast] }
+    }
+    if air { way[1u64] = 0.0 }
+    let sea: Sea = m.sea
+    sea.way = [way[0u64].to_f32() / 20.0f32, way[1u64].to_f32() / 20.0f32, way[2u64].to_f32() / 20.0f32]
+    keep_sea(mut host, mut m, mi, sea)
+}
+
+/// Swims after a boat, and once it is there ahead of it.
+///
+/// @derived net/minecraft/world/entity/ai/goal/FollowBoatGoal.tick
+priv fn follows_boat(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut g: Goal, mi: u64) {
+    let .Some(si) = seat_of(slots, g.seen) else { return }
+    let conn = slots[si].conn
+    let grip: f32 = if g.level { if rows(conn) { 0.01f32 } else { 0.0f32 } } else { 0.015f32 }
+    sea_shoves(mut host, mut m.walk, mi, grip)
+    g.age -= 1
+    if g.age > 0 { return }
+    g.age = 5
+    let here = brain_feet(host, mi)
+    let far: f64 = std.f64.sqrt(far_apart(here, [conn.x, conn.y, conn.z]))
+    let (bx, by, bz): (i32, i32, i32) = (floor_f64_i32(conn.x), floor_f64_i32(conn.y), floor_f64_i32(conn.z))
+    let (dx, dz): (i32, i32) = way_faced(conn.yaw)
+    let ahead: i32 = if g.level { 10 } else { -1 }
+    sets_off(mut host, mut m.walk, mi, [(bx + dx * ahead).to_f64(), (by - 1).to_f64(), (bz + dz * ahead).to_f64()], 1.0)
+    if !g.level && far < 4.0 || g.level && far > 12.0 {
+        g.age = 0
+        g.level = !g.level
+    }
+}
+
+/// One tick of a guardian with its eye on someone: it stares, its beam grows, and then it strikes.
+///
+/// @derived net/minecraft/world/entity/monster/Guardian$GuardianAttackGoal.tick
+/// @derived net/minecraft/world/entity/monster/Guardian.getAttackDuration
+/// @derived net/minecraft/world/entity/monster/ElderGuardian.getAttackDuration
+priv fn guardian_beams(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut g: Goal, mi: u64) {
+    let .Some(at) = sighted_again(slots, host, m.target) else { return }
+    walk_stop(mut m.walk)
+    look_at(mut m, at.x, at.y + at.eyes, at.z, 90.0f32, 90.0f32)
+    if !aim_sees(host, mi, m.eyes, at) { m.target = 0; return }
+    let elder: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "elder_guardian"
+    g.age += 1
+    if g.age == 0 {
+        m.guardian_target = at.id
+        m.deeds.push(.Number { index: 17u8, value: at.id })
+        if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_SILENT == 0u8 { m.deeds.push(.Event { code: 21u8 }) }
+    } else if g.age >= (if elder { 60 } else { 80 }) {
+        m.deeds.push(.Beam { at: at.id, harm: 1.0f32 + (if host.rules.difficulty == DIFFICULTY_HARD { 2.0f32 } else { 0.0f32 }) + (if elder { 2.0f32 } else { 0.0f32 }) })
+        m.target = 0
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Dolphin$DolphinSwimToTreasureGoal.tick
+/// @derived net/minecraft/world/entity/animal/Dolphin.closeToNextPos
+priv fn seeks_treasure(mut host: WorldHost, mut m: Mind, mut g: Goal, mut dice: JavaRandom, mi: u64) {
+    let here = brain_feet(host, mi)
+    let near: bool = m.walk.sought && near_middle(mc_world.BlockPos { x: m.walk.target[0u64], y: m.walk.target[1u64], z: m.walk.target[2u64] }, here, 12.0)
+    if !near && !walk_done(m.walk) { return }
+    let at = treasure_of(host, mi)
+    let to: [f64; 3] = [at.x.to_f64() + 0.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5]
+    let next = place_on_way(mut host, mut dice, mi, to, 16, 1, EIGHTH_TURN)
+    if next.is_none() { next = place_on_way(mut host, mut dice, mi, to, 8, 4, QUARTER_TURN) }
+    if next is .Some(p) {
+        let state: u32 = walk_block(host, floor_f64_i32(p[0u64]), floor_f64_i32(p[1u64]), floor_f64_i32(p[2u64]))
+        if fluid_of(state).kind != FLUID_WATER || mc_rules.path_modes(mc_rules.vanilla_state(state)) & 2u8 == 0u8 { next = place_on_way(mut host, mut dice, mi, to, 8, 5, QUARTER_TURN) }
+    }
+    let .Some(p) = next else { g.level = true; return }
+    let (turn, tilt): (f32, f32) = (m.max_yaw + 20.0f32, m.max_pitch)
+    look_at(mut m, p[0u64], p[1u64], p[2u64], turn, tilt)
+    sets_off(mut host, mut m.walk, mi, p, 1.2999999523162842)
+    if java_next_int(mut host.dice, 40) == 0 { m.deeds.push(.Event { code: 38u8 }) }
+}
+
+/// Does what the goals of the mob in slot `mi` left to be done among the players.
+priv fn do_sea_deeds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if host.mech.minds[mi].deeds.is_empty() { return }
+    let deeds: Vec<SeaDeed> = std.mem.replace(mut host.mech.minds[mi].deeds, [])
+    let (eid, kind, silent): (i32, u8, bool) = { let mv = host.mobs.mobs.view_of(); (mv.id[mi], mv.kind[mi], mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8) }
+    for deed in deeds.view_of() {
+        let here = brain_feet(host, mi)
+        match deed {
+            .Event { code } => send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(eid, code).view_of()),
+            .Sound { name, volume, pitch } => if !silent { play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), here[0u64], here[1u64], here[2u64], volume, pitch, 0) },
+            .Flag { index, on } => show_animal(mut slots, host, mi, index, 8, if on { 1u8 } else { 0u8 }),
+            .Number { index, value } => tell_number(mut slots, host, mi, index, value),
+            .Place { index, at } => tell_place(mut slots, host, mi, index, at),
+            // @derived net/minecraft/world/entity/LivingEntity.startUsingItem
+            // @derived net/minecraft/world/entity/LivingEntity.stopUsingItem
+            .Hand { used } => show_animal(mut slots, host, mi, 8u8, 0, if used { 1u8 } else { 0u8 }),
+            .Egg { on, eggs, pitch } => {
+                let feet = feet_of(host, mi)
+                play_named(mut slots, DIM_OVERWORLD, "entity.turtle.lay_egg", SOURCE_BLOCKS, feet.x.to_f64() + 0.5, feet.y.to_f64() + 0.5, feet.z.to_f64() + 0.5, 0.3f32, pitch, 0)
+                if mc_world.block_default_state("minecraft:turtle_egg") is .Some(egg) { let _ = put_state(mut host, step(on, UP), shape_with(egg, "eggs", "$eggs"), 3u32) }
+            },
+            .Breeds { with } => turtle_bears(mut slots, mut host, mi, with),
+            .Grace { player } => if slot_of(slots, player) is .Some(si) { apply_effect(mut slots, si, ActiveEffect { id: EFFECT_DOLPHINS_GRACE, amplifier: 0, ticks: 100 }) },
+            .Beam { at, harm } => beam_strikes(mut slots, mut host, mi, at, harm),
+            .Weary => elder_wearies(mut slots, mut host, mi, silent),
+            .Drop { turn, push } => drop_toy(mut slots, mut host, mi, turn, push),
+        }
+        if host.mobs.mobs.view_of().id[mi] != eid { return }
+    }
+}
+
+/// @derived net/minecraft/world/effect/MobEffects.DOLPHINS_GRACE
+priv const EFFECT_DOLPHINS_GRACE: i32 = 29
+/// @derived net/minecraft/world/effect/MobEffects.DIG_SLOWDOWN
+priv const EFFECT_WEARY: i32 = 3
+
+/// @derived net/minecraft/network/syncher/EntityDataSerializers.BLOCK_POS
+priv fn tell_place(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, index: u8, at: mc_world.BlockPos) {
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    write_varint(mut out, host.mobs.mobs.view_of().id[mi])
+    say_place(mut out, index, at)
+    out.push_byte(0xffu8)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
+/// A place in an entity's data, unless it is the one clients take for granted.
+priv fn say_place(mut out: std.bytes.Bytes, index: u8, at: mc_world.BlockPos) {
+    out.push_byte(index)
+    write_varint(mut out, 10)
+    out.push_u64_be(pack_block_pos_1211(at.x, at.y, at.z))
+}
+
+/// What one that lives in water looks like to someone who has just come near, besides what its tags say.
+///
+/// @derived net/minecraft/world/entity/animal/Turtle.defineSynchedData
+/// @derived net/minecraft/world/entity/animal/Dolphin.defineSynchedData
+/// @derived net/minecraft/world/entity/monster/Guardian.defineSynchedData
+priv fn say_sea_looks(mut out: std.bytes.Bytes, host: WorldHost, mi: u64, name: str) {
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { return }
+    let sea: Sea = host.mech.minds[mi].sea
+    match name {
+        "turtle" => {
+            if sea.lays { say_yes(mut out, 19u8) }
+            if sea.homing { say_yes(mut out, 21u8) }
+            if sea.travels {
+                say_place(mut out, 20u8, tagged_place(mob_tags(host, mi), "TravelPos"))
+                say_yes(mut out, 22u8)
+            }
+        },
+        "guardian" | "elder_guardian" => {
+            if host.mech.minds[mi].guardian_moving { say_yes(mut out, 16u8) }
+            say_int(mut out, 17u8, host.mech.minds[mi].guardian_target, 0)
+        },
+        _ => {},
+    }
+}
+
+/// Two turtles in love: one of them carries the eggs from now on.
+///
+/// @derived net/minecraft/world/entity/animal/Turtle$TurtleBreedGoal.breed
+priv fn turtle_bears(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, with: i32) {
+    let .Some(pi) = host.mobs.find_index_by_id(with) else { return }
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let feeders: [i32; 2] = [mv.fed_by[mi], mv.fed_by[pi]]
+    for who in feeders {
+        if slot_of(slots, who) is .Some(si) {
+            let (parent, partner) = (see_mob(mut host, mi), see_mob(mut host, pi))
+            count(mut slots[si].conn, "animals_bred", 1)
+            did(mut slots[si].conn, Feat { trigger: "bred_animals", who: [("parent", [move parent]), ("partner", [move partner])] })
+            break
+        }
+    }
+    set_mob_tag(mut host, mi, "HasEgg", nbt_flag(true))
+    show_animal(mut slots, host, mi, 18u8, 8, 1u8)
+    let rest = host.mobs.mobs.view_of_mut()
+    for i in [mi, pi] {
+        rest.age[i] = PARENT_AGE
+        rest.in_love[i] = 0u16
+        rest.courting[i] = 0u8
+    }
+    if !host.rules.is_on("doMobLoot") { return }
+    let points: i32 = mob_roll(mut host, mi, 7) + 1
+    drop_orb(mut host.mech, mut host.mobs.next_entity_id, DIM_OVERWORLD, x, y, z, points)
+}
+
+/// The beam burns out: its own harm, and a blow with it.
+///
+/// @derived net/minecraft/world/entity/monster/Guardian$GuardianAttackGoal.tick
+/// @derived net/minecraft/world/damagesource/DamageSources.indirectMagic
+priv fn beam_strikes(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, at: i32, harm: f32) {
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    if slot_of(slots, at) is .Some(si) {
+        let _ = apply_damage_to_player(mut slots, si, scaled_damage(host.rules.difficulty, harm), DAMAGE_TYPE_INDIRECT_MAGIC, eid, "was killed by magic")
+        strike_player(mut slots, mut host, mi, si)
+        return
+    }
+    let .Some(ti) = host.mobs.find_index_by_id(at) else { return }
+    let mv = host.mobs.mobs.view_of()
+    let (kx, kz): (f64, f64) = knock_from(mut host.chance, mv.x[mi] - mv.x[ti], mv.z[mi] - mv.z[ti])
+    let _ = strike_mob(mut slots, mut host, ti, MobHit { target_eid: at, dmg: harm, kb_x: kx, kb_y: HIT_LIFT, kb_z: kz, source: DAMAGE_TYPE_INDIRECT_MAGIC, cause_eid: eid, direct_eid: eid }, .None, true)
+    if host.mobs.find_index_by_id(at) is .Some(now) { let _ = mob_hurts(mut slots, mut host, mi, now) }
+}
+
+/// An elder guardian makes everyone near slow to dig, and shows itself to them.
+///
+/// @derived net/minecraft/world/entity/monster/ElderGuardian.customServerAiStep
+/// @derived net/minecraft/world/effect/MobEffectUtil.addEffectToPlayersAround
+priv fn elder_wearies(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, silent: bool) {
+    let here = brain_feet(host, mi)
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != DIM_OVERWORLD || slots[si].conn.game_mode == 1 || slots[si].conn.game_mode == 3 { continue }
+        if far_apart(here, [slots[si].conn.x, slots[si].conn.y, slots[si].conn.z]) >= 2500.0 { continue }
+        let fresh: bool = for e in slots[si].conn.effects.view_of() { if e.id == EFFECT_WEARY && e.amplifier >= 2 && (e.ticks < 0 || e.ticks > 1199) { break false } } else { true }
+        if !fresh { continue }
+        apply_effect(mut slots, si, ActiveEffect { id: EFFECT_WEARY, amplifier: 2, ticks: 6000 })
+        send_packet(mut slots[si].conn, S2C_GAME_EVENT, encode_game_event(10u8, if silent { 0.0f32 } else { 1.0f32 }).view_of())
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Dolphin$PlayWithItemsGoal.drop
+priv fn drop_toy(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, turn: f32, push: f32) {
+    let toy = read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books)
+    if toy.is_empty() { return }
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi] + mob_eyes(host, mi) - 0.30000001192092896, mv.z[mi])
+    let (yaw, pitch): (f32, f32) = (mv.yaw[mi] * 0.017453292f32, mv.pitch[mi] * 0.017453292f32)
+    let words = mob_uuid_words(host, mv.id[mi])
+    let _ = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, toy, x, y, z)
+    let di = host.drops.items.len() - 1u64
+    host.drops.items[di].thrower = [words[0u64], words[1u64], words[2u64], words[3u64]]
+    host.drops.items[di].pickup_delay = 40u16
+    host.drops.items[di].vx = (0.3f32 * (0.0f32 - game_sin(yaw)) * game_cos(pitch) + game_cos(turn) * push).to_f64()
+    host.drops.items[di].vy = (0.3f32 * game_sin(pitch) * 1.5f32).to_f64()
+    host.drops.items[di].vz = (0.3f32 * game_cos(yaw) * game_cos(pitch) + game_sin(turn) * push).to_f64()
+    broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
+    let tags = mob_tags(host, mi)
+    set_gear(mut tags, 0u64, anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() })
+    be_as_tagged(mut host, mi, move tags)
+}
+
+/// What some of them see to before anything else in a tick: a puffer fish swells and shrinks, a school that is gone breaks up.
+///
+/// @derived net/minecraft/world/entity/animal/Pufferfish.tick
+priv fn puffer_breathes(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mc_tick.mob_kind_name(mv.kind[mi]) != "pufferfish" || mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
+    let sea: Sea = sea_of(host, mi)
+    let was: i64 = pd_int(mob_tags(host, mi), "PuffState") ?? 0i64
+    let now: i64 = was
+    if sea.swells > 0 {
+        if was == 0i64 { now = 1i64 } else if sea.swells > 40 && was == 1i64 { now = 2i64 }
+        sea.swells += 1
+    } else if was != 0i64 {
+        if sea.calms > 60 && was == 2i64 { now = 1i64 } else if sea.calms > 100 && was == 1i64 { now = 0i64 }
+        sea.calms += 1
+    } else { return }
+    lends_sea(mut host, mi, sea)
+    if now == was { return }
+    mob_says(mut slots, mut host, mi, if now > was { "entity.puffer_fish.blow_up" } else { "entity.puffer_fish.blow_out" })
+    puffer_shows(mut slots, mut host, mi, now.to_i32())
+}
+
+/// @derived net/minecraft/world/entity/animal/Pufferfish.setPuffState
+priv fn puffer_shows(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, puffed: i32) {
+    let was: f64 = age_scale(host, mi)
+    set_mob_tag(mut host, mi, "PuffState", anvil.NbtTag.Int { v: puffed })
+    let (eid, kind): (i32, u8) = { let mv = host.mobs.mobs.view_of(); (mv.id[mi], mv.kind[mi]) }
+    host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
+    tell_number(mut slots, host, mi, 17u8, puffed)
+    body_grows(mut host, mi, was)
+}
+
+/// One that has just grown from `was` times its full size moves to where there is room for it, if it is not to stick in a wall.
+///
+/// @derived net/minecraft/world/entity/Entity.fudgePositionAfterSizeChange
+/// @derived net/minecraft/world/entity/Entity.refreshDimensions
+priv fn body_grows(mut host: WorldHost, mi: u64, was: f64) {
+    let now: f64 = age_scale(host, mi)
+    let mv = host.mobs.mobs.view_of()
+    let (wide, tall): (f64, f64) = (mob_width(mv.kind[mi]), mob_height(mv.kind[mi]))
+    let sampled: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].sampled
+    if now <= was || !sampled || wide * now > 4.0 || tall * now > 4.0 { return }
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let middle: [f64; 3] = [x, y + tall * was / 2.0, z]
+    let spare: [f64; 3] = [wide * (now - was) + 1.0e-6, tall * (now - was) + 1.0e-6, wide * (now - was) + 1.0e-6]
+    let to: [f64; 3] = [x, y, z]
+    if clear_middle(host, middle, spare, [wide * now, tall * now, wide * now]) is .Some(at) { to = [at[0u64], at[1u64] - tall * now / 2.0, at[2u64]] }
+    else if clear_middle(host, middle, [spare[0u64], 1.0e-6, spare[2u64]], [wide * now, tall * was, wide * now]) is .Some(at) { to = [at[0u64], at[1u64] - tall * was / 2.0 + 1.0e-6, at[2u64]] }
+    let set = host.mobs.mobs.view_of_mut()
+    set.x[mi] = to[0u64]
+    set.y[mi] = to[1u64]
+    set.z[mi] = to[2u64]
+}
+
+/// The place nearest to `middle`, at most half of `spare` from it, where the middle of a body `size` big clears every block.
+///
+/// @derived net/minecraft/world/level/CollisionGetter.findFreePosition
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.closestPointTo
+priv fn clear_middle(host: WorldHost, middle: [f64; 3], spare: [f64; 3], size: [f64; 3]) -> Option<[f64; 3]> {
+    let lo: [f64; 3] = [middle[0u64] - spare[0u64] / 2.0, middle[1u64] - spare[1u64] / 2.0, middle[2u64] - spare[2u64] / 2.0]
+    let hi: [f64; 3] = [middle[0u64] + spare[0u64] / 2.0, middle[1u64] + spare[1u64] / 2.0, middle[2u64] + spare[2u64] / 2.0]
+    let area = Box { lo: [lo[0u64] - size[0u64], lo[1u64] - size[1u64], lo[2u64] - size[2u64]], hi: [hi[0u64] + size[0u64], hi[1u64] + size[1u64], hi[2u64] + size[2u64]] }
+    // No middle may come nearer to a block than half the body.
+    let shut: Vec<Box> = []
+    for b in solids_in(host, DIM_OVERWORLD, area).view_of() {
+        shut.push(Box {
+            lo: [b.lo[0u64] - size[0u64] / 2.0, b.lo[1u64] - size[1u64] / 2.0, b.lo[2u64] - size[2u64] / 2.0],
+            hi: [b.hi[0u64] + size[0u64] / 2.0, b.hi[1u64] + size[1u64] / 2.0, b.hi[2u64] + size[2u64] / 2.0],
+        })
+    }
+    let cuts: Vec<Vec<f64>> = []
+    for axis in 0u64..3u64 {
+        let along: Vec<f64> = [lo[axis], hi[axis]]
+        for b in shut.view_of() { for edge in [b.lo[axis], b.hi[axis]] { if edge > lo[axis] && edge < hi[axis] { along.push(edge) } } }
+        along.sort()
+        cuts.push(move along)
+    }
+    let best: Option<[f64; 3]> = .None
+    let least: f64 = 0.0
+    for i in 1u64..cuts[0u64].len() { for j in 1u64..cuts[1u64].len() { for k in 1u64..cuts[2u64].len() {
+        let (a, b): ([f64; 3], [f64; 3]) = ([cuts[0u64][i - 1u64], cuts[1u64][j - 1u64], cuts[2u64][k - 1u64]], [cuts[0u64][i], cuts[1u64][j], cuts[2u64][k]])
+        let c: [f64; 3] = [(a[0u64] + b[0u64]) / 2.0, (a[1u64] + b[1u64]) / 2.0, (a[2u64] + b[2u64]) / 2.0]
+        let clear: bool = for s in shut.view_of() {
+            if c[0u64] > s.lo[0u64] && c[0u64] < s.hi[0u64] && c[1u64] > s.lo[1u64] && c[1u64] < s.hi[1u64] && c[2u64] > s.lo[2u64] && c[2u64] < s.hi[2u64] { break false }
+        } else { true }
+        if !clear { continue }
+        let at: [f64; 3] = [std.num.clamp(middle[0u64], a[0u64], b[0u64]), std.num.clamp(middle[1u64], a[1u64], b[1u64]), std.num.clamp(middle[2u64], a[2u64], b[2u64])]
+        let far: f64 = far_apart(middle, at)
+        if best.is_none() || far < least { best = .Some(at); least = far }
+    } } }
+    best
+}
+
+/// A dolphin takes the one thing it swims into in its mouth.
+///
+/// @derived net/minecraft/world/entity/Mob.aiStep
+/// @derived net/minecraft/world/entity/animal/Dolphin.pickUpItem
+priv fn dolphin_takes(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if host.drops.items.is_empty() || mv.alive[mi] != mc_tick.MOB_LIVING || !host.rules.is_on("mobGriefing") { return }
+    let tags = mob_tags(host, mi)
+    if (pd_int(tags, "CanPickUpLoot") ?? 1i64) == 0i64 || !read_slot(mob_gear_in(tags, 0u64), mut host.books).is_empty() { return }
+    let (x, y, z, eid): (f64, f64, f64, i32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.id[mi])
+    let half: f64 = mob_width(mv.kind[mi]) * age_scale(host, mi) / 2.0 + 1.125
+    let tall: f64 = mob_tall(host, mi)
+    for di in 0u64..host.drops.items.len() {
+        let d = host.drops.items[di]
+        if d.dimension != DIM_OVERWORLD || d.pickup_delay > 0u16 || d.count <= 0 { continue }
+        if std.f64.abs(d.x - x) >= half || std.f64.abs(d.z - z) >= half || d.y >= y + tall || d.y + 0.25 <= y { continue }
+        let stack = dropped_stack(d)
+        if player_with_uuid(slots, d.thrower) is .Some(si) {
+            did(mut slots[si].conn, Feat { trigger: "thrown_item_picked_up_by_entity", item: held_item(stack, host.books), who: [("entity", [see_mob(mut host, mi)])] })
+        }
+        set_gear(mut tags, 0u64, stack_tag(stack, host.books))
+        set_gear_drops(mut tags, 0u64, 2.0f32)
+        host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+        let out = std.bytes.Bytes.with_capacity(12u64)
+        write_varint(mut out, d.entity_id)
+        write_varint(mut out, eid)
+        write_varint(mut out, d.count)
+        send_near(mut slots, DIM_OVERWORLD, d.x, d.z, 64.0, S2C_TAKE_ITEM_ENTITY, out.view_of())
+        remove_drop_at(mut slots, mut host, di)
+        retell(mut slots, mut host, mi)
+        return
+    }
+}
+
+/// What is left of the tick of one that lives in water once it has gone where it goes.
+///
+/// @derived net/minecraft/world/entity/animal/Turtle.aiStep
+/// @derived net/minecraft/world/level/block/TurtleEggBlock.onSand
+priv fn sea_after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: str) {
+    match name {
+        "squid" | "glow_squid" => squid_turn(mut slots, mut host, mi, name),
+        "pufferfish" => puffer_stings(mut slots, mut host, mi),
+        "dolphin" => dolphin_takes(mut slots, mut host, mi),
+        "turtle" => {
+            let sea: Sea = sea_of(host, mi)
+            if !sea.lays || sea.laid_for < 1 || sea.laid_for % 5 != 0 { return }
+            let at = feet_of(host, mi)
+            let under: u32 = get_block_or_air(host, step(at, DOWN))
+            if is_sand(under) { note_level_event(mut host, 2001, at, mc_rules.vanilla_state(under).to_i32()) }
+        },
+        _ => {},
+    }
+}
+
+/// What an elder guardian sees to after its goals: it keeps to where it is first found, and wearies those about once a minute.
+///
+/// @derived net/minecraft/world/entity/monster/ElderGuardian.customServerAiStep
+priv fn elder_minds(mut host: WorldHost, mut m: Mind, mi: u64) {
+    let at = feet_of(host, mi)
+    let mv = host.mobs.mobs.view_of_mut()
+    if (mv.lived[mi] + mv.id[mi].to_u32()) % 1200u32 == 0u32 { m.deeds.push(.Weary) }
+    if mv.home_reach[mi] >= 0 { return }
+    mv.home_x[mi] = at.x
+    mv.home_y[mi] = at.y
+    mv.home_z[mi] = at.z
+    mv.home_reach[mi] = 16
+}
+
+/// A swollen puffer fish stings whatever it touches.
+///
+/// @derived net/minecraft/world/entity/animal/Pufferfish.aiStep
+/// @derived net/minecraft/world/entity/animal/Pufferfish.touch
+priv fn puffer_stings(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let puffed: i32 = (pd_int(mob_tags(host, mi), "PuffState") ?? 0i64).to_i32()
+    if puffed <= 0 || mv.alive[mi] != mc_tick.MOB_LIVING { return }
+    let (x, y, z, eid, silent): (f64, f64, f64, i32, bool) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.id[mi], mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8)
+    let half: f64 = mob_width(mv.kind[mi]) * age_scale(host, mi) / 2.0 + 0.3
+    let tall: f64 = mob_tall(host, mi)
+    let touched: Vec<i32> = []
+    for oi in 0u64..host.mobs.len() {
+        if oi == mi || mv.alive[oi] != mc_tick.MOB_LIVING || mv.no_ai[oi] & mc_tick.STILL_LIFELESS != 0u8 || !scares_puffer(mc_tick.mob_kind_name(mv.kind[oi])) { continue }
+        let wide: f64 = mob_width(mv.kind[oi]) * age_scale(host, oi) / 2.0 + half
+        if std.f64.abs(mv.x[oi] - x) < wide && std.f64.abs(mv.z[oi] - z) < wide && mv.y[oi] < y + tall + 0.3 && mv.y[oi] + mob_tall(host, oi) > y - 0.3 { touched.push(mv.id[oi]) }
+    }
+    for id in touched.view_of() {
+        let .Some(ti) = host.mobs.find_index_by_id(id) else { continue }
+        let body = host.mobs.mobs.view_of()
+        let (kx, kz): (f64, f64) = knock_from(mut host.chance, x - body.x[ti], z - body.z[ti])
+        let hit = MobHit { target_eid: id, dmg: (1 + puffed).to_f32(), kb_x: kx, kb_y: HIT_LIFT, kb_z: kz, source: DAMAGE_TYPE_MOB_ATTACK, cause_eid: eid, direct_eid: eid }
+        if strike_mob(mut slots, mut host, ti, hit, .None, true) is .Some(_) {
+            if host.mobs.find_index_by_id(id) is .Some(now) { add_mob_effect(mut slots, mut host, now, ActiveEffect { id: EFFECT_POISON, amplifier: 0, ticks: 60 * puffed }) }
+            if !silent { play_named(mut slots, DIM_OVERWORLD, "entity.puffer_fish.sting", mob_sound_source(host.mobs.mobs.view_of().kind[mi]), x, y, z, 1.0f32, 1.0f32, 0) }
+        }
+    }
+}
+
+/// A fish that leads a school finds out now and then that nobody is left of it.
+///
+/// @derived net/minecraft/world/entity/animal/AbstractSchoolingFish.tick
+priv fn school_thins(mut host: WorldHost, mi: u64) {
+    let sea: Sea = sea_of(host, mi)
+    if sea.school <= 1 || java_next_int(mut host.dice, 200) != 1 { return }
+    let mv = host.mobs.mobs.view_of()
+    let (wide, tall): (f64, f64) = (mob_width(mv.kind[mi]) + 8.0, mob_height(mv.kind[mi]) + 8.0)
+    let about: i32 = 0
+    for oi in 0u64..host.mobs.len() {
+        if mv.alive[oi] == mc_tick.MOB_GONE || mv.kind[oi] != mv.kind[mi] { continue }
+        if std.f64.abs(mv.x[oi] - mv.x[mi]) < wide && std.f64.abs(mv.z[oi] - mv.z[mi]) < wide && std.f64.abs(mv.y[oi] - mv.y[mi]) < tall { about += 1 }
+    }
+    if about > 1 { return }
+    sea.school = 1
+    lends_sea(mut host, mi, sea)
+}
+
+/// Whether a drowned swims from here on, found out as it learns what is about it.
+///
+/// @derived net/minecraft/world/entity/monster/Drowned.updateSwimming
+priv fn drowned_minds_water(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mc_tick.mob_kind_name(mv.kind[mi]) != "drowned" || mi >= host.mech.minds.len() || host.mech.minds[mi].id != mv.id[mi] { return }
+    let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
+    let acts: bool = mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) == 0u8
+    let swims: bool = acts && wet_by(host, mi) && drowned_wants_swim(slots.view_of(), host, m)
+    drowned_changes_way(mut host, mut m, mi, swims)
+    let told: bool = m.sea.shows_swim == swims
+    m.sea.shows_swim = swims
+    host.mech.minds[mi] = m
+    if told { return }
+    let lit: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].flames
+    show_animal(mut slots, host, mi, 0u8, 0, (if swims { 16u8 } else { 0u8 }) | (if lit { 1u8 } else { 0u8 }))
+}
