@@ -337,6 +337,9 @@ function normalizeOutput(line: string): string {
   });
 }
 
+/** Whether vanilla's answer shows that it did something. None at all does not, nor that a goal or a behaviour `ran=never`: one that is empty answers so too. As compare.blood has it. */
+export const showsSomething = (answer: string | undefined) => !!answer && !/(?:^| )ran=never(?= |$)/.test(answer);
+
 /** Whether ours is vanilla's answer. What vanilla itself said otherwise each time it was asked is written `name=?`, and is not compared. */
 function same(ours: string | undefined, vanilla: string): boolean {
   if (ours === vanilla) return true;
@@ -490,7 +493,7 @@ function partial(askedText: string, reference: Buffer, said: string) {
     for (const thing of qAsked.split(/\+(?=[\w-]+\/)/)) {
       let t = local.get(thing);
       if (!t) local.set(thing, (t = { right: 0, wrong: 0, first: [] }));
-      if (vanilla[n]) t.stirred = true;
+      if (showsSomething(vanilla[n]!)) t.stirred = true;
       if (same(ours[n], vanilla[n]!)) t.right++;
       else if (++t.wrong <= 200) t.first.push({ scene, asked: end < 0 ? "" : line.slice(end + 1), vanilla: vanilla[n]!, ours: ours[n] ?? "no answer" });
     }
