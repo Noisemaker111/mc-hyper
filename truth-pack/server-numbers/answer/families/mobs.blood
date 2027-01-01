@@ -292,28 +292,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         asked_say(seen, mut out)
         return true
     }
-    if name == "fishing_bobber" {
-        if asks == "tick" {
-            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
-            let place: str = asked_word(words, "in")
-            a.asked_ground(mut host, place)
-            asked_scene(mut host, mut slots, seed)
-            let fire: i32 = if asked_word(words, "fire") == "100" { 100 } else { 0 }
-            host.mech.arrows.clear()
-            host.mech.arrows.push(ArrowEntity { entity_id: 1001, dim: DIM_OVERWORLD, x: ASKED_X.to_f64() + 0.5, y: ASKED_Y.to_f64(), z: ASKED_Z.to_f64() + 0.5, vx: 0.0, vy: 0.0, vz: 0.0, age_ticks: 0u16, active: true, burning: fire, guidance: .Hook { line: Line {} } })
-            step_arrows(mut slots, mut host)
-            let seen: Map<str, str> = Map.new<str, str>()
-            if host.mech.arrows.is_empty() {
-                seen.insert("removed", "discarded")
-            } else if host.mech.arrows[0u64].burning != fire {
-                seen.insert("Fire", "${host.mech.arrows[0u64].burning}")
-            }
-            host.mech.arrows.clear()
-            asked_clear(mut host, mut slots)
-            asked_say(seen, mut out)
-            return true
-        }
-    }
+    if name == "fishing_bobber" { return a.answer_bobber(mut host, mut slots, mut out, asks, words) }
     if name == "player" {
         return a.answer_hero(mut host, mut slots, mut out, asks, words)
     }
@@ -1194,6 +1173,61 @@ fn Asking.asked_ground(mut a: Asking, mut host: WorldHost, place: str) needs { s
     }
     for p in a.laid.keys_view() { let _ = try host.set_block(p, a.laid.lookup(p) ?? mc_world.AIR_STATE) }
     asked_quiet(mut host)
+}
+
+/// A bobber that nobody cast, by each method it has of its own: it lies among the world's shots and is ticked, told, saved and taken out as they are.
+fn Asking.answer_bobber(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, asks: str, words: Vec<str>) -> bool needs { std.sys.Fs } {
+    a.asked_ground(mut host, asked_word(words, "in"))
+    asked_scene(mut host, mut slots, std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 })
+    let bob = ArrowEntity {
+        entity_id: 1001, dim: DIM_OVERWORLD, x: ASKED_X.to_f64() + 0.5, y: ASKED_Y.to_f64(), z: ASKED_Z.to_f64() + 0.5, vx: 0.0, vy: 0.0, vz: 0.0,
+        age_ticks: 0u16, active: true, burning: if asked_word(words, "fire") == "100" { 100 } else { -1 }, guidance: .Hook { line: Line {} },
+    }
+    host.mech.arrows.clear()
+    host.mech.arrows.push(bob)
+    let before = asked_shot_state(bob, host.books)
+    let gone: bool = false
+    let seen: Map<str, str> = Map.new<str, str>()
+    match asks {
+        "tick" => {
+            let times: i64 = std.num.parse_i64(asked_word(words, "ticks")) catch { _ => 1i64 }
+            for _ in 0i64..times { if !gone { gone = step_arrow(mut slots, mut host, mut bob) } }
+            if gone { seen.insert("removed", "discarded") }
+        },
+        "remove" => {
+            remove_shot(mut slots, mut host, 0u64)
+            if host.mech.arrows.is_empty() { seen.insert("removed", asked_word(words, "why")) }
+        },
+        "handleEntityEvent" => {
+            handle_entity_event(mut slots, mut host, 1001, (std.num.parse_i64(asked_word(words, "event")) catch { _ => 0i64 }).to_i32())
+            bob = host.mech.arrows[0u64]
+        },
+        // What the chunk it is in would be saved with of it.
+        "addAdditionalSaveData" | "readAdditionalSaveData" => {
+            for rec in entity_records(host, DIM_OVERWORLD, entity_chunk(bob.x, bob.z)).view_of() { if rec.entity_num == 1001 { asked_flat("", rec.extra, mut seen) } }
+        },
+        _ => { seen.insert("?", "?") },
+    }
+    let now = asked_shot_state(bob, host.books)
+    for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
+    for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } }
+    let heard: str = asked_heard(slots[0].conn.tx.view_of())
+    if !heard.is_empty() { seen.insert("heard", heard) }
+    asked_clear(mut host, mut slots)
+    if seen.contains("?") { out.push_str("?") } else { asked_say(seen, mut out) }
+    true
+}
+
+/// As `Watch.state` tells it, what this server keeps of a shot and sends of it to somebody who comes to see it.
+fn asked_shot_state(shot: ArrowEntity, books: BookStore) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    for (name, v) in [("x", shot.x - ASKED_X.to_f64() - 0.5), ("y", shot.y - ASKED_Y.to_f64()), ("z", shot.z - ASKED_Z.to_f64() - 0.5), ("Motion.0", shot.vx), ("Motion.1", shot.vy), ("Motion.2", shot.vz), ("Rotation.0", shot.yaw.to_f64()), ("Rotation.1", shot.pitch.to_f64())] { out.insert(name.clone(), asked_number(v)) }
+    out.insert("Fire", "${shot.burning}")
+    for told in [arrow_data(shot), thrown_data(shot, books)] {
+        let .Some(raw) = told else { continue }
+        if (try read_varint(raw.view_of(), 0u64)) is .Ok((_, from)) { asked_read_told(raw[from..raw.len()], mut out) }
+    }
+    out
 }
 
 // ---- the player: the same methods, asked of somebody who plays ----
