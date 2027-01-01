@@ -13,7 +13,7 @@ concurrency:
 jobs:
   checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v5
         with:
@@ -46,9 +46,10 @@ jobs:
           (
             bun run check tools && bun tools/parity-diff.ts --check-guard origin/hyper-v1...HEAD
           ) > "$RUNNER_TEMP/tools.log" 2>&1 & tools=$!
-          git diff --quiet origin/hyper-v1...HEAD -- 'blood-*' workspace.blood package.lock .github/blood-tests.sh .github/workflows/checks.yml || BLOOD_TEST_BASE=origin/hyper-v1 bash .github/blood-tests.sh; blood=$?
+          git diff --quiet origin/hyper-v1...HEAD -- 'blood-*' ':!blood-client' workspace.blood package.lock .github/blood-tests.sh .github/workflows/checks.yml || bash .github/blood-tests.sh; blood=$?
           client=0
-          if ! git diff --quiet origin/hyper-v1...HEAD -- 'blood-client/**' 'blood-rules/**' .github/workflows/checks.yml; then
+          # Not for blood-rules: the client builds with the commit of it that blood-client/client/package.blood names.
+          if ! git diff --quiet origin/hyper-v1...HEAD -- blood-client .github/workflows/checks.yml; then
             (
               set -uo pipefail
               command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
