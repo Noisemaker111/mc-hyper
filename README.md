@@ -48,7 +48,7 @@ Run Blood commands from the repository root so builds and tests share one `.bloo
 ```sh
 blood pkg fetch
 blood check
-blood test <pkg>
+blood test
 blood build mchyper_blood.main --release -o ./mchyper-blood
 ```
 
@@ -61,7 +61,7 @@ Use disposable world copies for live testing and never commit Mojang or mod JARs
 | Manifest | Summary |
 | --- | --- |
 | `workspace.blood` | workspace |
-| `package.json` | name=`mc-hyper-tools`, scripts: bench, check, constructor-loop, edit-check, edit-watch, inspect-code, job, pack-blockers, status, test, test:fast |
+| `package.json` | name=`mc-hyper-tools`, scripts: bench, check, compare:client, compare:server, constructor-loop, edit-check, edit-watch, inspect-code, job, pack-blockers, status, test, test:fast |
 | `door.json` | visibility=`public`, trunk=`hyper-v1`, truthPacks=`2` |
 <!-- generated:end manifests -->
 
