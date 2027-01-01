@@ -66,6 +66,9 @@ public class Drive {
         int port = Integer.parseInt(args[1]);
         for (String loud : new String[] { "net.minecraft", "net.minecraft.client", "net.minecraft.network", "net.minecraft.util.thread" }) org.apache.logging.log4j.core.config.Configurator.setLevel(loud, org.apache.logging.log4j.Level.DEBUG);
         furnish(name);
+        // Where it keeps what the player sets, and finds it again the next time.
+        Vanilla.set(mc.options, Options.class, "optionsFile", new File(args[3], "options.txt"));
+        mc.options.load();
         for (String none : new String[] { "player", "level", "cameraEntity", "gameMode", "screen", "singleplayerServer" }) set(none, null);
 
         Connection wire = Connection.connectToServer(new InetSocketAddress(host, port), false, null);
@@ -123,6 +126,7 @@ public class Drive {
         Vanilla.set(mc.gameRenderer, net.minecraft.client.renderer.GameRenderer.class, "itemInHandRenderer", new net.minecraft.client.renderer.ItemInHandRenderer(mc, mc.getEntityRenderDispatcher(), mc.getItemRenderer()));
         Vanilla.set(mc.gameRenderer, net.minecraft.client.renderer.GameRenderer.class, "lightTexture", Vanilla.blank(NoLight.class));
         Vanilla.set(mc.gameRenderer, net.minecraft.client.renderer.GameRenderer.class, "mainCamera", new Camera());
+        Vanilla.set(mc.gameRenderer, net.minecraft.client.renderer.GameRenderer.class, "mapRenderer", Vanilla.blank(NoMaps.class));
         Vanilla.set(mc.gameRenderer, net.minecraft.client.renderer.GameRenderer.class, "random", net.minecraft.util.RandomSource.create(0));
         set("quickPlayLog", net.minecraft.client.quickplay.QuickPlayLog.of(null));
         set("debugRenderer", new net.minecraft.client.renderer.debug.DebugRenderer(mc));
@@ -145,6 +149,8 @@ public class Drive {
 
     /** Keeps the name of every sound asked for since the last tick, and plays none. */
     static final class Heard extends net.minecraft.client.sounds.SoundManager {
+        @Override public List<String> getAvailableSoundDevices() { return List.of(); }
+        @Override public void updateSourceVolume(net.minecraft.sounds.SoundSource of, float volume) {}
         static final List<String> SINCE = new ArrayList<>();
         Heard() { super(null); }
         @Override public void play(net.minecraft.client.resources.sounds.SoundInstance s) { SINCE.add(s.getLocation().getPath()); }
@@ -158,7 +164,15 @@ public class Drive {
         @Override public void tick(boolean paused) {}
     }
 
-    static final class NoLight extends net.minecraft.client.renderer.LightTexture { NoLight() { super(null, null); } @Override public void tick() {} }
+    /** Maps are kept by the level; this only makes pictures of them. */
+    static final class NoMaps extends net.minecraft.client.gui.MapRenderer {
+        NoMaps() { super(null, null); }
+        @Override public void update(net.minecraft.world.level.saveddata.maps.MapId id, net.minecraft.world.level.saveddata.maps.MapItemSavedData data) {}
+        @Override public void resetData() {}
+        @Override public void close() {}
+    }
+
+    static final class NoLight extends net.minecraft.client.renderer.LightTexture { NoLight() { super(null, null); } @Override public void tick() {} @Override public void turnOnLightLayer() {} @Override public void turnOffLightLayer() {} }
 
     /** The world's renderer with nothing to draw into: its events, cracks and particles are still its own. */
     /** No pictures of particles are loaded, so none that needs one is made. */
@@ -167,6 +181,7 @@ public class Drive {
         @Override public net.minecraft.client.particle.Particle createParticle(net.minecraft.core.particles.ParticleOptions what, double x, double y, double z, double vx, double vy, double vz) { return null; }
     }
     static final class Unseen extends net.minecraft.client.renderer.LevelRenderer {
+        @Override public void needsUpdate() {}
         Unseen() { super(null, null, null, null); }
         @Override public void blockChanged(net.minecraft.world.level.BlockGetter l, net.minecraft.core.BlockPos p, net.minecraft.world.level.block.state.BlockState a, net.minecraft.world.level.block.state.BlockState b, int flags) {}
         @Override public void setBlockDirty(net.minecraft.core.BlockPos p, net.minecraft.world.level.block.state.BlockState a, net.minecraft.world.level.block.state.BlockState b) {}
@@ -191,13 +206,15 @@ public class Drive {
                 Vanilla.set(mc.mouseHandler, MouseHandler.class, "xpos", Double.parseDouble(at[0]));
                 Vanilla.set(mc.mouseHandler, MouseHandler.class, "ypos", Double.parseDouble(at[1]));
             }
+            // A space is written `_`, since spaces part the words of a line.
+            case "type" -> { for (char c : p[1].replace('_', ' ').toCharArray()) Vanilla.call(KeyboardHandler.class, mc.keyboardHandler, "charTyped", 0L, (int) c, 0); }
             case "turn" -> { var by = p[1].split(","); if (mc.player != null && mc.screen == null) mc.player.turn(Double.parseDouble(by[0]), Double.parseDouble(by[1])); }
             default -> throw new IllegalArgumentException(what);
         }
     }
 
     static void press(String name, int action) throws Exception {
-        if (name.equals("key.escape")) { Vanilla.call(KeyboardHandler.class, mc.keyboardHandler, "keyPress", 0L, 256, 0, action, 0); return; }
+        if (name.equals("key.escape") || name.equals("key.enter")) { Vanilla.call(KeyboardHandler.class, mc.keyboardHandler, "keyPress", 0L, name.equals("key.enter") ? 257 : 256, 0, action, 0); return; }
         var on = (com.mojang.blaze3d.platform.InputConstants.Key) Vanilla.get(key(name), KeyMapping.class, "key");
         if (on.getType() == com.mojang.blaze3d.platform.InputConstants.Type.MOUSE) {
             // A click on a screen is handed to the screen as `MouseHandler.onPress` hands it, which here reaches nothing.
@@ -205,6 +222,14 @@ public class Drive {
                 var window = mc.getWindow();
                 double x = (double) Vanilla.get(mc.mouseHandler, MouseHandler.class, "xpos") * window.getGuiScaledWidth() / window.getScreenWidth();
                 double y = (double) Vanilla.get(mc.mouseHandler, MouseHandler.class, "ypos") * window.getGuiScaledHeight() / window.getScreenHeight();
+                // A list gives its rows their places, and a trader's offers show, only as they are drawn.
+                if (mc.screen instanceof net.minecraft.client.gui.screens.options.OptionsSubScreen || mc.screen instanceof net.minecraft.client.gui.screens.inventory.MerchantScreen) {
+                    var g = EveryScreen.drawing(mc);
+                    mc.screen.renderWithTooltip(g, (int) x, (int) y, 1f);
+                    g.flush();
+                    com.mojang.blaze3d.vertex.BufferUploader.KEPT.forEach(k -> ((com.mojang.blaze3d.vertex.MeshData) k[0]).close());
+                    com.mojang.blaze3d.vertex.BufferUploader.KEPT.clear();
+                }
                 if (action == 1) mc.screen.mouseClicked(x, y, on.getValue()); else mc.screen.mouseReleased(x, y, on.getValue());
                 return;
             }
@@ -218,13 +243,46 @@ public class Drive {
     @SuppressWarnings("unchecked")
     static KeyMapping key(String name) { return ((Map<String, KeyMapping>) Vanilla.get(null, KeyMapping.class, "ALL")).get(name); }
 
+    static Object get(Object of, Class<?> in, String field) { try { return Vanilla.get(of, in, field); } catch (Exception e) { throw new RuntimeException(e); } }
+    static String item(net.minecraft.world.item.ItemStack stack) { return stack.isEmpty() ? "" : net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath(); }
+    static String quoted(String text) { return "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"").replaceAll("[\\x00-\\x1f]", " ") + "\""; }
+
+    /** One number for what a map in hand shows, and what is marked on it: kind, place and turn. */
+    static String map(net.minecraft.world.item.ItemStack stack) {
+        var id = stack.get(net.minecraft.core.component.DataComponents.MAP_ID);
+        if (id == null) return "";
+        var data = mc.level.getMapData(id);
+        if (data == null) return "none";
+        int sum = 0x811c9dc5;
+        for (byte c : data.colors) sum = (sum ^ (c & 255)) * 16777619;
+        var marks = new StringJoiner(" ");
+        for (var mark : data.getDecorations()) marks.add(net.minecraft.core.registries.BuiltInRegistries.MAP_DECORATION_TYPE.getId(mark.type().value()) + "@" + mark.x() + "," + mark.y() + "," + mark.rot());
+        return Integer.toUnsignedString(sum) + " " + marks;
+    }
+
+    @SuppressWarnings("unchecked")
     static String state() {
         LocalPlayer me = mc.player;
         if (me == null) return "{}";
         var s = new StringBuilder("{\"pos\":[").append(me.getX()).append(',').append(me.getY()).append(',').append(me.getZ());
         s.append("],\"look\":[").append(me.getYRot()).append(',').append(me.getXRot());
         s.append("],\"ground\":").append(me.onGround()).append(",\"health\":").append(me.getHealth()).append(",\"food\":").append(me.getFoodData().getFoodLevel());
-        s.append(",\"slot\":").append(me.getInventory().selected).append(",\"screen\":\"").append(mc.screen == null ? "" : mc.screen.getClass().getSimpleName()).append("\"}");
+        s.append(",\"slot\":").append(me.getInventory().selected).append(",\"screen\":\"").append(mc.screen == null ? "" : mc.screen.getClass().getSimpleName());
+        s.append("\",\"dim\":\"").append(mc.level.dimension().location().getPath()).append("\",\"ride\":\"");
+        if (me.getVehicle() != null) s.append(net.minecraft.world.entity.EntityType.getKey(me.getVehicle().getType()).getPath());
+        var items = new StringJoiner(" ");
+        for (int i = 0; i < 46; i++) { var stack = me.inventoryMenu.getSlot(i).getItem(); if (!stack.isEmpty()) items.add(i + ":" + item(stack) + "x" + stack.getCount()); }
+        s.append("\",\"items\":\"").append(items).append("\",\"carried\":\"").append(item(me.containerMenu.getCarried()));
+        var effects = new TreeMap<Integer, Integer>();
+        for (var on : me.getActiveEffects()) effects.put(net.minecraft.core.registries.BuiltInRegistries.MOB_EFFECT.getId(on.getEffect().value()), on.getAmplifier());
+        var works = new StringJoiner(" ");
+        effects.forEach((id, much) -> works.add(id + "x" + much));
+        s.append("\",\"effects\":\"").append(works).append("\",\"glide\":").append(me.isFallFlying()).append(",\"hook\":").append(me.fishing != null).append(",\"level\":").append(me.experienceLevel);
+        var chat = (List<GuiMessage>) get(mc.gui.getChat(), net.minecraft.client.gui.components.ChatComponent.class, "allMessages");
+        s.append(",\"said\":").append(quoted(chat.isEmpty() ? "" : chat.get(0).content().getString()));
+        var title = (net.minecraft.network.chat.Component) get(mc.gui, net.minecraft.client.gui.Gui.class, "title");
+        s.append(",\"title\":").append(quoted(title == null || (int) get(mc.gui, net.minecraft.client.gui.Gui.class, "titleTime") <= 0 ? "" : title.getString()));
+        s.append(",\"map\":\"").append(map(me.getMainHandItem())).append("\"}");
         return s.toString();
     }
 }

@@ -33,7 +33,7 @@ export function itemsOf(file: string, text: string): Item[] {
   });
 }
 
-const bloodIn = (dir: string, but: RegExp) => fs.readdirSync(dir).filter((f) => f.endsWith(".blood") && !but.test(f)).sort().flatMap((f) => itemsOf(f, fs.readFileSync(path.join(dir, f), "utf8")));
+const bloodIn = (dir: string, but: RegExp) => fs.readdirSync(dir).filter((f) => /.\.blood$/.test(f) && !but.test(f)).sort().flatMap((f) => itemsOf(f, fs.readFileSync(path.join(dir, f), "utf8")));
 export const clientItems = (client: string) => bloodIn(client, /_tests\.blood$|^(package|workspace)\.blood$/);
 
 /** Everything the definitions called `roots` depend on. */
