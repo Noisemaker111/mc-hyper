@@ -222,7 +222,7 @@ priv fn send_drift(mut slots: Vec<SessionSlot>, dim: u8, kind: i32, at: [f64; 3]
     }
 }
 
-/// An enderman tries for a spot up to 32 blocks off. Whether it went.
+/// An enderman tries for a spot up to 32 blocks off, seen and heard as it goes. Whether it went.
 ///
 /// @derived net/minecraft/world/entity/monster/EnderMan.teleport
 pub fn enderman_jumps(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) -> bool {
@@ -234,6 +234,68 @@ pub fn enderman_jumps(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
     let z: f64 = mv.z[mi] + (next_double(mut dice) - 0.5) * 64.0
     keep_dice(mut host, mi, dice)
     enderman_goes(mut slots, mut host, mi, x, y, z)
+}
+
+/// A spot up to 32 blocks off any way.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.teleport
+fn draws_hop(from: [f64; 3], mut dice: JavaRandom) -> [f64; 3] {
+    let x: f64 = from[0u64] + (next_double(mut dice) - 0.5) * 64.0
+    let y: f64 = from[1u64] + (java_next_int(mut dice, 64) - 32).to_f64()
+    [x, y, from[2u64] + (next_double(mut dice) - 0.5) * 64.0]
+}
+
+/// Moves an enderman onto the first ground below a spot, if there is room and it is dry. Whether it went.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.teleport
+/// @derived net/minecraft/world/entity/LivingEntity.randomTeleport
+fn enderman_hops(mut host: WorldHost, mi: u64, spot: [f64; 3]) -> bool {
+    let (x, y, z): (f64, f64, f64) = (spot[0u64], spot[1u64], spot[2u64])
+    let (bx, bz): (i32, i32) = (floor_f64_i32(x), floor_f64_i32(z))
+    if host.chunk_index.lookup(mc_world.ChunkPos { x: mc_world.floor_div_16(bx), z: mc_world.floor_div_16(bz) }).is_none() { return false }
+    let under: i32 = floor_f64_i32(y)
+    while under > WORLD_FLOOR && !mc_world.blocks_motion(get_block_or_air(host, mc_world.BlockPos { x: bx, y: under, z: bz })) { under -= 1 }
+    let ground: u32 = get_block_or_air(host, mc_world.BlockPos { x: bx, y: under, z: bz })
+    if !mc_world.blocks_motion(ground) || mc_world.stands_in_water(ground) { return false }
+    hops_to(mut host, mi, spot)
+}
+
+/// Moves a mob onto the first ground below a spot, if there is room and it is dry. Whether it went.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.randomTeleport
+fn hops_to(mut host: WorldHost, mi: u64, spot: [f64; 3]) -> bool {
+    let (eid, kind): (i32, u8) = (host.mobs.mobs.view_of().id[mi], host.mobs.mobs.view_of().kind[mi])
+    let (x, y, z): (f64, f64, f64) = (spot[0u64], spot[1u64], spot[2u64])
+    let (bx, bz): (i32, i32) = (floor_f64_i32(x), floor_f64_i32(z))
+    if host.chunk_index.lookup(mc_world.ChunkPos { x: mc_world.floor_div_16(bx), z: mc_world.floor_div_16(bz) }).is_none() { return false }
+    let at: i32 = floor_f64_i32(y)
+    let to: f64 = y
+    while at > WORLD_FLOOR && !mc_world.blocks_motion(get_block_or_air(host, mc_world.BlockPos { x: bx, y: at - 1, z: bz })) {
+        to -= 1.0
+        at -= 1
+    }
+    if at <= WORLD_FLOOR { return false }
+    let grown: f64 = age_scale(host, mi)
+    let half: f64 = mob_width(kind) * grown / 2.0
+    let body = Box { lo: [x - half, to, z - half], hi: [x + half, to + mob_height(kind) * grown, z + half] }
+    if !solids_in(host, DIM_OVERWORLD, body).is_empty() || is_wet_box(host, body) { return false }
+    let mv_to = host.mobs.mobs.view_of_mut()
+    mv_to.x[mi] = x
+    mv_to.y[mi] = to
+    mv_to.z[mi] = z
+    mv_to.last_sent_x[mi] = x
+    mv_to.last_sent_y[mi] = to
+    mv_to.last_sent_z[mi] = z
+    mv_to.moved[mi] = 0u8
+    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid {
+        host.mech.mob_exposure[mi].last_y = to
+        host.mech.mob_exposure[mi].fallen = 0.0f32
+    }
+    let ev = host.mobs.entities.view_of_mut()
+    ev.x[mi] = x
+    ev.y[mi] = to
+    ev.z[mi] = z
+    true
 }
 
 /// An enderman puts itself on the first ground under there, if there is room and it is dry. Whether it went. It is heard twice where

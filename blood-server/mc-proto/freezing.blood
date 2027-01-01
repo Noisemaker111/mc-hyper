@@ -118,7 +118,7 @@ priv fn colder(frozen: i32, burning: bool, in_snow: bool) -> i32 {
     if in_snow { std.num.min(FROZEN_STIFF, from + 1) } else { std.num.max(0, from - 2) }
 }
 
-/// One tick of cold for everybody.
+/// One tick of cold for the players.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.aiStep
 pub fn step_freezing(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
@@ -150,20 +150,25 @@ pub fn step_freezing(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             let _died: bool = apply_damage_to_player(mut slots, si, 1.0f32, DAMAGE_TYPE_FREEZE, 0, "froze to death")
         }
     }
-    for mi in 0u64..host.mobs.len() {
-        let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 || mi >= host.mech.mob_exposure.len() { continue }
-        let e: MobExposure = host.mech.mob_exposure[mi]
-        let (eid, kind, lived): (i32, u8, u32) = (mv.id[mi], mv.kind[mi], mv.lived[mi])
-        if e.mob_id != eid { continue }
-        let cells: Vec<mc_world.BlockPos> = snow_round(host, DIM_OVERWORLD, mv.x[mi], mv.y[mi], mv.z[mi], mob_width(kind), mob_height(kind), snow)
-        if cells.is_empty() && e.frozen == 0 { continue }
-        let able: bool = mob_freezes(host, mi)
-        let burning: bool = e.fire_ticks > 0
-        let now: i32 = colder(e.frozen, burning, !cells.is_empty() && able)
-        if burning && host.rules.is_on("mobGriefing") { melt_round(mut host, DIM_OVERWORLD, cells.view_of(), snow) }
-        host.mech.mob_exposure[mi].frozen = now
-        if now != e.frozen { tell_frozen(mut slots, eid, now) }
-        if lived % 40u32 == 0u32 && now >= FROZEN_STIFF && able { hurt_mob(mut slots, mut host, mi, eid, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_FREEZE, 0, 0, .None) }
-    }
+}
+
+/// The same for the mob in slot `mi`, once it has moved: what it is in by then is what chills it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.aiStep
+fn mob_chills(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 || mi >= host.mech.mob_exposure.len() { return }
+    let e: MobExposure = host.mech.mob_exposure[mi]
+    let (eid, kind, lived): (i32, u8, u32) = (mv.id[mi], mv.kind[mi], mv.lived[mi])
+    if e.mob_id != eid { return }
+    let snow: u32 = mc_world.block_default_state("minecraft:powder_snow") ?? 0xFFFF_FFFFu32
+    let cells: Vec<mc_world.BlockPos> = snow_round(host, DIM_OVERWORLD, mv.x[mi], mv.y[mi], mv.z[mi], mob_width(kind) * age_scale(host, mi), mob_height(kind) * age_scale(host, mi), snow)
+    if cells.is_empty() && e.frozen == 0 { return }
+    let able: bool = mob_freezes(host, mi)
+    let burning: bool = e.fire_ticks > 0
+    let now: i32 = colder(e.frozen, burning, !cells.is_empty() && able)
+    if burning && host.rules.is_on("mobGriefing") { melt_round(mut host, DIM_OVERWORLD, cells.view_of(), snow) }
+    host.mech.mob_exposure[mi].frozen = now
+    if now != e.frozen { tell_frozen(mut slots, eid, now) }
+    if lived % 40u32 == 0u32 && now >= FROZEN_STIFF && able { hurt_mob(mut slots, mut host, mi, eid, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_FREEZE, 0, 0, .None) }
 }

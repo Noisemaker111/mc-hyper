@@ -120,7 +120,7 @@ fn horse_startles(mut host: WorldHost, mi: u64) {
     if no_ai & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
     while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
     if host.mech.minds[mi].id != id {
-        host.mech.minds[mi] = new_mind(id, kind, yaw, x, z)
+        host.mech.minds[mi] = fresh_mind(host, mi)
     }
     let m = std.mem.replace(mut host.mech.minds[mi], Mind {})
     if m.grazing > 0 { head_down(mut host, mut m, mi, false) }
@@ -176,6 +176,7 @@ fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     if name == "trader_llama" { trader_llama_wait(mut slots, mut host, mi); return }
     if name == "allay" && mv.lived[mi] % 10u32 == 0u32 { mob_heals(mut host, mi, 1.0f32); return }
     if name == "witch" { witch_drinks(mut slots, mut host, mi); return }
+    if name == "fox" && mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) == 0u8 { fox_before_goals(mut slots, mut host, mi); return }
     if name == "tadpole" { set_mob_tag(mut host, mi, "Age", anvil.NbtTag.Int { v: tag_said(host, mi, "Age").to_i32() + 1 }) }
     if mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
     if name == "villager" { villager_gossip_clock(mut host, mi); return }
@@ -228,13 +229,21 @@ fn species_controls(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: 
     }
 }
 
+/// Whether it burns, or what last hurt it, no more than two seconds ago, was fire.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getLastDamageSource
+priv fn burned_lately(host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].fire_ticks > 0 || mv.harm[mi] >= 0 && mv.lived[mi] - mv.harmed_at[mi] <= 40u32 && mc_world.harm_is(mv.harm[mi], mc_world.HARM_IS_FIRE_1211)
+}
+
 /// @derived net/minecraft/world/entity/monster/Witch.aiStep
 priv fn witch_drinks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let mv = host.mobs.mobs.view_of()
     let id = mv.id[mi]
     while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
     if host.mech.minds[mi].id != id {
-        host.mech.minds[mi] = new_mind(id, mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
+        host.mech.minds[mi] = fresh_mind(host, mi)
     }
     let dice = mob_dice(host, mi)
     let held = host.mech.minds[mi].drink
@@ -257,7 +266,7 @@ priv fn witch_drinks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         let rows = host.mech.mob_effects.view_of()
         let p = if next_float(mut dice) < 0.15f32 && mob_fluid_height(host, mi, FLUID_WATER_KIND) > host.mech.minds[mi].eyes && mob_effect_level(rows, id, 12) == 0 {
             "water_breathing"
-        } else if next_float(mut dice) < 0.15f32 && mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].fire_ticks > 0 && mob_effect_level(rows, id, 11) == 0 {
+        } else if next_float(mut dice) < 0.15f32 && burned_lately(host, mi) && mob_effect_level(rows, id, 11) == 0 {
             "fire_resistance"
         } else if next_float(mut dice) < 0.05f32 && host.mobs.mobs.view_of().health[mi] < top {
             "healing"

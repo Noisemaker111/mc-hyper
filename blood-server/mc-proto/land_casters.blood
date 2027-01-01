@@ -1,0 +1,287 @@
+/// The spells of evokers and illusioners: vexes called up, fangs out of the ground, blue sheep dyed red, a mirror and blindness.
+namespace mc_proto
+
+/// The number clients know a spell by.
+///
+/// @derived net/minecraft/world/entity/monster/SpellcasterIllager$IllagerSpell
+priv fn spell_number(sort: u8) -> u8 {
+    match sort { SPELL_VEXES => 1u8, SPELL_FANGS => 2u8, SPELL_WOLOLO => 3u8, SPELL_MIRROR => 4u8, SPELL_BLIND => 5u8, _ => 0u8 }
+}
+
+priv fn is_spell(sort: u8) -> bool { spell_number(sort) != 0u8 }
+
+/// How long the arms stay up, how long before the next, and what is heard as it begins.
+///
+/// @derived net/minecraft/world/entity/monster/SpellcasterIllager$SpellcasterUseSpellGoal
+priv fn spell_times(sort: u8) -> (i32, i32, str) {
+    match sort {
+        SPELL_VEXES => (100, 340, "entity.evoker.prepare_summon"),
+        SPELL_FANGS => (40, 100, "entity.evoker.prepare_attack"),
+        SPELL_WOLOLO => (60, 140, "entity.evoker.prepare_wololo"),
+        SPELL_MIRROR => (20, 340, "entity.illusioner.prepare_mirror"),
+        _ => (20, 180, "entity.illusioner.prepare_blindness"),
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/SpellcasterIllager.isCastingSpell
+priv fn casts_now(host: WorldHost, mi: u64) -> bool { tag_said(host, mi, "SpellTicks") > 0i64 }
+
+/// @derived net/minecraft/world/entity/monster/SpellcasterIllager$SpellcasterUseSpellGoal.canUse
+/// @derived net/minecraft/world/entity/monster/Evoker$EvokerSummonSpellGoal.canUse
+/// @derived net/minecraft/world/entity/monster/Illusioner$IllusionerBlindnessSpellGoal.canUse
+/// @derived net/minecraft/world/entity/monster/Illusioner$IllusionerMirrorSpellGoal.canUse
+priv fn wants_spell(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind, g: Goal, mut dice: JavaRandom) -> bool {
+    let lived: i32 = host.mobs.mobs.view_of().lived[mi].to_i32()
+    if g.sort == SPELL_WOLOLO { return wants_wololo(host, mi, mut m, g, mut dice, lived) }
+    if sighted_again(slots, host, m.target).is_none() || casts_now(host, mi) || lived < g.cooldown { return false }
+    match g.sort {
+        SPELL_VEXES => java_next_int(mut dice, 8) + 1 > vexes_about(slots, host, mi),
+        SPELL_MIRROR => mob_effect_level(host.mech.mob_effects.view_of(), m.id, EFFECT_INVISIBILITY) == 0,
+        SPELL_BLIND => m.target != g.seen && difficulty_here(host) > DIFFICULTY_NORMAL.to_f32(),
+        _ => true,
+    }
+}
+
+/// @derived net/minecraft/world/level/EntityGetter.getNearbyEntities
+priv fn vexes_about(slots: [SessionSlot], host: WorldHost, mi: u64) -> i32 {
+    let about: Box = widened(own_box(host, mi), 16.0, 16.0, 16.0)
+    let here = brain_feet(host, mi)
+    let mv = host.mobs.mobs.view_of()
+    let many: i32 = 0
+    for other in 0u64..host.mobs.len() {
+        if mv.alive[other] != mc_tick.MOB_LIVING || mc_tick.mob_kind_name(mv.kind[other]) != "vex" { continue }
+        if overlaps(about, own_box(host, other)) && far_apart(here, brain_feet(host, other)) <= 256.0 { many += 1 }
+    }
+    many
+}
+
+/// Whether an evoker with nobody to fight sees a blue sheep about; which is drawn.
+///
+/// @derived net/minecraft/world/entity/monster/Evoker$EvokerWololoSpellGoal.canUse
+priv fn wants_wololo(host: WorldHost, mi: u64, mut m: Mind, g: Goal, mut dice: JavaRandom, lived: i32) -> bool {
+    if m.target != 0 || casts_now(host, mi) || lived < g.cooldown || !host.rules.is_on("mobGriefing") { return false }
+    let about: Box = widened(own_box(host, mi), 16.0, 4.0, 16.0)
+    let mv = host.mobs.mobs.view_of()
+    let blue: Vec<i32> = []
+    for other in 0u64..host.mobs.len() {
+        if mv.kind[other] != mc_tick.MOB_KIND_SHEEP || mv.coat[other] & 15u8 != 11u8 || !overlaps(about, own_box(host, other)) { continue }
+        let .Some(s) = sighted_mob(host, other) else { continue }
+        if aim_reaches(host, mi, m.eyes, s, 16.0, true) { blue.push(s.id) }
+    }
+    if blue.is_empty() { return false }
+    m.temper.wololo = blue[java_next_int(mut dice, blue.len().to_i64().to_i32()).to_u64()]
+    true
+}
+
+/// @derived net/minecraft/world/entity/monster/SpellcasterIllager$SpellcasterUseSpellGoal.canContinueToUse
+/// @derived net/minecraft/world/entity/monster/Evoker$EvokerWololoSpellGoal.canContinueToUse
+priv fn keeps_casting(slots: [SessionSlot], host: WorldHost, m: Mind, g: Goal) -> bool {
+    if g.left <= 0 { return false }
+    if g.sort == SPELL_WOLOLO { m.temper.wololo != 0 } else { sighted_again(slots, host, m.target).is_some() }
+}
+
+/// @derived net/minecraft/world/entity/monster/SpellcasterIllager$SpellcasterUseSpellGoal.start
+priv fn begins_spell(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    let (arms, wait, sound) = spell_times(g.sort)
+    g.left = if g.sort == SPELL_WOLOLO { 20 } else { 10 }
+    set_mob_tag(mut host, mi, "SpellTicks", anvil.NbtTag.Int { v: arms })
+    g.cooldown = host.mobs.mobs.view_of().lived[mi].to_i32() + wait
+    utters(mut m, sound)
+    raises_arms(mut m, spell_number(g.sort))
+    if g.sort == SPELL_BLIND { g.seen = m.target }
+}
+
+/// @derived net/minecraft/world/entity/monster/SpellcasterIllager.setIsCastingSpell
+priv fn raises_arms(mut m: Mind, spell: u8) {
+    if m.spell_id == spell { return }
+    m.spell_id = spell
+    m.temper.deeds.push(.Shows { index: 17u8, kind: 0, value: spell })
+}
+
+/// @derived net/minecraft/world/entity/monster/SpellcasterIllager$SpellcasterUseSpellGoal.tick
+priv fn spell_tick(mut m: Mind, mut g: Goal) {
+    g.left -= 1
+    if g.left != 0 { return }
+    m.temper.deeds.push(.Casts { spell: spell_number(g.sort) })
+    utters(mut m, if g.sort == SPELL_MIRROR || g.sort == SPELL_BLIND { "entity.illusioner.cast_spell" } else { "entity.evoker.cast_spell" })
+}
+
+/// It looks at whom it casts at, or at the sheep.
+///
+/// @derived net/minecraft/world/entity/monster/SpellcasterIllager$SpellcasterCastingSpellGoal.tick
+/// @derived net/minecraft/world/entity/monster/Evoker$EvokerCastingSpellGoal.tick
+priv fn watches_spell(slots: [SessionSlot], host: WorldHost, mut m: Mind) {
+    let whom: i32 = if m.target != 0 { m.target } else { m.temper.wololo }
+    if sighted_again(slots, host, whom) is .Some(at) { look_at(mut m, at.x, at.y + at.eyes, at.z, m.max_yaw, m.max_pitch) }
+}
+
+/// The arms come down by themselves.
+///
+/// @derived net/minecraft/world/entity/monster/SpellcasterIllager.customServerAiStep
+priv fn arms_tire(mut host: WorldHost, mi: u64) {
+    let left: i64 = tag_said(host, mi, "SpellTicks")
+    if left > 0i64 { set_mob_tag(mut host, mi, "SpellTicks", anvil.NbtTag.Int { v: (left - 1i64).to_i32() }) }
+}
+
+// ---- what comes of them ----
+
+/// @derived net/minecraft/world/entity/monster/SpellcasterIllager$SpellcasterUseSpellGoal.performSpellCasting
+fn spell_lands(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, spell: u8) {
+    match spell {
+        1u8 => calls_vexes(mut slots, mut host, mi),
+        2u8 => calls_fangs(slots, mut host, mi),
+        // @derived net/minecraft/world/entity/monster/Evoker$EvokerWololoSpellGoal.performSpellCasting
+        3u8 => if host.mobs.find_index_by_id(host.mech.minds[mi].temper.wololo) is .Some(ti) && host.mobs.mobs.view_of().alive[ti] == mc_tick.MOB_LIVING {
+            let mv = host.mobs.mobs.view_of_mut()
+            mv.coat[ti] = mv.coat[ti] & ~15u8 | 14u8
+            let coat: u8 = mv.coat[ti]
+            show_animal(mut slots, host, ti, 17u8, 0, coat)
+        },
+        // @derived net/minecraft/world/entity/monster/Illusioner$IllusionerMirrorSpellGoal.performSpellCasting
+        4u8 => add_mob_effect(mut slots, mut host, mi, ActiveEffect { id: EFFECT_INVISIBILITY, amplifier: 0, ticks: 1200 }),
+        // @derived net/minecraft/world/entity/monster/Illusioner$IllusionerBlindnessSpellGoal.performSpellCasting
+        _ => {
+            let whom: i32 = host.mech.minds[mi].target
+            let blind = ActiveEffect { id: EFFECT_BLINDNESS, amplifier: 0, ticks: 400 }
+            if host.mobs.find_index_by_id(whom) is .Some(ti) { add_mob_effect(mut slots, mut host, ti, blind) } else if slot_of(slots, whom) is .Some(si) { apply_effect(mut slots, si, blind) }
+        },
+    }
+}
+
+/// Three vexes, for half a minute to two, bound to where they came.
+///
+/// @derived net/minecraft/world/entity/monster/Evoker$EvokerSummonSpellGoal.performSpellCasting
+priv fn calls_vexes(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let .Some(kind) = mc_tick.parse_mob_kind("vex") else { return }
+    let base = feet_of(host, mi)
+    let master: i32 = host.mobs.mobs.view_of().id[mi]
+    let own_uuid: str = mob_uuid(host, master)
+    for _ in 0i32..3i32 {
+        let dice = mob_dice(host, mi)
+        let x: i32 = base.x - 2 + java_next_int(mut dice, 5)
+        let z: i32 = base.z - 2 + java_next_int(mut dice, 5)
+        let life: i32 = 20 * (30 + java_next_int(mut dice, 90))
+        keep_dice(mut host, mi, dice)
+        let id: i32 = host.mobs.spawn(kind, x.to_f64() + 0.5, (base.y + 1).to_f64(), z.to_f64() + 0.5)
+        let .Some(ni) = host.mobs.find_index_by_id(id) else { continue }
+        make_new(mut host, ni)
+        let luck: f32 = luck_now(host)
+        let _ = give_birth(mut host, ni, .Summoned, luck, .None)
+        let tags = mob_tags(host, ni)
+        for (key, v) in [("BoundX", x), ("BoundY", base.y + 1), ("BoundZ", z), ("LifeTicks", life)] { tags.set(key.clone(), anvil.NbtTag.Int { v }) }
+        be_as_tagged(mut host, ni, move tags)
+        while host.mech.minds.len() <= ni { host.mech.minds.push(Mind {}) }
+        let born: Mind = fresh_mind(host, ni)
+        host.mech.minds[ni] = move born
+        host.mech.minds[ni].temper.master = master
+        let side: Option<u64> = for at in 0u64..host.scores.teams.len() { if host.scores.teams[at].members.contains(own_uuid) { break .Some(at) } } else { .None }
+        if side is .Some(at) {
+            let told: Vec<ScorePacket> = []
+            let name: str = mob_uuid(host, id)
+            host.scores.join_team(name, at, mut told)
+            for p in told.view_of() { broadcast_to_all_play(mut slots, p.id, p.body.view_of()) }
+        }
+    }
+}
+
+/// Fangs in two rings when they are close, else in a row towards them.
+///
+/// @derived net/minecraft/world/entity/monster/Evoker$EvokerAttackSpellGoal.performSpellCasting
+priv fn calls_fangs(slots: [SessionSlot], mut host: WorldHost, mi: u64) {
+    let .Some(at) = sighted_again(slots, host, host.mech.minds[mi].target) else { return }
+    let here = brain_feet(host, mi)
+    let low: f64 = std.num.min(at.y, here[1u64])
+    let high: f64 = std.num.max(at.y, here[1u64]) + 1.0
+    let way: f32 = game_atan2(at.z - here[2u64], at.x - here[0u64]).to_f32()
+    let pi: f32 = std.f64.PI.to_f32()
+    if far_apart(here, [at.x, at.y, at.z]) < 9.0 {
+        for i in 0i32..5i32 {
+            let turn: f32 = way + i.to_f32() * pi * 0.4f32
+            sets_fangs(mut host, mi, here[0u64] + game_cos(turn).to_f64() * 1.5, here[2u64] + game_sin(turn).to_f64() * 1.5, low, high, turn, 0)
+        }
+        for i in 0i32..8i32 {
+            let turn: f32 = way + i.to_f32() * pi * 2.0f32 / 8.0f32 + (std.f64.PI * 2.0 / 5.0).to_f32()
+            sets_fangs(mut host, mi, here[0u64] + game_cos(turn).to_f64() * 2.5, here[2u64] + game_sin(turn).to_f64() * 2.5, low, high, turn, 3)
+        }
+        return
+    }
+    for i in 0i32..16i32 {
+        let far: f64 = 1.25 * (i + 1).to_f64()
+        sets_fangs(mut host, mi, here[0u64] + game_cos(way).to_f64() * far, here[2u64] + game_sin(way).to_f64() * far, low, high, way, i)
+    }
+}
+
+/// One set of fangs on the first ground down from `high`, to snap after `wait` ticks.
+///
+/// @derived net/minecraft/world/entity/monster/Evoker$EvokerAttackSpellGoal.createSpellEntity
+priv fn sets_fangs(mut host: WorldHost, mi: u64, x: f64, z: f64, low: f64, high: f64, turn: f32, wait: i32) {
+    let .Some(kind) = mc_tick.parse_mob_kind("evoker_fangs") else { return }
+    let p = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(high), z: floor_f64_i32(z) }
+    let last: i32 = floor_f64_i32(low) - 1
+    while !fact(host, get_block_or_air(host, step(p, DOWN)), FACT_STURDY_UP) {
+        p = step(p, DOWN)
+        if p.y < last { return }
+    }
+    let lift: f64 = 0.0
+    for b in walk_boxes(get_block_or_air(host, p)).view_of() { lift = std.num.max(lift, b.hi[1u64]) }
+    let owner = mob_uuid_words(host, host.mobs.mobs.view_of().id[mi])
+    let id: i32 = host.mobs.spawn(kind, x, p.y.to_f64() + lift, z)
+    let .Some(ni) = host.mobs.find_index_by_id(id) else { return }
+    make_new(mut host, ni)
+    let tags = mob_tags(host, ni)
+    tags.set("Warmup", anvil.NbtTag.Int { v: wait })
+    if owner.len() == 4u64 { tags.set("Owner", anvil.NbtTag.IntArray { items: move owner }) }
+    be_as_tagged(mut host, ni, move tags)
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.yaw[ni] = turn * (180.0f32 / std.f64.PI.to_f32())
+}
+
+/// Ticks a set of fangs is there for once it is out.
+///
+/// @derived net/minecraft/world/entity/projectile/EvokerFangs.lifeTicks
+priv const FANGS_LAST: i32 = 22
+
+/// One tick of a set of fangs: it waits, comes up, snaps at all who stand in it, and is gone.
+///
+/// @derived net/minecraft/world/entity/projectile/EvokerFangs.tick
+fn fangs_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let wait: i32 = tag_said(host, mi, "Warmup").to_i32() - 1
+    set_mob_tag(mut host, mi, "Warmup", anvil.NbtTag.Int { v: wait })
+    if wait >= 0 { return }
+    let id: i32 = host.mobs.mobs.view_of().id[mi]
+    if wait == -8 { fangs_snap(mut slots, mut host, mi) }
+    if wait == -1 { send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(id, 4u8).view_of()) }
+    if wait < -1 - FANGS_LAST { remove_mob(mut slots, mut host, id) }
+}
+
+/// @derived net/minecraft/world/entity/projectile/EvokerFangs.dealDamageTo
+priv fn fangs_snap(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let (id, x, z): (i32, f64, f64) = (mv.id[mi], mv.x[mi], mv.z[mi])
+    let teeth: Box = widened(own_box(host, mi), 0.2, 0.0, 0.2)
+    let owner: i32 = 0
+    if mob_tags(host, mi).get_view("Owner") is .Some(.IntArray { items }) {
+        for other in 0u64..host.mobs.len() { if mv.alive[other] == mc_tick.MOB_LIVING && mob_uuid_words(host, mv.id[other]).view_of() == items.view_of() { owner = mv.id[other] } }
+    }
+    let source: i32 = if owner == 0 { DAMAGE_TYPE_MAGIC } else { DAMAGE_TYPE_INDIRECT_MAGIC }
+    let caught: Vec<i32> = []
+    for other in 0u64..host.mobs.len() {
+        if other == mi || mv.alive[other] != mc_tick.MOB_LIVING || mv.id[other] == owner || !mc_world.entity_is(mc_tick.mob_kind_entity_type(mv.kind[other]), "l") || !overlaps(teeth, own_box(host, other)) { continue }
+        caught.push(mv.id[other])
+    }
+    for s in slots { if s.active && s.conn.phase == ConnPhase.Play && s.conn.dimension == DIM_OVERWORLD && !s.conn.is_dead && s.conn.game_mode != 3 && overlaps(teeth, player_box(s.conn)) { caught.push(s.conn.entity_id) } }
+    for whom in caught.view_of() {
+        if host.mobs.find_index_by_id(owner) is .Some(oi) && allied(slots, host, oi, whom) { continue }
+        let hurt: bool = if host.mobs.find_index_by_id(whom) is .Some(ti) {
+            let now = host.mobs.mobs.view_of()
+            let (kx, kz): (f64, f64) = if owner == 0 { (0.0, 0.0) } else { knock_from(mut host.chance, x - now.x[ti], z - now.z[ti]) }
+            strike_mob(mut slots, mut host, ti, MobHit { target_eid: whom, dmg: 6.0f32, kb_x: kx, kb_y: if owner == 0 { 0.0 } else { HIT_LIFT }, kb_z: kz, source, cause_eid: owner, direct_eid: if owner == 0 { 0 } else { id } }, .None, true) is .Some(_)
+        } else if slot_of(slots, whom) is .Some(si) {
+            let had: f32 = slots[si].conn.health + slots[si].conn.absorption
+            if owner == 0 { let _ = apply_damage_to_player(mut slots, si, 6.0f32, source, 0, "was killed by magic") }
+            else { strike_and_shove(mut slots, si, 6.0f32, source, owner, "was killed by Evoker using magic", slots[si].conn.x - x, slots[si].conn.z - z) }
+            slots[si].conn.health + slots[si].conn.absorption < had
+        } else { false }
+        if hurt && owner != 0 { blow_follows(mut slots, mut host, Landed { victim: whom, by: owner, direct: id, source, dim: DIM_OVERWORLD }, ItemStack.empty()) }
+    }
+}

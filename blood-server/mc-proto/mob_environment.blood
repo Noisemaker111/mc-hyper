@@ -44,6 +44,8 @@ pub struct MobExposure {
     pub caught: Option<[f64; 3]> = .None
     pub climbs_snow: bool = false
     pub spider_climbing: bool = false
+    /// Whether it held on to a wall as its last move began.
+    pub clung: bool = false
     pub spider_climbing_sent: bool = false
     pub no_physics: bool = false
     /// Ticks a bee has spent in water (`Bee.underWaterTicks`); > 20 deals 1 drown damage.
@@ -52,6 +54,10 @@ pub struct MobExposure {
     ///
     /// @derived net/minecraft/world/entity/Entity.horizontalCollision
     pub bumped: bool = false
+    /// Whom it last hurt, by entity id.
+    ///
+    /// @derived net/minecraft/world/entity/LivingEntity.getLastHurtMob
+    pub struck: i32 = 0
     /// How far it got in its last move.
     pub went: [f64; 3] = [0.0; 3]
 }
@@ -256,7 +262,10 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 /// @derived net/minecraft/world/entity/LivingEntity.baseTick
 pub fn step_mob_base_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let stop = host.mobs.len()
-    for mi in 0u64..stop { puffer_breathes(mut slots, mut host, mi) }
+    for mi in 0u64..stop {
+        puffer_breathes(mut slots, mut host, mi)
+        creeper_ticks(mut slots, mut host, mi)
+    }
     expose_mobs(mut slots, mut host, 0u64, stop)
     for mi in 0u64..stop {
         let mv = host.mobs.mobs.view_of()
@@ -296,7 +305,6 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         sprint_dust(mut host, mi)
         let feet: u32 = mob_block(host, x, y + 0.001, z)
         e.was_in_powder_snow = e.in_powder_snow
-        // It is in it again once it has moved and still touches it.
         e.in_powder_snow = false
         let head: u32 = mob_block(host, x, y + 1.5, z)
         let ground: u16 = state_around(host.books.pack.facts, mob_block(host, x, y - 0.2, z))
@@ -314,7 +322,7 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
             e.water_motion = [m_in.vx[mi], m_in.vy[mi], m_in.vz[mi]]
         }
         let hisses: bool = wet && !was_wet && e.fire_ticks > 0
-        if e.splash_pitch > 0.0f32 || e.stroke_pitch > 0.0f32 {
+        if e.splash_pitch > 0.0f32 || e.stroke_pitch > 0.0f32 || e.quench_pitch > 0.0f32 {
             water_sounds(mut slots, mut host, mi, mut e)
         }
         if e.hisses {

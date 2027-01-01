@@ -1,0 +1,210 @@
+/// What an enderman does: it cannot bear being looked at, goes elsewhere in the blink of an eye, and carries blocks about.
+namespace mc_proto
+
+/// The nearest player in reach who looks it in the eye or whom it is angry at, and who does not ride it; 0 for none.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan$EndermanLookForPlayerGoal.canUse
+fn stared_by(slots: [SessionSlot], mut host: WorldHost, mi: u64, eyes: f64) -> i32 {
+    let reach: f64 = mob_attribute(mut host, mi, ATTR_FOLLOW_RANGE)
+    let here = brain_feet(host, mi)
+    let best: i32 = 0
+    let least: f64 = 0.0
+    for si in 0u64..slots.len() {
+        let .Some(s) = sighted_player(slots, si) else { continue }
+        let far: f64 = far_apart(here, [s.x, s.y, s.z])
+        if best != 0 && far >= least || !fair_prey(slots, host, mi, s.id) || !aim_reaches(host, mi, eyes, s, reach, true) { continue }
+        if !stare_angers(slots, host, mi, eyes, s.id) { continue }
+        least = far
+        best = s.id
+    }
+    best
+}
+
+/// Whether this player stares at it or has made it angry, and is not on its back.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan$EndermanLookForPlayerGoal
+fn stare_angers(slots: [SessionSlot], host: WorldHost, mi: u64, eyes: f64, eid: i32) -> bool {
+    for s in slots {
+        if !s.active || s.conn.entity_id != eid { continue }
+        if s.conn.seated_on == host.mobs.mobs.view_of().id[mi] { return false }
+        return stares_at(host, s.conn, mi, eyes) || angry_at(host, mi, s.conn.uuid.view_of())
+    }
+    false
+}
+
+/// It bears a look for a moment before it goes for who gives it; then it keeps from their sight, and comes after them when they
+/// are far.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan$EndermanLookForPlayerGoal.tick
+fn enderman_watches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut aim: Aim, mut dice: JavaRandom) {
+    if m.target == 0 { aim.found = 0 }
+    if aim.pending != 0 {
+        aim.clock -= 1
+        if aim.clock <= 0 {
+            aim.found = aim.pending
+            aim.pending = 0
+            aim.unseen = 0
+            takes_aim(host, mi, mut m, mut dice, aim.found)
+        }
+        return
+    }
+    if aim.found == 0 || mob_vehicle(host, m.id) != 0 { return }
+    let .Some(at) = sighted_again(slots, host, aim.found) else { return }
+    let here = brain_feet(host, mi)
+    let far: f64 = far_apart(here, [at.x, at.y, at.z])
+    let stares: bool = for s in slots { if s.active && s.conn.entity_id == aim.found { break stares_at(host, s.conn, mi, m.eyes) } } else { false }
+    if stares {
+        if far < 16.0 { blinks(mut host, mi, mut m, draws_hop(here, mut dice)) }
+        aim.waits = 0
+    } else if far > 256.0 {
+        aim.waits += 1
+        if aim.waits > 15 && blinks(mut host, mi, mut m, draws_hop_towards(host, mi, at, mut dice)) { aim.waits = 0 }
+    }
+}
+
+/// A spot some sixteen blocks nearer to somebody.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.teleportTowards
+priv fn draws_hop_towards(host: WorldHost, mi: u64, at: Sighted, mut dice: JavaRandom) -> [f64; 3] {
+    let here = brain_feet(host, mi)
+    let way: [f64; 3] = [here[0u64] - at.x, here[1u64] + mob_height(host.mobs.mobs.view_of().kind[mi]) * 0.5 - (at.y + at.eyes), here[2u64] - at.z]
+    let long: f64 = std.f64.sqrt(way[0u64] * way[0u64] + way[1u64] * way[1u64] + way[2u64] * way[2u64])
+    let part: f64 = if long < 1.0e-4 { 0.0 } else { 16.0 / long }
+    let x: f64 = here[0u64] + (next_double(mut dice) - 0.5) * 8.0 - way[0u64] * part
+    let y: f64 = here[1u64] + (java_next_int(mut dice, 16) - 8).to_f64() - way[1u64] * part
+    [x, y, here[2u64] + (next_double(mut dice) - 0.5) * 8.0 - way[2u64] * part]
+}
+
+/// Goes there if it can, and leaves it to be told.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.teleport
+priv fn blinks(mut host: WorldHost, mi: u64, mut m: Mind, to: [f64; 3]) -> bool {
+    let from = brain_feet(host, mi)
+    if !enderman_hops(mut host, mi, to) { return false }
+    walk_stop(mut m.walk)
+    m.temper.deeds.push(.Went { from })
+    true
+}
+
+/// By day and in the light of the sky it lets go of whom it was after and goes elsewhere, when it has had them for long.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.customServerAiStep
+fn enderman_shuns_day(mut host: WorldHost, mi: u64, mut m: Mind) {
+    if !is_daytime(host) || host.mobs.mobs.view_of().lived[mi] < m.temper.aimed_at + 600u32 { return }
+    let here = brain_feet(host, mi)
+    let light: f32 = lightness(host, floor_f64_i32(here[0u64]), floor_f64_i32(here[1u64] + m.eyes), floor_f64_i32(here[2u64]))
+    if light <= 0.5f32 || !sky_over(host, feet_of(host, mi)) { return }
+    let dice = mob_dice(host, mi)
+    if next_float(mut dice) * 30.0f32 < (light - 0.4f32) * 2.0f32 {
+        takes_aim(host, mi, mut m, mut dice, 0)
+        let to = draws_hop(here, mut dice)
+        let _ = blinks(mut host, mi, mut m, to)
+    }
+    keep_dice(mut host, mi, dice)
+}
+
+// ---- the block it carries ----
+
+/// @derived net/minecraft/world/entity/monster/EnderMan.getCarriedBlock
+fn carried_block(host: WorldHost, tags: anvil.NbtCompound) -> Option<u32> {
+    let .Some(tag) = tags.get_view("carriedBlockState") else { return .None }
+    let .Some(state) = mc_world.palette_tag_state(tag, host.books.pack.blocks) else { return .None }
+    if mc_world.is_air_state(state) { .None } else { .Some(state) }
+}
+
+/// @derived net/minecraft/world/entity/monster/EnderMan$EndermanLeaveBlockGoal.canUse
+/// @derived net/minecraft/world/entity/monster/EnderMan$EndermanTakeBlockGoal.canUse
+fn handles_block(host: WorldHost, mi: u64, g: Goal, mut dice: JavaRandom) -> bool {
+    let carries: bool = carried_block(host, mob_tags(host, mi)).is_some()
+    if carries != (g.sort == PUTS_BLOCK) || !host.rules.is_on("mobGriefing") { return false }
+    java_next_int(mut dice, if carries { 1000 } else { 10 }) == 0
+}
+
+/// Carries this block from now on, or none.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.setCarriedBlock
+priv fn carries_from_now(mut host: WorldHost, mi: u64, mut m: Mind, state: Option<u32>) {
+    let tags = mob_tags(host, mi)
+    if state is .Some(what) { tags.set("carriedBlockState", mc_world.make_palette_entry_tag_for_state(what, host.books.pack.blocks)) } else if tags.find_index("carriedBlockState") is .Some(i) { let _ = try tags.entries.remove(i) }
+    let id: i32 = host.mobs.mobs.view_of().id[mi]
+    host.preserved_entity_nbt.insert(id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+    m.temper.deeds.push(.Carries)
+}
+
+/// It sets the block down beside it where that can stand on a whole block, with nobody in the way.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan$EndermanLeaveBlockGoal.tick
+fn puts_block(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    let here = brain_feet(host, mi)
+    let dice = mob_dice(host, mi)
+    let x: i32 = floor_f64_i32(here[0u64] - 1.0 + next_double(mut dice) * 2.0)
+    let y: i32 = floor_f64_i32(here[1u64] + next_double(mut dice) * 2.0)
+    let z: i32 = floor_f64_i32(here[2u64] - 1.0 + next_double(mut dice) * 2.0)
+    keep_dice(mut host, mi, dice)
+    let at = mc_world.BlockPos { x, y, z }
+    let .Some(carried) = carried_block(host, mob_tags(host, mi)) else { return }
+    let state: u32 = shaped_by_neighbors(mut host, at, carried)
+    let under: u32 = get_block_or_air(host, step(at, DOWN))
+    if !mc_world.is_air_state(get_block_or_air(host, at)) || mc_world.is_air_state(under) || is_block(under, "bedrock") || !fact(host, under, FACT_FULL) { return }
+    if mc_world.is_air_state(state) || !supported_at(host, DIM_OVERWORLD, at, state) || anybody_in(slots, host, mi, at) { return }
+    let _ = put_state(mut host, at, state, 3u32)
+    carries_from_now(mut host, mi, mut m, .None)
+}
+
+/// Whether anything but the mob itself is in this block's place.
+///
+/// @derived net/minecraft/world/level/Level.getEntities
+priv fn anybody_in(slots: [SessionSlot], host: WorldHost, mi: u64, at: mc_world.BlockPos) -> bool {
+    let (x, y, z): (f64, f64, f64) = (at.x.to_f64(), at.y.to_f64(), at.z.to_f64())
+    let room = Box { lo: [x, y, z], hi: [x + 1.0, y + 1.0, z + 1.0] }
+    for s in slots { if s.active && s.conn.phase == ConnPhase.Play && s.conn.dimension == DIM_OVERWORLD && s.conn.game_mode != 3 && overlaps(room, player_box(s.conn)) { return true } }
+    let mv = host.mobs.mobs.view_of()
+    for other in 0u64..host.mobs.len() { if other != mi && mv.alive[other] != mc_tick.MOB_GONE && overlaps(room, own_box(host, other)) { return true } }
+    for d in host.drops.items.view_of() { if d.dimension == DIM_OVERWORLD && overlaps(room, drop_box(d)) { return true } }
+    false
+}
+
+/// It takes up a block near it, of those it can carry, that nothing stands before.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan$EndermanTakeBlockGoal.tick
+fn takes_block(mut host: WorldHost, mi: u64, mut m: Mind) {
+    let here = brain_feet(host, mi)
+    let dice = mob_dice(host, mi)
+    let x: i32 = floor_f64_i32(here[0u64] - 2.0 + next_double(mut dice) * 4.0)
+    let y: i32 = floor_f64_i32(here[1u64] + next_double(mut dice) * 3.0)
+    let z: i32 = floor_f64_i32(here[2u64] - 2.0 + next_double(mut dice) * 4.0)
+    keep_dice(mut host, mi, dice)
+    let at = mc_world.BlockPos { x, y, z }
+    let state: u32 = get_block_or_air(host, at)
+    let held: Vec<str> = []
+    let _ = try tag_names(host.loot, "block", "enderman_holdable", mut held)
+    if !held.contains(mc_world.state_name(state)) { return }
+    let feet = feet_of(host, mi)
+    let from: [f64; 3] = [feet.x.to_f64() + 0.5, y.to_f64() + 0.5, feet.z.to_f64() + 0.5]
+    if !outlined_first(host, from, at) { return }
+    let _ = put_state(mut host, at, mc_world.AIR_STATE, 3u32)
+    carries_from_now(mut host, mi, mut m, .Some(mc_world.block_default_state(mc_world.state_name(state)) ?? state))
+}
+
+/// Whether the outline of no other block is met on the straight way from a place to the middle of this block.
+///
+/// @derived net/minecraft/world/level/BlockGetter.clip
+priv fn outlined_first(host: WorldHost, from: [f64; 3], at: mc_world.BlockPos) -> bool {
+    let way: [f64; 3] = [at.x.to_f64() + 0.5 - from[0u64], at.y.to_f64() + 0.5 - from[1u64], at.z.to_f64() + 0.5 - from[2u64]]
+    let .Some(met) = first_block_met(host, DIM_OVERWORLD, from, way, false) else { return true }
+    met.pos == at
+}
+
+/// @derived net/minecraft/world/entity/monster/EnderMan.DATA_CARRY_STATE
+fn shows_carried(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let (id, kind): (i32, u8) = (host.mobs.mobs.view_of().id[mi], host.mobs.mobs.view_of().kind[mi])
+    let tags = mob_tags(host, mi)
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, id)
+    out.push_byte(16u8)
+    write_varint(mut out, 15)
+    write_varint(mut out, if carried_block(host, tags) is .Some(state) { host.books.pack.blocks.number_sent(state).to_i32() } else { 0 })
+    out.push_byte(0xffu8)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+    host.mech.looks.insert(id, look_from_tags(kind, tags, mut host.books))
+}

@@ -61,7 +61,10 @@ pub fn step_entity_ai(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
             send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, meta.view_of())
         }
     }
+    enters_heard(mut slots, mut host, mi)
+    mob_chills(mut slots, mut host, mi)
     water_hurts(mut slots, mut host, mi)
+    after_shoves(mut slots, mut host, mi)
     if kind == "snow_golem" { snow_trail(mut slots, mut host, mi) }
     if !enabled { tires(mut host, mi, false) }
     if !enabled && (kind == "chicken" || is_grazer(kind) || kind == "llama" || kind == "trader_llama") {
@@ -90,6 +93,7 @@ pub fn step_entity_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
     }
     let was_sampled: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == host.mobs.mobs.view_of().id[mi] && host.mech.mob_exposure[mi].sampled
     puffer_breathes(mut slots, mut host, mi)
+    creeper_ticks(mut slots, mut host, mi)
     step_entity_base_tick(mut slots, mut host, mi)
     let state = host.mobs.mobs.view_of().alive[mi]
     if state == mc_tick.MOB_GONE { return }
@@ -184,7 +188,9 @@ priv fn water_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let mv = host.mobs.mobs.view_of()
     if !hates_water(mc_tick.mob_kind_name(mv.kind[mi])) || mv.alive[mi] != mc_tick.MOB_LIVING { return }
     let id = mv.id[mi]
-    if mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || rained_on(host, feet_of(host, mi)) {
+    // It was in water as the tick began, or has just come into some.
+    let wet: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == id && host.mech.mob_exposure[mi].fluid_depth > 0.0 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
+    if wet || rained_on(host, feet_of(host, mi)) {
         // It is heard to fall in before it is heard to mind.
         if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == id && (host.mech.mob_exposure[mi].splash_pitch > 0.0f32 || host.mech.mob_exposure[mi].stroke_pitch > 0.0f32) {
             let e: MobExposure = host.mech.mob_exposure[mi]
@@ -291,8 +297,7 @@ priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
     }
     if kind == "evoker_fangs" {
         let _ = lifeless_base_tick(mut slots, mut host, mi, kind)
-        let w: i32 = (pd_int(mob_tags(host, mi), "Warmup") ?? 0i64).to_i32() - 1
-        set_mob_tag(mut host, mi, "Warmup", anvil.NbtTag.Int { v: w })
+        fangs_tick(mut slots, mut host, mi)
         return
     }
     if kind == "falling_block" {
