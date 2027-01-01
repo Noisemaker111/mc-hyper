@@ -9,10 +9,12 @@ import type { Report } from "./report";
 
 const W = 640, H = 360, COLOUR = 8, WRONG = 0.02; // GUI pixels, 0..255, share of a thing's pixels
 const BEHIND = 128; // what stands behind it all: neither side draws the world
+const KEPT = 16; // windows kept as they were part of the way
 const LIT = 1, MIXED = 2, HELD = 4, DARKENS = 8, TURNS = 16; // how a rectangle is drawn; MIXED is in a way not worked out here
 
 interface Quad { file: string; who: string; flags: number; held: number[]; x: number[]; y: number[]; u: number[]; v: number[]; c: number[] }
 type Art = Picture | null; // null: plain colour
+interface Draw { p: Corner[]; art: Art; mark: number; held: number[] | null; how: number }
 interface Corner { x: number; y: number; u: number; v: number; c: number[] } // in GUI pixels, colour 0..255
 
 /** Which pixel of a picture: past its edge it starts over, as the card does. A point right between two takes the second, however the place was rounded. */
@@ -22,10 +24,55 @@ class Window {
   rgb = new Float32Array(W * H * 3);
   top = new Int32Array(W * H); // the last thing to colour this pixel; -1 none, -2 something that cannot be judged
   private across = new Int32Array(W);
+  private kept = new Map<bigint, { rgb: Float32Array; top: Int32Array }>();
+  private words = new Float64Array(4096);
+  private arts = new Map<Art, number>([[null, 0]]);
 
-  clear() { this.rgb.fill(BEHIND); this.top.fill(-1); }
+  /**
+   * Everything one state draws, in order. Most states of a screen begin with the same background, so what the window
+   * holds is kept each time as much as a whole window was painted, under all that was drawn up to there, and the next
+   * state that begins that way goes on from it. `seed` is whatever else decides what a picture shows.
+   */
+  draw(all: Draw[], seed: bigint) {
+    const stops: [number, bigint][] = [];
+    let n = 0, area = 0, key = seed;
+    for (let i = 0; i < all.length; i++) {
+      const { p, art, mark, held, how } = all[i]!;
+      if (n + 64 > this.words.length) { const more = new Float64Array(this.words.length * 2); more.set(this.words); this.words = more; }
+      const w = this.words;
+      if (!this.arts.has(art)) this.arts.set(art, this.arts.size);
+      w[n++] = this.arts.get(art)!; w[n++] = mark; w[n++] = how; w[n++] = p.length;
+      if (held) for (const v of held) w[n++] = v; else w[n++] = NaN;
+      let x0 = W, x1 = 0, y0 = H, y1 = 0;
+      for (const { x, y, u, v, c } of p) {
+        w[n++] = x; w[n++] = y; w[n++] = u; w[n++] = v; w[n++] = c[0]!; w[n++] = c[1]!; w[n++] = c[2]!; w[n++] = c[3]!;
+        x0 = Math.min(x0, Math.max(0, x)); x1 = Math.max(x1, Math.min(W, x)); y0 = Math.min(y0, Math.max(0, y)); y1 = Math.max(y1, Math.min(H, y));
+      }
+      if (x1 > x0 && y1 > y0) area += (x1 - x0) * (y1 - y0);
+      if (area >= W * H) { key = Bun.hash.wyhash(w.subarray(0, n), key); stops.push([i + 1, key]); n = area = 0; }
+    }
+    let from = 0, next = stops.length - 1;
+    for (; next >= 0; next--) {
+      const [at, k] = stops[next]!, kept = this.kept.get(k);
+      if (!kept) continue;
+      this.rgb.set(kept.rgb); this.top.set(kept.top); from = at;
+      this.kept.delete(k); this.kept.set(k, kept); // the last used goes last
+      break;
+    }
+    if (!from) { this.rgb.fill(BEHIND); this.top.fill(-1); }
+    next++;
+    for (let i = from; i < all.length; i++) {
+      const d = all[i]!;
+      this.paint(d.p, d.art, d.mark, d.held, d.how);
+      if (stops[next]?.[0] !== i + 1) continue;
+      const oldest = this.kept.size < KEPT ? undefined : this.kept.keys().next().value, room = oldest === undefined ? { rgb: new Float32Array(W * H * 3), top: new Int32Array(W * H) } : this.kept.get(oldest)!;
+      if (oldest !== undefined) this.kept.delete(oldest);
+      room.rgb.set(this.rgb); room.top.set(this.top);
+      this.kept.set(stops[next++]![1], room);
+    }
+  }
 
-  paint(p: Corner[], art: Art, mark: number, held: number[] | null, how = 0) {
+  private paint(p: Corner[], art: Art, mark: number, held: number[] | null, how: number) {
     const flat = p.length === 4 && p[0]!.x === p[1]!.x && p[1]!.y === p[2]!.y && p[2]!.x === p[3]!.x && p[3]!.y === p[0]!.y && p[0]!.u === p[1]!.u && p[1]!.v === p[2]!.v;
     if (flat) this.rectangle(p[0]!, p[1]!, p[2]!, p[3]!, art, mark, held, how);
     else for (let i = 1; i + 1 < p.length; i++) this.triangle(p[0]!, p[i]!, p[i + 1]!, art, mark, held, how);
@@ -41,6 +88,36 @@ class Window {
     if (this.top[at] !== -2 || share > 0.99) this.top[at] = mark; // what lets something unknown through is unknown too
   }
 
+  /** `put` along one row in one colour, which is nearly all there is to paint. */
+  private row(line: number, x0: number, x1: number, r: number, g: number, b: number, al: number, art: Art, from: number, mark: number) {
+    const rgb = this.rgb, top = this.top, across = this.across;
+    if (!art) {
+      if (al < 0.5) return;
+      const share = al >= 255 ? 1 : al / 255;
+      for (let at = line + x0, i = at * 3; at < line + x1; at++, i += 3) {
+        rgb[i]! += (r - rgb[i]!) * share; rgb[i + 1]! += (g - rgb[i + 1]!) * share; rgb[i + 2]! += (b - rgb[i + 2]!) * share;
+        if (top[at] !== -2 || share > 0.99) top[at] = mark;
+      }
+      return;
+    }
+    const px = art.rgba, whole = al >= 255, asIs = whole && r === 255 && g === 255 && b === 255;
+    for (let x = x0, i = (line + x0) * 3; x < x1; x++, i += 3) {
+      const t = from + across[x]!, cover = px[t + 3]!, at = line + x;
+      if (cover === 0) continue;
+      if (whole && cover === 255) {
+        if (asIs) { rgb[i] = px[t]!; rgb[i + 1] = px[t + 1]!; rgb[i + 2] = px[t + 2]!; }
+        else { rgb[i] = (px[t]! * r) / 255; rgb[i + 1] = (px[t + 1]! * g) / 255; rgb[i + 2] = (px[t + 2]! * b) / 255; }
+        top[at] = mark;
+        continue;
+      }
+      const a = (cover * al) / 255;
+      if (a < 0.5) continue;
+      const share = a >= 255 ? 1 : a / 255;
+      rgb[i]! += ((px[t]! * r) / 255 - rgb[i]!) * share; rgb[i + 1]! += ((px[t + 1]! * g) / 255 - rgb[i + 1]!) * share; rgb[i + 2]! += ((px[t + 2]! * b) / 255 - rgb[i + 2]!) * share;
+      if (top[at] !== -2 || share > 0.99) top[at] = mark;
+    }
+  }
+
   private rectangle(a: Corner, down: Corner, c: Corner, over: Corner, art: Art, mark: number, held: number[] | null, how: number) {
     const wide = c.x - a.x, high = c.y - a.y;
     if (!wide || !high) return;
@@ -53,11 +130,13 @@ class Window {
     for (let y = y0; y < y1; y++) {
       const f = (y + 0.25 - a.y) / high, row = art ? on(a.v + (down.v - a.v) * f, art.h) * art.w * 4 : 0;
       let r = a.c[0]! + (down.c[0]! - a.c[0]!) * f, g = a.c[1]! + (down.c[1]! - a.c[1]!) * f, b = a.c[2]! + (down.c[2]! - a.c[2]!) * f, al = a.c[3]! + (down.c[3]! - a.c[3]!) * f;
-      const l = [r, g, b, al];
+      if (!sides && !how) { this.row(y * W, x0, x1, r, g, b, al, art, row, mark); continue; }
+      const r0 = r, g0 = g, b0 = b, al0 = al, o = over.c, q = c.c;
       for (let x = x0; x < x1; x++) {
         if (sides) {
-          const e = (x + 0.25 - a.x) / wide, k = (n: number) => l[n]! + (over.c[n]! + (c.c[n]! - over.c[n]!) * f - l[n]!) * e;
-          r = k(0); g = k(1); b = k(2); al = k(3);
+          const e = (x + 0.25 - a.x) / wide;
+          r = r0 + (o[0]! + (q[0]! - o[0]!) * f - r0) * e; g = g0 + (o[1]! + (q[1]! - o[1]!) * f - g0) * e;
+          b = b0 + (o[2]! + (q[2]! - o[2]!) * f - b0) * e; al = al0 + (o[3]! + (q[3]! - o[3]!) * f - al0) * e;
         }
         if (!art) this.put(y * W + x, r, g, b, al, mark, how);
         else { const t = row + across[x]!, px = art.rgba; if (px[t + 3]! > 0 || how === DARKENS) this.put(y * W + x, (px[t]! * r) / 255, (px[t + 1]! * g) / 255, (px[t + 2]! * b) / 255, (px[t + 3]! * al) / 255, mark, how); }
@@ -122,16 +201,16 @@ export function compareUi(said: Buffer, answered: Buffer, report: Report, openJa
 
   const rows = o.u32(), atlas = answered.subarray(o.at, (o.at += rows * 4096)), seen = new Set<string>();
   const sheet: Picture = { w: 1024, h: rows, rgba: atlas }, theirs = new Window(), ours = new Window(), backgrounds: [number, Buffer][][] = [];
+  const behind = new Map<number, number>(); // which background last filled each tile of the sheet that they share
 
   for (let cases = s.i32(); cases > 0; cases--) {
     const screen = s.utf(), kind = s.utf(), ids = Array.from({ length: s.i32() }, () => s.i32()), quads = ids.map((i) => all[i]!), { of, list } = things(quads);
     const has = o.u8() === 1;
-    theirs.clear(); ours.clear();
-    quads.forEach((q, i) => {
+    theirs.draw(quads.map((q, i) => {
       const picture = art.get(q.file)!, judged = (picture || !q.file) && !(q.flags & (LIT | MIXED));
       const corners = q.x.map((x, k) => ({ x, y: q.y[k]!, u: q.u[k]!, v: q.v[k]!, c: [0, 8, 16, 24].map((b) => (q.c[k]! >>> b) & 255) }));
-      theirs.paint(corners, picture, judged ? of[i]! : -2, q.flags & HELD ? q.held : null, q.flags & (DARKENS | TURNS));
-    });
+      return { p: corners, art: picture, mark: judged ? of[i]! : -2, held: q.flags & HELD ? q.held : null, how: q.flags & (DARKENS | TURNS) };
+    }), 0n);
     if (has) {
       const verts: Corner[] = Array.from({ length: o.u32() }, () => {
         const x = ((o.f32() + 1) / 2) * W, y = ((1 - o.f32()) / 2) * H, u = o.f32(), v = o.f32(), c = [o.f32() * 255, o.f32() * 255, o.f32() * 255, o.f32() * 255];
@@ -140,11 +219,15 @@ export function compareUi(said: Buffer, answered: Buffer, report: Report, openJa
       const order = Array.from({ length: o.u32() }, () => o.u32());
       const background = o.u32();
       if (background > backgrounds.length) backgrounds.push(Array.from({ length: o.u32() }, () => { const at = o.u32(); o.at += 1024; return [at, answered.subarray(o.at - 1024, o.at)] as [number, Buffer]; }));
-      if (background) for (const [tile, of] of backgrounds[background - 1]!) for (let y = 0; y < 16; y++) of.copy(atlas, ((Math.floor(tile / 64) * 16 + y) * 1024 + (tile % 64) * 16) * 4, y * 64, y * 64 + 64);
+      if (background) for (const [tile, of] of backgrounds[background - 1]!) {
+        behind.set(tile, background);
+        for (let y = 0; y < 16; y++) of.copy(atlas, ((Math.floor(tile / 64) * 16 + y) * 1024 + (tile % 64) * 16) * 4, y * 64, y * 64 + 64);
+      }
+      const mine: Draw[] = [];
       const draw = (p: Corner[]) => {
         if (p[0]!.u < -2) for (const c of p) c.u += 4; // the same picture, with a glint over it that moves with the clock
         const plain = p[0]!.u < 0, turns = !plain && p.every((c) => c.u * 1024 > 223.9 && c.u * 1024 < 239.1 && c.v * rows > 511.9 && c.v * rows < 527.1); // `fs_hud_invert`
-        ours.paint(p, plain ? null : sheet, 0, null, turns ? TURNS : 0);
+        mine.push({ p, art: plain ? null : sheet, mark: 0, held: null, how: turns ? TURNS : 0 });
       };
       for (let i = 0; i + 2 < order.length; ) {
         const a = order[i]!, b = order[i + 1]!, c = order[i + 2]!, rest = i + 5 < order.length ? [order[i + 3]!, order[i + 4]!, order[i + 5]!] : [];
@@ -158,16 +241,18 @@ export function compareUi(said: Buffer, answered: Buffer, report: Report, openJa
         draw([a, b, c].map((k) => ({ ...verts[k]! })));
         i += 3;
       }
+      ours.draw(mine, Bun.hash.wyhash([...behind].sort((a, b) => a[0] - b[0]).join()));
     }
 
     // Each thing by the pixels it is the last to colour.
     const pixels = list.map(() => 0), wrong = list.map(() => 0), first = list.map(() => -1);
     let more = 0, moreAt = -1;
-    const off = (at: number) => { for (let k = at * 3; k < at * 3 + 3; k++) if (Math.abs(theirs.rgb[k]! - ours.rgb[k]!) > COLOUR) return true; return false; };
+    const one = theirs.rgb, two = ours.rgb, top = theirs.top, ownTop = ours.top;
+    const off = (at: number) => { const k = at * 3; return Math.abs(one[k]! - two[k]!) > COLOUR || Math.abs(one[k + 1]! - two[k + 1]!) > COLOUR || Math.abs(one[k + 2]! - two[k + 2]!) > COLOUR; };
     for (let at = 0; at < W * H; at++) {
-      const t = theirs.top[at]!;
+      const t = top[at]!;
       if (t === -2) continue;
-      if (t === -1) { if (has && ours.top[at] !== -1 && off(at)) { more++; if (moreAt < 0) moreAt = at; } continue; }
+      if (t === -1) { if (has && ownTop[at] !== -1 && off(at)) { more++; if (moreAt < 0) moreAt = at; } continue; }
       pixels[t]!++;
       if (!has || off(at)) { wrong[t]!++; if (first[t]! < 0) first[t] = at; }
     }

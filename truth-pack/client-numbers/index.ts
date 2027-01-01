@@ -120,33 +120,43 @@ function pruneFamilyScores(family: string, keep = 4) {
   } catch {}
 }
 
+/** A kept report under `key`, or nothing when there is none or it is damaged. */
+function keptReport(family: string, key: string): Report | undefined {
+  try {
+    const { digest, report } = JSON.parse(fs.readFileSync(path.join(FAMILY_SCORES_DIR, `${family}-${key}.json`), "utf8"));
+    const right = crypto.createHash("sha256").update(key).update(JSON.stringify(report)).digest("hex") === digest;
+    if (right && report?.schema === "client-numbers-family-v2" && report.family === family && Array.isArray(report.checks) && report.checks.length > 0) return deserializeReport(report);
+  } catch {}
+}
+
+function keepReport(key: string, rep: Report) {
+  if (rep.checks.size === 0 || rep.checks.has("no answer")) return;
+  try {
+    const file = path.join(FAMILY_SCORES_DIR, `${rep.family}-${key}.json`), tmp = `${file}.${process.pid}.tmp`, report = serializeReport(rep);
+    fs.mkdirSync(FAMILY_SCORES_DIR, { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify({ digest: crypto.createHash("sha256").update(key).update(JSON.stringify(report)).digest("hex"), report }));
+    fs.renameSync(tmp, file);
+    pruneFamilyScores(rep.family, 8);
+  } catch {}
+}
+
 /** `scoreNumbers` for several families at once: comparing is all processor, so each has a thread. In the order asked. */
 export async function scoreAllNumbers(exe: string, jar: string, families: string[], useCache = false): Promise<Report[]> {
   const reports = new Map<string, Report>(), todo: string[] = [];
-  const cacheFiles = new Map<string, { cacheFile: string; fullKey: string }>();
+  const keys = new Map<string, string>();
   // Hash the actual program once. A source-level name walk misses generated code,
   // implicit calls, dependencies and compiler changes. Explicit executables bypass reuse.
   const program = useCache && families.length ? hashOf([exe, jar]) : null;
   for (const family of families) {
     if (program) {
-      const fullKey = crypto.createHash("sha256").update(program).update(familyStockHash(family)).digest("hex");
-      const cacheFile = path.join(FAMILY_SCORES_DIR, `${family}-${fullKey}.json`);
-      cacheFiles.set(family, { cacheFile, fullKey });
-      if (fs.existsSync(cacheFile)) {
-        try {
-          const { digest, report: parsed } = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-          if (crypto.createHash("sha256").update(fullKey).update(JSON.stringify(parsed)).digest("hex") !== digest) throw new Error("damaged family cache");
-          if (parsed?.schema === "client-numbers-family-v2" && parsed.family === family && Array.isArray(parsed.checks) && parsed.checks.length > 0) {
-            reports.set(family, deserializeReport(parsed));
-            continue;
-          }
-        } catch {}
-      }
+      const key = crypto.createHash("sha256").update(program).update(familyStockHash(family)).digest("hex"), kept = keptReport(family, key);
+      if (kept) { reports.set(family, kept); continue; }
+      keys.set(family, key);
     }
     todo.push(family);
   }
   // The long ones first, or one of them runs alone at the end.
-  const long = ["uses", "riding", "movement", "ui", "pistons", "entities"];
+  const long = ["particles", "uses", "ui", "pistons", "block-entities", "level-events", "block-sounds", "blocks", "riding", "packs", "movement", "sky", "weather"];
   todo.sort((a, b) => (long.indexOf(b) < 0 ? 0 : long.length - long.indexOf(b)) - (long.indexOf(a) < 0 ? 0 : long.length - long.indexOf(a)));
   if (todo.length > 0) {
     await Promise.all(Array.from({ length: Math.min(os.availableParallelism(), todo.length) }, async () => {
@@ -156,23 +166,11 @@ export async function scoreAllNumbers(exe: string, jar: string, families: string
           const said = await new Promise<Report>((done, failed) => {
             worker.onmessage = (e) => done(e.data);
             worker.onerror = (e) => failed(new Error(`comparing ${family}: ${e.message}`));
-            worker.postMessage([exe, jar, family]);
+            worker.postMessage([exe, jar, family, useCache]);
           });
           const rep = Object.assign(new Report(family), said);
           reports.set(family, rep);
-          const entry = cacheFiles.get(family);
-          if (entry && rep.checks.size > 0 && !rep.checks.has("no answer")) {
-            try {
-              const { cacheFile, fullKey } = entry;
-              fs.mkdirSync(FAMILY_SCORES_DIR, { recursive: true });
-              const tmp = `${cacheFile}.${process.pid}.tmp`;
-              const report = serializeReport(rep);
-              const digest = crypto.createHash("sha256").update(fullKey).update(JSON.stringify(report)).digest("hex");
-              fs.writeFileSync(tmp, JSON.stringify({ digest, report }));
-              fs.renameSync(tmp, cacheFile);
-              pruneFamilyScores(family, 4);
-            } catch {}
-          }
+          if (keys.has(family)) keepReport(keys.get(family)!, rep);
         }
       } finally {
         worker.terminate();
@@ -183,7 +181,7 @@ export async function scoreAllNumbers(exe: string, jar: string, families: string
 }
 
 if (!Bun.isMainThread) {
-  self.onmessage = async (e: MessageEvent<[string, string, string]>) => { postMessage({ ...(await scoreNumbers(...e.data)) }); };
+  self.onmessage = async (e: MessageEvent<[string, string, string, boolean]>) => { postMessage({ ...(await scoreNumbers(...e.data)) }); };
 }
 
 /** Which sounds there are: a file of the game's that is not in its jar, fetched once from Mojang and kept beside the others. */
@@ -198,8 +196,11 @@ async function soundsJson(): Promise<Buffer> {
   return got;
 }
 
-/** Asks the built client one family and compares. A client that gives no answer gets every check wrong. */
-export async function scoreNumbers(exe: string, jar: string, family: string): Promise<Report> {
+/**
+ * Asks the built client one family and compares. A client that gives no answer gets every check wrong. Most edits change
+ * the answers of a family or two: with `useCache`, answers that are byte for byte what was compared before are not compared again.
+ */
+export async function scoreNumbers(exe: string, jar: string, family: string, useCache = false): Promise<Report> {
   const report = new Report(family);
   const read = (kind: string) => zlib.gunzipSync(fs.readFileSync(path.join(RECORDED, `${family}.${kind}.gz`)));
   const dir = fs.mkdtempSync(path.join(fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir(), "numbers-"));
@@ -211,8 +212,12 @@ export async function scoreNumbers(exe: string, jar: string, family: string): Pr
       execFile(exe, ["answer", jar, family, asked, answered], { encoding: "utf8", timeout: 300_000, maxBuffer: 1 << 26, windowsHide: true }, (e, _out, stderr) => done({ failed: e ? String(e.code ?? e.signal) : null, stderr }));
     });
     const ours = ran.failed === null && fs.existsSync(answered) ? fs.readFileSync(answered) : null;
+    const key = ours && useCache ? crypto.createHash("sha256").update(hashOf([jar])).update(familyStockHash(family)).update(Bun.SHA256.hash(ours)).digest("hex") : undefined;
+    const kept = key && keptReport(family, key);
+    if (kept) return kept;
     if (ours) {
       try { COMPARE[family]!(read("said"), ours, report, () => new Jar(jar), fs.existsSync(path.join(RECORDED, `${family}.how.gz`)) ? read("how") : undefined); } catch (e: any) { report.unread(String(e?.message ?? e)); }
+      if (key) keepReport(key, report);
     } else report.wrong("no answer", `the client gave no answer (exit ${ran.failed})`, family, (ran.stderr || "").trim().split("\n").slice(0, 3).join(" | "));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
