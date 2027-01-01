@@ -1,0 +1,109 @@
+/// `/place structure`: a whole structure of the game, put into the chunks of a world already made.
+namespace mc_proto
+
+/// Lays a structure out by the ground of the world it is to stand in, whatever grows there. `.Err` with what the command says when it
+/// cannot be.
+///
+/// @derived net/minecraft/server/commands/PlaceCommand.placeStructure
+/// @derived net/minecraft/world/level/levelgen/structure/Structure.generate
+priv fn begin_structure(mut host: WorldHost, dim: u8, which: u64, cx: i32, cz: i32) -> Option<(overworld.Start, i32)> needs { std.sys.Fs } {
+    load_place_templates(mut host)
+    let seed: i64 = host.seed.to_i64()
+    // A land that has not read the game's templates borrows the patch's.
+    if dim == DIM_NETHER || dim == DIM_END {
+        let land = if dim == DIM_NETHER { overworld.Land.of_world(seed, overworld.NETHER) } else { overworld.Land.of_world(seed, overworld.END) }
+        std.mem.swap(mut land.templates, mut host.groves[0u64].templates)
+        let begun = land.begin_anywhere(which, cx, cz)
+        std.mem.swap(mut land.templates, mut host.groves[0u64].templates)
+        let .Some(s) = begun else { return .None }
+        return .Some((move s, if dim == DIM_NETHER { 32 } else { 0 }))
+    }
+    let land = if host.rules.flat { overworld.Land.of_layers(seed, host.rules.layers.view_of()) } else { overworld.Land.of_kind(seed, overworld.OVERWORLD, host.rules.land) }
+    std.mem.swap(mut land.templates, mut host.groves[0u64].templates)
+    let begun = land.begin_anywhere(which, cx, cz)
+    std.mem.swap(mut land.templates, mut host.groves[0u64].templates)
+    let .Some(s) = begun else { return .None }
+    .Some((move s, land.ground.sea))
+}
+
+/// Puts a structure of the game into the world from a chunk on; what the command says when it cannot, and nothing when it did.
+///
+/// @derived net/minecraft/server/commands/PlaceCommand.placeStructure
+/// @derived net/minecraft/server/commands/PlaceCommand.checkLoaded
+fn place_structure(mut host: WorldHost, dim: u8, name: str, pos: mc_world.BlockPos) -> str needs { std.sys.Fs } {
+    let which: u64 = for i in 0u64..overworld.STRUCTURE_NAMES.len() { if overworld.STRUCTURE_NAMES[i] == name { break i } } else { return refused("commands.place.structure.invalid", [full_id(name)]) }
+    let .Some((start, sea)) = begin_structure(mut host, dim, which, pos.x >> 4, pos.z >> 4) else { return refused("commands.place.structure.failed", []) }
+    let b = start.box
+    for cz in b.z0 >> 4..(b.z1 >> 4) + 1 {
+        for cx in b.x0 >> 4..(b.x1 >> 4) + 1 {
+            if (try host.get_block_in_dim(dim, mc_world.BlockPos { x: cx * 16, y: dim_min_y(dim), z: cz * 16 })) is .Err(_) { return refused("argument.pos.unloaded", []) }
+        }
+    }
+    host.groves[0u64].take_start(move start, dim_min_y(dim), if dim == DIM_OVERWORLD { mc_world.CHUNK_MAX_Y } else { 255 }, sea)
+    for cz in b.z0 >> 4..(b.z1 >> 4) + 1 { for cx in b.x0 >> 4..(b.x1 >> 4) + 1 { build_taken(mut host, dim, mc_world.ChunkPos { x: cx, z: cz }) } }
+    host.groves[0u64].drop_start()
+    ""
+}
+
+/// Builds the part of the structure on the patch that is in one chunk, with the world's own dice, and puts it into the world: its blocks, what
+/// they hold, who lives there and the fluids that begin to run.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructureStart.placeInChunk
+priv fn build_taken(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos) {
+    host.swap_dim(dim)
+    lay_chunks(mut host, mc_world.BlockPos { x: cp.x * 16, y: 0, z: cp.z * 16 })
+    host.groves[0u64].dice.lend(host.dice.seed)
+    let put = host.groves[0u64].raise_taken()
+    host.dice.seed = host.groves[0u64].dice.old.to_u64()
+    for c in put.view_of() {
+        let at = mc_world.BlockPos { x: c.x, y: c.y, z: c.z }
+        let _ = host.block_entities.remove_at(at)
+        let _ = put_state(mut host, at, c.state.to_u32(), SET_CLIENTS)
+    }
+    host.swap_dim(dim)
+    // The patch's middle chunk is the fifth of its nine, and the only one a structure builds in.
+    let held = mc_world.placed_holders(host.groves[0u64].protos[4u64])
+    let living = mc_world.proto_entities(host.dice.seed.to_i64(), host.groves[0u64].protos[4u64])
+    let ticks = mc_world.feature_ticks(host.groves[0u64].protos[4u64])
+    host.groves[0u64].wipe()
+    for (at, tags) in held.view_of() {
+        let .Ok(state) = try host.get_block_in_dim(dim, at) else { continue }
+        let _ = install_block_data(tags, state, dim, at, mut host)
+    }
+    if !ticks.is_empty() { host.tick_sched.saved.push(SavedWork { dim, at: cp, unsettled: [], ticks: move ticks }) }
+    if living.is_empty() { return }
+    if dim != DIM_OVERWORLD {
+        // Who lives in the Nether and the End is kept beside their chunks.
+        let more: Vec<anvil.NbtCompound> = []
+        for t in living.view_of() { if t is .Compound { compound } { more.push(compound.clone()) } }
+        let there: Vec<u8> = (if dim == DIM_NETHER { host.nether.placed.lookup(cp) } else { host.the_end.placed.lookup(cp) }) ?? mc_world.entity_chunk_of([])
+        let now: Vec<u8> = if there.is_empty() { mc_world.entity_chunk_of(move living) } else { mc_world.with_entities(there.view_of(), more.view_of()) }
+        if dim == DIM_NETHER { host.nether.placed.insert(cp, move now) } else { host.the_end.placed.insert(cp, move now) }
+        host.entities_dirty = true
+        return
+    }
+    let raw = mc_world.entity_chunk_of(move living)
+    if (try mc_world.decode_entities_chunk_nbt(raw.view_of())) is .Ok(ents) {
+        let _ = hydrate_disk_entities_into(ents.view_of(), DIM_OVERWORLD, mut host.mobs, mut host.drops, mut host.preserved_entity_nbt, mut host.books, mut host.mech)
+    }
+}
+
+test "a hut put down by hand has its table, its witch and its cat, and one that reaches unloaded land is not begun" {
+    provide { std.sys.Host } {
+        let host = WorldHost.generate(2, 42u64)
+        host.rules.flat = true
+        // A floor for it higher than the lowest the game lets a hut stand on.
+        for _ in 0i32..4i32 { host.rules.layers.push(mc_world.STONE_STATE) }
+        let before = host.mobs.len()
+        assert place_structure(mut host, DIM_OVERWORLD, "swamp_hut", mc_world.BlockPos { x: 1, y: 70, z: 1 }) == ""
+        let tables: i32 = 0
+        for y in mc_world.CHUNK_MIN_Y..mc_world.CHUNK_MAX_Y {
+            for z in 0i32..9i32 { for x in 0i32..9i32 { if get_block_or_air(host, mc_world.BlockPos { x, y, z }) == STATE_CRAFTING_TABLE { tables += 1 } } }
+        }
+        assert tables == 1
+        assert host.mobs.len() == before + 2u64
+        assert is_refused(place_structure(mut host, DIM_OVERWORLD, "swamp_hut", mc_world.BlockPos { x: 9000, y: 70, z: 1 }))
+        assert is_refused(place_structure(mut host, DIM_OVERWORLD, "nosuch", mc_world.BlockPos { x: 1, y: 70, z: 1 }))
+        host.release()
+    }
+}
