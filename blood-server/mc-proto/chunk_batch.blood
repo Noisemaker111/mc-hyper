@@ -167,6 +167,9 @@ pub fn step_chunk_batches(mut slots: Vec<SessionSlot>, mut host: WorldHost) need
     step_ground(slots.view_of(), mut host)
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        // A client answers a batch the moment it is read, and stock's cannot yet while it is still changing over from
+        // configuration: it would be thrown out. Stock takes the last of the configuration between ticks, so a tick lies between.
+        if slots[i].conn.just_came { slots[i].conn.just_came = false; continue }
         if !may_send(slots[i].conn) { continue }
         let n = next_batch(slots[i].conn)
         slots[i].conn.chunk_quota = quota_now(slots[i].conn)

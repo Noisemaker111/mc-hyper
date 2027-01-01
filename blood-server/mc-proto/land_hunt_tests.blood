@@ -1,0 +1,54 @@
+namespace mc_proto
+
+/// A floor of stone in the air with one of `kind` on it, four blocks from somebody in survival.
+priv fn hunted_by(mut host: WorldHost, kind: str) -> Vec<SessionSlot> {
+    for x in 0i32..15i32 { for z in 0i32..15i32 { let _ = put_state(mut host, mc_world.BlockPos { x, y: 199, z }, block_named("stone"), SET_NOW) } }
+    host.day_time = 18000i64
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.entity_id = 71000
+    slots[0].conn.game_mode = 0
+    slots[0].conn.spawn_guard = 0
+    slots[0].conn.x = 9.5
+    slots[0].conn.y = 200.0
+    slots[0].conn.z = 7.5
+    slots[0].conn.uuid = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+    let _ = host.put_mob(mc_tick.parse_mob_kind(kind) ?? 0u8, 5.5, 200.0, 7.5, 0)
+    slots
+}
+
+test "left to itself a zombie finds somebody, walks up to them and hits them" {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots = hunted_by(mut host, "zombie")
+        let full: f32 = slots[0].conn.health
+        for _ in 0i32..200i32 {
+            step_mob_base_ticks(mut slots, mut host)
+            step_mob_life(mut slots, mut host)
+            think_and_move(mut slots, mut host)
+            host.world_age += 1i64
+            if slots[0].conn.health < full { break }
+        }
+        assert slots[0].conn.health < full
+        assert host.mobs.mobs.view_of().x[0] > 7.0
+        host.release()
+    }
+}
+
+test "left to itself a creeper walks up to somebody, bursts and is gone" {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots = hunted_by(mut host, "creeper")
+        for _ in 0i32..300i32 {
+            step_mob_base_ticks(mut slots, mut host)
+            if host.mobs.mobs.view_of().alive[0] == mc_tick.MOB_GONE { break }
+            step_mob_life(mut slots, mut host)
+            think_and_move(mut slots, mut host)
+            host.world_age += 1i64
+        }
+        assert host.mobs.mobs.view_of().alive[0] == mc_tick.MOB_GONE
+        assert slots[0].conn.health < 20.0f32
+        host.release()
+    }
+}

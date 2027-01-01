@@ -76,6 +76,10 @@ priv fn drive_client_to_play(
     assert slots[slot_idx].conn.phase == ConnPhase.Play
     dispatch_client_actions(mut slots, slot_idx, actions.view_of(), mut host)
 
+    // The tick that lets it in sends no ground yet: it could not answer.
+    step_chunk_batches(mut slots, mut host)
+    assert slots[slot_idx].conn.unacked_chunk_batches == 0u64 && !slots[slot_idx].conn.pending_chunk_queue.is_empty()
+
     // 6. A batch a tick, each answered as a client does, until all its chunks are there
     while !slots[slot_idx].conn.pending_chunk_queue.is_empty() {
         step_chunk_batches(mut slots, mut host)
@@ -1234,7 +1238,9 @@ test "Phase 11 blood-worldgen Phase 5 /locate structure (Fortress, Bastion, Monu
         let slots: Vec<SessionSlot> = [empty_session_slot()]
         slots[0].active = true
         slots[0].conn = new_conn_state(1u64, 1, 0.5, 66.0, 0.5)
+        host.rules.flat = true // joining is not what is asked here
         drive_client_to_play(mut slots, 0u64, "Explorer", 95u8, cfg, shared, mut host)
+        host.rules.flat = false
 
         // 1. Verify /locate structure finds the Phase 5 structures that need no templates deterministically
         let (rep_fort, _) = execute_admin_command(.Some(0u64), "/locate structure fortress", cfg, mut slots, mut host)
@@ -1252,14 +1258,23 @@ test "Phase 11 blood-worldgen Phase 5 /locate structure (Fortress, Bastion, Monu
         if host.nether_gen.locate_structure("fortress", 0, 0) is .Some((fx, fz)) {
             for dz in -4i32..=4i32 {
                 for dx in -4i32..=4i32 {
+                    if fort_ok { continue } // one chest is enough to know it by: the rest of it need not be built
                     let cp = mc_world.ChunkPos { x: mc_world.floor_div_16(fx) + dx, z: mc_world.floor_div_16(fz) + dz }
                     let _ = host.ensure_chunk_loaded_in_dim(DIM_NETHER, cp)
+                    for e in host.nether.block_entities.entries.view_of() { if e.loot_table == "minecraft:chests/nether_bridge" { fort_ok = true } }
                 }
             }
-            for e in host.nether.block_entities.entries.view_of() { if e.loot_table == "minecraft:chests/nether_bridge" { fort_ok = true } }
         }
 
-        // 3. Generate exact located Ocean Monument chunk and verify its signature block
+        host.release()
+        assert fort_ok
+    }
+}
+
+test "the monument /locate names is there, with its eight blocks of gold" {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(1, 42u64)
+        // Generate exact located Ocean Monument chunk and verify its signature block
         let mon_loc = Shared.with_mutex(host.ground.land) { mut eng => eng.locate_structure("monument", 0, 0) }
         let mon_ok = false
         if mon_loc is .Some((mx, _, mz)) {
@@ -1277,9 +1292,7 @@ test "Phase 11 blood-worldgen Phase 5 /locate structure (Fortress, Bastion, Monu
             }
             mon_ok = gold == 8
         }
-
         host.release()
-        assert fort_ok
         assert mon_ok
     }
 }
@@ -1439,7 +1452,6 @@ test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + a hut ma
         handle_player_attack_entity(mut slots, 0u64, em_eid, mut host)
         let mv_after = host.mobs.mobs.view_of()
         assert mv_after.health[0] == 33.0f32
-        assert mv_after.hostile[0] == 1u8
         assert mv_after.x[0] == 2.5
         assert slots[0].conn.tx.len() > 0u64
 

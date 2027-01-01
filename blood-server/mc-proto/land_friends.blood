@@ -1,0 +1,252 @@
+/// What mobs do about one another and about who trades with them: llamas that walk one behind the other, a silverfish that calls its
+/// own out of the walls or goes into one, and a trader that stands still and looks at its customer.
+namespace mc_proto
+
+// ---- a caravan ----
+
+/// Whether the mob in slot `mi` is on a lead, held by somebody or tied to a post.
+///
+/// @derived net/minecraft/world/entity/Leashable.isLeashed
+priv fn on_a_lead(host: WorldHost, mi: u64) -> bool { tied_to(mob_tags(host, mi)).is_some() || tied_post(mob_tags(host, mi)).is_some() }
+
+/// Whom the llama in slot `other` walks behind, by entity id, 0 for nobody. The mind of the one thinking now is out, and is `m`.
+///
+/// @derived net/minecraft/world/entity/animal/horse/Llama.getCaravanHead
+priv fn walks_behind(host: WorldHost, m: Mind, other: u64) -> i32 {
+    let id: i32 = host.mobs.mobs.view_of().id[other]
+    if id == m.id { return m.temper.caravan_head }
+    if other >= host.mech.minds.len() || host.mech.minds[other].id != id { return 0 }
+    host.mech.minds[other].temper.caravan_head
+}
+
+/// @derived net/minecraft/world/entity/animal/horse/Llama.hasCaravanTail
+priv fn leads_a_caravan(host: WorldHost, other: u64) -> bool {
+    other < host.mech.minds.len() && host.mech.minds[other].id == host.mobs.mobs.view_of().id[other] && host.mech.minds[other].temper.caravan_tail != 0
+}
+
+/// Whether somebody up the line from the llama in slot `from` is on a lead, no more than eight of them counted.
+///
+/// @derived net/minecraft/world/entity/ai/goal/LlamaFollowCaravanGoal.firstIsLeashed
+priv fn first_is_led(host: WorldHost, m: Mind, from: u64, counted: i32) -> bool {
+    let at: u64 = from
+    for _ in counted..9 {
+        let head: i32 = walks_behind(host, m, at)
+        if head == 0 { return false }
+        let .Some(hi) = host.mobs.find_index_by_id(head) else { return false }
+        if on_a_lead(host, hi) { return true }
+        at = hi
+    }
+    false
+}
+
+/// The llama joins the end of a caravan near by, or begins one behind a llama on a lead.
+///
+/// @derived net/minecraft/world/entity/ai/goal/LlamaFollowCaravanGoal.canUse
+priv fn joins_caravan(mut host: WorldHost, mi: u64, mut m: Mind) -> bool {
+    if on_a_lead(host, mi) || m.temper.caravan_head != 0 { return false }
+    let about: Box = widened(own_box(host, mi), 9.0, 4.0, 9.0)
+    let here = brain_feet(host, mi)
+    let near: Vec<(u64, f64)> = []
+    let mv = host.mobs.mobs.view_of()
+    for other in 0u64..host.mobs.len() {
+        if other == mi || mv.alive[other] == mc_tick.MOB_GONE { continue }
+        let kind: str = mc_tick.mob_kind_name(mv.kind[other])
+        if kind != "llama" && kind != "trader_llama" || leads_a_caravan(host, other) || !overlaps(about, own_box(host, other)) { continue }
+        near.push((other, far_apart(here, [mv.x[other], mv.y[other], mv.z[other]])))
+    }
+    let best: Option<u64> = .None
+    let least: f64 = std.f64.MAX
+    for (other, far) in near.view_of() {
+        if walks_behind(host, m, other) != 0 && far <= least { best = .Some(other); least = far }
+    }
+    if best.is_none() {
+        for (other, far) in near.view_of() {
+            if on_a_lead(host, other) && far <= least { best = .Some(other); least = far }
+        }
+    }
+    let .Some(head) = best else { return false }
+    if least < 4.0 || !on_a_lead(host, head) && !first_is_led(host, m, head, 1) { return false }
+    // @derived net/minecraft/world/entity/animal/horse/Llama.joinCaravan
+    let head_id: i32 = host.mobs.mobs.view_of().id[head]
+    while host.mech.minds.len() <= head { host.mech.minds.push(Mind {}) }
+    if host.mech.minds[head].id != head_id { host.mech.minds[head] = fresh_mind(host, head) }
+    host.mech.minds[head].temper.caravan_tail = m.id
+    m.temper.caravan_head = head_id
+    true
+}
+
+/// It hurries more and more while it is far behind, and gives up when that has not helped.
+///
+/// @derived net/minecraft/world/entity/ai/goal/LlamaFollowCaravanGoal.canContinueToUse
+priv fn stays_in_caravan(host: WorldHost, mi: u64, m: Mind, mut g: Goal) -> bool {
+    let .Some(head) = host.mobs.find_index_by_id(m.temper.caravan_head) else { return false }
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[head] != mc_tick.MOB_LIVING || !first_is_led(host, m, mi, 0) { return false }
+    if far_apart(brain_feet(host, mi), [mv.x[head], mv.y[head], mv.z[head]]) > 676.0 {
+        if g.reach <= 3.0 {
+            g.reach *= 1.2
+            g.left = 20
+            return true
+        }
+        if g.left == 0 { return false }
+    }
+    if g.left > 0 { g.left -= 1 }
+    true
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/LlamaFollowCaravanGoal.stop
+/// @derived net/minecraft/world/entity/animal/horse/Llama.leaveCaravan
+priv fn leaves_caravan(mut host: WorldHost, mut m: Mind, mut g: Goal) {
+    if host.mobs.find_index_by_id(m.temper.caravan_head) is .Some(head) && head < host.mech.minds.len() && host.mech.minds[head].id == m.temper.caravan_head {
+        host.mech.minds[head].temper.caravan_tail = 0
+    }
+    m.temper.caravan_head = 0
+    g.reach = 2.1
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/LlamaFollowCaravanGoal.tick
+priv fn walks_in_caravan(mut host: WorldHost, mi: u64, mut m: Mind, g: Goal) {
+    if m.temper.caravan_head == 0 || tied_post(mob_tags(host, mi)).is_some() { return }
+    let .Some(head) = host.mobs.find_index_by_id(m.temper.caravan_head) else { return }
+    let here = brain_feet(host, mi)
+    let mv = host.mobs.mobs.view_of()
+    let (dx, dy, dz): (f64, f64, f64) = (mv.x[head] - here[0u64], mv.y[head] - here[1u64], mv.z[head] - here[2u64])
+    let long: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let go: f64 = std.num.max(long.to_f32().to_f64() - 2.0, 0.0)
+    let part: f64 = if long < 0.0001 { 0.0 } else { 1.0 / long }
+    let _ = walk_to(mut host, mut m.walk, mi, [here[0u64] + dx * part * go, here[1u64] + dy * part * go, here[2u64] + dz * part * go], g.reach)
+}
+
+// ---- silverfish ----
+
+/// A silverfish somebody hurts, or magic does, will call its friends half a second on.
+///
+/// @derived net/minecraft/world/entity/monster/Silverfish.hurt
+/// @derived net/minecraft/world/entity/monster/Silverfish$SilverfishWakeUpFriendsGoal.notifyHurt
+fn silverfish_hurt(mut host: WorldHost, mi: u64, hit: MobHit) {
+    if hit.cause_eid == 0 && !mc_world.harm_is(hit.source, mc_world.HARM_ALWAYS_TRIGGERS_SILVERFISH_1211) { return }
+    while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+    if host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { host.mech.minds[mi] = fresh_mind(host, mi) }
+    for at in 0u64..host.mech.minds[mi].goals.len() {
+        let g: Goal = host.mech.minds[mi].goals[at]
+        if g.sort != WAKES_FRIENDS || g.left != 0 { continue }
+        g.left = 10
+        host.mech.minds[mi].goals[at] = g
+    }
+}
+
+/// When the time has come it breaks the infested blocks about it, the nearest first, each with an even chance to be the last.
+///
+/// @derived net/minecraft/world/entity/monster/Silverfish$SilverfishWakeUpFriendsGoal.tick
+priv fn wakes_friends(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    g.left -= 1
+    if g.left > 0 { return }
+    let dice = mob_dice(host, mi)
+    let here = feet_of(host, mi)
+    for dy in there_and_back(5).view_of() {
+        for dx in there_and_back(10).view_of() {
+            for dz in there_and_back(10).view_of() {
+                let at = mc_world.BlockPos { x: here.x + dx, y: here.y + dy, z: here.z + dz }
+                if !short_name(get_block_or_air(host, at)).starts_with("infested_") { continue }
+                m.temper.deeds.push(.Opens { at })
+                if next_bool(mut dice) {
+                    keep_dice(mut host, mi, dice)
+                    return
+                }
+            }
+        }
+    }
+    keep_dice(mut host, mi, dice)
+}
+
+/// 0, 1, -1, 2, -2 and so on to `far` and minus `far`.
+priv fn there_and_back(far: i32) -> Vec<i32> {
+    let out: Vec<i32> = [0]
+    for n in 1..far + 1 {
+        out.push(n)
+        out.push(-n)
+    }
+    out
+}
+
+/// An infested block is broken, or where mobs may not break anything is stone again with nobody let out.
+///
+/// @derived net/minecraft/world/level/block/InfestedBlock.hostStateByInfested
+priv fn opens_block(mut host: WorldHost, at: mc_world.BlockPos) {
+    let state: u32 = get_block_or_air(host, at)
+    let name: str = short_name(state)
+    if !name.starts_with("infested_") { return }
+    if host.rules.is_on("mobGriefing") {
+        break_block(mut host, at, state, true, true)
+    } else {
+        let _ = put_state(mut host, at, like_it(state, block_named(name[9u64..name.len()].clone())), 3u32)
+    }
+}
+
+/// `as_is` with every property it shares with `state` set as there.
+///
+/// @derived net/minecraft/world/level/block/InfestedBlock.getNewStateWithProperties
+fn like_it(state: u32, as_is: u32) -> u32 {
+    let out: u32 = as_is
+    for prop in mc_world.state_props(state).view_of() {
+        if mc_world.state_prop(out, prop.key).is_some() { out = mc_world.state_with_prop(out, prop.key, prop.value) }
+    }
+    out
+}
+
+// ---- trading ----
+
+/// Who has the offers of the mob in slot `mi` open, by entity id, 0 for nobody.
+///
+/// @derived net/minecraft/world/entity/npc/AbstractVillager.getTradingPlayer
+priv fn customer_of(slots: [SessionSlot], host: WorldHost, mi: u64) -> i32 {
+    let id: i32 = host.mobs.mobs.view_of().id[mi]
+    for s in slots {
+        if s.active && s.conn.open_container_kind == CONTAINER_MERCHANT && s.conn.open_merchant_eid == id { return s.conn.entity_id }
+    }
+    0
+}
+
+/// A trader stands by its customer while both are well and near.
+///
+/// @derived net/minecraft/world/entity/ai/goal/TradeWithPlayerGoal.canUse
+priv fn stands_to_trade(slots: [SessionSlot], host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[mi] != mc_tick.MOB_LIVING || mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || mv.on_ground[mi] == 0u8 { return false }
+    if mi < host.mech.mob_seen.len() && host.mech.mob_seen[mi].hurt { return false }
+    let who: i32 = customer_of(slots, host, mi)
+    if who == 0 { return false }
+    for s in slots {
+        if s.active && s.conn.entity_id == who { return far_apart(brain_feet(host, mi), [s.conn.x, s.conn.y, s.conn.z]) <= 16.0 }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/LookAtTradingPlayerGoal.canUse
+priv fn eyes_customer(slots: [SessionSlot], host: WorldHost, mi: u64, mut g: Goal) -> bool {
+    let who: i32 = customer_of(slots, host, mi)
+    if who == 0 { return false }
+    g.seen = who
+    true
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/LookAtPlayerGoal.canContinueToUse
+priv fn keeps_eyeing(slots: [SessionSlot], host: WorldHost, mi: u64, g: Goal) -> bool {
+    let .Some(at) = sighted_again(slots, host, g.seen) else { return false }
+    far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) <= 64.0 && g.left > 0
+}
+
+/// The window of whoever trades with it shuts.
+///
+/// @derived net/minecraft/world/entity/ai/goal/TradeWithPlayerGoal.stop
+/// @derived net/minecraft/world/inventory/MerchantMenu.stillValid
+/// @derived net/minecraft/server/level/ServerPlayer.closeContainer
+priv fn ends_trade(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
+    let id: i32 = host.mobs.mobs.view_of().id[mi]
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.open_container_kind != CONTAINER_MERCHANT || slots[si].conn.open_merchant_eid != id { continue }
+        let wid: u8 = slots[si].conn.open_window_id
+        send_packet(mut slots[si].conn, S2C_CONTAINER_CLOSE, [wid])
+        close_window(mut slots[si].conn, wid, host.books)
+    }
+}

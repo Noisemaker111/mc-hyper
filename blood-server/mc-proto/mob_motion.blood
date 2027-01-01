@@ -193,7 +193,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     let wet: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
     let contact = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi]
     let lava: bool = !wet && contact && host.mech.mob_exposure[mi].lava_depth > 0.0 && name != "strider"
-    let under: u32 = peek(host, DIM_OVERWORLD, falling_place(x, y - 0.500001, z))
+    let under: u32 = if grounded { get_block_or_air(host, block_stood_on(host, mi, 0.500001f32)) } else { peek(host, DIM_OVERWORLD, falling_place(x, y - 0.500001, z)) }
     let falling = mv.vy[mi] <= 0.0
     let v: [f64; 3] = [mv.vx[mi], mv.vy[mi], mv.vz[mi]]
     let want: [f64; 3] = push
@@ -247,7 +247,10 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     let got: [f64; 3] = if ghost { way } else { moved_among(host, DIM_OVERWORLD, body, way, grounded, step_up, snow_walk) }
     // Entity.move resets an extinguished counter to the negative fire immunity interval
     // once the entity is outside fire and lava, including a zero-length move (unless noPhysics).
-    if !ghost && !wet && contact && host.mech.mob_exposure[mi].lava_depth == 0.0 && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = false }
+    // One that is out of the world already has its move end there: nothing it came to or was in counts.
+    // @derived net/minecraft/world/entity/Entity.isRemoved
+    let gone: bool = name == "silverfish" && mi < host.mech.minds.len() && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] && host.mech.minds[mi].temper.sinks
+    if !ghost && !wet && !gone && contact && host.mech.mob_exposure[mi].lava_depth == 0.0 && host.mech.mob_exposure[mi].fire_ticks == 0 { host.mech.mob_exposure[mi].doused = false }
     // At rest nothing about it changes but the water it may come to stand in.
     if grounded && !steers && goes != COASTS && way[0u64] == 0.0 && way[2u64] == 0.0 && way[1u64] < 0.0 && got[1u64] == 0.0 && way[1u64] == RESTING_FALL {
         let about: u8 = water_about(host, x, y, z)
@@ -397,14 +400,15 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
         }
         if enters || wet {
             let e = host.mech.mob_exposure[mi]
-            // One that has gone into a stone this tick moves no further than the move itself.
-            if !ghost && !goes_into_stone(host, mi) { e.doused = false }
+            if !ghost && !gone { e.doused = false }
             e.fallen = if got[1u64] < 0.0 && counts_fall(name) { (0.0 - got[1u64]).to_f32() } else { 0.0f32 }
             if enters && e.sampled {
                 e.splash_pitch = splash_pitch(mut host, mi)
             }
+            // Over nothing at all there is no stroke to hear.
+            let over: u32 = walk_block(host, floor_f64_i32(nx), floor_f64_i32(ny - 0.00001), floor_f64_i32(nz))
             let strokes = host.mobs.mobs.view_of_mut()
-            if strokes.walked[mi] > strokes.next_step[mi] && !lands {
+            if !gone && strokes.walked[mi] > strokes.next_step[mi] && !mc_world.is_air_state(over) && !lands {
                 strokes.next_step[mi] = step_after(name, strokes.walked[mi])
                 if moves_aloud(name) { e.stroke_pitch = water_pitch(mut host, mi, 1.0f32) }
             }
@@ -542,6 +546,13 @@ priv fn shoves_back(host: WorldHost, who: Shoved, whom: Shoved) -> bool {
     }
 }
 
+/// @derived net/minecraft/world/entity/animal/Squid.aiStep
+priv fn is_squid(host: WorldHost, b: Shoved) -> bool {
+    if b.player { return false }
+    let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[b.at])
+    name == "squid" || name == "glow_squid"
+}
+
 /// Bodies that overlap push each other apart; too many in one place hurt.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.pushEntities
@@ -599,11 +610,15 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             if !a_no_ai && !a.player && !b.player { golem_bumps(mut host, a.at, b.at) }
             if !b_no_ai && !a.player && !b.player { golem_bumps(mut host, b.at, a.at) }
             // Every active mob pushes once a tick, so two active mobs push each other twice; a player's own push is `player_shoves`, and a NoAI mob doesn't call pushEntities.
-            let times: f64 = (if !a_no_ai && shoves_back(host, a, b) { 1.0 } else { 0.0 }) + (if !b_no_ai && shoves_back(host, b, a) { 1.0 } else { 0.0 })
+            let (a_pushes, b_pushes): (f64, f64) = (if !a_no_ai && shoves_back(host, a, b) { 1.0 } else { 0.0 }, if !b_no_ai && shoves_back(host, b, a) { 1.0 } else { 0.0 })
+            let times: f64 = a_pushes + b_pushes
             if times == 0.0 { continue }
             let .Some((px, pz)) = shove_apart(dx, dz) else { continue }
-            pushed(mut slots, mut host, a, 0.0 - px * times, 0.0 - pz * times)
-            pushed(mut slots, mut host, b, px * times, pz * times)
+            // A squid sets its own speed once it has pushed, and only feels what others give it after that.
+            let a_feels: f64 = times - (if is_squid(host, a) { a_pushes } else { 0.0 })
+            let b_feels: f64 = times - (if is_squid(host, b) { b_pushes } else { 0.0 })
+            if a_feels > 0.0 { pushed(mut slots, mut host, a, 0.0 - px * a_feels, 0.0 - pz * a_feels) }
+            if b_feels > 0.0 { pushed(mut slots, mut host, b, px * b_feels, pz * b_feels) }
         }
     }
     let most: i32 = host.rules.number("maxEntityCramming").to_i64().to_i32()
@@ -838,6 +853,9 @@ fn after_shoves(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let id: i32 = mv.id[mi]
     match mc_tick.mob_kind_name(mv.kind[mi]) {
         "panda" => panda_after_travel(mut slots, mut host, mi),
+        // One that went into the wall has its last tick out first.
+        // @derived net/minecraft/world/entity/Entity.discard
+        "silverfish" => if mi < host.mech.minds.len() && host.mech.minds[mi].id == id && host.mech.minds[mi].temper.sinks { remove_mob_at(mut slots, mut host, mi) },
         "fox" => fox_after_shoves(mut slots, mut host, mi),
         "iron_golem" | "polar_bear" | "wolf" => {
             if mi >= host.mech.minds.len() || host.mech.minds[mi].id != id || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
@@ -923,11 +941,25 @@ priv fn mob_settles(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let fallen: f32 = host.mech.mob_exposure[mi].landed_distance
     if fallen <= 0.0f32 { return }
     host.mech.mob_exposure[mi].landed_distance = 0.0f32
-    let ground: u16 = state_around(host.books.pack.facts, mob_block(host, mv.x[mi], mv.y[mi] - 0.2, mv.z[mi]))
+    let ground: u16 = state_around(host.books.pack.facts, get_block_or_air(host, block_stood_on(host, mi, 0.2f32)))
     let _ = mob_lands(mut slots, mut host, mi, fallen, ground)
 }
 
+/// What the block a mob comes to stand on makes of it: eggs break, ore glows and magma burns.
+///
+/// @derived net/minecraft/world/entity/Entity.move
+/// @derived net/minecraft/world/level/block/Block.stepOn
+priv fn mob_treads(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if host.mobs.mobs.view_of().on_ground[mi] == 0u8 { return }
+    let .Some(b) = mob_body(host, mi) else { return }
+    let at = block_stood_on(host, mi, 0.2f32)
+    let state: u32 = get_block_or_air(host, at)
+    if state_around(host.books.pack.facts, state) & FACT_MAGMA != 0u16 { step_on_magma(mut slots, mut host, b, false) }
+    trodden_on(mut host, b, at, state)
+}
+
 priv fn after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    mob_treads(mut slots, mut host, mi)
     mob_footfall(mut slots, mut host, mi)
     match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
         "slime" | "magma_cube" => slime_landing(mut slots, mut host, mi),
@@ -936,27 +968,12 @@ priv fn after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         "vex" => vex_after_travel(mut slots, mut host, mi),
         "strider" => strider_after_travel(mut host, mi),
         "ravager" => ravager_after_travel(mut slots, mut host, mi),
-        "silverfish" => silverfish_goes_in(mut slots, mut host, mi),
         "bee" | "parrot" | "wither" => after_flight(mut slots, mut host, mi, mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])),
         "rabbit" => rabbit_after_travel(mut host, mi),
         "fox" => fox_after_travel(mut slots, mut host, mi),
         "cat" => cat_after_travel(mut slots, mut host, mi),
         _ => {},
     }
-}
-
-/// @derived net/minecraft/world/entity/Entity.isRemoved
-priv fn goes_into_stone(host: WorldHost, mi: u64) -> bool { mi < host.mech.minds.len() && host.mech.minds[mi].goes_in && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] }
-
-/// A silverfish that has made a stone its home this tick is gone once the tick is over.
-///
-/// @derived net/minecraft/world/entity/monster/Silverfish$SilverfishMergeWithStoneGoal.start
-/// @derived net/minecraft/world/entity/Mob.spawnAnim
-priv fn silverfish_goes_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
-    if !goes_into_stone(host, mi) { return }
-    let eid: i32 = host.mobs.mobs.view_of().id[mi]
-    send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(eid, 20u8).view_of())
-    remove_mob_at(mut slots, mut host, mi)
 }
 
 /// @derived net/minecraft/world/entity/monster/Strider.floatStrider
