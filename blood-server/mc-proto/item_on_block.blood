@@ -62,16 +62,16 @@ priv fn spends_item(state: u32) -> bool {
 ///
 /// @derived net/minecraft/world/level/Level.setBlock
 priv fn change_in(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32, flags: u32) {
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let _ = put_state(mut host, pos, state, flags)
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
 }
 
 /// @derived net/minecraft/world/level/Level.playSound
 priv fn sound_in(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, name: str, pitch: f32, except: i32) {
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     block_sound(mut host, pos, sound_id(name), 1.0f32, pitch, except)
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
 }
 
 /// Gives a player a stack; what does not fit falls at their feet.
@@ -119,9 +119,9 @@ priv fn pop_from_face(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, face
     let spread = [0.0f64; 3]
     let ways = [dx, dy, dz]
     for i in 0u64..3u64 { spread[i] = if ways[i] == 0 { next_double(mut host.dice) * 0.5 - 0.25 } else { ways[i].to_f64() * 0.625 } }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     note_drop(mut host, stack, pos.x.to_f64() + 0.5 + spread[0], pos.y.to_f64() + 0.375 + spread[1], pos.z.to_f64() + 0.5 + spread[2])
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
 }
 
 // ---- the block takes the item ----
@@ -141,22 +141,22 @@ pub fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
     let name: str = short_name(state)
     if name == "jukebox" {
         if is_on(state, "has_record") || disc_number(held).is_none() { return .Pass }
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         let i = host.block_entities.ensure_at(pos, .Jukebox)
         let one = held
         one.count = 1
         host.block_entities.entries[i].slots[0] = one
         disc_changed(mut host, i)
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         spend_held(mut slots[actor_idx].conn, host.books)
         count(mut slots[actor_idx].conn, "play_record", 1)
         return .Consume
     }
     if name == "vault" {
         if held.is_empty() || !mc_rules.vault_accepts_click(state) { return .Pass }
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         vault_offer(mut slots, actor_idx, mut host, pos, state, held)
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         return .Success
     }
     if name == "decorated_pot" { return offer_pot(mut slots, actor_idx, pos, state, held, mut host) }
@@ -181,11 +181,11 @@ pub fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
     match name {
         "beehive" | "bee_nest" => {
             if number_prop(state, "honey_level") < 5 || item != "shears" && item != "glass_bottle" { return .Pass }
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             if item == "shears" { pop_named(mut host, pos, "honeycomb", 3) }
             block_sound(mut host, pos, sound_id(if item == "shears" { "block.beehive.shear" } else { "item.bottle.fill" }), 1.0f32, 1.0f32, slots[actor_idx].conn.entity_id)
             let _ = put_state(mut host, pos, shape_with(state, "honey_level", "0"), 3u32)
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             if item == "shears" { wear_click(mut slots[actor_idx].conn, host) } else {
                 let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
                 slots[actor_idx].conn.hotbar[at].count -= 1
@@ -208,9 +208,9 @@ pub fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
             let .Some(odds) = compost_odds(held) else { return .Pass }
             if level >= 8 { return .Pass }
             if level < 7 {
-                host.swap_dim(dim)
+                host.swap_dimension(dim)
                 add_compost(mut host, pos, state, level, odds)
-                host.swap_dim(dim)
+                host.swap_dimension(dim)
                 spend_held(mut slots[actor_idx].conn, host.books)
             }
             .Consume
@@ -222,13 +222,13 @@ pub fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
             sound_in(mut host, dim, pos, "block.pumpkin.carve", 1.0f32, 0)
             change_in(mut host, dim, pos, shape_with(block_named("carved_pumpkin"), "facing", side_name(front)), SET_NOW)
             let (dx, dz): (f64, f64) = if front == WEST { (-1.0, 0.0) } else if front == EAST { (1.0, 0.0) } else if front == NORTH { (0.0, -1.0) } else { (0.0, 1.0) }
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             note_drop(mut host, stack_named("pumpkin_seeds", 4), pos.x.to_f64() + 0.5 + dx * 0.65, pos.y.to_f64() + 0.1, pos.z.to_f64() + 0.5 + dz * 0.65)
             let last: u64 = host.drops.items.len() - 1u64
             host.drops.items[last].vx = 0.05 * dx + next_double(mut host.dice) * 0.02
             host.drops.items[last].vy = 0.05
             host.drops.items[last].vz = 0.05 * dz + next_double(mut host.dice) * 0.02
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             wear_click(mut slots[actor_idx].conn, host)
             .Consume
         },
@@ -246,9 +246,9 @@ pub fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
             .Consume
         },
         "campfire" | "soul_campfire" => {
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             let laid: Option<bool> = lay_on_campfire(mut host, pos, held)
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             let .Some(took) = laid else { return .Pass }
             if took {
                 spend_held(mut slots[actor_idx].conn, host.books)
@@ -260,10 +260,10 @@ pub fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
         "sweet_berry_bush" => if number_prop(state, "age") != 3 && item == "bone_meal" { .SkipDefault } else { .Pass },
         "tnt" => {
             if item != "flint_and_steel" && item != "fire_charge" { return .Pass }
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             prime_tnt(mut host, pos)
             let _ = put_state(mut host, pos, mc_world.AIR_STATE, SET_NOW)
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             if item == "flint_and_steel" { wear_click(mut slots[actor_idx].conn, host) } else { spend_held(mut slots[actor_idx].conn, host.books) }
             .Consume
         },
@@ -292,9 +292,9 @@ priv fn wear_click(mut conn: ConnState, host: WorldHost) {
 ///
 /// @derived net/minecraft/world/item/context/BlockPlaceContext.canPlace
 priv fn block_would_land(conn: ConnState, pos: mc_world.BlockPos, face: u64, cursor: (f32, f32, f32), row: u64, mut host: WorldHost) -> bool {
-    host.swap_dim(conn.dimension)
+    host.swap_dimension(conn.dimension)
     let lands: bool = mc_rules.lands_at(host, mc_rules.Placing { pos: rule_pos(pos), face, hit: (cursor.0.to_f64(), cursor.1.to_f64(), cursor.2.to_f64()), yaw: conn.yaw, pitch: conn.pitch, sneaking: conn.sneaking, into: true, held: mc_rules.PLACING_BLOCK[row].to_u32() }) is .Some(_)
-    host.swap_dim(conn.dimension)
+    host.swap_dimension(conn.dimension)
     lands
 }
 
@@ -404,9 +404,9 @@ priv fn touch_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.B
     let mode: i32 = slots[actor_idx].conn.game_mode
     if name == "jukebox" {
         if !is_on(state, "has_record") { return .Some(false) }
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         eject_disc(mut host, pos)
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         return .Some(true)
     }
     if name == "chiseled_bookshelf" { return .Some(shelved_book(mut slots[actor_idx].conn, mut host, pos, state, face, cursor)) }
@@ -426,9 +426,9 @@ priv fn touch_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.B
         if mode != 1 && slots[actor_idx].conn.food >= 20 { return .Some(false) }
         eat_slice(mut slots[actor_idx].conn)
         change_in(mut host, dim, pos, shape_with(block_named("cake"), "bites", "1"), 3u32)
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         pop_named(mut host, pos, name[0u64..name.len() - 5u64].clone(), 1)
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         swing_arm(mut slots, actor_idx, false, true)
         return .Some(true)
     }
@@ -437,27 +437,27 @@ priv fn touch_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.B
             let age: i32 = number_prop(state, "age")
             let bush: bool = name == "sweet_berry_bush"
             if if bush { age <= 1 } else { !is_on(state, "berries") } { return .Some(false) }
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             if bush { pop_named(mut host, pos, "sweet_berries", 1 + java_next_int(mut host.dice, 2) + (if age == 3 { 1 } else { 0 })) } else { pop_named(mut host, pos, "glow_berries", 1) }
             let pitch: f32 = 0.8f32 + next_float(mut host.dice) * 0.4f32
             block_sound(mut host, pos, sound_id(if bush { "block.sweet_berry_bush.pick_berries" } else { "block.cave_vines.pick_berries" }), 1.0f32, pitch, 0)
             let _ = put_state(mut host, pos, if bush { aged(state, 1) } else { with_flag(state, "berries", false) }, SET_CLIENTS)
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             .Some(true)
         },
         "daylight_detector" => {
             if mode == 2 { return .Some(false) }
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             let turned: u32 = with_flag(state, "inverted", !is_on(state, "inverted"))
             let _ = put_state(mut host, pos, turned, SET_CLIENTS)
             read_daylight(mut host, pos, turned)
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             .Some(true)
         },
         "dragon_egg" => {
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             egg_jumps(mut host, pos, state)
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             .Some(true)
         },
         "command_block" | "chain_command_block" | "repeating_command_block" => {
@@ -473,9 +473,9 @@ priv fn touch_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.B
         },
         "redstone_wire" => {
             if mode == 2 { return .Some(false) }
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             let turned: bool = turn_wire(mut host, pos, state)
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             if turned { swing_arm(mut slots, actor_idx, false, true) }
             .Some(turned)
         },
@@ -488,9 +488,9 @@ priv fn touch_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.B
         },
         "bell" => {
             if !mc_rules.bell_rings(state, face, cursor.1.to_f64()) { return .Some(false) }
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             ring_bell(mut host, pos, state, face)
-            host.swap_dim(dim)
+            host.swap_dimension(dim)
             count(mut slots[actor_idx].conn, "bell_ring", 1)
             .Some(true)
         },
@@ -521,14 +521,14 @@ priv fn touch_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.B
 ///
 /// @derived net/minecraft/world/level/block/RespawnAnchorBlock.explode
 priv fn bad_spawn_bursts(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, drinks: bool) {
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let wet: bool = drinks && fluid_of(get_block_or_air(host, step(pos, UP))).kind == FLUID_WATER
     for side in NORTH..(EAST + 1u64) {
         let at: mc_world.BlockPos = step(pos, side)
         let near: Fluid = fluid_of(get_block_or_air(host, at))
         if drinks && near.kind == FLUID_WATER && (near.source || near.amount >= 2 && fluid_of(get_block_or_air(host, step(at, DOWN))).kind != FLUID_WATER) { wet = true }
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     host.mech.blasts.push(Blast { dim, x: pos.x.to_f64() + 0.5, y: pos.y.to_f64() + 0.5, z: pos.z.to_f64() + 0.5, power: 5.0f32, source: 0, burns: true, by_block: true, soaked: wet })
 }
 
@@ -612,9 +612,9 @@ fn use_item_on(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockP
     }
     if item == "flint_and_steel" || item == "fire_charge" {
         acknowledge(mut slots[actor_idx].conn, sequence)
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         let lit: bool = set_fire(mut host, pos, side, state, item == "fire_charge", who)
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         if lit {
             let flame: mc_world.BlockPos = step(pos, side)
             if item == "flint_and_steel" && short_name(block_at(host, dim, flame)).ends_with("fire") && short_name(state) != "campfire" && short_name(state) != "soul_campfire" {
@@ -628,10 +628,10 @@ fn use_item_on(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockP
         return true
     }
     if item == "bone_meal" {
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         let fed: Option<mc_world.BlockPos> = feed(mut host, pos, side)
         if fed is .Some(at) { note_level_event(mut host, 1505, at, 15) }
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         if fed is .None { return false }
         acknowledge(mut slots[actor_idx].conn, sequence)
         spend_held(mut slots[actor_idx].conn, host.books)
@@ -656,14 +656,14 @@ fn use_item_on(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockP
     let axe: bool = item.ends_with("_axe")
     // With a shield in the other hand an axe is for blows, unless they sneak.
     if axe && !slots[actor_idx].conn.sneaking && slots[actor_idx].conn.crossed.is_none() && !slots[actor_idx].conn.offhand.is_empty() && item_name_1211(slots[actor_idx].conn.offhand.item_id) == "shield" { return false }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let worked: Option<ToolWork> = if axe { axe_work(state) } else if item == "honeycomb" { wax_work(state) } else if item.ends_with("_shovel") { shovel_work(host, pos, side, state) } else if item.ends_with("_hoe") { hoe_work(host, pos, side, state) } else if item == "shears" { shear_work(state) } else { .None }
     if worked is .Some(did) {
         if did.sound != "" { block_sound(mut host, pos, sound_id(did.sound), 1.0f32, 1.0f32, who) }
         if did.event != 0 { note_level_event(mut host, did.event, pos, 0) }
         let _ = put_state(mut host, pos, did.next, if item == "shears" { 3u32 } else { SET_NOW })
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let .Some(did) = worked else { return false }
     acknowledge(mut slots[actor_idx].conn, sequence)
     if did.drops != "" { pop_from_face(mut host, dim, pos, side, stack_named(did.drops, 1)) }

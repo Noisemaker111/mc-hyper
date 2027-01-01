@@ -55,13 +55,13 @@ fn offer_lectern(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.Bloc
     let dim: u8 = slots[actor_idx].conn.dimension
     let next = with_flag(with_flag(state, "powered", false), "has_book", true)
     if (try host.set_block_in_dim(dim, pos, next)) is .Err(_) { return .SkipDefault }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let at: u64 = host.block_entities.ensure_at(pos, BlockEntityKind.Lectern)
     host.block_entities.entries[at].slots[0] = lectern_book(mut host.books, ItemStack { item_id: held.item_id, count: 1, data: held.data })
     host.block_entities.entries[at].page = 0
     host.block_entities.entries[at].dirty_save = true
     block_sound(mut host, pos, sound_id("item.book.put"), 1.0f32, 1.0f32, 0)
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     host.mark_chunk_dirty_save_in_dim(dim, pos.chunk_pos())
     spend_held(mut slots[actor_idx].conn, host.books)
     broadcast_block_update(mut slots, actor_idx, pos, next, NO_SEQUENCE, host)
@@ -89,12 +89,12 @@ priv fn send_lectern(mut conn: ConnState, mut host: WorldHost) {
     let dim: u8 = conn.dimension
     let book: ItemStack = ItemStack.empty()
     let page: i32 = 0
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     if host.block_entities.get_index(conn.open_container_pos) is .Some(at) && host.block_entities.entries[at].kind == .Lectern {
         book = host.block_entities.entries[at].slots[0]
         page = host.block_entities.entries[at].page
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let wid: u8 = conn.open_window_id
     tell_window(mut conn, wid, [book], false, host.books)
     let data = encode_container_set_data(wid, 0i16, page.to_i16())
@@ -127,7 +127,7 @@ pub fn lectern_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
 pub fn lectern_button(mut slots: Vec<SessionSlot>, actor_idx: u64, button: u8, mut host: WorldHost) {
     let dim: u8 = slots[actor_idx].conn.dimension
     let pos: mc_world.BlockPos = slots[actor_idx].conn.open_container_pos
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let found: Option<u64> = host.block_entities.get_index(pos)
     let taken: ItemStack = ItemStack.empty()
     if found is .Some(at) && host.block_entities.entries[at].kind == .Lectern && !host.block_entities.entries[at].slots[0].is_empty() {
@@ -147,7 +147,7 @@ pub fn lectern_button(mut slots: Vec<SessionSlot>, actor_idx: u64, button: u8, m
         }
         if host.block_entities.get_index(pos) is .Some(here) { host.block_entities.entries[here].dirty_save = true }
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     host.mark_chunk_dirty_save_in_dim(dim, pos.chunk_pos())
     if !taken.is_empty() {
         let state: u32 = if (try host.get_block_in_dim(dim, pos)) is .Ok(s) { s } else { 0u32 }
@@ -170,11 +170,11 @@ pub fn lectern_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickCont
     let pos = slots[actor_idx].conn.open_container_pos
     let creative = slots[actor_idx].conn.game_mode == 1
     let book = ItemStack.empty()
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     if host.block_entities.get_index(pos) is .Some(at) && host.block_entities.entries[at].kind == .Lectern {
         book = host.block_entities.entries[at].slots[0]
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     if book.is_empty() { return }
     let cells: Vec<ItemStack> = [book]
     for i in 0u64..HOTBAR_SLOTS { cells.push(slots[actor_idx].conn.hotbar[i]) }
@@ -185,13 +185,13 @@ pub fn lectern_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickCont
     slots[actor_idx].conn.carried = cursor
     for i in 0u64..HOTBAR_SLOTS { slots[actor_idx].conn.hotbar[i] = cells[i + 1u64] }
     if cells[0].is_empty() {
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         if host.block_entities.get_index(pos) is .Some(at) {
             host.block_entities.entries[at].slots[0] = ItemStack.empty()
             host.block_entities.entries[at].page = 0
             host.block_entities.entries[at].dirty_save = true
         }
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         host.mark_chunk_dirty_save_in_dim(dim, pos.chunk_pos())
         let state: u32 = if (try host.get_block_in_dim(dim, pos)) is .Ok(s) { s } else { 0u32 }
         let next = mc_world.state_with_prop(state, "has_book", "false")

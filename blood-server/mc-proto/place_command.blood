@@ -41,9 +41,9 @@ fn place_command(asker: Asker, tokens: [str], mut host: WorldHost) -> str needs 
     load_place_templates(mut host)
     if kind == "feature" {
         if tokens.len() > 6u64 { return unknown_command(std.text.join(tokens.to_vec(), " ")) }
-        host.swap_dim(asker.dim)
+        host.swap_dimension(asker.dim)
         let placed = place_feature(mut host, name, pos)
-        host.swap_dim(asker.dim)
+        host.swap_dimension(asker.dim)
         let .Some(ok) = placed else { return refused("$key.invalid", [full_id(name)]) }
         if !ok { return refused("$key.failed", []) }
     } else if kind == "structure" {
@@ -92,14 +92,14 @@ priv fn put_template(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, build
     // SinglePoolElement uses UPDATE_KNOWN_SHAPE. In particular, a village wall
     // keeps the connections in its palette even when the surrounding floor differs.
     let flags = if joined { SET_CLIENTS | SET_KNOWN_SHAPE } else { SET_CLIENTS }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     for (offset, state) in build.blocks.view_of() {
         let at = off(pos, offset.0, offset.1, offset.2)
         if !placed.contains(at) { continue }
         let _ = host.block_entities.remove_at(at)
         let _ = put_state(mut host, at, state.to_u32(), flags)
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     for (offset, raw) in build.holds.view_of() {
         let at = off(pos, offset.0, offset.1, offset.2)
         if !placed.contains(at) { continue }
@@ -109,7 +109,7 @@ priv fn put_template(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, build
         let _ = install_block_data(nbt.value, state, dim, at, mut host)
     }
     if joined { return "" }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     for (offset, _) in build.blocks.view_of() {
         let at = off(pos, offset.0, offset.1, offset.2)
         if !placed.contains(at) { continue }
@@ -130,7 +130,7 @@ priv fn put_template(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, build
         if shaped != state { let _ = put_state(mut host, at, shaped, SET_CLIENTS | SET_KNOWN_SHAPE) }
         update_neighbors_at(mut host, at, shaped, NO_SIDE)
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     ""
 }
 
@@ -164,9 +164,9 @@ priv fn place_joint_command(asker: Asker, words: [str], mut host: WorldHost) -> 
 /// @derived net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement.generateJigsaw
 fn generate_joint(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, pool: u64, target: str, depth: i32, keep: bool) -> bool needs { std.sys.Fs } {
     load_place_templates(mut host)
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     lay_chunks(mut host, pos)
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let pieces = host.groves[0].named_joint(host.seed.to_i64(), pool, target, (pos.x,pos.y,pos.z), depth)
     let .Some(plan) = pieces else { return false }
     for (part, at, turn) in plan.view_of() {
@@ -187,14 +187,14 @@ priv fn put_joint_part(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, par
         }
         return true
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     if kind == 4 {
         let placed = place_feature(mut host, overworld.PART_FEATURES[first], pos)
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         return placed.is_some()
     }
     lay_chunks(mut host, pos)
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let .Some(build) = host.groves[0].joint_blocks(part, (pos.x,pos.y,pos.z), turn, keep, foot) else { return false }
     let dice = worldgen.LegacyRandomSource.from_seed(0i64)
     put_template(mut host, dim, pos, build, 1.0, mut dice, true).is_empty()

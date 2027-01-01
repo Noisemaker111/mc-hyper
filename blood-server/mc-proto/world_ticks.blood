@@ -47,7 +47,7 @@ pub struct BlockTickScheduler {
     /// What is still to run of the tick under way.
     pub due: Set<(u8, u8, u32, mc_world.BlockPos)>
     pub next_seq: u64
-    /// The dimension `WorldHost.swap_dim` has put in the overworld's place.
+    /// The dimension `WorldHost.swap_dimension` has put in the overworld's place.
     pub dim: u8
     /// Due, but in a chunk nobody is near; they run once somebody is.
     pub asleep: Vec<ScheduledBlockTick>
@@ -530,7 +530,7 @@ priv fn start_work(mut host: WorldHost, work: SavedWork) needs { std.sys.Fs } {
         for dz in -1i32..2 { let _ = host.ensure_chunk_loaded_in_dim(work.dim, mc_world.ChunkPos { x: work.at.x + dx, z: work.at.z + dz }) }
     }
     host.note_first_light(work.dim, work.at)
-    host.swap_dim(work.dim)
+    host.swap_dimension(work.dim)
     for pos in work.unsettled.view_of() { settle_generated(mut host, pos) }
     for t in work.ticks.view_of() {
         let kind: u8 = if t.fluid { TICK_KIND_FLUID } else { TICK_KIND_BLOCK }
@@ -552,7 +552,7 @@ priv fn start_work(mut host: WorldHost, work: SavedWork) needs { std.sys.Fs } {
     }
     // None of this is to be done again when the chunk is next read.
     if host.chunk_index.lookup(work.at) is .Some(ci) { host.chunk_cache[ci].dirty_save = true }
-    host.swap_dim(work.dim)
+    host.swap_dimension(work.dim)
 }
 
 /// @derived net/minecraft/world/level/chunk/LevelChunk.postProcessGeneration
@@ -608,13 +608,13 @@ pub fn WorldHost.ticks_to_save(host: WorldHost, cp: mc_world.ChunkPos) -> Option
 /// @derived net/minecraft/world/ticks/LevelChunkTicks.save
 pub fn WorldHost.dim_ticks_to_save(mut host: WorldHost, dim: u8) -> Vec<(mc_world.ChunkPos, Vec<mc_world.SavedTick>)> {
     let out: Vec<(mc_world.ChunkPos, Vec<mc_world.SavedTick>)> = []
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     for ci in 0u64..host.chunk_cache.len() {
         if !host.chunk_cache[ci].dirty_save { continue }
         let cp = mc_world.ChunkPos { x: host.chunk_cache[ci].cx, z: host.chunk_cache[ci].cz }
         if host.ticks_to_save(cp) is .Some(ticks) { out.push((cp, move ticks)) }
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     out
 }
 
@@ -657,7 +657,7 @@ priv fn run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, t: ScheduledB
 /// writes the overworld runs on `dim`. The same call again puts them back.
 ///
 /// @derived net/minecraft/server/MinecraftServer.tickChildren
-pub fn WorldHost.swap_dim(mut host: WorldHost, dim: u8) {
+pub fn WorldHost.swap_dimension(mut host: WorldHost, dim: u8) {
     if dim == DIM_NETHER {
         std.mem.swap(mut host.regions, mut host.nether.regions)
         std.mem.swap(mut host.chunk_cache, mut host.nether.chunk_cache)
@@ -682,10 +682,10 @@ pub fn step_world_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
     wake_ticks(slots.view_of(), mut host)
     start_saved(slots.view_of(), mut host)
     for dim in 0u8..3u8 {
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         watch_containers(mut host)
         tick_daylight(mut host)
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
     }
     let now: i64 = host.world_age
     let due: Vec<ScheduledBlockTick> = host.tick_sched.pop_due(now)
@@ -693,9 +693,9 @@ pub fn step_world_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
         for t in due.view_of() {
             if (t.kind == TICK_KIND_FLUID) != fluids { continue }
             let _ = host.tick_sched.due.remove((t.dim, t.kind, t.what, t.pos))
-            host.swap_dim(t.dim)
+            host.swap_dimension(t.dim)
             run_tick(mut slots, mut host, t)
-            host.swap_dim(t.dim)
+            host.swap_dimension(t.dim)
         }
     }
     due.len()

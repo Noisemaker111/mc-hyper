@@ -132,9 +132,9 @@ fn command_container(asker: Asker, t: [str], source: bool, mut host: WorldHost) 
     let .Some(pos) = block_argument(t, asker) else { return .Err(refused("argument.pos.invalid", [])) }
     let state = host.get_block_in_dim(asker.dim, pos) catch { _ => return .Err(refused("argument.pos.unloaded", [])) }
     if block_entity_kind_for_state(state) is .Some(kind) && kind.holds_stacks() {
-        host.swap_dim(asker.dim)
+        host.swap_dimension(asker.dim)
         let at = host.block_entities.ensure_at(pos, kind)
-        host.swap_dim(asker.dim)
+        host.swap_dimension(asker.dim)
         return .Ok((pos, at))
     }
     let side = if source { "source" } else { "target" }
@@ -150,10 +150,10 @@ fn copy_slot(asker: Asker, t: [str], id: u64, slots: Vec<SessionSlot>, mut host:
         if read_entity_slot(found[0], id, slots, mut host) is .Some(stack) { return .Ok(stack) }
     } else {
         let (_, at) = match command_container(asker, t[1u64..t.len()], true, mut host) { .Ok(pair) => pair, .Err(why) => return .Err(why) }
-        host.swap_dim(asker.dim)
+        host.swap_dimension(asker.dim)
         let cells = host.block_entities.entries[at].slots
         let stack: Option<ItemStack> = if id < cells.len() { .Some(cells[id]) } else { .None }
-        host.swap_dim(asker.dim)
+        host.swap_dimension(asker.dim)
         if stack is .Some(st) { return .Ok(st) }
     }
     .Err(refused("commands.item.source.no_such_slot", ["$id"]))
@@ -270,20 +270,20 @@ pub fn item_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut hos
     }
     if block {
         let (pos, at) = match command_container(asker, t[3u64..dest], false, mut host) { .Ok(pair) => pair, .Err(why) => return why }
-        host.swap_dim(asker.dim)
+        host.swap_dimension(asker.dim)
         if id >= host.block_entities.entries[at].slots.len() {
-            host.swap_dim(asker.dim)
+            host.swap_dimension(asker.dim)
             return refused("commands.item.target.no_such_slot", ["$id"])
         }
         if modify {
             let old = host.block_entities.entries[at].slots[id]
             stack = match modify_slot(old, raw.view_of(), mut host) {
                 .Ok(st) => st,
-                .Err(why) => { host.swap_dim(asker.dim); return why },
+                .Err(why) => { host.swap_dimension(asker.dim); return why },
             }
         }
         write_container_slot(mut host, at, id, stack)
-        host.swap_dim(asker.dim)
+        host.swap_dimension(asker.dim)
         refresh_container(mut slots, asker.dim, pos)
         host.command_value = .Some(1)
         return worded("commands.item.block.set.success", ["${pos.x}", "${pos.y}", "${pos.z}", host.books.stack_words(stack)])

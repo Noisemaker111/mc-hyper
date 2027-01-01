@@ -307,11 +307,11 @@ priv fn displayed_tag(tag: anvil.NbtTag, copied: bool, children_copied: bool) ->
 ///
 /// @derived net/minecraft/world/level/block/entity/BlockEntity.saveWithFullMetadata
 pub fn tile_data(dim: u8, pos: mc_world.BlockPos, mut host: WorldHost) -> Option<anvil.NbtCompound> {
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let raw: Vec<u8> = host.block_entities.nbt_at(pos, host.books)
     let saved: Vec<u8> = if raw.is_empty() && host.chunk_index.lookup(pos.chunk_pos()) is .Some(ci) { host.chunk_cache[ci].base_nbt_bytes.clone() } else { [] }
     let bare: bool = block_entity_kind_for_state(get_block_or_air(host, pos)) is .Some(_)
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     if !raw.is_empty() { return if (try anvil.decode_nbt(raw.view_of())) is .Ok(root) { .Some(unpacked(move root.value.clone())) } else { .None } }
     if !saved.is_empty() && (try anvil.decode_nbt(saved.view_of())) is .Ok(root) && root.value.find_index("block_entities") is .Some(at) && root.value.entries[at].tag is .List { list } {
         for t in list.items.view_of() {
@@ -320,10 +320,10 @@ pub fn tile_data(dim: u8, pos: mc_world.BlockPos, mut host: WorldHost) -> Option
     }
     if !bare { return .None }
     // Placed and never touched: it is made on first use.
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     if block_entity_kind_for_state(get_block_or_air(host, pos)) is .Some(kind) { let _at = host.block_entities.ensure_at(pos, kind) }
     let made: Vec<u8> = host.block_entities.nbt_at(pos, host.books)
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     if (try anvil.decode_nbt(made.view_of())) is .Ok(root) { .Some(unpacked(move root.value.clone())) } else { .None }
 }
 
@@ -580,10 +580,10 @@ priv fn missing_data(root: anvil.NbtCompound, path: str, steps: [PathStep]) -> s
 fn write_block_data(dim: u8, pos: mc_world.BlockPos, data: anvil.NbtCompound, mut host: WorldHost) -> bool needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let state = peek(host, dim, pos)
     if !install_block_data(data, state, dim, pos, mut host) { return false }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     host.mark_chunk_dirty_save(pos.chunk_pos())
     update_readers(mut host, pos, state)
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     host.updates.changed.push((dim, pos))
     true
 }

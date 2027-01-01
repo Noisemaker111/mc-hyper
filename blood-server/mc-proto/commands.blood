@@ -516,20 +516,20 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
                 if inside && how == "outline" { continue }
                 let .Ok(old_state) = try host.get_block_in_dim(dim, pos) else { return refused("argument.pos.unloaded", []) }
                 if filtered && !selected_block(filter, dim, pos, old_state, mut host) { continue }
-                host.swap_dim(dim)
+                host.swap_dimension(dim)
                 let old: u32 = old_state
                 if how == "keep" && !mc_world.is_air_state(old) {
-                    host.swap_dim(dim)
+                    host.swap_dimension(dim)
                     continue
                 }
                 // `destroy` breaks what stands there first, with what it drops and holds.
                 let broke: bool = how == "destroy" && !mc_world.is_air_state(old)
                 if broke {
-                    host.swap_dim(dim)
+                    host.swap_dimension(dim)
                     // A mod's block is broken by the mod's code, contents and all.
                     let by_mod: bool = pack_shatter(mut slots, dim, pos, mut host)
                     // break_block rolls the block first. put_state then spills its contents exactly once.
-                    host.swap_dim(dim)
+                    host.swap_dimension(dim)
                     if !by_mod { break_block(mut host, pos, old, true) }
                     old = get_block_or_air(host, pos)
                 }
@@ -554,7 +554,7 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
                 host.pack.side.telling = false
                 // The mods' own code tells the neighbours of what it puts.
                 let left: bool = host.pack.side.sets.len() != mods_own
-                host.swap_dim(dim)
+                host.swap_dimension(dim)
                 let filled: bool = !inside && put_block_data(spec, shaped, dim, pos, mut host)
                 if set || filled || !fill && how == "destroy" && (broke || mc_world.is_air_state(state)) {
                     changed += 1i64
@@ -563,7 +563,7 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
             }
         }
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     for pos in origins.view_of() {
         let put: u32 = get_block_or_air(host, pos)
         // And a torch with nothing to hold it came off as it was put there.
@@ -572,7 +572,7 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
         }
         update_neighbors_at(mut host, pos, get_block_or_air(host, pos), NO_SIDE)
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     host.command_value = .Some(changed.to_i32())
     if changed == 0i64 { return if fill { refused("commands.fill.failed", []) } else { refused("commands.setblock.failed", []) } }
     if fill { worded("commands.fill.success", ["$changed"]) } else { worded("commands.setblock.success", ["${first.x}", "${first.y}", "${first.z}"]) }
@@ -631,7 +631,7 @@ fn install_block_data(source: anvil.NbtCompound, state: u32, dim: u8, pos: mc_wo
             if tags.find_index(priority).is_none() { tags.set(priority.clone(), anvil.NbtTag.Int { v: 0 }) }
         }
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let .Some(kind) = kind else {
         let block: str = mc_world.state_name(state)
         // A saved block entity says what it is, and every colour and shape of one says the same.
@@ -639,13 +639,13 @@ fn install_block_data(source: anvil.NbtCompound, state: u32, dim: u8, pos: mc_wo
             if block.ends_with(ends) { tags.set("id", anvil.NbtTag.String { v: id.clone() }) }
         }
         keep_pack_tile(mut host, pos, .Some(tags))
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         return true
     }
     tags.set("id", anvil.NbtTag.String { v: if kind == BlockEntityKind.Sign && short_name(state).ends_with("_hanging_sign") { "minecraft:hanging_sign" } else { block_entity_kind_id_str(kind) } })
     let put: bool = host.block_entities.load_at(pos, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)).view_of(), mut host.books)
     if put && kind == .CommandBlock { command_installed(mut host, pos, state) }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     put
 }
 

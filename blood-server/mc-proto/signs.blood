@@ -68,7 +68,7 @@ fn sign_busy(sign: LiveBlockEntity, slots: Vec<SessionSlot>, si: u64) -> bool {
 fn use_sign(mut slots: Vec<SessionSlot>, si: u64, pos: mc_world.BlockPos, state: u32, mut host: WorldHost) -> bool {
     let dim = slots[si].conn.dimension
     let front = sign_front(slots[si].conn, pos, state)
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let i = host.block_entities.ensure_at(pos, BlockEntityKind.Sign)
     let hanging = short_name(state).ends_with("_hanging_sign")
     host.block_entities.entries[i].hanging_sign = hanging
@@ -77,12 +77,12 @@ fn use_sign(mut slots: Vec<SessionSlot>, si: u64, pos: mc_world.BlockPos, state:
         let name = if hanging { "block.hanging_sign.waxed_interact_fail" } else { "block.sign.waxed_interact_fail" }
         block_sound(mut host, pos, sound_id(name), 1.0f32, 1.0f32, 0)
     } else if slots[si].conn.game_mode >= 2 || sign_busy(host.block_entities.entries[i], slots, si) || !editable_words(host.block_entities.entries[i], front) {
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         return false
     } else {
         start_sign_edit(mut slots[si].conn, mut host.block_entities.entries[i], front)
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     swing_arm(mut slots, si, false, true)
     true
 }
@@ -163,9 +163,9 @@ fn may_write_sign(mut host: WorldHost, conn: ConnState, pkt: SignUpdatePacket) -
     let .Some((dim, pos, front)) = conn.editing_sign else { return false }
     if pkt.pos != pos || pkt.is_front != front || !can_still_edit(conn, dim, pos) { return false }
     if !mc_world.is_sign_state(peek(host, dim, pos)) { return false }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let ok = host.block_entities.get_index(pos) is .Some(i) && host.block_entities.entries[i].editor == .Some(conn.entity_id) && !tag_is_on(host.block_entities.entries[i].named, "is_waxed")
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     ok
 }
 
@@ -174,7 +174,7 @@ fn may_write_sign(mut host: WorldHost, conn: ConnState, pkt: SignUpdatePacket) -
 fn submit_sign(mut host: WorldHost, mut conn: ConnState, lines: Option<Vec<str>>) {
     let .Some((dim, pos, front)) = conn.editing_sign else { return }
     conn.editing_sign = .None
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     if host.block_entities.get_index(pos) is .Some(i) && host.block_entities.entries[i].editor == .Some(conn.entity_id) {
         host.block_entities.entries[i].editor = .None
         if lines is .Some(words) && !tag_is_on(host.block_entities.entries[i].named, "is_waxed") {
@@ -183,7 +183,7 @@ fn submit_sign(mut host: WorldHost, mut conn: ConnState, lines: Option<Vec<str>>
         }
         host.updates.changed.push((dim, pos))
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
 }
 
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleSignUpdate

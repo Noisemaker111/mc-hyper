@@ -115,9 +115,9 @@ priv fn pack_answer(mut host: WorldHost, q: jvm.HostRequest) -> i64 needs { std.
     let loaded: bool = (if dim == DIM_NETHER { host.nether.chunk_index.lookup(cp) } else if dim == DIM_END { host.the_end.chunk_index.lookup(cp) } else { host.chunk_index.lookup(cp) }).is_some()
     if !loaded && q.d == 0i32 { return 0i64 }
     let idx: u64 = host.ensure_chunk_loaded_in_dim(dim, cp)
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let sent = pack_chunk_bytes(host, idx, cp, dim == DIM_OVERWORLD)
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     let .Some((bytes, copy)) = sent else { return 0i64 }
     host.pack.vm[0u64].state.image.world.answer = move bytes
     host.pack.side.copies.insert(jvm.PackPlace { dim: q.a, x: q.b, y: 0i32, z: q.c }, move copy)
@@ -555,14 +555,14 @@ priv fn pack_sync_blocks(mut host: WorldHost) needs { std.sys.Stdio, std.sys.Fs,
         let dim: u8 = place.dim.to_i64().to_u64().to_u8()
         let tall: bool = dim == DIM_OVERWORLD
         let cp = mc_world.ChunkPos { x: place.x, z: place.z }
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         let now: Option<(u64, Vec<u32>)> = if host.regions.share_bucket(cp.region_pos()) is .Some(bucket) {
             let known: u64 = if host.pack.side.copies.get_view(place) is .Some(c) { c.revision } else { 0u64 }
             let read: Option<(u64, Vec<u32>)> = Shared.with_mutex(bucket.handle) { mut r => r.chunk_states_since(cp, if tall { 0u64 } else { 4u64 }, if tall { 24u64 } else { 16u64 }, known) }
             bucket.release()
             read
         } else { .None }
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         let chunk: u32 = host.pack.vm.view_of()[0u64].state.image.world.chunks.lookup(place) ?? 0u32
         let .Some((revision, states)) = now else {
             // The Blood server has let the chunk go.
@@ -637,11 +637,11 @@ priv fn pack_take_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs 
         let level: u32 = host.pack.side.levels[p.dim.to_i64().to_u64()]
         let state = pack_object(mut host, level, "method_8320", STATE_AT, [.Ref { id: pack_pos(mut host, pos)? }])?
         let id: u32 = host.books.pack.blocks.state_sent(host.pack.state_number(state)?.to_i64().to_u64().to_u32())
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         host.pack.side.taking = true
         let _set = put_state(mut host, pos, id, SET_CLIENTS)
         host.pack.side.taking = false
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         // The layer has this one already.
         let at = pos.chunk_pos()
         if host.pack.side.copies.remove(jvm.PackPlace { dim: p.dim, x: at.x, y: 0i32, z: at.z }) is .Some(copy) {
@@ -765,9 +765,9 @@ priv fn pack_keep_tile(p: jvm.PackPlace, mut host: WorldHost) needs { std.sys.Fs
         if block_entity_kind_for_state(there) is .Some(_) && block_entity_kind_from_id_str(mc_world.compound_str_or(saved, "id", "")).is_some() { return }
         record = .Some(move saved)
     }
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
     keep_pack_tile(mut host, pos, record)
-    host.swap_dim(dim)
+    host.swap_dimension(dim)
 }
 
 /// Writes a block entity this server only keeps, a mod's or a banner's, into its chunk's saved form, or takes it out.
@@ -846,9 +846,9 @@ priv fn pack_take_entity(dim: u8, entity: u32, mut host: WorldHost) needs { std.
     if name == "minecraft:item" {
         let stack = pack_object(mut host, entity, "method_6983", "()Lnet/minecraft/class_1799;", [])?
         let lies = pack_read_stack(mut host, stack)?
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         note_drop(mut host, lies, x, y, z)
-        host.swap_dim(dim)
+        host.swap_dimension(dim)
         return
     }
     if name == "minecraft:experience_orb" {
