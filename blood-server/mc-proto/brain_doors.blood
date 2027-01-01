@@ -1,0 +1,87 @@
+/// Mobs that open doors in their way, and shut them behind them.
+namespace mc_proto
+
+/// How many ticks a mob minds the same step of its way no more than once in, how far off a door is left as it is, and how near another keeps it open.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/InteractWithDoor
+priv const DOOR_MINDED_EVERY: i32 = 20
+priv const DOOR_LEFT_BEYOND: f64 = 3.0
+priv const DOOR_HELD_WITHIN: f64 = 2.0
+
+/// Every door but one of iron.
+///
+/// @derived net/minecraft/tags/BlockTags.MOB_INTERACTABLE_DOORS
+priv fn mob_opens(state: u32) -> bool {
+    let name: str = short_name(state)
+    name.ends_with("_door") && name != "iron_door"
+}
+
+/// A door is opened or shut, with its sound.
+///
+/// @derived net/minecraft/world/level/block/DoorBlock.setOpen
+priv fn put_door(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, open: bool) {
+    if is_on(state, "open") == open { return }
+    let _ = put_state(mut host, pos, with_flag(state, "open", open), SET_CLIENTS | 8u32)
+    let .Some((opens, shuts)) = click_sounds(state) else { return }
+    let pitch: f32 = next_float(mut host.dice) * 0.1f32 + 0.9f32
+    block_sound(mut host, pos, if open { opens } else { shuts }, 1.0f32, pitch, 0)
+}
+
+/// A mob on its way opens the door it comes to, goes through, and shuts it again.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/InteractWithDoor.create
+/// @derived net/minecraft/world/entity/ai/behavior/InteractWithDoor.rememberDoorToClose
+priv fn minds_doors(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) -> bool {
+    if walk_done(m.walk) || m.walk.next == 0u64 { return false }
+    let (from, to): (mc_world.BlockPos, mc_world.BlockPos) = (place_on(m.walk, m.walk.next - 1u64), place_on(m.walk, m.walk.next))
+    if !n.spots.is_empty() && n.spots[0u64] == to { n.count = DOOR_MINDED_EVERY }
+    else {
+        n.count -= 1
+        if n.count > 0 { return false }
+    }
+    n.spots = [to]
+    let state: u32 = get_block_or_air(host, from)
+    if mob_opens(state) {
+        put_door(mut host, from, state, true)
+        shuts_later(mut m.brain, from)
+    }
+    state = get_block_or_air(host, to)
+    if mob_opens(state) && !is_on(state, "open") {
+        put_door(mut host, to, state, true)
+        shuts_later(mut m.brain, to)
+    }
+    if m.brain.known.contains("doors_to_close") { shuts_doors(slots, mut host, mi, mut m, from, to) }
+    true
+}
+
+priv fn shuts_later(mut b: MobBrain, at: mc_world.BlockPos) {
+    if !b.doors.contains(at) { b.doors.push(at) }
+    if !b.known.contains("doors_to_close") { keep_in_mind(mut b, "doors_to_close", Recollection { value: 1i64 }) }
+}
+
+priv fn place_on(w: Walk, at: u64) -> mc_world.BlockPos { mc_world.BlockPos { x: w.path[at].x, y: w.path[at].y, z: w.path[at].z } }
+
+/// @derived net/minecraft/world/entity/ai/behavior/InteractWithDoor.closeDoorsThatIHaveOpenedOrPassedThrough
+priv fn shuts_doors(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, from: mc_world.BlockPos, to: mc_world.BlockPos) {
+    let left: Vec<mc_world.BlockPos> = []
+    for at in m.brain.doors.clone() {
+        if at == from || at == to { left.push(at); continue }
+        if !near_middle(at, brain_feet(host, mi), DOOR_LEFT_BEYOND) { continue }
+        let state: u32 = get_block_or_air(host, at)
+        if mob_opens(state) && is_on(state, "open") && !others_come(host, mi, m.brain, at) { put_door(mut host, at, state, false) }
+    }
+    m.brain.doors = left
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/InteractWithDoor.areOtherMobsComingThroughDoor
+/// @derived net/minecraft/world/entity/ai/behavior/InteractWithDoor.isMobComingThroughDoor
+priv fn others_come(host: WorldHost, mi: u64, b: MobBrain, at: mc_world.BlockPos) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    for id in b.near.view_of() {
+        let .Some(oi) = host.mobs.find_index_by_id(id) else { continue }
+        if mv.kind[oi] != mv.kind[mi] || !near_middle(at, brain_feet(host, oi), DOOR_HELD_WITHIN) || oi >= host.mech.minds.len() || host.mech.minds[oi].id != id { continue }
+        let w = host.mech.minds[oi].walk
+        if host.mech.minds[oi].brain.known.contains("path") && !walk_done(w) && w.next > 0u64 && (place_on(w, w.next - 1u64) == at || place_on(w, w.next) == at) { return true }
+    }
+    false
+}

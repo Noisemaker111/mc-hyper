@@ -31,6 +31,16 @@ pub struct Walk {
     pub forward: f32 = 0.0f32
     /// How hard it pushes ahead where that is not its speed, and what it pushed with in the tick before (`LivingEntity.zza`).
     pub ahead: Option<f32> = .None
+    /// How it is to step without turning: forward and to the right.
+    ///
+    /// @derived net/minecraft/world/entity/ai/control/MoveControl.strafe
+    pub strafe: [f32; 2] = [0.0f32; 2]
+    /// Whether the way last found gets there, and whether it got nowhere on it.
+    ///
+    /// @derived net/minecraft/world/level/pathfinder/Path.canReach
+    /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.isStuck
+    pub reaches: bool = false
+    pub stuck: bool = false
     /// The place waited for, how long by the world's clock, and how long is too long.
     ///
     /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.doStuckDetection
@@ -62,6 +72,24 @@ pub struct Walk {
     pub phantom_has_target: bool = true
 }
 
+/// It goes as it was told to without turning, unless that is off the ground it could walk on: then straight on.
+///
+/// @derived net/minecraft/world/entity/ai/control/MoveControl.tick
+/// @derived net/minecraft/world/entity/ai/control/MoveControl.isWalkable
+priv fn steps_aside(host: WorldHost, mut w: Walk, mi: u64, speed: f32) {
+    let mv = host.mobs.mobs.view_of()
+    let size: f32 = std.f64.sqrt((w.strafe[0u64] * w.strafe[0u64] + w.strafe[1u64] * w.strafe[1u64]).to_f64()).to_f32()
+    let part: f32 = speed / std.num.max(size, 1.0f32)
+    let (front, right): (f32, f32) = (w.strafe[0u64] * part, w.strafe[1u64] * part)
+    let yaw: f32 = mv.yaw[mi] * 0.017453292f32
+    let (dx, dz): (f32, f32) = (front * game_cos(yaw) - right * game_sin(yaw), right * game_cos(yaw) + front * game_sin(yaw))
+    let ground: u8 = mc_rules.path_kind_at(host, DIM_OVERWORLD, floor_f64_i32(mv.x[mi] + dx.to_f64()), floor_f64_i32(mv.y[mi]), floor_f64_i32(mv.z[mi] + dz.to_f64()), mc_world.CHUNK_MIN_Y)
+    if ground != mc_rules.PATH_WALKABLE { w.strafe = [1.0f32, 0.0f32] }
+    w.forward = speed
+    w.ahead = .Some(w.strafe[0u64])
+    w.op = MOVE_WAITS
+}
+
 /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.isDone
 pub fn walk_done(w: Walk) -> bool { w.next >= w.path.len() }
 
@@ -79,6 +107,8 @@ priv fn walk_takes(mut w: Walk, move found: Walk) {
     w.next = found.next
     w.target = found.target
     w.sought = w.sought || found.sought
+    w.reaches = found.reaches
+    w.stuck = found.stuck
     w.swims = found.swims
     w.waded = w.waded || found.waded
     w.pace = found.pace
@@ -321,11 +351,12 @@ priv fn steady_place(host: WorldHost, mi: u64, who: mc_rules.Walker, x: i32, y: 
     !mc_world.is_air_state(walk_block(host, x, y - 1, z))
 }
 
-/// As `random_place`, keeping within `spread` to either side of the way that lies along `heading` when there is one.
+/// As `random_place`, keeping within `spread` to either side of the way that lies along `heading` when there is one; with
+/// `by_village`, the nearer a village the better.
 ///
 /// @derived net/minecraft/world/entity/ai/util/DefaultRandomPos.getPosAway
 /// @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomDirectionWithinRadians
-pub fn place_towards(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker, reach: i32, climb: i32, land: bool, heading: Option<(f64, f64)>, spread: f64 = QUARTER_TURN) -> Option<[f64; 3]> {
+pub fn place_towards(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker, reach: i32, climb: i32, land: bool, heading: Option<(f64, f64)>, spread: f64 = QUARTER_TURN, by_village: bool = false) -> Option<[f64; 3]> {
     let mv = host.mobs.mobs.view_of()
     let kind: u8 = mv.kind[mi]
     // @derived net/minecraft/world/entity/Mob.restrictTo
@@ -377,7 +408,7 @@ pub fn place_towards(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc
         }
         let under_cost: u8 = mc_rules.path_kind_at(host, DIM_OVERWORLD, x, y, z, who.lowest)
         if who.costs[under_cost.to_u64()] != 0.0f32 { continue }
-        let worth: f32 = liked(mut host, mi, x, y, z)
+        let worth: f32 = if by_village { 0.0f32 - sections_to_village(host, mc_world.BlockPos { x, y, z }).to_f32() } else { liked(mut host, mi, x, y, z) }
         if worth > NEVER_LIKED && (found.is_none() || worth > best) {
             best = worth
             found = .Some([x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5])
@@ -495,7 +526,8 @@ pub fn walk_within(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace
     let found = mc_rules.find_path(host, DIM_OVERWORLD, who, mc_rules.BlockPos { x, y, z }, short, range)
     let same: bool = found.nodes.len() == w.path.len() && for i in 0u64..w.path.len() { if found.nodes[i] != w.path[i] { break false } } else { true }
     if who.amphibious { w.waded = true }
-    if !found.nodes.is_empty() { w.sought = true; walk_waits_anew(mut w) }
+    w.reaches = found.reached
+    if !found.nodes.is_empty() { w.sought = true; walk_waits_anew(mut w); w.stuck = false }
     if !same {
         w.path = found.nodes.clone()
         w.kinds = found.kinds.clone()
@@ -551,7 +583,8 @@ pub fn walk_tick(host: WorldHost, mut w: Walk, mi: u64) {
         if w.ticks - w.checked_at > 100 {
             let speed: f32 = if w.forward >= 1.0f32 { w.forward } else { w.forward * w.forward }
             let least: f64 = (speed * 100.0f32 * 0.25f32).to_f64()
-            if far_apart(feet, w.checked) < least * least { walk_stop(mut w) }
+            w.stuck = far_apart(feet, w.checked) < least * least
+            if w.stuck { walk_stop(mut w) }
             w.checked_at = w.ticks
             w.checked = feet
         }
@@ -780,9 +813,10 @@ pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
     }
     w.up = 0.0f32
     if w.op == MOVE_STRAFE {
-        w.op = MOVE_WAITS
+        steps_aside(host, mut w, mi, speed)
         return false
     }
+    w.ahead = .None
     if w.op == MOVE_JUMPS {
         w.forward = speed
         if grounded { w.op = MOVE_WAITS }

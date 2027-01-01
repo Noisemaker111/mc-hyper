@@ -325,10 +325,9 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         }
         let species = mc_tick.mob_kind_name(kind)
         let sits: bool = species == "shulker"
-        let brain_fights = mi < host.mech.minds.len() && host.mech.minds[mi].id == eid && host.mech.minds[mi].brain.known.contains("attack_target")
-            && (species == "piglin" || species == "piglin_brute" || species == "hoglin" || species == "zoglin")
         // What lives in water says itself when it sets upon someone.
-        let up: bool = if is_seafaring(species) { mv.aggressive[mi] != 0u8 } else { brain_fights || hunting && (kind != mc_tick.MOB_KIND_ZOMBIE || raised >= 5u16 && mv.attack_cooldown[mi] < 10u8) }
+        // One with a brain is told of by that.
+        let up: bool = if is_seafaring(species) || BRAIN_KINDS.starts_with("${species}|") || BRAIN_KINDS.contains(";${species}|") { mv.aggressive[mi] != 0u8 } else { hunting && (kind != mc_tick.MOB_KIND_ZOMBIE || raised >= 5u16 && mv.attack_cooldown[mi] < 10u8) }
         let shown: bool = mv.aggressive[mi] != 0u8
         let starts: bool = raised == 1u16
         mv.raised[mi] = raised
@@ -337,13 +336,6 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if told && kind < mc_tick.MOB_KIND_OTHERS {
             let speed = mob_attributes_packet(host, mi)
             send_to_mob_watchers(mut slots, mi, S2C_UPDATE_ATTRIBUTES, speed.view_of())
-        }
-        if brain_fights && !shown && mi < host.mech.minds.len() && host.mech.minds[mi].brain.active.contains("fight") {
-            host.mech.minds[mi].fight_voice = true
-        }
-        // @derived net/minecraft/world/entity/monster/piglin/PiglinBruteAi.maybePlayActivitySound
-        if species == "piglin_brute" && next_float(mut host.dice).to_f64() < 0.0125 && brain_fights {
-            mob_says(mut slots, mut host, mi, "entity.piglin_brute.angry")
         }
         if up != shown || starts { show_aggressive(mut slots, host, mi, eid, up) }
         mob_footfall(mut slots, mut host, mi)
@@ -370,6 +362,7 @@ priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         let uuid = mob_uuid_words(host, host.mobs.mobs.view_of().id[mi])
         audible_step(mut host, [x, y, z], mob_block(host, x, y - 0.2, z), uuid.view_of())
     }
+    if kname != "warden" { step_stirs(slots.view_of(), mut host, [x, y, z], mob_block(host, x, y - 0.2, z), eid) }
     if quiet { return }
     if mob_step(kind) is .Some((name, loud)) {
         if name.is_empty() { return }
@@ -452,6 +445,7 @@ pub fn step_player_feet(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         }
         host.swap_dim(dim)
         let own: i32 = slots[i].conn.entity_id
+        if dim == DIM_OVERWORLD { step_stirs(slots.view_of(), mut host, [x, y, z], ground, own) }
         play_named(mut slots, dim, name, SOURCE_PLAYERS, x, y, z, loud * 0.15f32, pitch, own)
     }
 }

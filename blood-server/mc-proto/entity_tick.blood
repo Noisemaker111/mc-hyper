@@ -40,7 +40,7 @@ pub fn step_entity_ai(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
     before_goals(mut slots, mut host, mi)
     if enabled {
         if turns_in_overworld(kind) { turning_mobs(mut slots, mut host, mi, stop) }
-        think_mobs(slots.view_of(), mut host, mi, stop)
+        think_mobs(mut slots, mut host, mi, stop)
         finish_minds(mut slots, mut host, mi, stop)
     }
     let _ = move_mob_range(mut host, slots.view_of(), mi, stop)
@@ -60,6 +60,8 @@ pub fn step_entity_ai(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
             send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, meta.view_of())
         }
     }
+    jostle(mut slots, mut host, .Some(mi))
+    mobs_loot(mut slots, mut host, mi, stop)
     water_hurts(mut slots, mut host, mi)
     if kind == "snow_golem" { snow_trail(mut slots, mut host, mi) }
     if !enabled && (kind == "chicken" || is_grazer(kind) || kind == "llama" || kind == "trader_llama") {
@@ -79,13 +81,9 @@ pub fn step_entity_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
         tick_lifeless_entity(mut slots, mut host, mi, kind)
         return
     }
-    if kind == "breeze" {
-        let dice = mob_dice(host, mi)
-        let _ = java_next_int(mut dice, 1)
-        let first_sound: bool = mi >= host.mech.mob_exposure.len() || host.mech.mob_exposure[mi].mob_id != mv.id[mi] || !host.mech.mob_exposure[mi].sampled
-        if first_sound { let _ = java_next_int(mut dice, 80) }
-        keep_dice(mut host, mi, dice)
-    }
+    breezes_whirl(mut host, mi, mi + 1u64)
+    wardens_listen(mut slots, mut host, mi, mi + 1u64)
+    sniffers_dig(mut slots, mut host, mi, mi + 1u64)
     let was_sampled: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == host.mobs.mobs.view_of().id[mi] && host.mech.mob_exposure[mi].sampled
     puffer_breathes(mut slots, mut host, mi)
     step_entity_base_tick(mut slots, mut host, mi)

@@ -33,164 +33,10 @@ pub fn pick_up_stack(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, 
     added
 }
 
-/// @derived net/minecraft/world/entity/ai/sensing/NearestItemSensor.doTick
-priv fn sought_item(host: WorldHost, mi: u64, kind: str, stack: ItemStack, held: ItemStack, inventory: [ItemStack]) -> bool {
-    if stack.is_empty() { return false }
-    if kind == "piglin" {
-        let name = item_name_1211(stack.item_id)
-        if name == "soul_fire" || name == "soul_torch" || name == "soul_lantern" || name == "soul_campfire" { return false }
-        if name == PIGLIN_LOVED { return held.is_empty() && !memories(host, mi).contains("minecraft:admiring_disabled") }
-        return inventory.len() < 8u64
-    }
-    if kind == "villager" {
-        let id = host.mobs.mobs.view_of().id[mi]
-        let job = if host.mech.villagers.get_view(id) is .Some(v) { villager_job_name(v.job) } else { "none" }
-        return villager_wants(job, inventory, stack)
-    }
-    if kind != "allay" || held.is_empty() || stack.item_id != held.item_id || stack.data.potion != held.data.potion { return false }
-    if mi < host.mech.minds.len() && host.mech.minds[mi].brain.known.contains("item_pickup_cooldown_ticks") { return false }
-    inventory.is_empty() || inventory[0].is_empty() || inventory[0].data == stack.data && inventory[0].count < inventory[0].limit()
-}
-
 priv fn store_carried(mut host: WorldHost, mi: u64, inventory: [ItemStack]) {
     let list: Vec<anvil.NbtTag> = []
     for st in inventory { if !st.is_empty() { list.push(stack_tag(st, host.books)) } }
     set_mob_tag(mut host, mi, "Inventory", .List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move list) })
-}
-
-/// @derived net/minecraft/world/entity/Mob.aiStep
-/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.pickUpItem
-priv fn mob_collects(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, kind: str, di: u64) {
-    let drop = host.drops.items[di]
-    let stack = dropped_stack(drop)
-    let eid = host.mobs.mobs.view_of().id[mi]
-    let tags = mob_tags(host, mi)
-    let held = read_slot(mob_gear_in(tags, if kind == "piglin" { 1u64 } else { 0u64 }), mut host.books)
-    let inv = read_stacks(tags, "Inventory", mut host.books)
-    if !sought_item(host, mi, kind, stack, held, inv.view_of()) { return }
-    let took: i32 = 0
-    if kind == "piglin" && item_name_1211(stack.item_id) == PIGLIN_LOVED {
-        let one = stack
-        one.count = 1
-        set_gear(mut tags, 1u64, stack_tag(one, host.books))
-        set_gear_drops(mut tags, 1u64, 2.0f32)
-        host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
-        brain_remember(mut host, mi, "minecraft:admiring_item", nbt_flag(true), ADMIRES_FOR)
-        if mi < host.mech.minds.len() {
-            let until = host.mech.minds[mi].brain.now + ADMIRES_FOR
-            host.mech.minds[mi].brain.known.insert("admiring_item", Recollection { value: 1i64, until })
-        }
-        retell(mut slots, mut host, mi)
-        took = 1
-    } else {
-        let size = if kind == "villager" || kind == "piglin" { 8u64 } else { 1u64 }
-        while inv.len() < size { inv.push(ItemStack.empty()) }
-        for i in 0u64..size {
-            if !inv[i].is_empty() && (inv[i].item_id != stack.item_id || inv[i].data != stack.data) { continue }
-            let count = if inv[i].is_empty() { 0 } else { inv[i].count }
-            let add = std.num.min(stack.count - took, stack.limit() - count)
-            if add <= 0 { continue }
-            inv[i] = stack
-            inv[i].count = count + add
-            took += add
-            if took == stack.count { break }
-        }
-        if took == 0 { return }
-        store_carried(mut host, mi, inv.view_of())
-    }
-    if player_with_uuid(slots, drop.thrower) is .Some(si) {
-        did(mut slots[si].conn, Feat { trigger: "thrown_item_picked_up_by_entity", item: held_item(stack, host.books), who: [("entity", [see_mob(mut host, mi)])] })
-    }
-    let out = std.bytes.Bytes.with_capacity(12u64)
-    write_varint(mut out, drop.entity_id)
-    write_varint(mut out, eid)
-    write_varint(mut out, took)
-    send_near(mut slots, DIM_OVERWORLD, drop.x, drop.z, 64.0, S2C_TAKE_ITEM_ENTITY, out.view_of())
-    if took == drop.count { remove_drop_at(mut slots, mut host, di) }
-    else { host.drops.items[di].count -= took; host.drops.items[di].restacked = true }
-    host.entities_dirty = true
-}
-
-priv fn gather_items(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, kind: str) {
-    if host.drops.items.is_empty() || !host.rules.is_on("mobGriefing") { return }
-    let from = brain_feet(host, mi)
-    let mv = host.mobs.mobs.view_of()
-    let half = mob_width(mv.kind[mi]) * 0.5 + 1.125
-    let high = mob_height(mv.kind[mi])
-    let grow = if kind == "allay" { 1.0 } else { 0.0 }
-    let di = host.drops.items.len()
-    while di > 0u64 {
-        di -= 1u64
-        let d = host.drops.items[di]
-        if d.dimension != DIM_OVERWORLD || d.pickup_delay > 0u16 || d.count <= 0 { continue }
-        if abs_f64(from[0] - d.x) >= half || abs_f64(from[2] - d.z) >= half || d.y + 0.25 <= from[1] - grow || d.y >= from[1] + high + grow { continue }
-        mob_collects(mut slots, mut host, mi, kind, di)
-    }
-}
-
-/// @derived net/minecraft/world/entity/animal/allay/AllayAi.getItemDepositPosition
-priv fn delivery_target(slots: [SessionSlot], host: WorldHost, mi: u64, brain: MobBrain) -> Option<Recollection> {
-    let note = recall(brain, "liked_noteblock")
-    if brain.known.contains("liked_noteblock_cooldown_ticks") && is_block(mob_block(host, note.at[0], note.at[1], note.at[2]), "note_block") {
-        return .Some(Recollection { at: [note.at[0], note.at[1] + 1.5, note.at[2]] })
-    }
-    let liked = tag_compound(memories(host, mi), "minecraft:liked_player")
-    let from = brain_feet(host, mi)
-    for si in 0u64..slots.len() {
-        if !slots[si].active || slots[si].conn.dimension != DIM_OVERWORLD || slots[si].conn.game_mode == 3 || slots[si].conn.is_dead { continue }
-        let c = slots[si].conn
-        if recall(brain, "liked_player").entity != c.entity_id {
-            let .Some(.IntArray { items }) = liked.get_view("value") else { continue }
-            if uuid_ints(c.uuid.view_of()).view_of() != items.view_of() { continue }
-        }
-        if far_apart(from, [c.x,c.y,c.z]) < 4096.0 { return .Some(Recollection { entity: c.entity_id, at: [c.x,c.y + 1.0,c.z] }) }
-    }
-    .None
-}
-
-/// @derived net/minecraft/world/entity/ai/behavior/GoAndGiveItemsToTarget.tick
-priv fn deliver_item(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut brain: MobBrain) {
-    let .Some(target) = delivery_target(slots.view_of(), host, mi, brain) else { return }
-    let from = brain_feet(host, mi)
-    if far_apart(from, target.at) >= 9.0 { return }
-    let inv = read_stacks(mob_tags(host, mi), "Inventory", mut host.books)
-    if inv.is_empty() || inv[0].is_empty() { return }
-    let one = inv[0]
-    one.count = 1
-    inv[0].count -= 1
-    store_carried(mut host, mi, inv.view_of())
-    throw_to(mut slots, mut host, mi, one, target.at, 0.2f32)
-    remember_number(mut host, mi, mut brain, "item_pickup_cooldown_ticks", 60i64, 0i64)
-    if target.entity != 0 { return }
-    let note = recall(brain, "liked_noteblock").at
-    let pos = falling_place(note[0], note[1], note[2])
-    let liked = tag_compound(memories(host, mi), "minecraft:liked_player")
-    if liked.get_view("value") is .Some(.IntArray { items }) && items.len() == 4u64 &&
-        player_with_uuid(slots, [items[0],items[1],items[2],items[3]]) is .Some(si) {
-        let state = get_block_or_air(host, pos)
-        did(mut slots[si].conn, block_feat(mut host, "allay_drop_item_on_block", DIM_OVERWORLD, pos, state, one))
-    }
-}
-
-/// @derived net/minecraft/world/entity/ai/sensing/NearestItemSensor.doTick
-priv fn sense_loot(mut host: WorldHost, mi: u64, mut b: MobBrain) {
-    if !b.registered.contains("nearest_visible_wanted_item") { return }
-    let _ = b.known.remove("nearest_visible_wanted_item")
-    if host.drops.items.is_empty() || b.known.contains("item_pickup_cooldown_ticks") { return }
-    let tags = mob_tags(host, mi)
-    let held = read_slot(mob_gear_in(tags, if b.kind == "piglin" { 1u64 } else { 0u64 }), mut host.books)
-    let inventory = read_stacks(tags, "Inventory", mut host.books)
-    let from = brain_feet(host, mi)
-    let eyes = mc_world.kind_eyes(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[mi]))
-    let best = 1024.0
-    for d in host.drops.items.view_of() {
-        if d.dimension != DIM_OVERWORLD || abs_f64(from[1] - d.y) > 16.0 { continue }
-        let distance = far_apart(from, [d.x,d.y,d.z])
-        if distance >= best || !sought_item(host, mi, b.kind, dropped_stack(d), held, inventory.view_of()) { continue }
-        if !clear_between(host, [from[0],from[1]+eyes,from[2]], [d.x,d.y,d.z]) { continue }
-        best = distance
-        b.known.insert("nearest_visible_wanted_item", Recollection { at: [d.x,d.y,d.z], entity: d.entity_id })
-    }
 }
 
 /// @derived net/minecraft/world/entity/animal/allay/AllayAi.hearNoteblock
@@ -202,13 +48,9 @@ priv fn heard_note(mut host: WorldHost, pos: mc_world.BlockPos) {
         if mv.alive[mi] != mc_tick.MOB_LIVING || mc_tick.mob_kind_name(mv.kind[mi]) != "allay" { continue }
         let from = brain_feet(host, mi)
         if far_apart(at, from) > 256.0 || muffled(host, from, pos) { continue }
-        while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
-        if host.mech.minds[mi].id != mv.id[mi] { host.mech.minds[mi] = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi]) }
-        if host.mech.minds[mi].brain.kind.is_empty() {
-            host.mech.minds[mi].brain = brain_of("allay")
-            install_behaviors(mut host.mech.minds[mi].brain, "")
-        }
-        if host.mech.minds[mi].brain.known.contains("liked_noteblock_cooldown_ticks") && recall(host.mech.minds[mi].brain, "liked_noteblock").at != at { continue }
+        wake_mind(mut host, mi)
+        let other: bool = host.mech.minds[mi].brain.known.contains("liked_noteblock") && recall(host.mech.minds[mi].brain, "liked_noteblock").at != place_kept(pos).at
+        if other { continue }
         brain_remember_pos(mut host, mi, "liked_noteblock", pos.x, pos.y, pos.z)
         brain_remember_int(mut host, mi, "liked_noteblock_cooldown_ticks", 600i64)
     }

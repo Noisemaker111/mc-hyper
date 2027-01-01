@@ -248,6 +248,9 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 pub fn step_mob_base_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let stop = host.mobs.len()
     for mi in 0u64..stop { puffer_breathes(mut slots, mut host, mi) }
+    breezes_whirl(mut host, 0u64, stop)
+    wardens_listen(mut slots, mut host, 0u64, stop)
+    sniffers_dig(mut slots, mut host, 0u64, stop)
     expose_mobs(mut slots, mut host, 0u64, stop)
     for mi in 0u64..stop {
         let mv = host.mobs.mobs.view_of()
@@ -260,6 +263,14 @@ pub fn step_mob_base_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 
 priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64, stop: u64, aged: bool = false) {
     for mi in first..stop {
+        // One on a mount begins each tick at rest.
+        // @derived net/minecraft/world/entity/Entity.rideTick
+        if !host.mech.riders.is_empty() && mob_vehicle(host, host.mobs.mobs.view_of().id[mi]) != 0 {
+            let still = host.mobs.mobs.view_of_mut()
+            still.vx[mi] = 0.0
+            still.vy[mi] = 0.0
+            still.vz[mi] = 0.0
+        }
         let mv = host.mobs.mobs.view_of()
         let dying: bool = mv.alive[mi] == mc_tick.MOB_DYING
         if (mv.alive[mi] != mc_tick.MOB_LIVING && !dying) || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { continue }
@@ -424,7 +435,14 @@ priv fn mob_in_wall(host: WorldHost, mi: u64) -> bool {
 
 /// @derived net/minecraft/world/entity/LivingEntity.baseTick
 priv fn advance_injury(mut host: WorldHost, mi: u64) {
+    let fell: bool = host.mobs.find_index_by_id(host.mobs.mobs.view_of().hurt_by[mi]) is .Some(by) && host.mobs.mobs.view_of().alive[by] != mc_tick.MOB_LIVING
     let mv = host.mobs.mobs.view_of_mut()
     if mv.hurt_cooldown[mi] > 0u8 { mv.hurt_cooldown[mi] -= 1u8 }
     if mv.invulnerable_time[mi] > 0u8 { mv.invulnerable_time[mi] -= 1u8 }
+    // Who hurt it is out of its mind after five seconds, or once dead.
+    // @derived net/minecraft/world/entity/LivingEntity.baseTick
+    if mv.hurt_by[mi] != 0 && (fell || mv.lived[mi] - mv.hurt_at[mi] > 100u32) {
+        mv.hurt_by[mi] = 0
+        mv.hurt_at[mi] = mv.lived[mi]
+    }
 }

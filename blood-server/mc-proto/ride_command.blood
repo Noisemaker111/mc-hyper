@@ -8,7 +8,10 @@ fn riding_position(host: WorldHost, mi: u64, rider: str) -> (f64, f64, f64) {
     let (height, depth, _) = seat_offsets(kind)
     if kind == "boat" || kind == "chest_boat" { height = 0.1875 }
     let angle = mv.yaw[mi] * 0.017453292f32
-    (mv.x[mi] - depth * game_sin(angle).to_f64(), mv.y[mi] + height - vehicle_attachment_y(rider), mv.z[mi] + depth * game_cos(angle).to_f64())
+    // @derived net/minecraft/world/entity/monster/Spider.getVehicleAttachmentPoint
+    // @derived net/minecraft/world/entity/monster/CaveSpider.getVehicleAttachmentPoint
+    let low: bool = (rider == "spider" || rider == "cave_spider") && mob_width(mv.kind[mi]) <= mob_width(mc_tick.parse_mob_kind(rider) ?? 0u8)
+    (mv.x[mi] - depth * game_sin(angle).to_f64(), mv.y[mi] + height - (if low { if rider == "spider" { 0.3125 } else { 0.21875 } } else { vehicle_attachment_y(rider) }), mv.z[mi] + depth * game_cos(angle).to_f64())
 }
 
 /// Search right, left, diagonals, behind, then ahead for a floor with room above it.
@@ -27,6 +30,69 @@ fn beside_mount(host: WorldHost, mi: u64) -> (f64, f64, f64) {
         }
     }
     (mv.x[mi], mv.y[mi] + mob_height(mv.kind[mi]), mv.z[mi])
+}
+
+/// Where the top of what one could stand on is in a block, or nothing.
+///
+/// @derived net/minecraft/world/level/BlockGetter.getBlockFloorHeight
+/// @derived net/minecraft/world/entity/vehicle/DismountHelper.isBlockFloorValid
+priv fn stands_at(host: WorldHost, at: mc_world.BlockPos) -> Option<f64> {
+    let high: f64 = -9.0
+    if floor_of(get_block_or_air(host, at)) is .Some(top) { high = top } else if floor_of(get_block_or_air(host, step(at, DOWN))) is .Some(under) && under >= 1.0 { high = under - 1.0 }
+    if high < 0.0 || high >= 1.0 { .None } else { .Some(at.y.to_f64() + high) }
+}
+
+/// So far to a side that two bodies no longer touch.
+///
+/// @derived net/minecraft/world/entity/Entity.getCollisionHorizontalEscapeVector
+priv fn clear_of(wide: f64, other: f64, yaw: f32) -> (f64, f64) {
+    let reach: f64 = (wide + other + 9.999999747378752e-6) / 2.0
+    let (x, z): (f32, f32) = (0.0f32 - game_sin(yaw * 0.017453292f32), game_cos(yaw * 0.017453292f32))
+    let most: f64 = std.num.max(std.f32.abs(x), std.f32.abs(z)).to_f64()
+    (x.to_f64() * reach / most, z.to_f64() * reach / most)
+}
+
+/// Where the mob in slot `mi` gets down from the one in slot `vi`.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.dismountVehicle
+/// @derived net/minecraft/world/entity/Entity.getDismountLocationForPassenger
+/// @derived net/minecraft/world/entity/vehicle/Boat.getDismountLocationForPassenger
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.getDismountLocationForPassenger
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.getDismountLocationInDirection
+fn dismount_spot(host: WorldHost, vi: u64, mi: u64) -> (f64, f64, f64) {
+    let mv = host.mobs.mobs.view_of()
+    let kind: str = mc_tick.mob_kind_name(mv.kind[vi])
+    let (x, y, z): (f64, f64, f64) = (mv.x[vi], mv.y[vi], mv.z[vi])
+    let size: f64 = mob_width(mv.kind[mi]) * age_scale(host, mi)
+    let tall: f64 = mob_tall(host, mi)
+    let top: f64 = y + mob_tall(host, vi)
+    if kind == "pig" || kind == "strider" { return beside_mount(host, vi) }
+    if kind == "boat" || kind == "chest_boat" {
+        let (dx, dz) = clear_of(mob_width(mv.kind[vi]) * std.f64.sqrt(2.0).to_f32().to_f64(), size, mv.yaw[mi])
+        let over = falling_place(x + dx, top, z + dz)
+        let under = step(over, DOWN)
+        if !is_block(get_block_or_air(host, under), "water") {
+            for at in [over, under] {
+                if stands_at(host, at) is .Some(high) && solids_in(host, DIM_OVERWORLD, shrunk(box_at(x + dx, high, z + dz, size / 2.0, tall))).is_empty() { return (x + dx, high, z + dz) }
+            }
+        }
+    }
+    if listed("horse donkey mule skeleton_horse zombie_horse llama trader_llama camel", kind) {
+        let right: bool = !has_tag(host, mi, "LeftHanded")
+        for turn in if right { [90.0f32, -90.0f32] } else { [-90.0f32, 90.0f32] } {
+            let (dx, dz) = clear_of(mob_width(mv.kind[vi]) * age_scale(host, vi), size, mv.yaw[vi] + turn)
+            let at = falling_place(x + dx, y, z + dz)
+            while at.y.to_f64() < top + 0.75 {
+                if stands_at(host, at) is .Some(high) {
+                    if high > top + 0.75 { break }
+                    if solids_in(host, DIM_OVERWORLD, shrunk(box_at(x + dx, high, z + dz, size / 2.0, tall))).is_empty() { return (x + dx, high, z + dz) }
+                }
+                at = step(at, UP)
+            }
+        }
+        return (x, y, z)
+    }
+    (x, top, z)
 }
 
 /// @derived net/minecraft/network/protocol/game/ClientboundSetPassengersPacket.write
@@ -87,7 +153,19 @@ fn move_passengers(mut host: WorldHost, moved: i32 = 0) {
             let .Some(ri) = host.mobs.find_index_by_id(id) else { continue }
             let .Some(mi) = host.mobs.find_index_by_id(mount) else { continue }
             let pos = riding_position(host, mi, mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[ri]))
-            set_rider_at(mut host, ri, pos)
+            set_rider_at(mut host, ri, pos, true)
+            // @derived net/minecraft/world/entity/vehicle/Boat.clampRotation
+            let mv = host.mobs.mobs.view_of_mut()
+            if is_boat(mc_tick.mob_kind_name(mv.kind[mi])) {
+                let relative = wrap_degrees(mv.yaw[ri] - mv.yaw[mi])
+                mv.yaw[ri] += std.num.clamp(relative, -105.0f32, 105.0f32) - relative
+            }
+            // It was put there and did not fall there.
+            // @derived net/minecraft/world/entity/LivingEntity.rideTick
+            if ri < host.mech.mob_exposure.len() {
+                host.mech.mob_exposure[ri].last_y = pos.1
+                host.mech.mob_exposure[ri].fallen = 0.0f32
+            }
             let _ = done.insert(id)
         }
         if before == done.len() { break }

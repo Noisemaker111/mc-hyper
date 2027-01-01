@@ -1,0 +1,486 @@
+/// Long jumps, of goats and frogs, and a goat's charge.
+namespace mc_proto
+
+const STANCE_STANDING: i32 = 0
+const STANCE_LONG_JUMPING: i32 = 6
+const STANCE_CROAKING: i32 = 8
+const STANCE_TONGUE: i32 = 9
+const STANCE_SITTING: i32 = 10
+const STANCE_ROARING: i32 = 11
+const STANCE_SNIFFING: i32 = 12
+const STANCE_EMERGING: i32 = 13
+const STANCE_DIGGING: i32 = 14
+const STANCE_SLIDING: i32 = 15
+const STANCE_SHOOTING: i32 = 16
+const STANCE_INHALING: i32 = 17
+
+/// How it holds its body is told to who watches, when it is another way than before.
+///
+/// @derived net/minecraft/world/entity/Entity.setPose
+/// @derived net/minecraft/world/entity/Pose
+priv fn mob_stance(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, stance: i32) {
+    if m.stance == stance { return }
+    m.stance = stance
+    show_animal(mut slots, host, mi, 6u8, 21, stance.to_u8())
+}
+
+/// How long it rests between two long jumps.
+///
+/// @derived net/minecraft/world/entity/animal/goat/GoatAi.TIME_BETWEEN_LONG_JUMPS
+/// @derived net/minecraft/world/entity/animal/frog/FrogAi.TIME_BETWEEN_LONG_JUMPS
+priv fn between_jumps(mut dice: JavaRandom, kind: str) -> i32 { if kind == "goat" { roll_within(mut dice, 600, 1200) } else { roll_within(mut dice, 100, 140) } }
+
+/// @derived net/minecraft/world/entity/ai/behavior/LongJumpToRandomPos.checkExtraStartConditions
+priv fn may_long_jump(mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let wet: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
+    let hot: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].lava_depth > 0.0
+    if mv.on_ground[mi] != 0u8 && !wet && !hot && !is_block(get_block_or_air(host, feet_of(host, mi)), "honey_block") { return true }
+    keep_in_mind(mut m.brain, "long_jump_cooling_down", Recollection { value: (between_jumps(mut host.dice, m.brain.kind) / 2).to_i64() })
+    false
+}
+
+/// Every block around it might be jumped to.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/LongJumpToRandomPos.start
+/// @derived net/minecraft/world/entity/ai/behavior/LongJumpToPreferredBlock.start
+priv fn looks_for_jumps(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    let (high, wide): (i32, i32) = if m.brain.kind == "goat" { (5, 5) } else { (2, 4) }
+    n.jump = .None
+    n.count = 20
+    n.last = brain_feet(host, mi)
+    n.spots = []
+    n.spare = []
+    let at = feet_of(host, mi)
+    for dz in 0i32 - wide..=wide {
+        for dy in 0i32 - high..=high {
+            for dx in 0i32 - wide..=wide {
+                if dx == 0 && dy == 0 && dz == 0 { continue }
+                n.spots.push(mc_world.BlockPos { x: at.x + dx, y: at.y + dy, z: at.z + dz })
+            }
+        }
+    }
+    if n.action == "LongJumpToPreferredBlock" {
+        let dice = mob_dice(host, mi)
+        n.flag = next_float(mut dice) < 0.5f32
+        keep_dice(mut host, mi, dice)
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/LongJumpToRandomPos.canStillUse
+priv fn still_means_to_jump(mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) -> bool {
+    let goes: bool = n.last == brain_feet(host, mi) && n.count > 0 && !mob_is_wet_or_bubbled(host, mi) && (n.jump.is_some() || !n.spots.is_empty())
+    if !goes && !m.brain.known.contains("long_jump_mid_jump") {
+        keep_in_mind(mut m.brain, "long_jump_cooling_down", Recollection { value: (between_jumps(mut host.dice, m.brain.kind) / 2).to_i64() })
+        forgets(mut m.brain, "look_target")
+    }
+    goes
+}
+
+/// @derived net/minecraft/world/entity/Entity.isInWaterOrBubble
+priv fn mob_is_wet_or_bubbled(host: WorldHost, mi: u64) -> bool {
+    host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || is_block(get_block_or_air(host, feet_of(host, mi)), "bubble_column")
+}
+
+/// It looks for somewhere to jump to, and two seconds after it has found that, jumps.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/LongJumpToRandomPos.tick
+priv fn readies_jump(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    let .Some(jump) = n.jump else {
+        n.count -= 1
+        picks_jump(mut host, mi, mut m, mut n)
+        return
+    }
+    if m.brain.now - n.since < 40i64 { return }
+    let size: f64 = std.f64.sqrt(jump[0u64] * jump[0u64] + jump[1u64] * jump[1u64] + jump[2u64] * jump[2u64])
+    let more: f64 = 0.1f32.to_f64() * mob_effect_level(host.mech.mob_effects.view_of(), m.id, EFFECT_JUMP_BOOST).to_f64()
+    let times: f64 = (size + more) / size
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.yaw[mi] = m.body
+    mv.vx[mi] = jump[0u64] * times
+    mv.vy[mi] = jump[1u64] * times
+    mv.vz[mi] = jump[2u64] * times
+    m.glides = true
+    keep_in_mind(mut m.brain, "long_jump_mid_jump", Recollection { value: 1i64 })
+    brain_sound_on(mut slots, host, mi, if m.brain.kind != "goat" { "entity.frog.long_jump" } else if has_tag(host, mi, "IsScreamingGoat") { "entity.goat.screaming.long_jump" } else { "entity.goat.long_jump" }, SOURCE_NEUTRAL, 1.0f32, 1.0f32)
+}
+
+/// One of the places left, the farther the likelier.
+///
+/// @derived net/minecraft/util/random/WeightedRandom.getRandomItem
+priv fn draws_spot(mut dice: JavaRandom, mut spots: Vec<mc_world.BlockPos>, from: mc_world.BlockPos) -> Option<mc_world.BlockPos> {
+    let all: i32 = 0
+    for p in spots.view_of() { all += far_squared(from, p).to_i32() }
+    if all == 0 { return .None }
+    let left: i32 = java_next_int(mut dice, all)
+    for i in 0u64..spots.len() {
+        left -= far_squared(from, spots[i]).to_i32()
+        if left < 0 {
+            let p = spots[i]
+            let _ = try spots.remove(i)
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/LongJumpToPreferredBlock.getJumpCandidate
+priv fn next_spot(mut host: WorldHost, mut n: Behavior) -> Option<mc_world.BlockPos> {
+    let from = falling_place(n.last[0u64], n.last[1u64], n.last[2u64])
+    if !n.flag { return draws_spot(mut host.dice, mut n.spots, from) }
+    while !n.spots.is_empty() {
+        let .Some(p) = draws_spot(mut host.dice, mut n.spots, from) else { continue }
+        let under: u32 = get_block_or_air(host, step(p, DOWN))
+        if is_block(under, "lily_pad") || is_block(under, "big_dripleaf") { return .Some(p) }
+        n.spare.push(p)
+    }
+    if n.spare.is_empty() { return .None }
+    let p = n.spare[0u64]
+    let _ = try n.spare.remove(0u64)
+    .Some(p)
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/LongJumpToRandomPos.pickCandidate
+priv fn picks_jump(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    let .Some(who) = walker_of(mut host, mi) else { return }
+    while !n.spots.is_empty() {
+        let .Some(to) = next_spot(mut host, mut n) else { continue }
+        let at = feet_of(host, mi)
+        if at.x == to.x && at.z == to.z || !may_land(host, who, to, m.brain.kind) { continue }
+        let .Some(jump) = best_jump(mut host, mi, [to.x.to_f64() + 0.5, to.y.to_f64() + 0.5, to.z.to_f64() + 0.5]) else { continue }
+        keep_in_mind(mut m.brain, "look_target", place_kept(to))
+        // What it can walk to it does not jump to.
+        let way = mc_rules.find_path(host, DIM_OVERWORLD, who, mc_rules.BlockPos { x: to.x, y: to.y, z: to.z }, 0, 8.0f32)
+        if !way.reached || !who.on_ground && !who.in_water {
+            n.jump = .Some(jump)
+            n.since = m.brain.now
+            return
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/LongJumpToRandomPos.defaultAcceptableLandingSpot
+/// @derived net/minecraft/world/entity/animal/frog/FrogAi.isAcceptableLandingSpot
+priv fn may_land(host: WorldHost, who: mc_rules.Walker, to: mc_world.BlockPos, kind: str) -> bool {
+    let under = step(to, DOWN)
+    let (here, floor): (u32, u32) = (get_block_or_air(host, to), get_block_or_air(host, under))
+    let sort: u8 = mc_rules.path_kind_at(host, DIM_OVERWORLD, to.x, to.y, to.z, mc_world.CHUNK_MIN_Y)
+    if kind != "goat" {
+        if fluid_of(here).kind != 0u8 || fluid_of(floor).kind != 0u8 || fluid_of(get_block_or_air(host, step(to, UP))).kind != 0u8 { return false }
+        for state in [here, floor] { if is_block(state, "lily_pad") || is_block(state, "big_dripleaf") { return true } }
+        let below: u8 = mc_rules.path_kind_at(host, DIM_OVERWORLD, under.x, under.y, under.z, mc_world.CHUNK_MIN_Y)
+        if sort == mc_rules.PATH_TRAPDOOR || mc_world.is_air_state(here) && below == mc_rules.PATH_TRAPDOOR { return true }
+    }
+    stable_ground(floor) && who.costs[sort.to_u64()] == 0.0f32
+}
+
+/// The first of the slopes, tried in any order, by which the jump gets there over nothing in its way.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/LongJumpToRandomPos.calculateOptimalJumpVector
+priv fn best_jump(mut host: WorldHost, mi: u64, to: [f64; 3]) -> Option<[f64; 3]> {
+    let slopes: [i32; 4] = [65, 70, 75, 80]
+    // @derived java/util/Collections.shuffle
+    for left in [4i32, 3, 2] {
+        let other: u64 = java_next_int(mut host.mech.sense_dice, left).to_u64()
+        let last: i32 = slopes[(left - 1).to_u64()]
+        slopes[(left - 1).to_u64()] = slopes[other]
+        slopes[other] = last
+    }
+    let most: f32 = (mob_attribute(mut host, mi, ATTR_JUMP_STRENGTH) * 3.5714287757873535).to_f32()
+    for slope in slopes { if jump_at_slope(mut host, mi, to, most, slope) is .Some(jump) { return .Some(jump) } }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/LongJumpUtil.calculateJumpVectorForAngle
+priv fn jump_at_slope(mut host: WorldHost, mi: u64, to: [f64; 3], most: f32, slope: i32, minds_way: bool = true) -> Option<[f64; 3]> {
+    let from = brain_feet(host, mi)
+    let (ax, az): (f64, f64) = (to[0u64] - from[0u64], to[2u64] - from[2u64])
+    let flat: f64 = std.f64.sqrt(ax * ax + az * az)
+    let (ux, uz): (f64, f64) = if flat < 1.0e-4 { (0.0, 0.0) } else { (ax / flat * 0.5, az / flat * 0.5) }
+    let (dx, dy, dz): (f64, f64, f64) = (to[0u64] - ux - from[0u64], to[1u64] - from[1u64], to[2u64] - uz - from[2u64])
+    let rise: f32 = slope.to_f32() * 3.1415927f32 / 180.0f32
+    let turn: f64 = std.f64.atan2(dz, dx)
+    let wide2: f64 = dx * dx + dz * dz
+    let wide: f64 = std.f64.sqrt(wide2)
+    let pull: f64 = mob_attribute(mut host, mi, ATTR_GRAVITY)
+    let (sin, cos): (f64, f64) = (std.f64.sin(rise.to_f64()), std.f64.cos(rise.to_f64()))
+    let speed2: f64 = wide2 * pull / (wide * std.f64.sin((2.0f32 * rise).to_f64()) - 2.0 * dy * std.f64.pow(cos, 2.0))
+    // Nothing reaches what is farther than any speed.
+    if speed2 < 0.0 { return .None }
+    let speed: f64 = std.f64.sqrt(speed2)
+    if speed > most.to_f64() { return .None }
+    let (along, up): (f64, f64) = (speed * cos, speed * sin)
+    let steps: i32 = if !minds_way { 0 } else { std.f64.ceil(wide / along).to_i32() * 2 }
+    let gone: f64 = 0.0
+    let last: Option<[f64; 3]> = .None
+    for _ in 0i32..steps - 1 {
+        gone += wide / steps.to_f64()
+        let high: f64 = sin / cos * gone - std.f64.pow(gone, 2.0) * pull / (2.0 * speed2 * std.f64.pow(cos, 2.0))
+        let here: [f64; 3] = [from[0u64] + gone * std.f64.cos(turn), from[1u64] + high, from[2u64] + gone * std.f64.sin(turn)]
+        if last is .Some(was) && !passes_through(host, mi, was, here) { return .None }
+        last = .Some(here)
+    }
+    let scale: f64 = 0.949999988079071
+    .Some([along * std.f64.cos(turn) * scale, up * scale, along * std.f64.sin(turn) * scale])
+}
+
+/// Whether its body, as it is in a jump, gets from one place to the other.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/LongJumpUtil.isClearTransition
+priv fn passes_through(host: WorldHost, mi: u64, from: [f64; 3], to: [f64; 3]) -> bool {
+    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    // @derived net/minecraft/world/entity/animal/goat/Goat.getDefaultDimensions
+    let size: f64 = age_scale(host, mi) * (if mc_tick.mob_kind_name(kind) == "goat" { 0.699999988079071 } else { 1.0 })
+    let (wide, tall): (f64, f64) = ((mob_width(kind) * size).to_f32().to_f64(), (mob_height(kind) * size).to_f32().to_f64())
+    let part: f64 = std.num.min(wide, tall)
+    let way: [f64; 3] = [to[0u64] - from[0u64], to[1u64] - from[1u64], to[2u64] - from[2u64]]
+    let long: f64 = std.f64.sqrt(way[0u64] * way[0u64] + way[1u64] * way[1u64] + way[2u64] * way[2u64])
+    let steps: i32 = std.f64.ceil(long / part).to_i32()
+    let at: [f64; 3] = from
+    let stride: f64 = part * 0.8999999761581421
+    for i in 0i32..steps {
+        if i == steps - 1 { at = to } else if long >= 1.0e-4 { at = [at[0u64] + way[0u64] / long * stride, at[1u64] + way[1u64] / long * stride, at[2u64] + way[2u64] / long * stride] }
+        if !solids_in(host, DIM_OVERWORLD, shrunk(box_at(at[0u64], at[1u64], at[2u64], wide / 2.0, tall))).is_empty() { return false }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/LongJumpMidJump.stop
+priv fn lands_from_jump(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
+    if host.mobs.mobs.view_of().on_ground[mi] != 0u8 {
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.vx[mi] *= 0.10000000149011612
+        mv.vz[mi] *= 0.10000000149011612
+        brain_sound_on(mut slots, host, mi, if m.brain.kind == "goat" { "entity.goat.step" } else { "entity.frog.step" }, SOURCE_NEUTRAL, 2.0f32, 1.0f32)
+    }
+    m.glides = false
+    mob_stance(mut slots, mut host, mi, mut m, STANCE_STANDING)
+    forgets(mut m.brain, "long_jump_mid_jump")
+    keep_in_mind(mut m.brain, "long_jump_cooling_down", Recollection { value: between_jumps(mut host.dice, m.brain.kind).to_i64() })
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/PrepareRamNearestTarget.start
+priv fn goat_picks_whom(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    n.count = 0
+    n.since = -1i64
+    for id in m.brain.near.clone() {
+        if !may_ram(slots, host, mi, m.brain, id) || !sees(slots, host, mi, mut m.brain, id) { continue }
+        goat_picks_start(slots, mut host, mi, mut m, mut n, id)
+        return
+    }
+}
+
+/// Whom a goat rams: anybody it may fight and sees but goats.
+///
+/// @derived net/minecraft/world/entity/animal/goat/GoatAi.RAM_TARGET_CONDITIONS
+priv fn may_ram(slots: [SessionSlot], host: WorldHost, mi: u64, b: MobBrain, id: i32) -> bool {
+    if brain_species(host, id) == "goat" || !can_fight(slots, host, mi, id) || are_allied(slots, host, mi, id) { return false }
+    let .Some(s) = sighted_again(slots, host, id) else { return false }
+    aim_sees(host, mi, mob_eyes(host, mi), s)
+}
+
+/// From where it is to charge: some blocks off in a straight line, and somewhere it can get to.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/PrepareRamNearestTarget.chooseRamPosition
+/// @derived net/minecraft/world/entity/ai/behavior/PrepareRamNearestTarget.calculateRammingStartPosition
+priv fn goat_picks_start(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior, id: i32) {
+    n.since = -1i64
+    n.count = 0
+    let .Some(who) = walker_of(mut host, mi) else { return }
+    let .Some(s) = sighted_again(slots, host, id) else { return }
+    let there = falling_place(s.x, s.y, s.z)
+    if !goat_walks_on(host, who, there) { return }
+    let starts: Vec<mc_world.BlockPos> = []
+    for way in [NORTH, EAST, SOUTH, WEST] {
+        let at = there
+        for _ in 0i32..7i32 {
+            let next = step(at, way)
+            if !goat_walks_on(host, who, next) { break }
+            at = next
+        }
+        if abs_i32(at.x - there.x) + abs_i32(at.y - there.y) + abs_i32(at.z - there.z) >= 4 { starts.push(at) }
+    }
+    let from = feet_of(host, mi)
+    while !starts.is_empty() {
+        let best: u64 = 0u64
+        for i in 1u64..starts.len() { if far_squared(from, starts[i]) < far_squared(from, starts[best]) { best = i } }
+        let at = starts[best]
+        let _ = try starts.remove(best)
+        let way: Walk = m.walk.clone()
+        if walk_within(mut host, mut way, mi, [at.x.to_f64(), at.y.to_f64(), at.z.to_f64()], 1.25, 0) && way.reaches {
+            n.count = id
+            n.spots = [at, there]
+            return
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/PrepareRamNearestTarget.isWalkableBlock
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.isStableDestination
+priv fn goat_walks_on(host: WorldHost, who: mc_rules.Walker, at: mc_world.BlockPos) -> bool {
+    stable_ground(get_block_or_air(host, step(at, DOWN))) && who.costs[mc_rules.path_kind_at(host, DIM_OVERWORLD, at.x, at.y, at.z, mc_world.CHUNK_MIN_Y).to_u64()] == 0.0f32
+}
+
+/// It goes to where it charges from, and lowers its head there for a second.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/PrepareRamNearestTarget.tick
+priv fn goat_gets_ready(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    let (start, was): (mc_world.BlockPos, mc_world.BlockPos) = (n.spots[0u64], n.spots[1u64])
+    let whom: i32 = n.count
+    remember_walk(mut m.brain, place_kept(start), 1.25, 0)
+    let they = one_kept(slots.view_of(), host, whom, true)
+    keep_in_mind(mut m.brain, "look_target", they)
+    if block_of_kept(slots.view_of(), host, they) != was {
+        mob_event(mut slots, host, mi, 59u8)
+        walk_stop(mut m.walk)
+        goat_picks_start(slots.view_of(), mut host, mi, mut m, mut n, whom)
+        return
+    }
+    let here = feet_of(host, mi)
+    if here != start { return }
+    mob_event(mut slots, host, mi, 58u8)
+    if n.since < 0i64 { n.since = m.brain.now }
+    if m.brain.now - n.since < 20i64 { return }
+    // @derived net/minecraft/world/entity/ai/behavior/PrepareRamNearestTarget.getEdgeOfBlock
+    keep_in_mind(mut m.brain, "ram_target", Recollection { at: [was.x.to_f64() + 0.5 + half_way(was.x - here.x), was.y.to_f64(), was.z.to_f64() + 0.5 + half_way(was.z - here.z)] })
+    let (_, pitch) = mob_pitch(mut host, mi)
+    brain_sound_on(mut slots, host, mi, if has_tag(host, mi, "IsScreamingGoat") { "entity.goat.screaming.prepare_ram" } else { "entity.goat.prepare_ram" }, SOURCE_NEUTRAL, 1.0f32, pitch)
+    n.count = 0
+}
+
+priv fn half_way(by: i32) -> f64 { if by > 0 { 0.5 } else if by < 0 { -0.5 } else { 0.0 } }
+
+/// @derived net/minecraft/world/entity/ai/behavior/RamTarget.start
+priv fn goat_sets_off(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    let at = feet_of(host, mi)
+    let to = recall(m.brain, "ram_target").at
+    let (x, z): (f64, f64) = (at.x.to_f64() - to[0u64], at.z.to_f64() - to[2u64])
+    let long: f64 = std.f64.sqrt(x * x + z * z)
+    n.last = if long < 1.0e-4 { [0.0; 3] } else { [x / long, 0.0, z / long] }
+    remember_walk(mut m.brain, place_kept(falling_place(to[0u64], to[1u64], to[2u64])), 3.0, 0)
+}
+
+/// Whom it runs into it hurts and throws back; what is hard enough costs it a horn.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/RamTarget.tick
+priv fn goat_rams(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    let screams: bool = has_tag(host, mi, "IsScreamingGoat")
+    let bang: str = if screams { "entity.goat.screaming.ram_impact" } else { "entity.goat.ram_impact" }
+    let hit: i32 = goat_runs_into(slots.view_of(), host, mi, m.brain)
+    if hit != 0 {
+        goat_hits(mut slots, mut host, mi, mut m, n, hit)
+        goat_is_done(mut slots, mut host, mi, mut m, screams)
+        brain_sound_on(mut slots, host, mi, bang, SOURCE_NEUTRAL, 1.0f32, 1.0f32)
+        return
+    }
+    let mv = host.mobs.mobs.view_of()
+    let (vx, vz): (f64, f64) = (mv.vx[mi], mv.vz[mi])
+    let long: f64 = std.f64.sqrt(vx * vx + vz * vz)
+    let (ux, uz): (f64, f64) = if long < 1.0e-4 { (0.0, 0.0) } else { (vx / long, vz / long) }
+    let ahead = falling_place(mv.x[mi] + ux, mv.y[mi], mv.z[mi] + uz)
+    if snaps_horn(get_block_or_air(host, ahead)) || snaps_horn(get_block_or_air(host, step(ahead, UP))) {
+        brain_sound_on(mut slots, host, mi, bang, SOURCE_NEUTRAL, 1.0f32, 1.0f32)
+        if goat_drops_horn(mut slots, mut host, mi, screams) { brain_sound_on(mut slots, host, mi, if screams { "entity.goat.screaming.horn_break" } else { "entity.goat.horn_break" }, SOURCE_NEUTRAL, 1.0f32, 1.0f32) }
+        goat_is_done(mut slots, mut host, mi, mut m, screams)
+        return
+    }
+    let goes = recall(m.brain, "walk_target")
+    if !m.brain.known.contains("walk_target") || far_apart(place_of_kept(slots.view_of(), host, goes), recall(m.brain, "ram_target").at) < 0.0625 { goat_is_done(mut slots, mut host, mi, mut m, screams) }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/RamTarget.hasRammedHornBreakingBlock
+priv fn snaps_horn(state: u32) -> bool {
+    let name: str = short_name(state)
+    listed("stone packed_ice iron_ore coal_ore copper_ore emerald_ore oak_log spruce_log birch_log jungle_log acacia_log cherry_log dark_oak_log mangrove_log", name)
+}
+
+/// The first whose body its own meets.
+///
+/// @derived net/minecraft/world/level/EntityGetter.getNearbyEntities
+priv fn goat_runs_into(slots: [SessionSlot], host: WorldHost, mi: u64, b: MobBrain) -> i32 {
+    let mv = host.mobs.mobs.view_of()
+    let size: f64 = age_scale(host, mi)
+    let (half, tall): (f64, f64) = (mob_width(mv.kind[mi]) * size / 2.0, mob_height(mv.kind[mi]) * size)
+    for i in 0u64..slots.len() + host.mobs.len() {
+        let source = if i < slots.len() { sighted_player(slots, i) } else { sighted_mob(host, i - slots.len()) }
+        let .Some(s) = source else { continue }
+        if s.id == mv.id[mi] { continue }
+        let (side, high): (f64, f64) = if i < slots.len() {
+            let body = player_box(slots[i].conn)
+            ((body.hi[0u64] - body.lo[0u64]) / 2.0, body.hi[1u64] - body.lo[1u64])
+        } else { (mob_width(mv.kind[i - slots.len()]) * age_scale(host, i - slots.len()) / 2.0, mob_height(mv.kind[i - slots.len()]) * age_scale(host, i - slots.len())) }
+        if abs_f64(s.x - mv.x[mi]) >= half + side || abs_f64(s.z - mv.z[mi]) >= half + side || s.y >= mv.y[mi] + tall || s.y + high <= mv.y[mi] { continue }
+        if may_ram(slots, host, mi, b, s.id) { return s.id }
+    }
+    0
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/RamTarget.tick
+priv fn goat_hits(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior, hit: i32) {
+    let damage: f32 = mob_attribute(mut host, mi, ATTR_ATTACK_DAMAGE).to_f32()
+    let rows = host.mech.mob_effects.view_of()
+    let quick: i32 = mob_effect_level(rows, m.id, EFFECT_SPEED) - mob_effect_level(rows, m.id, EFFECT_SLOWNESS)
+    let force: f64 = (std.num.clamp(m.walk.forward * 1.65f32, 0.2f32, 3.0f32) + 0.25f32 * quick.to_f32()).to_f64() * (if host.mobs.mobs.view_of().age[mi] < 0 { 1.0 } else { 2.5 })
+    lend_mind(mut host, mi, mut m)
+    if host.mobs.find_index_by_id(hit) is .Some(ti) {
+        let mv = host.mobs.mobs.view_of()
+        let (kx, kz): (f64, f64) = knock_from(mut host.chance, mv.x[mi] - mv.x[ti], mv.z[mi] - mv.z[ti])
+        let blow = MobHit { target_eid: hit, dmg: damage, kb_x: kx, kb_y: HIT_LIFT, kb_z: kz, source: DAMAGE_TYPE_MOB_ATTACK_NO_AGGRO, cause_eid: mv.id[mi], direct_eid: mv.id[mi] }
+        let _ = strike_mob(mut slots, mut host, ti, blow, .None, true)
+        if host.mobs.find_index_by_id(hit) is .Some(now) {
+            let to: [f64; 3] = knocked(mut host, now, 0.0 - n.last[0u64] * force, force, 0.0 - n.last[2u64] * force)
+            let thrown = host.mobs.mobs.view_of_mut()
+            thrown.vx[now] = to[0u64]
+            thrown.vy[now] = to[1u64]
+            thrown.vz[now] = to[2u64]
+        }
+    } else if slot_at(slots.view_of(), hit) is .Some(si) {
+        let mv = host.mobs.mobs.view_of()
+        let (gx, gz): (f64, f64) = (mv.x[mi], mv.z[mi])
+        let guards: bool = shield_stops(mut slots, si, gx, gz, damage, true, DAMAGE_TYPE_MOB_ATTACK_NO_AGGRO, m.id, host.books)
+        if !guards { let _ = apply_damage_to_player(mut slots, si, damage, DAMAGE_TYPE_MOB_ATTACK_NO_AGGRO, host.mobs.mobs.view_of().id[mi], "was slain by a goat") }
+        shove(mut slots[si].conn, force * (if guards { 0.5 } else { 1.0 }), n.last[0u64], n.last[2u64])
+    }
+    take_mind(mut host, mi, mut m)
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/RamTarget.finishRam
+priv fn goat_is_done(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, screams: bool) {
+    mob_event(mut slots, host, mi, 59u8)
+    keep_in_mind(mut m.brain, "ram_cooldown_ticks", Recollection { value: (if screams { roll_within(mut host.dice, 100, 300) } else { roll_within(mut host.dice, 600, 6000) }).to_i64() })
+    forgets(mut m.brain, "ram_target")
+}
+
+/// One of the horns it has left comes off and lies there. Which horn it sounds as the goat's own number tells.
+///
+/// @derived net/minecraft/world/entity/animal/goat/Goat.dropHorn
+/// @derived net/minecraft/world/entity/animal/goat/Goat.createHorn
+priv fn goat_drops_horn(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, screams: bool) -> bool {
+    let tags = mob_tags(host, mi)
+    let (left, right): (bool, bool) = ((pd_int(tags, "HasLeftHorn") ?? 1i64) != 0i64, (pd_int(tags, "HasRightHorn") ?? 1i64) != 0i64)
+    if !left && !right { return false }
+    let dice = mob_dice(host, mi)
+    let off: str = if !left { "HasRightHorn" } else if !right { "HasLeftHorn" } else if next_bool(mut dice) { "HasLeftHorn" } else { "HasRightHorn" }
+    let (vx, vy, vz): (f64, f64, f64) = ((next_float(mut dice) * 0.4f32 - 0.2f32).to_f64(), (next_float(mut dice) * (0.7f32 - 0.3f32) + 0.3f32).to_f64(), (next_float(mut dice) * 0.4f32 - 0.2f32).to_f64())
+    keep_dice(mut host, mi, dice)
+    set_mob_tag(mut host, mi, off, nbt_flag(false))
+    retell(mut slots, mut host, mi)
+    let words = who_is(host, host.mobs.mobs.view_of().id[mi])
+    let own = JavaRandom.from_long(java_hash_of_uuid(words).to_i64())
+    let sorts = (if screams { "admire_goat_horn call_goat_horn yearn_goat_horn dream_goat_horn" } else { "ponder_goat_horn sing_goat_horn seek_goat_horn feel_goat_horn" }).split(" ")
+    let horn = stack_named("goat_horn", 1)
+    let sounds = anvil.NbtCompound.new()
+    sounds.push("minecraft:instrument", anvil.NbtTag.String { v: "minecraft:${sorts[java_next_int(mut own, 4).to_u64()]}" })
+    horn.data.extra = host.books.extras.stored(sounds)
+    let at = brain_feet(host, mi)
+    let _ = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, horn, at[0u64], at[1u64], at[2u64])
+    let di: u64 = host.drops.items.len() - 1u64
+    host.drops.items[di].vx = vx
+    host.drops.items[di].vy = vy
+    host.drops.items[di].vz = vz
+    broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
+    true
+}
+
+/// @derived java/util/UUID.hashCode
+priv fn java_hash_of_uuid(words: [i32; 4]) -> i32 { words[0u64] ^ words[1u64] ^ words[2u64] ^ words[3u64] }

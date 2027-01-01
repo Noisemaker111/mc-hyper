@@ -163,19 +163,7 @@ pub fn nz_write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) 
     let mv = host.mobs.mobs.view_of()
     let kname: str = mc_tick.mob_kind_name(mv.kind[mi])
     if kname == "warden" {
-        let tags = mob_tags(host, mi)
-        let best: i32 = 0
-        if tags.get_view("anger") is .Some(.Compound { compound }) {
-            if compound.get_view("suspects") is .Some(.List { list }) {
-                for item in list.items.view_of() {
-                    if item is .Compound { compound: sc } {
-                        let a: i32 = (pd_int(sc, "anger") ?? 0i64).to_i32()
-                        if a > best { best = a }
-                    }
-                }
-            }
-        }
-        if best > 0 && mv.lived[mi] > 0u32 { say_int(mut out, 16u8, best, 0) }
+        if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] { say_int(mut out, 16u8, host.mech.minds[mi].shown_anger, 0) }
     } else if kname == "camel" {
         let pose_tick: i64 = pd_int(mob_tags(host, mi), "LastPoseTick") ?? 0i64
         if pose_tick != 0i64 {
@@ -247,40 +235,6 @@ pub fn nz_shulker_peek_stop(mut host: WorldHost, mi: u64, m: Mind) {
         set_mob_tag(mut host, mi, "Peek", anvil.NbtTag.Byte { v: 0i8 })
         let mv = host.mobs.mobs.view_of()
         host.mech.looks.insert(mv.id[mi], look_from_tags(mv.kind[mi], mob_tags(host, mi), mut host.books))
-    }
-}
-
-/// @derived net/minecraft/world/entity/monster/warden/Warden.doPush
-pub fn nz_warden_touch_check(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
-    if m.brain.known.contains("touch_cooldown") { return }
-    let mv = host.mobs.mobs.view_of()
-    let (wx, wy, wz): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
-    let touched_si: Option<u64> = .None
-    for si in 0u64..slots.len() {
-        let c = slots[si].conn
-        if !slots[si].active || c.phase != ConnPhase.Play || c.game_mode == 3 || c.game_mode == 1 || c.is_dead { continue }
-        if std.f64.abs(c.x - wx) < 0.85 && std.f64.abs(c.z - wz) < 0.85 && std.f64.abs(c.y - wy) < 2.9 {
-            touched_si = .Some(si)
-            break
-        }
-    }
-    let .Some(si) = touched_si else { return }
-    let words = uuid_ints(slots[si].conn.uuid.view_of())
-    let px: f64 = slots[si].conn.x
-    let py: f64 = slots[si].conn.y
-    let pz: f64 = slots[si].conn.z
-    let best: i32 = warden_add_anger(mut host, mi, words, 35)
-    remember_number(mut host, mi, mut m.brain, "touch_cooldown", 1i64, 21i64)
-    if best < 80 && !m.brain.known.contains("attack_target") {
-        m.brain.known.insert("sniff_cooldown", Recollection { value: 1i64, until: m.brain.now + 101i64 })
-        brain_remember(mut host, mi, "minecraft:sniff_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 100i64)
-    }
-    m.brain.known.insert("disturbance_location", Recollection { at: [std.f64.floor(px), std.f64.floor(py), std.f64.floor(pz)] })
-    if m.brain.pose_change != "roaring" {
-        let snd: str = if best >= 40 { "entity.warden.listening_angry" } else { "entity.warden.listening" }
-        let (_, pitch): (f32, f32) = mob_pitch(mut host, mi)
-        let eid = host.mobs.mobs.view_of().id[mi]
-        play_named_on(mut slots, DIM_OVERWORLD, eid, snd, SOURCE_HOSTILE, wx, wy, wz, 10.0f32, pitch, 0)
     }
 }
 
@@ -512,37 +466,6 @@ pub fn nz_crossbow_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut 
     }
 }
 
-/// @derived net/minecraft/world/entity/ai/behavior/CrossbowAttack.tick
-pub fn nz_brain_crossbow_tick(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
-    n.delay += 1
-    if n.delay == 1 {
-        m.spell_cast = 14u8
-    } else if n.delay == 13 {
-        m.spell_cast = 15u8
-    } else if n.delay == 25 {
-        let tags = mob_tags(host, mi)
-        let item = anvil.NbtCompound.new()
-        item.set("id", anvil.NbtTag.String { v: "minecraft:crossbow" })
-        item.set("count", anvil.NbtTag.Int { v: 1 })
-        let arrow = anvil.NbtCompound.new()
-        arrow.set("id", anvil.NbtTag.String { v: "minecraft:arrow" })
-        arrow.set("count", anvil.NbtTag.Int { v: 1 })
-        let comps = anvil.NbtCompound.new()
-        comps.set("minecraft:charged_projectiles", anvil.NbtTag.List { list: anvil.NbtList { element_type: 10u8, items: [anvil.NbtTag.Compound { compound: move arrow }] } })
-        item.set("components", anvil.NbtTag.Compound { compound: move comps })
-        set_gear(mut tags, MAIN_HAND, anvil.NbtTag.Compound { compound: move item })
-        host.preserved_entity_nbt.insert(host.mobs.mobs.view_of().id[mi], anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
-        m.spell_cast = 16u8
-    } else if n.delay >= 45 {
-        let target = recall(m.brain, "attack_target")
-        if target.entity != 0 {
-            m.fire_at = target.entity
-            m.fire_power = 1.0f32
-        }
-        n.delay = 0
-    }
-}
-
 /// @derived net/minecraft/world/entity/ai/goal/RangedCrossbowAttackGoal.tick
 pub fn nz_crossbow_sound(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, sc: u8) {
     let mv = host.mobs.mobs.view_of()
@@ -564,36 +487,6 @@ pub fn nz_wolf_avoid_llama(host: WorldHost, mi: u64, mut dice: JavaRandom, other
     let .Some(oi) = host.mobs.find_index_by_id(other_id) else { return false }
     let strength: i32 = (pd_int(mob_tags(host, oi), "Strength") ?? 0i64).to_i32()
     strength >= java_next_int(mut dice, 5)
-}
-
-/// @derived net/minecraft/world/entity/ai/behavior/warden/Roar
-/// @derived net/minecraft/world/entity/ai/behavior/warden/SonicBoom
-pub fn nz_warden_action(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, act: str) {
-    let mv = host.mobs.mobs.view_of()
-    let (eid, wx, wy, wz): (i32, f64, f64, f64) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi])
-    let quiet: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
-    if act == "sonic_charge" {
-        if !quiet { play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.warden.sonic_charge", SOURCE_HOSTILE, wx, wy, wz, 3.0f32, 1.0f32, 0) }
-    } else if act == "sonic_boom" {
-        if !quiet { play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.warden.sonic_boom", SOURCE_HOSTILE, wx, wy, wz, 3.0f32, 1.0f32, 0) }
-    } else if act == "roar" {
-        if !quiet { play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.warden.roar", SOURCE_HOSTILE, wx, wy, wz, 3.0f32, 1.0f32, 0) }
-    } else if act == "roar_start" {
-        let target = recall(m.brain, "roar_target")
-        if target.entity != 0 {
-            let words: Vec<i32> = []
-            if slot_of(slots, target.entity) is .Some(si) {
-                if slots[si].conn.game_mode != 1 && slots[si].conn.game_mode != 3 {
-                    words = uuid_ints(slots[si].conn.uuid.view_of())
-                }
-            } else if host.mobs.find_index_by_id(target.entity) is .Some(ti) {
-                if mc_tick.mob_kind_name(mv.kind[ti]) != "warden" {
-                    words = mob_uuid_words(host, target.entity)
-                }
-            }
-            if !words.is_empty() { let _ = warden_add_anger(mut host, mi, words, 20) }
-        }
-    }
 }
 
 /// @derived net/minecraft/world/entity/ai/goal/RangedBowAttackGoal.tick
@@ -650,37 +543,11 @@ pub fn nz_polar_bear_melee(host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, a
     true
 }
 
-/// Execute a brain MeleeAttack immediately for Hoglin/Zoglin so doHurtTarget runs in brain.tick.
-///
-/// @derived net/minecraft/world/entity/monster/hoglin/Hoglin.doHurtTarget
-/// @derived net/minecraft/world/entity/monster/Zoglin.doHurtTarget
-pub fn nz_brain_strike(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
-    let victim: i32 = m.strike
-    if victim == 0 { return }
-    m.strike = 0
-    let eid: i32 = host.mobs.mobs.view_of().id[mi]
-    let kname: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
-    if host.mobs.find_index_by_id(victim) is .Some(ti) {
-        mob_swings(mut slots, mi, eid)
-        let _ = mob_hurts(mut slots, mut host, mi, ti)
-    } else if slot_of(slots, victim) is .Some(si) {
-        strike_player_in_reach(mut slots, mut host, mi, si)
-    }
-    if kname == "warden" {
-        m.brain.known.insert("sonic_boom_cooldown", Recollection { value: 1i64, until: m.brain.now + 40i64 })
-    }
-}
-
 /// Per-tick N-Z mob state maintenance (e.g. GlowSquid DarkTicksRemaining decay).
 ///
 /// @derived net/minecraft/world/entity/GlowSquid.aiStep
 pub fn nz_tick_extras(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, kind: u8, eid: i32) {
     let kname = mc_tick.mob_kind_name(kind)
-    if kname == "warden" && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid {
-        let mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
-        nz_warden_touch_check(mut slots, mut host, mi, mut mind)
-        host.mech.minds[mi] = mind
-    }
     if kname == "polar_bear" && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid {
         for gi in 0u64..host.mech.minds[mi].goals.len() {
             if host.mech.minds[mi].goals[gi].sort == MELEE && host.mech.minds[mi].goals[gi].interval_min > 0 {

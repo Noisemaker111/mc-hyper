@@ -693,7 +693,6 @@ pub fn step_leads(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for mi in 0u64..host.mobs.len() {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] != mc_tick.MOB_LIVING || !host.preserved_entity_nbt.contains(mv.id[mi]) { continue }
-        if mc_tick.mob_kind_name(mv.kind[mi]) == "piglin" { step_admiring(mut slots, mut host, mi) }
         let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
         let to: (f64, f64, f64) = if tied_post(mob_tags(host, mi)) is .Some(post) {
             post
@@ -835,7 +834,8 @@ priv fn allay_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) 
         set_gear(mut tags, 0u64, stack_tag(one, host.books))
         set_mob_tag(mut host, c.mi, "HandItems", tags.entries[tags.find_index("HandItems") ?? 0u64].tag.clone())
         set_mob_tag(mut host, c.mi, "CanPickUpLoot", anvil.NbtTag.Byte { v: 1i8 })
-        brain_remember(mut host, c.mi, "minecraft:liked_player", anvil.NbtTag.IntArray { items: uuid_ints(slots[c.si].conn.uuid.view_of()) }, 0i64)
+        let who: i32 = slots[c.si].conn.entity_id
+        brain_keeps(mut host, c.mi, "liked_player", Recollection { entity: who, who: who_it_is(slots.view_of(), host, who) })
         take_one(mut slots, c, host)
         click_sound(mut slots, c, "entity.allay.item_given", SOURCE_NEUTRAL, 2.0f32, 1.0f32)
         retell(mut slots, mut host, c.mi)
@@ -844,7 +844,7 @@ priv fn allay_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) 
     if full && c.item == "" && !c.offhand {
         let back: ItemStack = held[0u64]
         set_mob_tag(mut host, c.mi, "HandItems", empty_hands())
-        forget_memory(mut host, c.mi, "minecraft:liked_player")
+        brain_lets_go(mut host, c.mi, "liked_player")
         give_back(mut slots[c.si].conn, back)
         sync_inventory(mut slots[c.si].conn, host)
         click_sound(mut slots, c, "entity.allay.item_taken", SOURCE_NEUTRAL, 2.0f32, 1.0f32)
@@ -868,78 +868,20 @@ priv fn memories(host: WorldHost, mi: u64) -> anvil.NbtCompound {
     compound.clone()
 }
 
-priv fn keep_memories(mut host: WorldHost, mi: u64, move all: anvil.NbtCompound) {
-    let brain = anvil.NbtCompound.new()
-    brain.push("memories", anvil.NbtTag.Compound { compound: move all })
-    set_mob_tag(mut host, mi, "Brain", anvil.NbtTag.Compound { compound: move brain })
-}
-
-/// Puts one memory in the mob's brain, for `ttl` ticks or for good.
-///
-/// @derived net/minecraft/world/entity/ai/Brain.setMemory
-pub fn brain_remember(mut host: WorldHost, mi: u64, key: str, move value: anvil.NbtTag, ttl: i64) {
-    let one = anvil.NbtCompound.new()
-    one.push("value", move value)
-    if ttl > 0i64 { one.push("ttl", anvil.NbtTag.Long { v: ttl }) }
-    let all = memories(host, mi)
-    all.set(key.clone(), anvil.NbtTag.Compound { compound: move one })
-    keep_memories(mut host, mi, move all)
-}
-
-priv fn forget_memory(mut host: WorldHost, mi: u64, key: str) {
-    let all = memories(host, mi)
-    let kept = anvil.NbtCompound.new()
-    for e in all.entries.view_of() { if e.name != key { kept.push(e.name.clone(), e.tag.clone()) } }
-    keep_memories(mut host, mi, move kept)
-}
-
 /// A piglin takes gold and looks it over.
 ///
 /// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.mobInteract
 priv fn piglin_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) -> str {
-    if c.item != PIGLIN_LOVED || c.age < 0 || memories(host, c.mi).contains("minecraft:admiring_item") || memories(host, c.mi).contains("minecraft:admiring_disabled") { return CLICK_PASS }
-    let tags = mob_tags(host, c.mi)
-    set_gear(mut tags, 1u64, stack_tag(ItemStack { item_id: parse_item_name_1211(PIGLIN_LOVED) ?? 0, count: 1 }, host.books))
-    set_gear_drops(mut tags, 1u64, 2.0f32)
-    for key in ["HandItems", "HandDropChances"] {
-        if tags.find_index(key) is .Some(at) { set_mob_tag(mut host, c.mi, key, tags.entries[at].tag.clone()) }
-    }
-    brain_remember(mut host, c.mi, "minecraft:admiring_item", anvil.NbtTag.Byte { v: 1i8 }, ADMIRES_FOR)
+    if c.item != PIGLIN_LOVED || c.age < 0 || has_in_mind(mut host, c.mi, "admiring_item") || has_in_mind(mut host, c.mi, "admiring_disabled") { return CLICK_PASS }
+    piglin_admires(mut slots, mut host, c.mi, ItemStack { item_id: parse_item_name_1211(PIGLIN_LOVED) ?? 0, count: 1 })
+    brain_lets_go(mut host, c.mi, "walk_target")
+    walk_stop(mut host.mech.minds[c.mi].walk)
     take_one(mut slots, c, host)
-    retell(mut slots, mut host, c.mi)
     CLICK_CONSUME
 }
 
 /// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.admireGoldItem
 priv const ADMIRES_FOR: i64 = 119i64
-
-/// A piglin done looking its gold over keeps it and throws down what it pays.
-///
-/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.stopHoldingOffHandItem
-priv fn step_admiring(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
-    let all = memories(host, mi)
-    let .Some(at) = all.find_index("minecraft:admiring_item") else { return }
-    let .Compound { compound: one } = all.entries[at].tag else { return }
-    let left: i64 = (pd_int(one, "ttl") ?? 0i64) - 1i64
-    if left > 0i64 {
-        brain_remember(mut host, mi, "minecraft:admiring_item", anvil.NbtTag.Byte { v: 1i8 }, left)
-        return
-    }
-    forget_memory(mut host, mi, "minecraft:admiring_item")
-    let tags = mob_tags(host, mi)
-    set_gear(mut tags, 1u64, anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() })
-    if tags.find_index("HandItems") is .Some(h) { set_mob_tag(mut host, mi, "HandItems", tags.entries[h].tag.clone()) }
-    retell(mut slots, mut host, mi)
-    if host.loot.files.is_empty() { return }
-    let mv = host.mobs.mobs.view_of()
-    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
-    let table: str = table_of_any(host.loot, "gameplay/piglin_bartering")
-    let ctx = LootContext { rng: world_random(mut host.mech) }
-    for st in host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx).view_of() {
-        let _ = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, x, y + 1.0, z)
-        broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
-    }
-}
 
 /// @derived net/minecraft/world/entity/decoration/ArmorStand.interactAt
 pub fn armor_stand_interact_at(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, mi: u64) -> str {

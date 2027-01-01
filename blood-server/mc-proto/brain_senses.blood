@@ -1,0 +1,614 @@
+/// What a brain mob's senses tell it. Each sense looks by its own clock, and keeps in mind what it found until it looks again.
+namespace mc_proto
+
+/// The senses each kind has, in the order they look.
+///
+/// @derived net/minecraft/world/entity/ai/sensing/SensorType
+priv fn senses_of(kind: str) -> str {
+    match kind {
+        "armadillo" => "living hurt lures adult scare",
+        "goat" => "living players items adult hurt lures",
+        "breeze" => "living hurt players prey",
+        "piglin" => "living players items hurt piglin",
+        "piglin_brute" => "living players items hurt brute",
+        "sniffer" => "living hurt players lures",
+        "warden" => "players prey",
+        "villager" => "living players items bed hurt hostile babies posts golem",
+        "axolotl" => "living adult hurt prey lures",
+        "frog" => "living hurt prey lures wet",
+        "tadpole" => "living players hurt lures",
+        "camel" => "living hurt lures adult",
+        "allay" => "living players hurt items",
+        "hoglin" => "living players adult hoglin",
+        "zoglin" => "living players",
+        _ => "",
+    }
+}
+
+/// How many ticks a sense waits between two looks.
+///
+/// @derived net/minecraft/world/entity/ai/sensing/Sensor
+priv fn sense_rate(sense: str) -> i32 { match sense { "scare" => 5, "posts" => 40, "golem" => 200, _ => 20 } }
+
+/// Gives a new brain its senses, each somewhere in its wait.
+///
+/// @derived net/minecraft/world/entity/ai/sensing/Sensor
+priv fn give_senses(mut dice: JavaRandom, mut b: MobBrain) {
+    b.senses = []
+    b.wakes = []
+    for sense in senses_of(b.kind).split(" ") {
+        if sense.is_empty() { continue }
+        b.wakes.push(java_next_int(mut dice, sense_rate(sense)))
+        b.senses.push(sense.clone())
+    }
+}
+
+/// Every sense whose wait is over looks.
+///
+/// @derived net/minecraft/world/entity/ai/Brain.tickSensors
+/// @derived net/minecraft/world/entity/ai/sensing/Sensor.tick
+priv fn use_senses(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    for i in 0u64..m.brain.senses.len() {
+        m.brain.wakes[i] -= 1
+        if m.brain.wakes[i] > 0 { continue }
+        let sense: str = m.brain.senses[i].clone()
+        m.brain.wakes[i] = sense_rate(sense)
+        match sense {
+            "living" => sense_living(slots, host, mi, mut m.brain, 16.0),
+            "players" => sense_players(slots, host, mi, mut m),
+            "hurt" => sense_hurt(slots, host, mi, mut m.brain),
+            "lures" => sense_lures(slots, host, mi, mut m.brain),
+            "adult" => if m.brain.known.contains("visible_mobs") {
+                let id = nearest_seen(slots, host, mi, mut m, .Grown { kind: m.brain.kind.clone() }, -1.0)
+                sensed(mut m.brain, "nearest_visible_adult", id)
+            },
+            "items" => sense_loot(mut host, mi, mut m.brain),
+            "scare" => sense_scare(slots, mut host, mi, mut m),
+            "prey" => sense_prey(slots, host, mi, mut m),
+            "wet" => if host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 { keep_in_mind(mut m.brain, "is_in_water", Recollection { value: 1i64 }) } else { forgets(mut m.brain, "is_in_water") },
+            "piglin" => sense_as_piglin(slots, host, mi, mut m),
+            "brute" => sense_as_brute(slots, host, mi, mut m),
+            "hoglin" => sense_as_hoglin(slots, host, mi, mut m),
+            "hostile" => {
+                let id = nearest_seen(slots, host, mi, mut m, .Hostile, -1.0)
+                sensed(mut m.brain, "nearest_hostile", id)
+            },
+            "babies" => {
+                m.brain.babies = all_seen(slots, host, mi, mut m, .Young { kind: "villager" })
+                keep_in_mind(mut m.brain, "visible_villager_babies", Recollection {})
+            },
+            "golem" => if m.brain.known.contains("mobs") && has_golem(host, m.brain.near) { keep_in_mind(mut m.brain, "golem_detected_recently", Recollection { value: 1i64 }, 599i64) },
+            "posts" => sense_posts(host, mi, mut m.brain),
+            "bed" => sense_bed(mut host, mi, mut m),
+            _ => {},
+        }
+    }
+}
+
+/// What one sense found under `key`, or nobody.
+priv fn sensed(mut b: MobBrain, key: str, id: i32) {
+    if id == 0 { forgets(mut b, key) } else { keep_in_mind(mut b, key, Recollection { entity: id }) }
+}
+
+/// Whom a mob looks for among those it sees.
+enum Sought {
+    Anybody,
+    /// Of this kind, whatever its age.
+    Kind { kind: str },
+    Grown { kind: str },
+    Young { kind: str },
+    /// What a villager runs from, each from its own distance.
+    Hostile,
+    /// What it may eat or fight (`is_prey`).
+    Prey,
+    Nemesis,
+    /// One of these, by entity id: those who were found fit to have a child with.
+    One { ids: Vec<i32> },
+}
+
+/// @derived net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.findClosest
+priv fn is_sought(slots: [SessionSlot], host: WorldHost, mi: u64, b: MobBrain, sought: Sought, id: i32, away: f64) -> bool {
+    let kind: str = brain_species(host, id)
+    let young: bool = host.mobs.find_index_by_id(id) is .Some(i) && host.mobs.mobs.view_of().age[i] < 0
+    match sought {
+        .Anybody => true,
+        .Kind { kind: wanted } => kind == wanted,
+        .Grown { kind: wanted } => kind == wanted && !young,
+        .Young { kind: wanted } => kind == wanted && young,
+        // @derived net/minecraft/world/entity/ai/sensing/VillagerHostilesSensor.isMatchingEntity
+        .Hostile => {
+            let most: f64 = match kind {
+                "drowned" | "husk" | "vex" | "zombie" | "zombie_villager" => 8.0,
+                "evoker" | "illusioner" | "ravager" => 12.0,
+                "pillager" => 15.0,
+                "vindicator" | "zoglin" => 10.0,
+                _ => return false,
+            }
+            away <= most * most
+        },
+        .One { ids } => ids.contains(id),
+        .Nemesis => kind == "wither_skeleton" || kind == "wither",
+        .Prey => is_prey(slots, host, mi, b, kind, id, away),
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/sensing/AxolotlAttackablesSensor.isMatchingEntity
+/// @derived net/minecraft/world/entity/ai/sensing/FrogAttackablesSensor.isMatchingEntity
+priv fn is_prey(slots: [SessionSlot], host: WorldHost, mi: u64, b: MobBrain, kind: str, id: i32, away: f64) -> bool {
+    let .Some(i) = host.mobs.find_index_by_id(id) else { return false }
+    match b.kind {
+        "axolotl" => {
+            if away > 64.0 || host.mobs.mobs.view_of().wall_flags[i] & mc_tick.WALL_FLAG_IN_WATER == 0u8 { return false }
+            let foe: bool = listed("drowned guardian elder_guardian", kind)
+            let hunted: bool = !b.known.contains("has_hunting_cooldown") && listed("tropical_fish pufferfish salmon cod squid glow_squid tadpole", kind)
+            (foe || hunted) && can_target(slots, host, mi, b, id, true, true)
+        },
+        "frog" => {
+            if b.known.contains("has_hunting_cooldown") || away >= 100.0 { return false }
+            // @derived net/minecraft/world/entity/animal/frog/Frog.canEat
+            let small: bool = kind == "slime" && (pd_int(mob_tags(host, i), "Size") ?? 0i64) == 0i64 || kind == "magma_cube" && (pd_int(mob_tags(host, i), "Size") ?? 0i64) == 0i64
+            small && !b.missed.contains(id) && can_target(slots, host, mi, b, id, true, true)
+        },
+        _ => false,
+    }
+}
+
+/// How far the mob is from `id`, squared; nobody is anywhere who is gone.
+priv fn away_from(slots: [SessionSlot], host: WorldHost, mi: u64, id: i32) -> Option<f64> {
+    let .Some(s) = sighted_again(slots, host, id) else { return .None }
+    .Some(far_apart(brain_feet(host, mi), [s.x, s.y, s.z]))
+}
+
+/// The nearest of those sought that it sees, within `reach` squared unless that is less than nothing, and nobody riding it where `not_riding`.
+///
+/// @derived net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.findClosest
+priv fn nearest_seen(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind, sought: Sought, reach: f64, not_riding: bool = false) -> i32 {
+    for id in m.brain.near.clone() {
+        let .Some(away) = away_from(slots, host, mi, id) else { continue }
+        if reach >= 0.0 && away > reach || !is_sought(slots, host, mi, m.brain, sought, id, away) || not_riding && mob_vehicle(host, id) == m.id { continue }
+        if sees(slots, host, mi, mut m.brain, id) { return id }
+    }
+    0
+}
+
+/// @derived net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.findAll
+priv fn all_seen(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind, sought: Sought) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for id in m.brain.near.clone() {
+        let .Some(away) = away_from(slots, host, mi, id) else { continue }
+        if is_sought(slots, host, mi, m.brain, sought, id, away) && sees(slots, host, mi, mut m.brain, id) { out.push(id) }
+    }
+    out
+}
+
+/// Whether it sees `id`, as found out once after each look around.
+///
+/// @derived net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities
+priv fn sees(slots: [SessionSlot], host: WorldHost, mi: u64, mut b: MobBrain, id: i32) -> bool {
+    if b.sees.lookup(id) is .Some(known) { return known }
+    let seen: bool = can_target(slots, host, mi, b, id, false, true)
+    b.sees.insert(id, seen)
+    seen
+}
+
+/// Whether `id` is among those near that it sees.
+///
+/// @derived net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.contains
+/// @derived net/minecraft/world/entity/ai/behavior/BehaviorUtils.entityIsVisible
+priv fn in_view(slots: [SessionSlot], host: WorldHost, mi: u64, mut b: MobBrain, id: i32) -> bool {
+    b.known.contains("visible_mobs") && b.near.contains(id) && sees(slots, host, mi, mut b, id)
+}
+
+/// Whether `id` can be made out within sixteen blocks, and may be fought where that is asked. Whom it already fights it finds unseen.
+///
+/// @derived net/minecraft/world/entity/ai/sensing/Sensor.isEntityTargetable
+/// @derived net/minecraft/world/entity/ai/sensing/Sensor.isEntityAttackable
+/// @derived net/minecraft/world/entity/ai/targeting/TargetingConditions.test
+priv fn can_target(slots: [SessionSlot], host: WorldHost, mi: u64, b: MobBrain, id: i32, fights: bool, looks: bool, reach: f64 = 16.0) -> bool {
+    let .Some(s) = sighted_again(slots, host, id) else { return false }
+    if fights && !(can_fight(slots, host, mi, id) && !are_allied(slots, host, mi, id)) { return false }
+    s.plain = if recall(b, "attack_target").entity == id { 1.0 } else { shown_part(slots, host, mi, id) }
+    aim_reaches(host, mi, mob_eyes(host, mi), s, reach, looks)
+}
+
+/// How much of a looker's reach finds `id`: less of one who sneaks, is invisible, or wears the looker's own head.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getVisibilityPercent
+priv fn shown_part(slots: [SessionSlot], host: WorldHost, mi: u64, id: i32) -> f64 {
+    let part: f64 = 1.0
+    let hidden: bool = false
+    let worn: i32 = 0
+    let head: str = ""
+    for slot in slots {
+        if slot.conn.entity_id != id { continue }
+        if slot.conn.sneaking { part = 0.8 }
+        hidden = effect_level(slot.conn, EFFECT_INVISIBILITY) > 0
+        for st in slot.conn.armor.view_of() { if !st.is_empty() { worn += 1 } }
+        if slot.conn.armor.len() > 0u64 && !slot.conn.armor[0u64].is_empty() { head = item_name_1211(slot.conn.armor[0u64].item_id) }
+    }
+    if host.mobs.find_index_by_id(id) is .Some(i) {
+        hidden = mob_effect_level(host.mech.mob_effects.view_of(), id, EFFECT_INVISIBILITY) > 0
+        if hidden || host.preserved_entity_nbt.contains(id) {
+            let tags = mob_tags(host, i)
+            if tags.get_view("ArmorItems") is .Some(.List { list }) {
+                for at in 0u64..list.items.len() {
+                    if list.items[at] is .Compound { compound } && !compound.is_empty() {
+                        worn += 1
+                        if at == 3u64 { head = pd_str(compound, "id").replace("minecraft:", "") }
+                    }
+                }
+            }
+        }
+    }
+    if hidden { part *= 0.7 * std.num.max(0.1, worn.to_f64() / 4.0) }
+    let kind: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    if kind == "skeleton" && head == "skeleton_skull" || kind == "zombie" && head == "zombie_head" || (kind == "piglin" || kind == "piglin_brute") && head == "piglin_head" || kind == "creeper" && head == "creeper_head" { part *= 0.5 }
+    part
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.canAttack
+/// @derived net/minecraft/world/entity/LivingEntity.canBeSeenAsEnemy
+/// @derived net/minecraft/world/entity/Mob.canAttackType
+/// @derived net/minecraft/world/entity/monster/breeze/Breeze.canAttackType
+priv fn can_fight(slots: [SessionSlot], host: WorldHost, mi: u64, id: i32) -> bool {
+    let kind: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    let other: str = brain_species(host, id)
+    if other == "ghast" || kind == "breeze" && other != "player" && other != "iron_golem" { return false }
+    may_be_foe(slots, host, id)
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.canAttack
+priv fn may_be_foe(slots: [SessionSlot], host: WorldHost, id: i32) -> bool {
+    if host.mobs.find_index_by_id(id) is .Some(i) && host.mobs.mobs.view_of().no_ai[i] & mc_tick.STILL_PROOF != 0u8 { return false }
+    may_attack(slots, host, id)
+}
+
+/// Whether the mob and `id` are of one team.
+///
+/// @derived net/minecraft/world/entity/Entity.isAlliedTo
+priv fn are_allied(slots: [SessionSlot], host: WorldHost, mi: u64, id: i32) -> bool {
+    if host.scores.teams.is_empty() { return false }
+    let .Some(mine) = host.scores.team_of(mob_uuid(host, host.mobs.mobs.view_of().id[mi])) else { return false }
+    for slot in slots { if slot.conn.entity_id == id { return host.scores.team_of(slot.conn.username) == .Some(mine) } }
+    host.scores.team_of(mob_uuid(host, id)) == .Some(mine)
+}
+
+/// Everybody alive whose body comes within `reach` of its own, the nearest first.
+///
+/// @derived net/minecraft/world/entity/ai/sensing/NearestLivingEntitySensor.doTick
+priv fn sense_living(slots: [SessionSlot], host: WorldHost, mi: u64, mut b: MobBrain, reach: f64) {
+    let mv = host.mobs.mobs.view_of()
+    let from = brain_feet(host, mi)
+    let grown: f64 = age_scale(host, mi)
+    let (half, tall): (f64, f64) = (mob_width(mv.kind[mi]) * grown / 2.0, mob_height(mv.kind[mi]) * grown)
+    let near: Vec<i32> = []
+    let far: Vec<f64> = []
+    for i in 0u64..slots.len() + host.mobs.len() {
+        let source = if i < slots.len() { sighted_player(slots, i) } else { sighted_mob(host, i - slots.len()) }
+        let .Some(s) = source else { continue }
+        if s.id == mv.id[mi] { continue }
+        let (side, height): (f64, f64) = if i < slots.len() {
+            let body = player_box(slots[i].conn)
+            ((body.hi[0u64] - body.lo[0u64]) / 2.0, body.hi[1u64] - body.lo[1u64])
+        } else {
+            let other: u64 = i - slots.len()
+            if mv.no_ai[other] & mc_tick.STILL_LIFELESS != 0u8 && mc_tick.mob_kind_name(mv.kind[other]) != "armor_stand" { continue }
+            let size: f64 = age_scale(host, other)
+            (mob_width(mv.kind[other]) * size / 2.0, mob_height(mv.kind[other]) * size)
+        }
+        let wide: f64 = half + reach + side
+        if abs_f64(from[0u64] - s.x) >= wide || abs_f64(from[2u64] - s.z) >= wide || s.y >= from[1u64] + tall + reach || s.y + height <= from[1u64] - reach { continue }
+        let away: f64 = far_apart(from, [s.x, s.y, s.z])
+        let at: u64 = near.len()
+        near.push(s.id)
+        far.push(away)
+        while at > 0u64 && far[at - 1u64] > away {
+            far[at] = far[at - 1u64]
+            near[at] = near[at - 1u64]
+            at -= 1u64
+        }
+        far[at] = away
+        near[at] = s.id
+    }
+    b.near = near
+    b.sees = Map.new()
+    keep_in_mind(mut b, "mobs", Recollection {})
+    keep_in_mind(mut b, "visible_mobs", Recollection {})
+}
+
+/// @derived net/minecraft/world/entity/ai/sensing/PlayerSensor.doTick
+priv fn sense_players(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind) {
+    let players: Vec<(f64, i32)> = []
+    for si in 0u64..slots.len() {
+        let .Some(s) = sighted_player(slots, si) else { continue }
+        let away: f64 = far_apart(brain_feet(host, mi), [s.x, s.y, s.z])
+        if away >= 256.0 { continue }
+        let at: u64 = players.len()
+        players.push((away, s.id))
+        while at > 0u64 && players[at - 1u64].0 > away {
+            players[at] = players[at - 1u64]
+            at -= 1u64
+        }
+        players[at] = (away, s.id)
+    }
+    m.brain.players = []
+    let (seen, foe): (i32, i32) = (0, 0)
+    for (_, id) in players.view_of() {
+        m.brain.players.push(id)
+        if !can_target(slots, host, mi, m.brain, id, false, true) { continue }
+        if seen == 0 { seen = id }
+        if foe == 0 && can_target(slots, host, mi, m.brain, id, true, true) { foe = id }
+    }
+    keep_in_mind(mut m.brain, "nearest_players", Recollection {})
+    sensed(mut m.brain, "nearest_visible_player", seen)
+    sensed(mut m.brain, "nearest_visible_targetable_player", foe)
+}
+
+/// What last hurt it, for two seconds, and who did, for as long as they live.
+///
+/// @derived net/minecraft/world/entity/ai/sensing/HurtBySensor.doTick
+/// @derived net/minecraft/world/entity/LivingEntity.getLastDamageSource
+priv fn sense_hurt(slots: [SessionSlot], host: WorldHost, mi: u64, mut b: MobBrain) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.harm[mi] >= 0 && mv.lived[mi] - mv.harmed_at[mi] <= 40u32 {
+        keep_in_mind(mut b, "hurt_by", Recollection { value: mv.harm[mi].to_i64() })
+        if mv.hurt_by[mi] != 0 && mv.hurt_at[mi] == mv.harmed_at[mi] { keep_in_mind(mut b, "hurt_by_entity", Recollection { entity: mv.hurt_by[mi] }) }
+    } else { forgets(mut b, "hurt_by") }
+    if b.known.contains("hurt_by_entity") && sighted_again(slots, host, recall(b, "hurt_by_entity").entity).is_none() { forgets(mut b, "hurt_by_entity") }
+}
+
+/// The nearest player within ten blocks who holds what it likes to eat and does not ride it.
+///
+/// @derived net/minecraft/world/entity/ai/sensing/TemptingSensor.doTick
+priv fn sense_lures(slots: [SessionSlot], host: WorldHost, mi: u64, mut b: MobBrain) {
+    let kind: i32 = mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[mi])
+    let eats: i32 = if b.kind == "tadpole" { mc_world.entity_number("frog") ?? kind } else { kind }
+    let (near, best): (i32, f64) = (0, 100.0)
+    for si in 0u64..slots.len() {
+        let .Some(s) = sighted_player(slots, si) else { continue }
+        let away: f64 = far_apart(brain_feet(host, mi), [s.x, s.y, s.z])
+        if away >= best || mob_vehicle(host, s.id) == host.mobs.mobs.view_of().id[mi] || !can_target(slots, host, mi, b, s.id, false, false, 10.0) { continue }
+        for item in [held_stack(slots[si].conn), slots[si].conn.offhand] {
+            if !item.is_empty() && mc_world.kind_eats(eats, item_name_1211(item.item_id)) { near = s.id; best = away; break }
+        }
+    }
+    sensed(mut b, "tempting_player", near)
+}
+
+/// An armadillo is scared by the undead, by who hit it, and by who sprints or rides, a few blocks around.
+///
+/// @derived net/minecraft/world/entity/ai/sensing/MobSensor.doTick
+/// @derived net/minecraft/world/entity/animal/armadillo/Armadillo.isScaredBy
+priv fn sense_scare(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    if !can_curl(slots, host, mi, m) {
+        forgets(mut m.brain, "danger_detected_recently")
+        return
+    }
+    if !m.brain.known.contains("mobs") { return }
+    let from = brain_feet(host, mi)
+    let mv = host.mobs.mobs.view_of()
+    let grown: f64 = age_scale(host, mi)
+    for id in m.brain.near.view_of() {
+        let .Some(s) = sighted_again(slots, host, id) else { continue }
+        let (side, height, bold): (f64, f64, bool) = if host.mobs.find_index_by_id(id) is .Some(i) {
+            let size: f64 = age_scale(host, i)
+            (mob_width(mv.kind[i]) * size / 2.0, mob_height(mv.kind[i]) * size, mob_is_undead(mv.kind[i]))
+        } else if slot_at(slots, id) is .Some(si) {
+            let body = player_box(slots[si].conn)
+            ((body.hi[0u64] - body.lo[0u64]) / 2.0, body.hi[1u64] - body.lo[1u64], slots[si].conn.sprinting || slots[si].conn.seated_on != 0)
+        } else { continue }
+        let wide: f64 = 7.0 + side + mob_width(mv.kind[mi]) * grown / 2.0
+        if abs_f64(from[0u64] - s.x) >= wide || abs_f64(from[2u64] - s.z) >= wide || s.y + height <= from[1u64] - 2.0 || s.y >= from[1u64] + mob_height(mv.kind[mi]) * grown + 2.0 { continue }
+        if bold || mv.hurt_by[mi] == id && mv.lived[mi] - mv.hurt_at[mi] <= 100u32 {
+            keep_in_mind(mut m.brain, "danger_detected_recently", Recollection { value: 1i64 }, 80i64)
+            return
+        }
+    }
+}
+
+priv fn slot_at(slots: [SessionSlot], id: i32) -> Option<u64> {
+    for si in 0u64..slots.len() { if slots[si].active && slots[si].conn.entity_id == id { return .Some(si) } }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/ai/sensing/BreezeAttackEntitySensor.doTick
+/// @derived net/minecraft/world/entity/ai/sensing/WardenEntitySensor.doTick
+/// @derived net/minecraft/world/entity/ai/sensing/NearestVisibleLivingEntitySensor.doTick
+priv fn sense_prey(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind) {
+    let found: i32 = 0
+    if m.brain.kind == "breeze" || m.brain.kind == "warden" {
+        sense_living(slots, host, mi, mut m.brain, 24.0)
+        let warden: bool = m.brain.kind == "warden"
+        for id in m.brain.near.view_of() {
+            if warden {
+                // A player before all others.
+                let player: bool = host.mobs.find_index_by_id(id).is_none()
+                if (found == 0 || player) && warden_may_hunt(slots, host, mi, id) { found = id }
+                if found != 0 && player && found == id { break }
+            } else if can_target(slots, host, mi, m.brain, id, true, true) { found = id; break }
+        }
+    } else { found = nearest_seen(slots, host, mi, mut m, .Prey, -1.0) }
+    sensed(mut m.brain, "nearest_attackable", found)
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/Warden.canTargetEntity
+priv fn warden_may_hunt(slots: [SessionSlot], host: WorldHost, mi: u64, id: i32) -> bool {
+    let kind: str = brain_species(host, id)
+    if kind == "armor_stand" || kind == "warden" || are_allied(slots, host, mi, id) { return false }
+    if host.mobs.find_index_by_id(id) is .Some(i) && !mc_world.entity_is(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[i]), "l") { return false }
+    if slot_at(slots, id) is .Some(si) && (slots[si].conn.game_mode == 1 || slots[si].conn.game_mode == 3) { return false }
+    if host.mobs.find_index_by_id(id) is .Some(i) && host.mobs.mobs.view_of().no_ai[i] & mc_tick.STILL_PROOF != 0u8 { return false }
+    // Nobody past the edge of the world.
+    sighted_again(slots, host, id) is .Some(at) && host.border.distance(at.x, at.z) >= 0.0
+}
+
+/// The nearest block that keeps it off, in the order the game spreads its search.
+///
+/// @derived net/minecraft/world/entity/ai/sensing/PiglinSpecificSensor.findNearestRepellent
+/// @derived net/minecraft/world/entity/ai/sensing/HoglinSpecificSensor.findNearestRepellent
+/// @derived net/minecraft/core/BlockPos.findClosestMatch
+priv fn nearest_repellent(host: WorldHost, mi: u64) -> Option<mc_world.BlockPos> {
+    let hoglin: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "hoglin"
+    let from = feet_of(host, mi)
+    for ring in 0i32..=20i32 {
+        let wide: i32 = std.num.min(8, ring)
+        for dx in 0i32 - wide..=wide {
+            let high: i32 = std.num.min(4, ring - abs_i32(dx))
+            for dy in 0i32 - high..=high {
+                let deep: i32 = ring - abs_i32(dx) - abs_i32(dy)
+                if deep > 8 { continue }
+                for side in [deep, 0 - deep] {
+                    let at = mc_world.BlockPos { x: from.x + dx, y: from.y + dy, z: from.z + side }
+                    let state: u32 = get_block_or_air(host, at)
+                    let name: str = short_name(state)
+                    let keeps_off: bool = if hoglin { name == "warped_fungus" || name == "potted_warped_fungus" || name == "nether_portal" || name == "respawn_anchor" }
+                        else { name == "soul_fire" || name == "soul_torch" || name == "soul_lantern" || name == "soul_wall_torch" || name == "soul_campfire" && shape_prop(state, "lit") == "true" }
+                    if keeps_off { return .Some(at) }
+                    if deep == 0 { break }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sense_repellent(host: WorldHost, mi: u64, mut b: MobBrain) {
+    if nearest_repellent(host, mi) is .Some(at) { keep_in_mind(mut b, "nearest_repellent", place_kept(at)) } else { forgets(mut b, "nearest_repellent") }
+}
+
+/// @derived net/minecraft/world/entity/ai/sensing/PiglinSpecificSensor.doTick
+priv fn sense_as_piglin(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind) {
+    sense_repellent(host, mi, mut m.brain)
+    let (nemesis, game, calf, rotten): (i32, i32, i32, i32) = (0, 0, 0, 0)
+    let (bare, rich): (i32, i32) = (0, 0)
+    let (hoglins, seen): (i32, Vec<i32>) = (0, [])
+    for id in m.brain.near.clone() {
+        if !sees(slots, host, mi, mut m.brain, id) { continue }
+        let kind: str = brain_species(host, id)
+        if kind == "player" {
+            let .Some(si) = slot_at(slots, id) else { continue }
+            if bare == 0 && !wears_gold(slots[si].conn.armor.view_of()) && may_be_foe(slots, host, id) { bare = id }
+            if rich == 0 && (is_piglin_loved(held_stack(slots[si].conn)) || is_piglin_loved(slots[si].conn.offhand)) { rich = id }
+            continue
+        }
+        let .Some(i) = host.mobs.find_index_by_id(id) else { continue }
+        let young: bool = host.mobs.mobs.view_of().age[i] < 0
+        match kind {
+            "hoglin" => if young { if calf == 0 { calf = id } } else {
+                hoglins += 1
+                if game == 0 && !tag_is_on(mob_tags(host, i), "CannotBeHunted") { game = id }
+            },
+            "piglin_brute" => seen.push(id),
+            "piglin" => if !young { seen.push(id) },
+            "wither_skeleton" | "wither" => if nemesis == 0 { nemesis = id },
+            "zombified_piglin" | "zoglin" => if rotten == 0 { rotten = id },
+            _ => {},
+        }
+    }
+    m.brain.kin_near = grown_piglins(host, m.brain.near)
+    sensed(mut m.brain, "nearest_visible_nemesis", nemesis)
+    sensed(mut m.brain, "nearest_visible_huntable_hoglin", game)
+    sensed(mut m.brain, "nearest_visible_baby_hoglin", calf)
+    sensed(mut m.brain, "nearest_visible_zombified", rotten)
+    sensed(mut m.brain, "nearest_targetable_player_not_wearing_gold", bare)
+    sensed(mut m.brain, "nearest_player_holding_wanted_item", rich)
+    keep_in_mind(mut m.brain, "nearby_adult_piglins", Recollection {})
+    keep_in_mind(mut m.brain, "nearest_visible_adult_piglins", Recollection {})
+    keep_in_mind(mut m.brain, "visible_adult_piglin_count", Recollection { value: seen.len().to_i64() })
+    keep_in_mind(mut m.brain, "visible_adult_hoglin_count", Recollection { value: hoglins.to_i64() })
+    m.brain.kin_seen = seen
+}
+
+priv fn grown_piglins(host: WorldHost, near: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for id in near {
+        let kind: str = brain_species(host, id)
+        if (kind == "piglin" || kind == "piglin_brute") && host.mobs.find_index_by_id(id) is .Some(i) && host.mobs.mobs.view_of().age[i] >= 0 { out.push(id) }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.isWearingGold
+priv fn wears_gold(armor: [ItemStack]) -> bool {
+    for st in armor { if !st.is_empty() && listed("golden_helmet golden_chestplate golden_leggings golden_boots", item_name_1211(st.item_id)) { return true } }
+    false
+}
+
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.isLovedItem
+priv fn is_piglin_loved(st: ItemStack) -> bool {
+    !st.is_empty() && listed("gold_block gilded_blackstone light_weighted_pressure_plate gold_ingot bell clock golden_carrot glistering_melon_slice golden_apple enchanted_golden_apple golden_helmet golden_chestplate golden_leggings golden_boots golden_horse_armor golden_sword golden_pickaxe golden_shovel golden_axe golden_hoe raw_gold raw_gold_block gold_ore nether_gold_ore deepslate_gold_ore", item_name_1211(st.item_id))
+}
+
+/// @derived net/minecraft/world/entity/ai/sensing/PiglinBruteSpecificSensor.doTick
+priv fn sense_as_brute(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind) {
+    let nemesis: i32 = nearest_seen(slots, host, mi, mut m, .Nemesis, -1.0)
+    sensed(mut m.brain, "nearest_visible_nemesis", nemesis)
+    m.brain.kin_near = grown_piglins(host, m.brain.near)
+    keep_in_mind(mut m.brain, "nearby_adult_piglins", Recollection {})
+}
+
+/// @derived net/minecraft/world/entity/ai/sensing/HoglinSpecificSensor.doTick
+priv fn sense_as_hoglin(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind) {
+    sense_repellent(host, mi, mut m.brain)
+    let piglins: Vec<i32> = all_seen(slots, host, mi, mut m, .Grown { kind: "piglin" })
+    m.brain.kin_seen = all_seen(slots, host, mi, mut m, .Grown { kind: "hoglin" })
+    sensed(mut m.brain, "nearest_visible_adult_piglin", if piglins.is_empty() { 0 } else { piglins[0u64] })
+    keep_in_mind(mut m.brain, "nearest_visible_adult_hoglins", Recollection {})
+    keep_in_mind(mut m.brain, "visible_adult_piglin_count", Recollection { value: piglins.len().to_i64() })
+    keep_in_mind(mut m.brain, "visible_adult_hoglin_count", Recollection { value: m.brain.kin_seen.len().to_i64() })
+}
+
+/// @derived net/minecraft/world/entity/ai/sensing/GolemSensor.checkForNearbyGolem
+priv fn has_golem(host: WorldHost, near: [i32]) -> bool {
+    for id in near { if brain_species(host, id) == "iron_golem" { return true } }
+    false
+}
+
+/// The blocks around that a villager's trade works besides its post: a farmer's fields.
+///
+/// @derived net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.doTick
+/// @derived net/minecraft/world/entity/npc/VillagerProfession.secondaryPoi
+priv fn sense_posts(host: WorldHost, mi: u64, mut b: MobBrain) {
+    b.posts = []
+    let farmer: bool = host.mech.villagers.get_view(host.mobs.mobs.view_of().id[mi]) is .Some(v) && villager_job_name(v.job) == "farmer"
+    if farmer {
+        let at = feet_of(host, mi)
+        for dx in -4i32..=4i32 {
+            for dy in -2i32..=2i32 {
+                for dz in -4i32..=4i32 {
+                    let p = mc_world.BlockPos { x: at.x + dx, y: at.y + dy, z: at.z + dz }
+                    if is_block(get_block_or_air(host, p), "farmland") { b.posts.push(p) }
+                }
+            }
+        }
+    }
+    if b.posts.is_empty() { forgets(mut b, "secondary_job_site") } else { keep_in_mind(mut b, "secondary_job_site", Recollection {}) }
+}
+
+/// A young villager finds a bed it can get to, trying a few at a time and not the same ones again for a while.
+///
+/// @derived net/minecraft/world/entity/ai/sensing/NearestBedSensor.doTick
+priv fn sense_bed(mut host: WorldHost, mi: u64, mut m: Mind) {
+    if host.mobs.mobs.view_of().age[mi] >= 0 { return }
+    let last: i64 = host.world_age + java_next_int(mut host.dice, 20).to_i64()
+    let tried: i32 = 0
+    let best: Option<(u64, mc_world.BlockPos)> = .None
+    let .Some(who) = walker_of(mut host, mi) else { return }
+    let range: f32 = mob_attribute(mut host, mi, ATTR_FOLLOW_RANGE).to_f32()
+    for bed in home_points(host, feet_of(host, mi), 48).view_of() {
+        let known: bool = false
+        for (at, _) in m.brain.beds.view_of() { if at == bed { known = true; break } }
+        if known { continue }
+        tried += 1
+        if tried >= 5 { continue }
+        m.brain.beds.push((bed, last + 40i64))
+        let way = mc_rules.find_path(host, DIM_OVERWORLD, who, mc_rules.BlockPos { x: bed.x, y: bed.y, z: bed.z }, 1, range)
+        if way.reached && (best is .None || best is .Some((steps, _)) && way.nodes.len() < steps) { best = .Some((way.nodes.len(), bed)) }
+    }
+    if best is .Some((_, bed)) { keep_in_mind(mut m.brain, "nearest_bed", place_kept(bed)) }
+    else if tried < 5 {
+        let kept: Vec<(mc_world.BlockPos, i64)> = []
+        for (at, until) in m.brain.beds.view_of() { if until >= last { kept.push((at, until)) } }
+        m.brain.beds = kept
+    }
+}

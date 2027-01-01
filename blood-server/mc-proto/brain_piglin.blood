@@ -1,0 +1,683 @@
+/// What piglins and their brutes do besides what all brain mobs do: whom they are angry at, hunt, run from and dance for, and how
+/// they admire gold and pay for it.
+namespace mc_proto
+
+/// Whom `angry_at` means, wherever they now are.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/BehaviorUtils.getLivingEntityFromUUIDMemory
+priv fn known_foe(slots: [SessionSlot], host: WorldHost, b: MobBrain) -> i32 {
+    if !b.known.contains("angry_at") { return 0 }
+    let what = recall(b, "angry_at")
+    if what.entity != 0 && sighted_again(slots, host, what.entity).is_some() { return what.entity }
+    for slot in slots { if slot.active && uuid_ints(slot.conn.uuid.view_of()) == what.who { return slot.conn.entity_id } }
+    for id in b.near.view_of() { if who_is(host, id) == what.who { return id } }
+    let mv = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() { if mv.alive[i] == mc_tick.MOB_LIVING && who_is(host, mv.id[i]) == what.who { return mv.id[i] } }
+    0
+}
+
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.isNearZombified
+priv fn near_zombified(slots: [SessionSlot], host: WorldHost, mi: u64, b: MobBrain) -> bool {
+    b.known.contains("nearest_visible_zombified") && away_from(slots, host, mi, recall(b, "nearest_visible_zombified").entity) is .Some(away) && away < 36.0
+}
+
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.findNearestValidAttackTarget
+priv fn piglin_foe(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind) -> i32 {
+    if near_zombified(slots, host, mi, m.brain) { return 0 }
+    let foe: i32 = known_foe(slots, host, m.brain)
+    if foe != 0 && can_target(slots, host, mi, m.brain, foe, true, false) { return foe }
+    if m.brain.known.contains("universal_anger") && m.brain.known.contains("nearest_visible_targetable_player") { return recall(m.brain, "nearest_visible_targetable_player").entity }
+    if m.brain.known.contains("nearest_visible_nemesis") { return recall(m.brain, "nearest_visible_nemesis").entity }
+    let bare: i32 = recall(m.brain, "nearest_targetable_player_not_wearing_gold").entity
+    if bare != 0 && can_target(slots, host, mi, m.brain, bare, true, true) { bare } else { 0 }
+}
+
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinBruteAi.findNearestValidAttackTarget
+priv fn brute_foe(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind) -> i32 {
+    let foe: i32 = known_foe(slots, host, m.brain)
+    if foe != 0 && can_target(slots, host, mi, m.brain, foe, true, false) { return foe }
+    let player: i32 = recall(m.brain, "nearest_visible_targetable_player").entity
+    if player != 0 && away_from(slots, host, mi, player) is .Some(away) && away < 144.0 { return player }
+    recall(m.brain, "nearest_visible_nemesis").entity
+}
+
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.hoglinsOutnumberPiglins
+priv fn hoglins_are_more(b: MobBrain) -> bool { recall(b, "visible_adult_hoglin_count").value > recall(b, "visible_adult_piglin_count").value + 1i64 }
+
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.wantsToStopFleeing
+priv fn stops_fleeing(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind) -> bool {
+    if !m.brain.known.contains("avoid_target") { return true }
+    let from: i32 = recall(m.brain, "avoid_target").entity
+    match brain_species(host, from) {
+        "hoglin" => !hoglins_are_more(m.brain),
+        "zombified_piglin" | "zoglin" => recall(m.brain, "nearest_visible_zombified").entity != from,
+        _ => false,
+    }
+}
+
+priv fn may_hunt(host: WorldHost, i: u64) -> bool { mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[i]) == "piglin" && !has_tag(host, i, "CannotHunt") }
+
+/// Does something with the brain of another mob of the host's.
+priv fn other_brain(mut host: WorldHost, i: u64) -> MobBrain {
+    wake_mind(mut host, i)
+    std.mem.replace(mut host.mech.minds[i].brain, MobBrain {})
+}
+
+priv fn put_brain(mut host: WorldHost, i: u64, move b: MobBrain) {
+    host.mech.minds[i].brain = move b
+    write_mind(mut host, i)
+}
+
+/// For half a minute and more it hunts no hoglin again.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.dontKillAnyMoreHoglinsForAWhile
+priv fn hunts_no_more(mut dice: JavaRandom, mut b: MobBrain) { keep_in_mind(mut b, "hunted_recently", Recollection { value: 1i64 }, roll_within(mut dice, 600, 2400).to_i64()) }
+
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.setAngerTarget
+priv fn grows_angry(slots: [SessionSlot], mut host: WorldHost, i: u64, mut b: MobBrain, at: i32) {
+    if !can_target(slots, host, i, b, at, true, false) { return }
+    forgets(mut b, "cant_reach_walk_target_since")
+    keep_in_mind(mut b, "angry_at", Recollection { entity: at, who: who_it_is(slots, host, at) }, 600i64)
+    let kind: str = brain_species(host, at)
+    if kind == "hoglin" && may_hunt(host, i) { hunts_no_more(mut host.dice, mut b) }
+    if kind == "player" && host.rules.is_on("universalAnger") { keep_in_mind(mut b, "universal_anger", Recollection { value: 1i64 }, 600i64) }
+}
+
+priv fn who_it_is(slots: [SessionSlot], host: WorldHost, id: i32) -> [i32; 4] {
+    let .Some(si) = slot_at(slots, id) else { return who_is(host, id) }
+    let words = uuid_ints(slots[si].conn.uuid.view_of())
+    if words.len() == 4u64 { [words[0u64], words[1u64], words[2u64], words[3u64]] } else { [0; 4] }
+}
+
+/// The grown ones near are told whom to be angry at, and are, unless they are after somebody nearer.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.broadcastAngerTarget
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.setAngerTargetIfCloserThanCurrent
+priv fn spreads_anger(slots: [SessionSlot], mut host: WorldHost, near: [i32], at: i32) {
+    let game: bool = brain_species(host, at) == "hoglin"
+    for id in near {
+        let .Some(i) = host.mobs.find_index_by_id(id) else { continue }
+        if game && !(may_hunt(host, i) && host.mobs.find_index_by_id(at) is .Some(hi) && host.mobs.mobs.view_of().age[hi] >= 0 && !has_tag(host, hi, "CannotBeHunted")) { continue }
+        let b = other_brain(mut host, i)
+        let had: i32 = known_foe(slots, host, b)
+        let nearer: i32 = nearer_of(slots, host, i, had, at)
+        if had == 0 || had != nearer { grows_angry(slots, mut host, i, mut b, nearer) }
+        put_brain(mut host, i, move b)
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/BehaviorUtils.getNearestTarget
+priv fn nearer_of(slots: [SessionSlot], host: WorldHost, i: u64, had: i32, other: i32) -> i32 {
+    if had == 0 { return other }
+    let .Some(a) = away_from(slots, host, i, had) else { return other }
+    let .Some(b) = away_from(slots, host, i, other) else { return had }
+    if a < b { had } else { other }
+}
+
+/// It runs from somebody, angry at nobody, for some seconds.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.setAvoidTargetAndDontHuntForAWhile
+priv fn runs_from(mut dice: JavaRandom, mut b: MobBrain, from: i32) {
+    for key in ["angry_at", "attack_target", "walk_target"] { forgets(mut b, key) }
+    keep_in_mind(mut b, "avoid_target", Recollection { entity: from }, roll_within(mut dice, 100, 400).to_i64())
+    hunts_no_more(mut dice, mut b)
+}
+
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.broadcastRetreat
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.retreatFromNearestTarget
+priv fn spreads_retreat(slots: [SessionSlot], mut host: WorldHost, seen: [i32], from: i32) {
+    for id in seen {
+        let .Some(i) = host.mobs.find_index_by_id(id) else { continue }
+        if brain_species(host, id) != "piglin" { continue }
+        let b = other_brain(mut host, i)
+        let whom: i32 = nearer_of(slots, host, i, recall(b, "avoid_target").entity, from)
+        whom = nearer_of(slots, host, i, recall(b, "attack_target").entity, whom)
+        runs_from(mut host.dice, mut b, whom)
+        put_brain(mut host, i, move b)
+    }
+}
+
+/// What a blow by somebody makes of it: it lets go of its gold and turns on them, or runs.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.wasHurtBy
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinBruteAi.wasHurtBy
+priv fn piglin_was_hurt(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64, by: i32) {
+    let other: str = brain_species(host, by)
+    let brute: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[i]) == "piglin_brute"
+    if other == "piglin" || brute && other == "piglin_brute" { return }
+    let b = other_brain(mut host, i)
+    if !brute {
+        if !mob_gear_in(mob_tags(host, i), 1u64).is_empty() { stops_admiring(mut slots, mut host, i, b, false) }
+        for key in ["celebrate_location", "dancing", "admiring_item"] { forgets(mut b, key) }
+        if other == "player" { keep_in_mind(mut b, "admiring_disabled", Recollection { value: 1i64 }, 400i64) }
+        if b.known.contains("avoid_target") && brain_species(host, recall(b, "avoid_target").entity) != other { forgets(mut b, "avoid_target") }
+        if host.mobs.mobs.view_of().age[i] < 0 {
+            keep_in_mind(mut b, "avoid_target", Recollection { entity: by }, 100i64)
+            let tell: bool = can_target(slots.view_of(), host, i, b, by, true, false)
+            let near: Vec<i32> = b.kin_near.clone()
+            put_brain(mut host, i, move b)
+            if tell { spreads_anger(slots.view_of(), mut host, near.view_of(), by) }
+            return
+        }
+        if other == "hoglin" && hoglins_are_more(b) {
+            runs_from(mut host.dice, mut b, by)
+            let seen: Vec<i32> = b.kin_seen.clone()
+            put_brain(mut host, i, move b)
+            spreads_retreat(slots.view_of(), mut host, seen.view_of(), by)
+            return
+        }
+    }
+    strikes_back(slots.view_of(), mut host, i, move b, by)
+}
+
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.maybeRetaliate
+priv fn strikes_back(slots: [SessionSlot], mut host: WorldHost, i: u64, move b: MobBrain, by: i32) {
+    let foe: i32 = recall(b, "attack_target").entity
+    let farther: bool = foe != 0 && away_from(slots, host, i, foe) is .Some(a) && away_from(slots, host, i, by) is .Some(c) && c > a + 16.0
+    if b.active.contains("avoid") || farther || !can_target(slots, host, i, b, by, true, false) {
+        put_brain(mut host, i, move b)
+        return
+    }
+    let near: Vec<i32> = b.kin_near.clone()
+    if brain_species(host, by) == "player" && host.rules.is_on("universalAnger") {
+        let player: i32 = recall(b, "nearest_visible_targetable_player").entity
+        grows_angry(slots, mut host, i, mut b, if player != 0 { player } else { by })
+        put_brain(mut host, i, move b)
+        // @derived net/minecraft/world/entity/monster/piglin/PiglinAi.broadcastUniversalAnger
+        for id in near.view_of() {
+            let .Some(o) = host.mobs.find_index_by_id(id) else { continue }
+            let they = other_brain(mut host, o)
+            let whom: i32 = recall(they, "nearest_visible_targetable_player").entity
+            if whom != 0 { grows_angry(slots, mut host, o, mut they, whom) }
+            put_brain(mut host, o, move they)
+        }
+        return
+    }
+    grows_angry(slots, mut host, i, mut b, by)
+    put_brain(mut host, i, move b)
+    spreads_anger(slots, mut host, near.view_of(), by)
+}
+
+/// What only piglins do in one go, by where in their brain it stands.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi
+priv fn piglin_triggers(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) -> Option<bool> {
+    let young: bool = host.mobs.mobs.view_of().age[mi] < 0
+    match n.action {
+        // A look at a player who shows gold; the others look at anybody.
+        // @derived net/minecraft/world/entity/monster/piglin/PiglinAi.isPlayerHoldingLovedItem
+        "SetEntityLookTarget" => {
+            if n.place.contains("/") { return .None }
+            for id in m.brain.near.clone() {
+                let .Some(si) = slot_at(slots.view_of(), id) else { continue }
+                if !is_piglin_loved(held_stack(slots[si].conn)) && !is_piglin_loved(slots[si].conn.offhand) { continue }
+                if away_from(slots.view_of(), host, mi, id) is .Some(away) && away <= behavior_arg(n, 0u64) && mob_vehicle(host, id) != m.id && sees(slots.view_of(), host, mi, mut m.brain, id) {
+                    keep_in_mind(mut m.brain, "look_target", one_kept(slots.view_of(), host, id, true))
+                    return .Some(true)
+                }
+            }
+            .Some(false)
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/CopyMemoryWithExpiry.create
+        "CopyMemoryWithExpiry" => {
+            let (from, to): (str, str) = match n.place {
+                "core 3" => ("nearest_visible_nemesis", "avoid_target"),
+                "core 4" => ("nearest_visible_zombified", "avoid_target"),
+                _ => ("nearest_visible_baby_hoglin", "ride_target"),
+            }
+            let may: bool = match n.place {
+                "core 3" => young,
+                "core 4" => near_zombified(slots.view_of(), host, mi, m.brain),
+                // @derived net/minecraft/world/entity/monster/piglin/PiglinAi.babySometimesRideBabyHoglin
+                _ => young && wait_is_over(mut host.dice, mut n.delay, 200, 800),
+            }
+            if !may { return .Some(false) }
+            let (low, high): (i32, i32) = match n.place { "core 3" | "core 4" => (100, 140), _ => (200, 600) }
+            keep_in_mind(mut m.brain, to, Recollection { entity: recall(m.brain, from).entity }, roll_within(mut host.dice, low, high).to_i64())
+            .Some(true)
+        },
+        "StopHoldingItemIfNoLongerAdmiring" => {
+            let held = read_slot(mob_gear_in(mob_tags(host, mi), 1u64), mut host.books)
+            if held.is_empty() || item_name_1211(held.item_id) == "shield" { return .Some(false) }
+            stops_admiring(mut slots, mut host, mi, m.brain, true)
+            .Some(true)
+        },
+        // @derived net/minecraft/world/entity/monster/piglin/StartAdmiringItemIfSeen.create
+        "StartAdmiringItemIfSeen" => {
+            let item: i32 = recall(m.brain, "nearest_visible_wanted_item").entity
+            for d in host.drops.items.view_of() {
+                if d.entity_id == item && is_piglin_loved(dropped_stack(d)) {
+                    keep_in_mind(mut m.brain, "admiring_item", Recollection { value: 1i64 }, behavior_arg(n, 0u64).to_i64())
+                    return .Some(true)
+                }
+            }
+            .Some(false)
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/StartCelebratingIfTargetDead.create
+        "StartCelebratingIfTargetDead" => {
+            let foe: i32 = recall(m.brain, "attack_target").entity
+            let .Some((at, kind)) = fallen_at(slots.view_of(), host, foe) else { return .Some(false) }
+            let long: i64 = behavior_arg(n, 0u64).to_i64()
+            // @derived net/minecraft/world/entity/monster/piglin/PiglinAi.wantsToDance
+            if kind == "hoglin" && next_float(mut JavaRandom.from_long(host.world_age)) < 0.1f32 { keep_in_mind(mut m.brain, "dancing", Recollection { value: 1i64 }, long) }
+            keep_in_mind(mut m.brain, "celebrate_location", place_kept(falling_place(at[0u64], at[1u64], at[2u64])), long)
+            if kind != "player" || host.rules.is_on("forgiveDeadPlayers") {
+                forgets(mut m.brain, "attack_target")
+                forgets(mut m.brain, "angry_at")
+            }
+            .Some(true)
+        },
+        // @derived net/minecraft/world/entity/monster/piglin/RememberIfHoglinWasKilled.create
+        "RememberIfHoglinWasKilled" => {
+            if fallen_at(slots.view_of(), host, recall(m.brain, "attack_target").entity) is .Some((_, kind)) && kind == "hoglin" { hunts_no_more(mut host.dice, mut m.brain) }
+            .Some(true)
+        },
+        "Mount" => .Some(gets_on(slots.view_of(), mut host, mi, mut m, n)),
+        "DismountOrSkipMounting" => .Some(gets_off(mut slots, mut host, mi, mut m, n)),
+        "BehaviorBuilder" => match n.place {
+            "fight 11" => .Some(backs_up(slots.view_of(), mut host, mi, mut m, n)),
+            "idle 12" => .Some(starts_hunt(slots.view_of(), mut host, mi, mut m)),
+            "celebrate 13" => .Some(!m.brain.known.contains("dancing") && goes_to_spot(mut host, mi, mut m, "celebrate_location", 2, 1.0)),
+            "celebrate 14" => .Some(m.brain.known.contains("dancing") && goes_to_spot(mut host, mi, mut m, "celebrate_location", 4, 0.6000000238418579)),
+            "ride 12" => .Some(looks_from_its_seat(slots.view_of(), mut host, mi, mut m, mut n)),
+            // @derived net/minecraft/world/entity/monster/piglin/PiglinAi.doesntSeeAnyPlayerHoldingLovedItem
+            _ => if !m.brain.known.contains("walk_target") && m.brain.known.contains("look_target") && !m.brain.known.contains("nearest_player_holding_wanted_item") {
+                remember_walk(mut m.brain, recall(m.brain, "look_target"), behavior_arg(n, 0u64), behavior_arg(n, 1u64).to_i32())
+                .Some(true)
+            } else { .Some(false) },
+        },
+        _ => .None,
+    }
+}
+
+/// Where one lies who is dead or dying, and what it was.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.isDeadOrDying
+priv fn fallen_at(slots: [SessionSlot], host: WorldHost, id: i32) -> Option<([f64; 3], str)> {
+    for slot in slots { if slot.active && slot.conn.entity_id == id && (slot.conn.is_dead || slot.conn.health <= 0.0f32) { return .Some(([slot.conn.x, slot.conn.y, slot.conn.z], "player")) } }
+    let .Some(i) = host.mobs.find_index_by_id(id) else { return .None }
+    if host.mobs.mobs.view_of().alive[i] == mc_tick.MOB_LIVING { return .None }
+    .Some((brain_feet(host, i), brain_species(host, id)))
+}
+
+/// One who shoots steps back from who comes too near.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/BackUpIfTooClose.create
+priv fn backs_up(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) -> bool {
+    if !shoots_with(mut host, mi) || m.brain.known.contains("walk_target") || !m.brain.known.contains("attack_target") { return false }
+    let foe: i32 = recall(m.brain, "attack_target").entity
+    let near: f64 = behavior_arg(n, 0u64)
+    let .Some(away) = away_from(slots, host, mi, foe) else { return false }
+    if away >= near * near || !in_view(slots, host, mi, mut m.brain, foe) { return false }
+    keep_in_mind(mut m.brain, "look_target", one_kept(slots, host, foe, true))
+    // @derived net/minecraft/world/entity/ai/control/MoveControl.strafe
+    m.walk.op = MOVE_STRAFE
+    m.walk.strafe = [0.0f32 - behavior_arg(n, 1u64).to_f32(), 0.0f32]
+    m.walk.pace = 0.25
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.yaw[mi] = m.head
+    true
+}
+
+/// Grown, it goes for a hoglin it sees, and takes the others along.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/StartHuntingHoglin.create
+priv fn starts_hunt(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) -> bool {
+    if !may_hunt(host, mi) || host.mobs.mobs.view_of().age[mi] < 0 || !m.brain.known.contains("nearest_visible_huntable_hoglin") || m.brain.known.contains("angry_at") || m.brain.known.contains("hunted_recently") { return false }
+    // Java asks only whether it knows of others, not what came of asking them.
+    if m.brain.known.contains("nearest_visible_adult_piglins") { return false }
+    let game: i32 = recall(m.brain, "nearest_visible_huntable_hoglin").entity
+    grows_angry(slots, mut host, mi, mut m.brain, game)
+    hunts_no_more(mut host.dice, mut m.brain)
+    let near: Vec<i32> = m.brain.kin_near.clone()
+    spreads_anger(slots, mut host, near.view_of(), game)
+    true
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/GoToTargetLocation.create
+priv fn goes_to_spot(mut host: WorldHost, mi: u64, mut m: Mind, key: str, near: i32, pace: f64) -> bool {
+    if !m.brain.known.contains(key) || m.brain.known.contains("attack_target") || m.brain.known.contains("walk_target") { return false }
+    let at = recall(m.brain, key).at
+    let to = falling_place(at[0u64], at[1u64], at[2u64])
+    if far_squared(to, feet_of(host, mi)) >= (near * near).to_i64() {
+        to.x += java_next_int(mut host.dice, 3) - 1
+        to.z += java_next_int(mut host.dice, 3) - 1
+        keep_in_mind(mut m.brain, "look_target", place_kept(to))
+        remember_walk(mut m.brain, place_kept(to), pace, near)
+    }
+    true
+}
+
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.initRideHoglinActivity
+/// @derived net/minecraft/world/entity/ai/behavior/TriggerGate.triggerOneShuffled
+priv fn looks_from_its_seat(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) -> bool {
+    if mob_vehicle(host, m.id) == 0 { return false }
+    if n.picks.is_empty() { n.picks = [0i32, 1, 2, 3] }
+    shuffle_picks(mut n, [1, 1, 1, 1])
+    for pick in n.picks.view_of() {
+        if pick == 3 { break }
+        if m.brain.known.contains("look_target") { continue }
+        let whom: Sought = if pick == 0 { Sought.Kind { kind: "player" } } else if pick == 1 { Sought.Kind { kind: "piglin" } } else { Sought.Anybody }
+        let id: i32 = nearest_seen(slots, host, mi, mut m, whom, 64.0, true)
+        if id == 0 { continue }
+        keep_in_mind(mut m.brain, "look_target", one_kept(slots, host, id, true))
+        break
+    }
+    true
+}
+
+/// As `shuffle_behaviors`, for what is chosen among without being behaviours of their own.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/ShufflingList.shuffle
+priv fn shuffle_picks(mut n: Behavior, weights: [i32]) {
+    let keys: Vec<f64> = []
+    for i in 0u64..n.picks.len() {
+        let pick: i32 = n.picks[i]
+        let key: f64 = 0.0 - std.f64.pow(next_float(mut n.random).to_f64(), (1.0f32 / weights[pick.to_u64()].to_f32()).to_f64())
+        keys.push(key)
+        let at: u64 = i
+        while at > 0u64 && keys[at - 1u64] > key {
+            keys[at] = keys[at - 1u64]
+            n.picks[at] = n.picks[at - 1u64]
+            at -= 1u64
+        }
+        keys[at] = key
+        n.picks[at] = pick
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/Mount.create
+/// @derived net/minecraft/world/entity/monster/piglin/Piglin.startRiding
+priv fn gets_on(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) -> bool {
+    if mob_vehicle(host, m.id) != 0 { return false }
+    let mount: i32 = recall(m.brain, "ride_target").entity
+    if away_from(slots, host, mi, mount) is .Some(away) && away < 1.0 {
+        // A young one gets on top of those who sit there already.
+        let top: i32 = mount
+        if host.mobs.mobs.view_of().age[mi] < 0 && brain_species(host, mount) == "hoglin" {
+            for _ in 0i32..2i32 { for (rider, under) in host.mech.riders.view_of() { if under == top { top = rider; break } } }
+        }
+        host.mech.riders.push((m.id, top))
+    } else {
+        keep_in_mind(mut m.brain, "look_target", one_kept(slots, host, mount, true))
+        remember_walk(mut m.brain, one_kept(slots, host, mount, false), behavior_arg(n, 0u64), 1)
+    }
+    true
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/DismountOrSkipMounting.create
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.wantsToStopRiding
+priv fn gets_off(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) -> bool {
+    let under: i32 = mob_vehicle(host, m.id)
+    let mount: i32 = if under != 0 { under } else { recall(m.brain, "ride_target").entity }
+    if under == 0 && !m.brain.known.contains("ride_target") { return false }
+    let near: f64 = behavior_arg(n, 0u64)
+    let fit: bool = away_from(slots.view_of(), host, mi, mount) is .Some(away) && away < near * near
+    if fit && host.mobs.find_index_by_id(mount) is .Some(i) {
+        let hurt: bool = m.brain.known.contains("hurt_by") || i < host.mech.minds.len() && host.mech.minds[i].brain.known.contains("hurt_by")
+        if host.mobs.mobs.view_of().age[i] < 0 && !hurt && !(brain_species(host, mount) == "piglin" && mob_vehicle(host, mount) == 0) { return false }
+    } else if fit { return false }
+    if under != 0 { mob_gets_off(mut slots, mut host, m.id) }
+    forgets(mut m.brain, "ride_target")
+    true
+}
+
+/// @derived net/minecraft/world/entity/Entity.stopRiding
+priv fn mob_gets_off(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32) {
+    let under: i32 = mob_vehicle(host, id)
+    let kept: Vec<(i32, i32)> = []
+    for (rider, of) in host.mech.riders.view_of() { if rider != id { kept.push((rider, of)) } }
+    host.mech.riders = kept
+    host.entities_dirty = true
+    if host.mobs.find_index_by_id(under) is .Some(vi) && host.mobs.find_index_by_id(id) is .Some(mi) {
+        let spot = dismount_spot(host, vi, mi)
+        set_rider_at(mut host, mi, spot, true)
+        show_passengers(mut slots, host, vi)
+    }
+}
+
+/// What it held to look at it puts away, or pays for, or throws down.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.stopHoldingOffHandItem
+priv fn stops_admiring(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, b: MobBrain, pays: bool) {
+    let tags = mob_tags(host, mi)
+    let held = read_slot(mob_gear_in(tags, 1u64), mut host.books)
+    set_gear(mut tags, 1u64, anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() })
+    if tags.find_index("HandItems") is .Some(at) { set_mob_tag(mut host, mi, "HandItems", tags.entries[at].tag.clone()) }
+    retell(mut slots, mut host, mi)
+    let gold: bool = item_name_1211(held.item_id) == "gold_ingot"
+    let young: bool = host.mobs.mobs.view_of().age[mi] < 0
+    let who: i32 = recall(b, "nearest_visible_player").entity
+    if !young && gold {
+        if !pays || host.loot.files.is_empty() { return }
+        // @derived net/minecraft/world/entity/monster/piglin/PiglinAi.getBarterResponseItems
+        let table: str = table_of_any(host.loot, "gameplay/piglin_bartering")
+        let ctx = LootContext { rng: host.chance }
+        let out = host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx)
+        host.chance = ctx.rng
+        if !out.is_empty() { piglin_throws(mut slots, mut host, mi, out.view_of(), who) }
+        return
+    }
+    if mob_equips(mut slots, mut host, mi, held) > 0 { return }
+    if !young {
+        piglin_keeps(mut slots, mut host, mi, held)
+        return
+    }
+    let other = read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books)
+    if is_piglin_loved(other) { piglin_keeps(mut slots, mut host, mi, other) } else { piglin_throws(mut slots, mut host, mi, [other], who) }
+    mob_wears(mut slots, mut host, mi, 0u64, held)
+}
+
+/// Puts something among its things, and throws about what does not fit: its arm goes even where nothing is left.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.putInInventory
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.throwItemsTowardRandomPos
+priv fn piglin_keeps(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, st: ItemStack) {
+    let left = piglin_stows(mut host, mi, st)
+    piglin_throws(mut slots, mut host, mi, [left], 0)
+}
+
+/// Puts something among its things; what does not fit comes back.
+///
+/// @derived net/minecraft/world/entity/npc/InventoryCarrier
+/// @derived net/minecraft/world/SimpleContainer.addItem
+priv fn piglin_stows(mut host: WorldHost, mi: u64, st: ItemStack) -> ItemStack {
+    let all = read_stacks(mob_tags(host, mi), "Inventory", mut host.books)
+    let left = st
+    while all.len() < 8u64 { all.push(ItemStack.empty()) }
+    for i in 0u64..8u64 {
+        if all[i].is_empty() || all[i].item_id != left.item_id || all[i].data != left.data { continue }
+        let add: i32 = std.num.min(left.count, left.limit() - all[i].count)
+        if add > 0 { all[i].count += add; left.count -= add }
+        if left.count <= 0 { break }
+    }
+    if left.count > 0 { for i in 0u64..8u64 { if all[i].is_empty() { all[i] = left; left.count = 0; break } } }
+    store_carried(mut host, mi, all.view_of())
+    if left.count <= 0 { ItemStack.empty() } else { left }
+}
+
+/// Throws things to who watches, or somewhere near.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.throwItems
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.throwItemsTowardPos
+priv fn piglin_throws(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, all: [ItemStack], whom: i32) {
+    let to: [f64; 3] = brain_feet(host, mi)
+    if whom != 0 && sighted_again(slots.view_of(), host, whom) is .Some(s) { to = [s.x, s.y, s.z] }
+    else if walker_of(mut host, mi) is .Some(who) {
+        let dice = mob_dice(host, mi)
+        if random_place(mut host, mut dice, mi, who, 4, 2, true) is .Some(near) { to = near }
+        keep_dice(mut host, mi, dice)
+    }
+    off_hand_swings(mut slots, host, mi)
+    for st in all { if !st.is_empty() { throw_to(mut slots, mut host, mi, st, [to[0u64], to[1u64] + 1.0, to[2u64]], 0.3f32) } }
+}
+
+/// What its activity is now: told by a cry when it is another, and by what clients see of it.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.updateActivity
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinBruteAi.updateActivity
+priv fn piglin_settles(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
+    let brute: bool = m.brain.kind == "piglin_brute"
+    let was: str = own_activity(m.brain)
+    choose_activity(mut host, mi, mut m.brain)
+    let now: str = own_activity(m.brain)
+    if was != now {
+        if !brute { mob_says(mut slots, mut host, mi, piglin_cry(slots.view_of(), host, mi, m.brain, now)) }
+        else if now == "fight" { mob_says(mut slots, mut host, mi, "entity.piglin_brute.angry") }
+    }
+    mob_bristles(mut slots, mut host, mi, m.brain.known.contains("attack_target"))
+    if brute {
+        // @derived net/minecraft/world/entity/monster/piglin/PiglinBruteAi.maybePlayActivitySound
+        if next_float(mut host.dice).to_f64() < 0.0125 && now == "fight" { mob_says(mut slots, mut host, mi, "entity.piglin_brute.angry") }
+        return
+    }
+    if !m.brain.known.contains("ride_target") && host.mobs.mobs.view_of().age[mi] < 0 {
+        let under: i32 = mob_vehicle(host, m.id)
+        let kind: str = brain_species(host, under)
+        if under != 0 && (kind == "piglin" || kind == "hoglin") && host.mobs.find_index_by_id(under) is .Some(i) && host.mobs.mobs.view_of().age[i] < 0 { mob_gets_off(mut slots, mut host, m.id) }
+    }
+    if !m.brain.known.contains("celebrate_location") { forgets(mut m.brain, "dancing") }
+    let dances: bool = m.brain.known.contains("dancing")
+    if dances != m.dances {
+        m.dances = dances
+        show_animal(mut slots, host, mi, 19u8, 8, if dances { 1u8 } else { 0u8 })
+    }
+}
+
+/// The activity besides the core one.
+///
+/// @derived net/minecraft/world/entity/ai/Brain.getActiveNonCoreActivity
+priv fn own_activity(b: MobBrain) -> str {
+    for a in b.active.view_of() { if a != "core" { return a.clone() } }
+    ""
+}
+
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.getSoundForActivity
+priv fn piglin_cry(slots: [SessionSlot], host: WorldHost, mi: u64, b: MobBrain, now: str) -> str {
+    if now == "fight" { return "entity.piglin.angry" }
+    if !has_tag(host, mi, "IsImmuneToZombification") { return "entity.piglin.retreat" }
+    if now == "avoid" && away_from(slots, host, mi, recall(b, "avoid_target").entity) is .Some(away) && away < 144.0 { return "entity.piglin.retreat" }
+    if now == "admire_item" { return "entity.piglin.admiring_item" }
+    if now == "celebrate" { return "entity.piglin.celebrate" }
+    if b.known.contains("nearest_player_holding_wanted_item") { return "entity.piglin.jealous" }
+    if b.known.contains("nearest_repellent") { "entity.piglin.retreat" } else { "entity.piglin.ambient" }
+}
+
+/// Whether it is up in arms is told to who watches.
+///
+/// @derived net/minecraft/world/entity/Mob.setAggressive
+priv fn mob_bristles(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, up: bool) {
+    let was: bool = host.mobs.mobs.view_of().aggressive[mi] != 0u8
+    if was == up { return }
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.aggressive[mi] = if up { 1u8 } else { 0u8 }
+    let id: i32 = mv.id[mi]
+    show_aggressive(mut slots, host, mi, id, up)
+}
+
+/// Whether it may go on shooting, or begin to.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/CrossbowAttack.checkExtraStartConditions
+priv fn may_shoot_crossbow(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) -> bool {
+    let foe: i32 = recall(m.brain, "attack_target").entity
+    shoots_with(mut host, mi) && in_view(slots, host, mi, mut m.brain, foe) && within_attack(slots, mut host, mi, foe, 0.0)
+}
+
+/// Winds the crossbow, waits a second or two with it wound, and shoots.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/CrossbowAttack.tick
+/// @derived net/minecraft/world/entity/ai/behavior/CrossbowAttack.crossbowAttack
+priv fn works_crossbow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    let foe: i32 = recall(m.brain, "attack_target").entity
+    keep_in_mind(mut m.brain, "look_target", one_kept(slots.view_of(), host, foe, true))
+    if n.count == 0 {
+        m.winds = 1
+        n.count = 1
+        show_using(mut slots, mut host, mi, true)
+        show_animal(mut slots, host, mi, 18u8, 8, 1u8)
+    } else if n.count == 1 {
+        if m.winds == 0 { n.count = 0 }
+        // @derived net/minecraft/world/item/CrossbowItem.getChargeDuration
+        if m.winds > winding_ticks(mut host, bow_held(mut host, mi)) {
+            winds_up(mut slots, mut host, mi)
+            m.winds = 0
+            show_using(mut slots, mut host, mi, false)
+            n.count = 2
+            let dice = mob_dice(host, mi)
+            n.delay = 20 + java_next_int(mut dice, 20)
+            keep_dice(mut host, mi, dice)
+            show_animal(mut slots, host, mi, 18u8, 8, 0u8)
+        }
+    } else if n.count == 2 {
+        n.delay -= 1
+        if n.delay == 0 { n.count = 3 }
+    } else {
+        lend_mind(mut host, mi, mut m)
+        mob_ranged_attack(mut slots, mut host, mi, foe, 1.0f32)
+        take_mind(mut host, mi, mut m)
+        n.count = 0
+    }
+}
+
+/// What it holds in its main hand.
+priv fn bow_held(mut host: WorldHost, mi: u64) -> ItemStack { read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books) }
+
+/// That it uses what it holds, or no longer does, is told to who watches.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.setLivingEntityFlag
+priv fn show_using(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, on: bool) { show_animal(mut slots, host, mi, 8u8, 0, if on { 1u8 } else { 0u8 }) }
+
+/// @derived net/minecraft/world/entity/LivingEntity.swing
+priv fn off_hand_swings(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut out, host.mobs.mobs.view_of().id[mi])
+    out.push_byte(3u8)
+    send_to_mob_watchers(mut slots, mi, S2C_ANIMATE, out.view_of())
+}
+
+/// A crossbow being wound creaks as it starts and half way; one put away is wound no more.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.updatingUsingItem
+/// @derived net/minecraft/world/item/CrossbowItem.onUseTick
+priv fn winds_on(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
+    if m.winds == 0 { return }
+    let bow = bow_held(mut host, mi)
+    if !is_crossbow(bow) {
+        m.winds = 0
+        show_using(mut slots, mut host, mi, false)
+        return
+    }
+    let whole: i32 = winding_ticks(mut host, bow)
+    let drawn: i32 = m.winds - 1
+    let named: str = enchanted_pick(host.loot, bow, "crossbow_charging_sounds") ?? "item.crossbow.loading_start,item.crossbow.loading_middle,item.crossbow.loading_end"
+    for (at, which) in [((whole + 4) / 5, 0u64), ((whole + 1) / 2, 1u64)] {
+        let heard: str = named.split(",")[which]
+        if drawn == at && heard != "none" { brain_sound_on(mut slots, host, mi, heard, SOURCE_PLAYERS, 0.5f32, 1.0f32) }
+    }
+    m.winds += 1
+}
+
+/// A crossbow wound all the way has an arrow in it, or as many as it takes.
+///
+/// @derived net/minecraft/world/item/CrossbowItem.releaseUsing
+/// @derived net/minecraft/world/item/CrossbowItem.tryLoadProjectiles
+/// @derived net/minecraft/world/entity/monster/Monster.getProjectile
+priv fn winds_up(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let bow = bow_held(mut host, mi)
+    if bow.data.loaded > 0 { return }
+    let bolts: i32 = std.num.max(weapon_gives(mut host, bow, "projectile_count", 1.0f32).to_i32(), 0)
+    if bolts == 0 { return }
+    let shots: Vec<ItemStack> = []
+    for _ in 0i32..bolts { shots.push(ItemStack { item_id: ITEM_ARROW, count: 1 }) }
+    host.books.load_shots(mut bow.data, move shots)
+    let tags = mob_tags(host, mi)
+    set_gear(mut tags, 0u64, stack_tag(bow, host.books))
+    if tags.find_index("HandItems") is .Some(at) { set_mob_tag(mut host, mi, "HandItems", tags.entries[at].tag.clone()) }
+    retell(mut slots, mut host, mi)
+    let named: str = enchanted_pick(host.loot, bow, "crossbow_charging_sounds") ?? "none,none,item.crossbow.loading_end"
+    let heard: str = named.split(",")[2u64]
+    if heard != "none" {
+        let pitch: f32 = 1.0f32 / (next_float(mut host.dice) * 0.5f32 + 1.0f32) + 0.2f32
+        brain_sound(mut slots, host, mi, heard, 1.0f32, pitch)
+    }
+}

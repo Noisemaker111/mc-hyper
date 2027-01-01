@@ -81,8 +81,6 @@ pub struct Mind {
     pub drinking_for: i32 = 0
     pub visited: Vec<mc_world.BlockPos> = []
     pub celebrate_voice: bool = false
-    pub fight_voice: bool = false
-    pub piglin_voice: bool = false
     pub took_banner: i32 = 0
     pub swim_jump: bool = false
     pub cat_lying: bool = false
@@ -93,6 +91,8 @@ pub struct Mind {
     pub guardian_moving: bool = false
     pub guardian_target: i32 = 0
     pub tongue_target: i32 = 0
+    /// Where its head was turned as the tick began.
+    pub head_was: f32 = 0.0f32
     pub playing_dead: bool = false
     pub wolf_begging: bool = false
     pub rabbit_jump_ticks: i32 = 0
@@ -132,7 +132,6 @@ pub struct Mind {
     pub height_wait: i32 = 0
     pub allowed_height: f64 = 0.5
     pub cold: bool = false
-    pub riding: bool = false
     pub creepy: bool = false
     pub crouching: bool = false
     pub changed_crouch: bool = false
@@ -164,6 +163,21 @@ pub struct Mind {
     /// @derived net/minecraft/world/entity/LivingEntity.noJumpDelay
     pub jump_wait: i32 = 0
     pub walk: Walk = Walk {}
+    /// How it holds its body (`STANCE_LONG_JUMPING` and the like), and whether nothing slows it in the air.
+    ///
+    /// @derived net/minecraft/world/entity/Pose
+    /// @derived net/minecraft/world/entity/LivingEntity.setDiscardFriction
+    pub stance: i32 = 0
+    pub glides: bool = false
+    /// A piglin dances, and for how many ticks and one it has been winding its crossbow.
+    pub dances: bool = false
+    pub winds: i32 = 0
+    /// How angry a warden is said to be, and whether it goes for good once its turn is over.
+    pub shown_anger: i32 = 0
+    pub leaves: bool = false
+    /// What a sniffer is at (`SNIFFER_DIGS` and the like), and in which tick of its life it comes up with something.
+    pub sniffs: i32 = 0
+    pub seed_at: i32 = 0
     /// What one that lives in water keeps besides, and the way a drowned has laid aside (see `drowned_changes_way`).
     pub sea: Sea = Sea {}
     pub other_way: Walk = Walk {}
@@ -1071,6 +1085,12 @@ priv fn jump(mut host: WorldHost, mut m: Mind, mi: u64) {
             }
             m.rabbit_leapt = true
         }
+        // @derived net/minecraft/world/entity/animal/sniffer/Sniffer.jumpFromGround
+        if mc_tick.mob_kind_name(mv.kind[mi]) == "sniffer" && m.walk.pace > 0.0 && mv.vx[mi] * mv.vx[mi] + mv.vz[mi] * mv.vz[mi] < 0.01 {
+            let rad: f32 = mv.yaw[mi] * 0.017453292f32
+            mv.vx[mi] -= 0.1f32.to_f64() * game_sin(rad).to_f64()
+            mv.vz[mi] += 0.1f32.to_f64() * game_cos(rad).to_f64()
+        }
     }
 }
 
@@ -1116,12 +1136,12 @@ priv fn hunt_as_aimed(slots: [SessionSlot], mut host: WorldHost, m: Mind, mi: u6
 /// One tick of every thinking mob's goals and head.
 ///
 /// @derived net/minecraft/world/entity/Mob.serverAiStep
-pub fn step_minds(slots: [SessionSlot], mut host: WorldHost) {
+pub fn step_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let stop = host.mobs.len()
-    think_mobs(slots, mut host, 0u64, stop)
+    think_mobs(mut slots, mut host, 0u64, stop)
 }
 
-priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: u64) {
+priv fn think_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64, stop: u64) {
     while host.mech.minds.len() < host.mobs.len() { host.mech.minds.push(Mind {}) }
     for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
@@ -1138,16 +1158,17 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
         if m.id != id { m = new_mind(id, kind, yaw, x, z) }
         m.eyes = mob_eyes(host, mi)
-        m.mounted = rider_id(slots, host, id) != 0
+        m.head_was = m.head
+        m.mounted = rider_id(slots.view_of(), host, id) != 0
         let fleeing = false
         for goal in m.goals.view_of() { if goal.sort == PANIC && goal.running { fleeing = true } }
-        let hunts: bool = engaged && !m.alone && !fleeing
+        let hunts: bool = engaged && !m.alone && !fleeing && !has_brain(host, mi)
         if hunts {
             // What hunts looks at whom it hunts, ahead of any glance.
             // @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.tick
             let near: f64 = -1.0
             for si in 0u64..slots.len() {
-                let .Some(s) = sighted_player(slots, si) else { continue }
+                let .Some(s) = sighted_player(slots.view_of(), si) else { continue }
                 let away: f64 = far_apart([x, y, z], [s.x, s.y, s.z])
                 if away > 1600.0 || near >= 0.0 && away >= near { continue }
                 near = away
@@ -1160,23 +1181,23 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         // LivingEntity.aiStep discards residual motion before the jump control acts.
         clamp_mob_velocity(mut host, mi)
         let early_anger: bool = m.neutral && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "enderman"
-        if early_anger { update_anger(slots, mut host, mut m, mi) }
+        if early_anger { update_anger(slots.view_of(), mut host, mut m, mi) }
         m.walk.told = .None
-        if !grazes { run_goals(slots, mut host, mut m, mi, walks || !walk_done(m.walk), hunts) }
+        if !grazes { run_goals(slots.view_of(), mut host, mut m, mi, walks || !walk_done(m.walk), hunts) }
         // @derived net/minecraft/world/entity/Mob.serverAiStep
         if hunts { walk_stop(mut m.walk) }
         if !grazes { walk_tick(host, mut m.walk, mi) }
-        if !one_behavior(m) && has_brain(host, mi) { run_brain(slots, mut host, mi, mut m) }
+        if has_brain(host, mi) { run_brain(mut slots, mut host, mi, mut m) }
         if grazes {
             m.walk.forward = 0.0f32
         } else {
-            species_controls(slots, mut host, mut m, mi)
+            species_controls(slots.view_of(), mut host, mut m, mi)
             let name = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
             if name == "slime" || name == "magma_cube" { slime_control(mut host, mi, mut m, name == "magma_cube") }
             else {
                 if name == "rabbit" { rabbit_control(mut host, mi, mut m) }
                 // @derived net/minecraft/world/entity/ai/control/JumpControl.tick
-                else if is_seafaring(name) { if sea_steer(slots, mut host, mut m, mi, name) { m.swim_jump = true } }
+                else if is_seafaring(name) { if sea_steer(slots.view_of(), mut host, mut m, mi, name) { m.swim_jump = true } }
                 else if walk_steer(mut host, mut m.walk, mi) { m.swim_jump = true }
                 // One that does not jump is soon ready to.
                 // @derived net/minecraft/world/entity/LivingEntity.aiStep
@@ -1190,7 +1211,7 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
             }
             m.swim_jump = false
         }
-        if m.neutral && !early_anger { update_anger(slots, mut host, mut m, mi) }
+        if m.neutral && !early_anger { update_anger(slots.view_of(), mut host, mut m, mi) }
         // EnderMan.setTarget updates DATA_CREEPY immediately.
         if early_anger && m.creepy != (m.target != 0) {
             m.creepy = m.target != 0
@@ -1202,7 +1223,7 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
             let mv_roams = host.mobs.mobs.view_of_mut()
             mv_roams.roams[mi] |= bit
         }
-        if hunts_by_goals(m) { hunt_as_aimed(slots, mut host, m, mi) }
+        if hunts_by_goals(m) { hunt_as_aimed(slots.view_of(), mut host, m, mi) }
         if m.jump_wait > 0 { m.jump_wait -= 1 }
         for goal in m.goals.view_of() {
             if goal.sort != FLOAT { continue }
@@ -1220,6 +1241,7 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         let pitch: f32 = if grazes || is_phantom || looks_as_it_swims(mut host, mut m, mi, mname_h) { host.mobs.mobs.view_of().pitch[mi] } else { turn_head(mut m, x, y, z, walks || hunts || !walk_done(m.walk)) }
         if mname_h == "armadillo" && pd_str(mob_tags(host, mi), "state") != "idle" { m.head = prev_head }
         host.mech.minds[mi] = m
+        write_mind(mut host, mi)
         let mv_set = host.mobs.mobs.view_of_mut()
         mv_set.pitch[mi] = pitch
     }

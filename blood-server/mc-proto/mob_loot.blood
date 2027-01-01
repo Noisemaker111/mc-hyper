@@ -1,0 +1,317 @@
+/// What mobs pick up from the ground: what they wear and fight with, and what some carry about.
+namespace mc_proto
+
+/// Those who put on and wield what they find, where they are ones who may pick things up at all.
+///
+/// @derived net/minecraft/world/entity/Mob.canPickUpLoot
+priv const LOOTERS: str = "zombie husk zombie_villager drowned zombified_piglin skeleton stray bogged wither_skeleton piglin piglin_brute"
+
+/// The one place a thing goes: what is worn where it is worn, a shield in the off hand, and all else in the main hand.
+/// Counted as `gear_place` counts them.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getEquipmentSlotForItem
+priv fn gear_slot_for(st: ItemStack) -> u64 {
+    match equipment_slot_name(st.item_id) { "offhand" => 1u64, "feet" => 2u64, "legs" => 3u64, "chest" => 4u64, "head" => 5u64, _ => 0u64 }
+}
+
+/// What a blow with it would do, of the thing itself.
+///
+/// @derived net/minecraft/world/entity/Mob.getApproximateAttackDamageWithItem
+priv fn strikes_for(host: WorldHost, mi: u64, st: ItemStack) -> f64 {
+    let changes: Vec<AttributeChange> = []
+    let others: Vec<AttributeChange> = []
+    stack_changes(mut changes, st, "mainhand")
+    let base: f64 = own_attribute(mob_tags(host, mi), ATTR_ATTACK_DAMAGE, mut others) ?? mc_world.kind_attribute(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[mi]), ATTR_ATTACK_DAMAGE) ?? 0.0
+    attribute_value(changes, ATTR_ATTACK_DAMAGE, base)
+}
+
+/// The less worn of two alike is the better; nothing else tells them apart, for every thing has components besides its wear.
+///
+/// @derived net/minecraft/world/entity/Mob.canReplaceEqualItem
+/// @derived net/minecraft/world/entity/Mob.hasAnyComponentExceptDamage
+priv fn no_worse(one: ItemStack, had: ItemStack) -> bool { one.data.damage < had.data.damage }
+
+/// Whether what lies there is better than what it has in that place.
+///
+/// @derived net/minecraft/world/entity/Mob.canReplaceCurrentItem
+/// @derived net/minecraft/world/entity/monster/piglin/Piglin.canReplaceCurrentItem
+priv fn is_better(mut host: WorldHost, mi: u64, one: ItemStack, had: ItemStack) -> bool {
+    let (new, old): (str, str) = (item_name_1211(one.item_id), if had.is_empty() { "" } else { item_name_1211(had.item_id) })
+    let binds: bool = !had.is_empty() && enchant_level(had.data, enchantment_name_to_id("binding_curse") ?? -1i32) > 0
+    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "piglin" {
+        if binds { return false }
+        let (loves, loved): (bool, bool) = (is_piglin_loved(one) || new == "crossbow", is_piglin_loved(had) || old == "crossbow")
+        if loves != loved { return loves }
+        if host.mobs.mobs.view_of().age[mi] >= 0 && new != "crossbow" && old == "crossbow" { return false }
+    }
+    if had.is_empty() { return true }
+    if new.ends_with("_sword") {
+        if !old.ends_with("_sword") { return true }
+        let (gives, gave): (f64, f64) = (strikes_for(host, mi, one), strikes_for(host, mi, had))
+        return if gives != gave { gives > gave } else { no_worse(one, had) }
+    }
+    if new == "bow" && old == "bow" || new == "crossbow" && old == "crossbow" { return no_worse(one, had) }
+    let (points, tough) = defence_given(one)
+    if points > 0 {
+        if binds { return false }
+        let (had_points, had_tough) = defence_given(had)
+        if had_points == 0 { return true }
+        return if points != had_points { points > had_points } else if tough != had_tough { tough > had_tough } else { no_worse(one, had) }
+    }
+    if digs_with(new) {
+        // @derived net/minecraft/world/item/BlockItem
+        if item_block_state(had.item_id).is_some() { return true }
+        if digs_with(old) {
+            let (gives, gave): (f64, f64) = (strikes_for(host, mi, one), strikes_for(host, mi, had))
+            return if gives != gave { gives > gave } else { no_worse(one, had) }
+        }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/item/DiggerItem
+priv fn digs_with(name: str) -> bool { name.ends_with("_pickaxe") || name.ends_with("_axe") || name.ends_with("_shovel") || name.ends_with("_hoe") }
+
+/// Puts on or takes in hand what is better than it has, and drops what it had: how many of the heap it took.
+///
+/// @derived net/minecraft/world/entity/Mob.equipItemIfPossible
+/// @derived net/minecraft/world/entity/Mob.setItemSlotAndDropWhenKilled
+priv fn mob_equips(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, st: ItemStack) -> i32 {
+    let slot: u64 = gear_slot_for(st)
+    let had = read_slot(mob_gear_in(mob_tags(host, mi), slot), mut host.books)
+    let takes: bool = is_better(mut host, mi, st, had)
+    if slot >= 2u64 && !takes {
+        slot = 0u64
+        had = read_slot(mob_gear_in(mob_tags(host, mi), slot), mut host.books)
+        takes = had.is_empty()
+    }
+    if !takes { return 0 }
+    if !had.is_empty() {
+        let chance: f32 = gear_drop_chance(mob_tags(host, mi), slot)
+        let dice = mob_dice(host, mi)
+        let drops: bool = std.num.max(next_float(mut dice) - 0.1f32, 0.0f32) < chance
+        keep_dice(mut host, mi, dice)
+        if drops { mob_lets_fall(mut slots, mut host, mi, had) }
+    }
+    let worn = st
+    if slot != 0u64 { worn.count = 1 }
+    mob_wears(mut slots, mut host, mi, slot, worn)
+    worn.count
+}
+
+/// @derived net/minecraft/world/entity/Mob.getEquipmentDropChance
+priv fn gear_drop_chance(tags: anvil.NbtCompound, slot: u64) -> f32 {
+    let (_, key, _, at) = gear_place(slot)
+    if tags.get_view(key) is .Some(.List { list }) && at < list.items.len() && list.items[at] is .Float { v } { return v }
+    GEAR_DROPS
+}
+
+/// @derived net/minecraft/world/entity/Entity.spawnAtLocation
+priv fn mob_lets_fall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, st: ItemStack) {
+    let at = brain_feet(host, mi)
+    let _ = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, at[0u64], at[1u64], at[2u64])
+    broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
+}
+
+/// What it puts on or takes up it drops for certain when it dies, and it stays in the world.
+///
+/// @derived net/minecraft/world/entity/Mob.setItemSlotAndDropWhenKilled
+/// @derived net/minecraft/world/entity/Mob.setGuaranteedDrop
+priv fn mob_wears(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, slot: u64, st: ItemStack) {
+    let tags = mob_tags(host, mi)
+    set_gear(mut tags, slot, stack_tag(st, host.books))
+    set_gear_drops(mut tags, slot, 2.0f32)
+    tags.set("PersistenceRequired", nbt_flag(true))
+    be_as_tagged(mut host, mi, move tags)
+    retell(mut slots, mut host, mi)
+}
+
+/// Whether one of these would have what lies there.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.wantsToPickup
+/// @derived net/minecraft/world/entity/npc/Villager.wantsToPickUp
+/// @derived net/minecraft/world/entity/animal/allay/Allay.wantsToPickUp
+/// @derived net/minecraft/world/entity/monster/Zombie.wantsToPickUp
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinBrute.wantsToPickUp
+priv fn wants_thing(mut host: WorldHost, mi: u64, kind: str, b: MobBrain, st: ItemStack) -> bool {
+    if st.is_empty() || !host.rules.is_on("mobGriefing") { return false }
+    let tags = mob_tags(host, mi)
+    let name: str = item_name_1211(st.item_id)
+    let has = read_stacks(tags, "Inventory", mut host.books)
+    let young: bool = host.mobs.mobs.view_of().age[mi] < 0
+    match kind {
+        "villager" => villager_wants(villager_job(mut host, mi), has.view_of(), st),
+        "allay" => {
+            let held = read_slot(mob_gear_in(tags, 0u64), mut host.books)
+            if held.is_empty() || held.item_id != st.item_id || held.data.potion != st.data.potion { return false }
+            fits_in(has.view_of(), 1u64, st)
+        },
+        "piglin" => {
+            if !has_tag(host, mi, "CanPickUpLoot") || young && name == "leather" || name == "soul_torch" || name == "soul_lantern" || name == "soul_campfire" { return false }
+            if b.known.contains("admiring_disabled") && b.known.contains("attack_target") { return false }
+            let off = read_slot(mob_gear_in(tags, 1u64), mut host.books)
+            let free: bool = !is_piglin_loved(off)
+            if name == "gold_ingot" { return free }
+            let room: bool = fits_in(has.view_of(), 8u64, st)
+            if name == "gold_nugget" { return room }
+            if name == "porkchop" || name == "cooked_porkchop" { return !b.known.contains("ate_recently") && room }
+            if is_piglin_loved(st) { return free && room }
+            let had = read_slot(mob_gear_in(tags, gear_slot_for(st)), mut host.books)
+            is_better(mut host, mi, st, had)
+        },
+        "piglin_brute" => has_tag(host, mi, "CanPickUpLoot") && name == "golden_axe",
+        _ => has_tag(host, mi, "CanPickUpLoot") && !((kind == "zombie" || kind == "husk" || kind == "zombie_villager" || kind == "drowned") && (name == "glow_ink_sac" || name == "egg" && young && mob_vehicle(host, host.mobs.mobs.view_of().id[mi]) != 0)),
+    }
+}
+
+/// @derived net/minecraft/world/SimpleContainer.canAddItem
+priv fn fits_in(has: [ItemStack], size: u64, st: ItemStack) -> bool {
+    if has.len() < size { return true }
+    for had in has { if had.is_empty() || had.item_id == st.item_id && had.data == st.data && had.count < had.limit() { return true } }
+    false
+}
+
+/// Each mob that may picks up what it would have of what lies at its feet.
+///
+/// @derived net/minecraft/world/entity/Mob.aiStep
+/// @derived net/minecraft/world/entity/animal/allay/Allay.canPickUpLoot
+pub fn mobs_loot(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64, stop: u64) {
+    if host.drops.items.is_empty() || !host.rules.is_on("mobGriefing") { return }
+    for mi in first..stop {
+        let mv = host.mobs.mobs.view_of()
+        if mi >= host.mobs.len() || mv.alive[mi] != mc_tick.MOB_LIVING { continue }
+        let kind: str = mc_tick.mob_kind_name(mv.kind[mi])
+        if kind != "villager" && kind != "allay" && !listed(LOOTERS, kind) { continue }
+        gather_items(mut slots, mut host, mi, kind)
+    }
+}
+
+priv fn gather_items(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, kind: str) {
+    let mv = host.mobs.mobs.view_of()
+    let from = brain_feet(host, mi)
+    let half: f64 = mob_width(mv.kind[mi]) * age_scale(host, mi) * 0.5 + 1.0 + 0.125
+    let high: f64 = mob_tall(host, mi)
+    let grow: f64 = if kind == "allay" { 1.0 } else { 0.0 }
+    let near: Vec<i32> = []
+    for d in host.drops.items.view_of() {
+        if d.dimension != DIM_OVERWORLD || d.pickup_delay > 0u16 || d.count <= 0 { continue }
+        if abs_f64(from[0u64] - d.x) >= half || abs_f64(from[2u64] - d.z) >= half || d.y + 0.25 <= from[1u64] - grow || d.y >= from[1u64] + high + grow { continue }
+        near.push(d.entity_id)
+    }
+    for id in near.view_of() {
+        for di in 0u64..host.drops.items.len() { if host.drops.items[di].entity_id == id { mob_collects(mut slots, mut host, mi, kind, di); break } }
+    }
+}
+
+/// It takes a thing up: how is its own.
+///
+/// @derived net/minecraft/world/entity/Mob.pickUpItem
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.pickUpItem
+/// @derived net/minecraft/world/entity/npc/InventoryCarrier.pickUpItem
+/// @derived net/minecraft/world/entity/LivingEntity.take
+priv fn mob_collects(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, kind: str, di: u64) {
+    let drop = host.drops.items[di]
+    let stack = dropped_stack(drop)
+    let brainy: bool = has_brain(host, mi)
+    if brainy { wake_mind(mut host, mi) }
+    let b = if brainy { std.mem.replace(mut host.mech.minds[mi].brain, MobBrain {}) } else { MobBrain {} }
+    let wants: bool = wants_thing(mut host, mi, kind, b, stack) && !(kind == "allay" && b.known.contains("item_pickup_cooldown_ticks"))
+    if brainy { host.mech.minds[mi].brain = b }
+    if !wants { return }
+    let took: i32 = 0
+    if kind == "piglin" {
+        brain_lets_go(mut host, mi, "walk_target")
+        walk_stop(mut host.mech.minds[mi].walk)
+        let one = stack
+        let name: str = item_name_1211(stack.item_id)
+        if name != "gold_nugget" { one.count = 1 }
+        took = one.count
+        if is_piglin_loved(one) {
+            brain_lets_go(mut host, mi, "time_trying_to_reach_admire_item")
+            piglin_admires(mut slots, mut host, mi, one)
+        } else if (name == "porkchop" || name == "cooked_porkchop") && !host.mech.minds[mi].brain.known.contains("ate_recently") {
+            brain_keeps(mut host, mi, "ate_recently", Recollection { value: 1i64 }, 200i64)
+        } else if mob_equips(mut slots, mut host, mi, one) == 0 {
+            piglin_keeps(mut slots, mut host, mi, one)
+        }
+    } else if kind == "villager" || kind == "allay" {
+        let had = read_stacks(mob_tags(host, mi), "Inventory", mut host.books)
+        let size: u64 = if kind == "villager" { 8u64 } else { 1u64 }
+        while had.len() < size { had.push(ItemStack.empty()) }
+        for filled in [true, false] {
+            for i in 0u64..size {
+                let has: bool = !had[i].is_empty()
+                if has != filled || has && (had[i].item_id != stack.item_id || had[i].data != stack.data) || took >= stack.count { continue }
+                let count: i32 = if has { had[i].count } else { 0 }
+                let add: i32 = std.num.min(stack.count - took, stack.limit() - count)
+                if add <= 0 { continue }
+                had[i] = stack
+                had[i].count = count + add
+                took += add
+            }
+        }
+        if took == 0 { return }
+        store_carried(mut host, mi, had.view_of())
+    } else {
+        took = mob_equips(mut slots, mut host, mi, stack)
+        if took == 0 { return }
+    }
+    if player_with_uuid(slots, drop.thrower) is .Some(si) {
+        did(mut slots[si].conn, Feat { trigger: "thrown_item_picked_up_by_entity", item: held_item(stack, host.books), who: [("entity", [see_mob(mut host, mi)])] })
+    }
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, drop.entity_id)
+    write_varint(mut out, host.mobs.mobs.view_of().id[mi])
+    write_varint(mut out, took)
+    send_near(mut slots, DIM_OVERWORLD, drop.x, drop.z, 64.0, S2C_TAKE_ITEM_ENTITY, out.view_of())
+    for at in 0u64..host.drops.items.len() {
+        if host.drops.items[at].entity_id != drop.entity_id { continue }
+        if took >= drop.count { remove_drop_at(mut slots, mut host, at) }
+        else {
+            host.drops.items[at].count -= took
+            host.drops.items[at].restacked = true
+        }
+        break
+    }
+    host.entities_dirty = true
+}
+
+/// It holds up what glitters, and lets fall what it held.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.holdInOffhand
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.admireGoldItem
+/// @derived net/minecraft/world/entity/monster/piglin/Piglin.holdInOffHand
+priv fn piglin_admires(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, one: ItemStack) {
+    let held = read_slot(mob_gear_in(mob_tags(host, mi), 1u64), mut host.books)
+    if !held.is_empty() { mob_lets_fall(mut slots, mut host, mi, held) }
+    if item_name_1211(one.item_id) == "gold_ingot" {
+        let tags = mob_tags(host, mi)
+        set_gear(mut tags, 1u64, stack_tag(one, host.books))
+        set_gear_drops(mut tags, 1u64, 2.0f32)
+        be_as_tagged(mut host, mi, move tags)
+        retell(mut slots, mut host, mi)
+    } else { mob_wears(mut slots, mut host, mi, 1u64, one) }
+    brain_keeps(mut host, mi, "admiring_item", Recollection { value: 1i64 }, ADMIRES_FOR)
+}
+
+/// The nearest thing within 32 blocks that it would have and can see.
+///
+/// @derived net/minecraft/world/entity/ai/sensing/NearestItemSensor.doTick
+priv fn sense_loot(mut host: WorldHost, mi: u64, mut b: MobBrain) {
+    if !b.registered.contains("nearest_visible_wanted_item") { return }
+    forgets(mut b, "nearest_visible_wanted_item")
+    let from = brain_feet(host, mi)
+    let eyes: f64 = mob_eyes(host, mi)
+    let mv = host.mobs.mobs.view_of()
+    let (half, high): (f64, f64) = (mob_width(mv.kind[mi]) * age_scale(host, mi) * 0.5 + 0.125, mob_tall(host, mi))
+    let best: f64 = 1.0e18
+    for di in 0u64..host.drops.items.len() {
+        let d = host.drops.items[di]
+        if d.dimension != DIM_OVERWORLD || d.count <= 0 || abs_f64(from[0u64] - d.x) >= 32.0 + half || abs_f64(from[2u64] - d.z) >= 32.0 + half || d.y + 0.25 <= from[1u64] - 16.0 || d.y >= from[1u64] + high + 16.0 { continue }
+        let distance: f64 = far_apart(from, [d.x, d.y, d.z])
+        if distance >= best || distance >= 1024.0 || !wants_thing(mut host, mi, b.kind, b, dropped_stack(d)) { continue }
+        if !clear_between(host, [from[0u64], from[1u64] + eyes, from[2u64]], [d.x, d.y + 0.2125, d.z]) { continue }
+        best = distance
+        keep_in_mind(mut b, "nearest_visible_wanted_item", Recollection { at: [d.x, d.y, d.z], entity: d.entity_id })
+    }
+}
