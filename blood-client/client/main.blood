@@ -1221,6 +1221,7 @@ priv fn run_interactive_window_client(
     let uses = false
     let drops = false
     let swaps = false
+    let picks = false
     let jar_bytes: Vec<u8> = []
     if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
     if assets_path != bare_jar && std.mem.take(mut sounds.book) is .Some(book) { book.lay_over(jar_bytes.view_of()); sounds.book = .Some(move book) }
@@ -1673,6 +1674,7 @@ priv fn run_interactive_window_client(
         uses = !screened && (uses || st.rmb_clicked)
         drops = !screened && (drops || st.drop_pressed)
         swaps = !screened && (swaps || st.swap_offhand)
+        picks = !screened && (picks || st.pick_pressed)
         if !ui_open {
             if gone {
                 // `DeathScreen`: only a click on Respawn, once its buttons are live, comes back.
@@ -1749,6 +1751,10 @@ priv fn run_interactive_window_client(
                 }
                 // A swing at nothing holds the key off for half a second, until it is let go.
                 if !st.lmb_held { mining.missed = 0u32 }
+                if picks && live {
+                    selected_slot = conn.pick_block(match seen.block { .Some(h) => .Some(h.state_id), .None => .None }, match seen.entity { .Some(e) => match world.entities.lookup(e.entity_id) { .Some(there) => .Some(there), .None => .None }, .None => .None }, selected_slot)
+                }
+                picks = false
                 if mining.missed > 0u32 { mining.missed -= 1u32; continue }
                 if conn.using_hand != 0u8 { continue }
                 let held_id = conn.container.hotbar_item(selected_slot)
@@ -1913,6 +1919,8 @@ priv fn run_interactive_window_client(
         let (vig_sl, vig_bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
         let vig_amb = if world.dimension == DIM_NETHER { 0.1f32 } else { 0.0f32 }
         let hud = hud_state_from_play(conn, world, cur_w, cur_h, selected_slot)
+        let (white, behind) = conn.combat.hearts.look(conn.health, hud.ticks.to_i64(), puppet.now(first_frame_ns) / 1_000_000u64 + 10_000u64)
+        hud.hearts_white = white; hud.health_behind = behind
         world.needles.show_all(mut hud.container, holder, selected_slot.to_u64())
         hud.fps = display_fps
         hud.held_name_alpha = held_name_alpha

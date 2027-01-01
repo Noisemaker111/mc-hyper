@@ -155,9 +155,14 @@ pub fn build_set_creative_slot_payload(slot: i16, item_id: i32, count: i32) -> V
 
 /// Sends Play C2S `SetCreativeModeSlot (0x32)` to set or clear a Creative mode inventory slot.
 /// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.handleCreativeModeItemAdd
-pub fn McClientConn.send_set_creative_slot(mut conn: McClientConn, slot: i16, item_id: i32, count: i32) -> bool needs { std.sys.Net } {
+pub fn McClientConn.send_set_creative_slot(mut conn: McClientConn, slot: i16, item_id: i32, count: i32, patch: u64 = 0u64) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
-    let p = build_set_creative_slot_payload(slot, item_id, count)
+    let p = if patch == 0u64 { build_set_creative_slot_payload(slot, item_id, count) } else {
+        let b = std.bytes.Bytes.with_capacity(32u64)
+        b.push_u16_be(slot.to_u16())
+        conn.slot_components.write(mut b, ContainerSlotItem { item_id, count, patch })
+        std.bytes.Bytes.into_vec(move b)
+    }
     queue_packet(mut conn.tx, C2S_SET_CREATIVE_MODE_SLOT, p.view_of(), conn.threshold, mut conn.packets_out)
     conn.flush()
 }

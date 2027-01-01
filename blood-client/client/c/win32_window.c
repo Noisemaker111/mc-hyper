@@ -15,7 +15,7 @@ typedef struct {
     uint32_t width, height, keys, hotbar_key, buttons_held, chat_len;
     int32_t mouse_dx, mouse_dy, scroll_delta, last_x, last_y;
     int closed, resized, captured, ldrag, cursor_hidden, chat_mode, menu;
-    int lmb_clicked, rmb_clicked, toggle_fly, toggle_f3, toggle_inv, escape_pressed, drop_pressed, swap_offhand;
+    int lmb_clicked, rmb_clicked, toggle_fly, toggle_f3, toggle_inv, escape_pressed, drop_pressed, swap_offhand, pick_pressed;
     uint8_t chat_queue[64];
 } WinState;
 static WinState g_win;
@@ -57,6 +57,7 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONUP: g_win.buttons_held &= ~1u; g_win.ldrag = 0; return 0;
         case WM_RBUTTONDOWN: g_win.buttons_held |= 2u; g_win.rmb_clicked = 1; return 0;
         case WM_RBUTTONUP: g_win.buttons_held &= ~2u; return 0;
+        case WM_MBUTTONDOWN: g_win.pick_pressed = 1; return 0;
         case WM_MOUSEWHEEL: { int16_t zd = (int16_t)((wp >> 16) & 0xFFFFu); g_win.scroll_delta += (zd > 0) ? 1 : (zd < 0 ? -1 : 0); return 0; }
         case WM_MOUSEMOVE: {
             int32_t mx = (int16_t)(lp & 0xFFFFu), my = (int16_t)((lp >> 16) & 0xFFFFu);
@@ -87,10 +88,10 @@ int32_t win32_window_open(const uint8_t *title, size_t title_len, uint32_t width
 int32_t win32_window_poll(uint8_t *out, size_t out_len) {
     if (!g_win.hwnd || !out || out_len < 40u) return 0;
     MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-    uint32_t flags = (g_win.closed ? 1u : 0u) | (g_win.resized ? 2u : 0u) | (g_win.captured ? 4u : 0u) | (g_win.lmb_clicked ? 8u : 0u) | (g_win.rmb_clicked ? 16u : 0u) | (g_win.toggle_fly ? 32u : 0u) | (g_win.toggle_f3 ? 64u : 0u) | (g_win.toggle_inv ? 128u : 0u) | (g_win.escape_pressed ? 256u : 0u) | (g_win.drop_pressed ? 512u : 0u) | (g_win.swap_offhand ? 1024u : 0u);
+    uint32_t flags = (g_win.closed ? 1u : 0u) | (g_win.resized ? 2u : 0u) | (g_win.captured ? 4u : 0u) | (g_win.lmb_clicked ? 8u : 0u) | (g_win.rmb_clicked ? 16u : 0u) | (g_win.toggle_fly ? 32u : 0u) | (g_win.toggle_f3 ? 64u : 0u) | (g_win.toggle_inv ? 128u : 0u) | (g_win.escape_pressed ? 256u : 0u) | (g_win.drop_pressed ? 512u : 0u) | (g_win.swap_offhand ? 1024u : 0u) | (g_win.pick_pressed ? 2048u : 0u);
     uint32_t cxy = ((uint32_t)(g_win.last_x & 0xFFFF)) | (((uint32_t)(g_win.last_y & 0xFFFF)) << 16u);
     uint32_t vals[10] = { flags, g_win.keys, g_win.width, g_win.height, (uint32_t)g_win.mouse_dx, (uint32_t)g_win.mouse_dy, (uint32_t)g_win.scroll_delta, g_win.hotbar_key, g_win.buttons_held, cxy };
-    g_win.resized = g_win.mouse_dx = g_win.mouse_dy = g_win.scroll_delta = g_win.lmb_clicked = g_win.rmb_clicked = g_win.toggle_fly = g_win.toggle_f3 = g_win.toggle_inv = g_win.escape_pressed = g_win.drop_pressed = g_win.swap_offhand = 0;
+    g_win.resized = g_win.mouse_dx = g_win.mouse_dy = g_win.scroll_delta = g_win.lmb_clicked = g_win.rmb_clicked = g_win.toggle_fly = g_win.toggle_f3 = g_win.toggle_inv = g_win.escape_pressed = g_win.drop_pressed = g_win.swap_offhand = g_win.pick_pressed = 0;
     g_win.hotbar_key = 0; memcpy(out, vals, sizeof(vals)); return g_win.closed ? 0 : 1;
 }
 int32_t win32_window_poll_chat(uint8_t *out, size_t out_len) { if (!out || !out_len || !g_win.chat_len) return 0; size_t n = g_win.chat_len < out_len ? g_win.chat_len : out_len; memcpy(out, g_win.chat_queue, n); g_win.chat_len = 0; return (int32_t)n; }

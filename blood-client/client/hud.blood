@@ -233,8 +233,19 @@ priv fn heart_sprites(style: u8, hardcore: bool) -> ((u32, u32), (u32, u32)) {
     ((x, SPRITE_HEART_MORE_Y), (x + 12u32, SPRITE_HEART_MORE_Y))
 }
 
+/// The same pair while the hearts flash.
+/// @derived net/minecraft/client/gui/Gui$HeartType.getSprite
+priv fn white_heart_sprites(style: u8, hardcore: bool) -> ((u32, u32), (u32, u32)) {
+    let kind: u32 = if style == HEART_POISONED { 1u32 } else if style == HEART_WITHERED { 2u32 } else if style == HEART_FROZEN { 3u32 } else { 0u32 }
+    let x = SPRITE_HEART_WHITE_X + (2u32 + kind * 2u32 + (if hardcore { 8u32 } else { 0u32 })) * 12u32
+    ((x, SPRITE_HEART_WHITE_Y), (x + 12u32, SPRITE_HEART_WHITE_Y))
+}
+
 /// Snapshot of live game state displayed on the 2D HUD overlay.
 pub struct HudState {
+    /// `HeartFlash.look`: whether the hearts are white in this frame, and the health that shows behind them.
+    pub hearts_white: bool = false
+    pub health_behind: i32 = 0
     pub width: u32
     pub height: u32
     pub selected_slot: u32
@@ -911,18 +922,20 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
 
         // 5b. Official Mojang 10 survival hearts (`heart/container.png`, `full.png`, `poisoned_*`, `withered_*`, `absorbing_*`)
         // @derived net/minecraft/client/gui/Gui.renderHearts & Gui$HeartType.forPlayer
-        let hp_raw = (state.health + 0.5f32).to_i64().to_i32()
+        let hp_raw = std.f32.ceil(state.health).to_i32()
         let hp = if hp_raw < 0 { 0 } else { hp_raw }
         // `Gui$HeartType.getSprite`: the full and half heart of this player's kind, and of the golden ones,
         // which a withered player draws withered.
         let (full, half) = heart_sprites(state.heart_style, state.hardcore)
         let (gold_full, gold_half) = heart_sprites(if state.heart_style == HEART_WITHERED { HEART_WITHERED } else { HEART_ABSORBING }, state.hardcore)
-        let (bg_hx, bg_hy) = if state.hardcore { (SPRITE_HEART_MORE_X, SPRITE_HEART_MORE_Y) } else { (SPRITE_HEART_BG_X, SPRITE_HEART_BG_Y) }
+        let (white_full, white_half) = white_heart_sprites(state.heart_style, state.hardcore)
+        let (bg_hx, bg_hy) = if state.hearts_white { (SPRITE_HEART_WHITE_X + (if state.hardcore { 12u32 } else { 0u32 }), SPRITE_HEART_WHITE_Y) } else if state.hardcore { (SPRITE_HEART_MORE_X, SPRITE_HEART_MORE_Y) } else { (SPRITE_HEART_BG_X, SPRITE_HEART_BG_Y) }
         let status_y = sh - 39.0f32 * gui_scale
         // `renderHearts`: a container for every two points of `max_health`, golden ones after them, ten to a row
         // going up, drawn from the last to the first. At four half hearts or fewer each hops a pixel or not.
         // @derived net/minecraft/client/gui/Gui.renderPlayerHealth & Gui.renderHearts
-        let top_health = if state.max_health > hp.to_f32() { state.max_health } else { hp.to_f32() }
+        let most = std.num.max(hp, state.health_behind).to_f32()
+        let top_health = if state.max_health > most { state.max_health } else { most }
         let containers = ((top_health + 1.999f32) / 2.0f32).to_i64().to_i32()
         let gold = if state.absorption_hearts > 0 { state.absorption_hearts } else { 0 }
         let rows = (containers + (gold + 1) / 2 + 9) / 10
@@ -944,6 +957,10 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                 if j < gold {
                     push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, if j + 1 == gold { gold_half.0 } else { gold_full.0 }, if j + 1 == gold { gold_half.1 } else { gold_full.1 }, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
                 }
+            }
+            if state.hearts_white && i * 2 < state.health_behind {
+                let (ax, ay) = if i * 2 + 1 == state.health_behind { white_half } else { white_full }
+                push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, ax, ay, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
             }
             if i * 2 < hp && i < containers {
                 let (ax, ay) = if i * 2 + 1 == hp { half } else { full }

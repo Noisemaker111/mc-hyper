@@ -189,6 +189,9 @@ priv fn bite(mut world: VoxelWorld, hit: RaycastHit, hungry: bool) -> bool {
     true
 }
 
+/// A state's bit in `action_bits` for giving way to a block put there.
+priv const GIVES_WAY: u16 = 4096u16
+
 /// What the block itself makes of a click with `name` in `slot`, doing on the client what vanilla's does there.
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.useItemOn
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.useWithoutItem
@@ -208,8 +211,12 @@ pub fn predict_block_click(mut world: VoxelWorld, mut st: ContainerScreenState, 
         if name == "written_book" || name == "writable_book" { return .Swing }
         return if main_hand && !name.is_empty() { .Still } else { .Pass }
     }
-    // Redstone ore glows for anything, and only lets a block by to be put down.
-    if block.ends_with("redstone_ore") { return if mc_rules.places_block(item_of(name).item_id) { .Pass } else { .Swing } }
+    // Redstone ore glows for anything, and only lets a block by that has room to be put down.
+    if block.ends_with("redstone_ore") {
+        let host = mc_rules.WorldHost.new(0u8)
+        let room = host.action_bits(world.get_block(x + hit.nx, y + hit.ny, z + hit.nz).to_u32()) & GIVES_WAY != 0u16
+        return if room && mc_rules.places_block(item_of(name).item_id) { .Pass } else { .Swing }
+    }
     if block == "chiseled_bookshelf" {
         let .Some(place) = shelf_place(state, hit) else { return .Pass }
         let full = has(state, "slot_${place}_occupied", "true")
@@ -418,7 +425,7 @@ pub fn predict_item_on(mut world: VoxelWorld, mut st: ContainerScreenState, slot
 
 /// The first cell along the look that stops it: a fluid's source when `fluids`, or any block with a face.
 /// @derived net/minecraft/world/item/Item.getPlayerPOVHitResult
-priv fn looked_at(world: VoxelWorld, feet: math.Vec3, yaw: f32, pitch: f32, fluids: bool) -> Option<(i32, i32, i32, i32, i32, i32)> {
+fn looked_at(world: VoxelWorld, feet: math.Vec3, yaw: f32, pitch: f32, fluids: bool) -> Option<(i32, i32, i32, i32, i32, i32)> {
     let turn = yaw * 0.017453292f32
     let tip = pitch * 0.017453292f32
     let dir = math.Vec3 { x: -turn.sin() * tip.cos(), y: -tip.sin(), z: turn.cos() * tip.cos() }
