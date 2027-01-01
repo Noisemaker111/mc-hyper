@@ -83,12 +83,10 @@ pub struct Mind {
     pub swimming_look: bool = false
     pub swimming_pitch: f32 = 0.0f32
     pub swim_jump: bool = false
-    pub rabbit_jump_sound: bool = false
     pub cat_lying: bool = false
     pub cat_lying_sent: bool = false
     pub cat_relax: bool = false
     pub rabbit_jump_delay: i32 = 0
-    pub rabbit_was_grounded: bool = true
     pub blaze_charged: bool = false
     pub guardian_moving: bool = false
     pub guardian_target: i32 = 0
@@ -99,10 +97,14 @@ pub struct Mind {
     pub rabbit_jump_dur: i32 = 0
     pub rabbit_was_ground: bool = false
     pub rabbit_jumping: bool = false
-    pub rabbit_can_jump: bool = false
-    pub rabbit_want_jump: bool = false
     pub rabbit_next_speed: f64 = 0.0
-    pub rabbit_jump_pitch: f32 = 0.0f32
+    /// What the legs were last told, what the way was, and whether panic told both.
+    pub rabbit_pace: f64 = 0.0
+    pub rabbit_way_pace: f64 = 0.0
+    pub rabbit_flees: bool = false
+    /// It left the ground, and how high each of its cries was, for clients to be told.
+    pub rabbit_leapt: bool = false
+    pub rabbit_cries: Vec<f32> = []
     pub breeze_sound_in: i32 = 0
     pub wither_head_update: [i32; 2] = [0, 0]
     pub spell_cast: u8 = 0u8
@@ -154,6 +156,8 @@ pub struct Mind {
     /// Whom an enderman was after when last looked at, and the tick of its life since which; nought when after nobody.
     pub ender_prey: i32 = 0
     pub ender_since: u32 = 0u32
+    /// A silverfish has gone into a stone.
+    pub goes_in: bool = false
     /// Ticks before it may push off the ground again.
     ///
     /// @derived net/minecraft/world/entity/LivingEntity.noJumpDelay
@@ -414,6 +418,9 @@ priv fn new_mind(id: i32, kind: u8, yaw: f32, x: f64, z: f64) -> Mind {
         lures: lures_of(kind),
         shunned: shunned_by(kind),
     }
+    // A rabbit is told as it is made to go nowhere in particular at no speed.
+    // @derived net/minecraft/world/entity/animal/Rabbit
+    if mc_tick.mob_kind_name(kind) == "rabbit" { m.walk.op = MOVE_TO }
     let prefix: str = "${mc_tick.mob_kind_name(kind)} "
     let cn: u64 = CONTROLS_1211.len()
     let cpos: u64 = 0u64
@@ -772,11 +779,12 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             // @derived net/minecraft/world/entity/ai/goal/FloatGoal.tick
             let dice = mob_dice(host, mi)
             if next_float(mut dice) < 0.8f32 {
-                if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "rabbit" { m.swim_jump = true }
-                else { jump(mut host, mut m, mi) }
+                m.swim_jump = true
             }
             keep_dice(mut host, mi, dice)
         } else if full || m.goals[at].sort == LOOK_AROUND {
+            // @derived net/minecraft/world/entity/animal/Rabbit$RabbitPanicGoal.tick
+            if m.goals[at].sort == PANIC { m.rabbit_flees = true }
             goal_tick(slots, mut host, mut m, at, mi)
         }
     }
@@ -799,6 +807,8 @@ fn goal_holds(sort: u8) -> u8 {
         SLIME_ATTACK | SLIME_TURN => LOOKS,
         EAT_GRASS => MOVES | LOOKS | JUMPS,
         FLOAT | CLIMB_SNOW => JUMPS,
+        // @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal
+        FOX_BERRIES | RABBIT_GARDEN | STRIDER_LAVA | TURTLE_EGG | TURTLE_WATER => MOVES | JUMPS,
         BUCK | GHAST_FLOAT | PHANTOM_CIRCLE => MOVES,
         SIT_DOWN => MOVES | JUMPS,
         FLOCK | SQUID_SWIM | SQUID_FLEE => 0u8,
@@ -1010,17 +1020,22 @@ priv fn jump(mut host: WorldHost, mut m: Mind, mi: u64) {
     let swims: bool = (host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8) && water > 0.0
     let grounded: bool = host.mobs.mobs.view_of().on_ground[mi] != 0u8
     let strokes: bool = swims && !(grounded && water <= deep) || lava > 0.0 && !(grounded && lava <= deep)
+    let leap: f64 = if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "rabbit" { rabbit_leap(host, mi, m) } else { MOB_LEAP }
     let mv = host.mobs.mobs.view_of_mut()
     if strokes {
         mv.vy[mi] += if mc_tick.mob_kind_name(mv.kind[mi]) == "bee" { 0.01 } else { 0.03999999910593033 }
     } else if (grounded || swims && water <= deep) && m.jump_wait == 0 {
-        let leap: f64 = if mc_tick.mob_kind_name(mv.kind[mi]) == "rabbit" {
-            let y_now: f64 = mv.y[mi]
-            let climbs: bool = (!walk_done(m.walk) && m.walk.path[m.walk.next].y.to_f64() > y_now + 0.5) || (m.walk.op == MOVE_TO && m.walk.wanted[1u64] > y_now + 0.5)
-            if climbs { 0.5 } else if m.walk.pace > 0.0 && m.walk.pace <= 0.6 { 0.2 } else { 0.3 }
-        } else { MOB_LEAP }
-        mv.vy[mi] = std.num.max(leap, mv.vy[mi])
+        mv.vy[mi] = leap
         m.jump_wait = 10
+        // @derived net/minecraft/world/entity/animal/Rabbit.jumpFromGround
+        if mc_tick.mob_kind_name(mv.kind[mi]) == "rabbit" {
+            if m.walk.pace > 0.0 && mv.vx[mi] * mv.vx[mi] + mv.vz[mi] * mv.vz[mi] < 0.01 {
+                let rad: f32 = mv.yaw[mi] * 0.017453292f32
+                mv.vx[mi] -= 0.1f32.to_f64() * game_sin(rad).to_f64()
+                mv.vz[mi] += 0.1f32.to_f64() * game_cos(rad).to_f64()
+            }
+            m.rabbit_leapt = true
+        }
     }
 }
 
@@ -1122,23 +1137,18 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
             let name = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
             if name == "slime" || name == "magma_cube" { slime_control(mut host, mi, mut m, name == "magma_cube") }
             else if name == "guardian" || name == "elder_guardian" { guardian_control(mut host, mi, mut m) }
-            else if name == "rabbit" {
-                if m.swim_jump {
+            else {
+                if name == "rabbit" { rabbit_control(mut host, mi, mut m) }
+                else if walk_steer(mut host, mut m.walk, mi) { m.swim_jump = true }
+                // One that does not jump is soon ready to.
+                // @derived net/minecraft/world/entity/LivingEntity.aiStep
+                if !m.swim_jump { m.jump_wait = 0 } else {
                     let eid_j: i32 = host.mobs.mobs.view_of().id[mi]
                     if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid_j {
                         host.mech.mob_exposure[mi].climbs_snow = true
                     }
+                    jump(mut host, mut m, mi)
                 }
-                rabbit_control(mut host, mi, mut m)
-            }
-            else if walk_steer(mut host, mut m.walk, mi) || m.swim_jump {
-                if m.swim_jump {
-                    let eid_j: i32 = host.mobs.mobs.view_of().id[mi]
-                    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid_j {
-                        host.mech.mob_exposure[mi].climbs_snow = true
-                    }
-                }
-                jump(mut host, mut m, mi)
             }
             m.swim_jump = false
         }
@@ -1221,80 +1231,109 @@ priv fn guardian_control(mut host: WorldHost, mi: u64, mut m: Mind) {
     m.guardian_moving = true
 }
 
+/// Gives a rabbit's legs a speed: in water always the same. A rabbit with one has somewhere to go, were it only where it last went.
+///
+/// @derived net/minecraft/world/entity/animal/Rabbit.setSpeedModifier
+/// @derived net/minecraft/world/entity/animal/Rabbit$RabbitMoveControl.setWantedPosition
+priv fn rabbit_speed(mut m: Mind, wet: bool, pace: f64) {
+    m.walk.pace = if wet { 1.5 } else { pace }
+    if m.walk.pace > 0.0 { m.rabbit_next_speed = m.walk.pace }
+    if m.walk.op != MOVE_JUMPS { m.walk.op = MOVE_TO }
+}
+
+/// A rabbit sets off on a jump of ten ticks, and is heard.
+///
+/// @derived net/minecraft/world/entity/animal/Rabbit.startJumping
+/// @derived net/minecraft/world/entity/animal/Rabbit.setJumping
+priv fn rabbit_jumps(mut host: WorldHost, mi: u64, mut m: Mind) {
+    m.rabbit_jumping = true
+    m.rabbit_jump_dur = 10
+    m.rabbit_jump_ticks = 0
+    if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    let dice = mob_dice(host, mi)
+    m.rabbit_cries.push(((next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32) * 0.8f32)
+    keep_dice(mut host, mi, dice)
+}
+
+/// Turns a rabbit at once to `to`.
+///
+/// @derived net/minecraft/world/entity/animal/Rabbit.facePoint
+priv fn rabbit_faces(mut host: WorldHost, mi: u64, to: [f64; 3]) {
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.yaw[mi] = (game_atan2(to[2u64] - mv.z[mi], to[0u64] - mv.x[mi]) * 57.2957763671875).to_f32() - 90.0f32
+}
+
+/// How a rabbit gets about: in jumps, each after a rest, and standing still between them.
+///
 /// @derived net/minecraft/world/entity/animal/Rabbit.customServerAiStep
+/// @derived net/minecraft/world/entity/animal/Rabbit.aiStep
 /// @derived net/minecraft/world/entity/animal/Rabbit$RabbitMoveControl.tick
 /// @derived net/minecraft/world/entity/animal/Rabbit$RabbitJumpControl.tick
 priv fn rabbit_control(mut host: WorldHost, mi: u64, mut m: Mind) {
-    if m.walk.pace > 0.0 { m.rabbit_next_speed = m.walk.pace }
-    if m.rabbit_jump_delay > 0 { m.rabbit_jump_delay -= 1 }
-    let (x, y, z, grounded): (f64, f64, f64, bool) = {
+    let (x, y, z, grounded, wet, wide): (f64, f64, f64, bool, bool, f32) = {
         let mv = host.mobs.mobs.view_of()
-        (mv.x[mi], mv.y[mi], mv.z[mi], mv.on_ground[mi] != 0u8)
+        (mv.x[mi], mv.y[mi], mv.z[mi], mv.on_ground[mi] != 0u8, mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8, (mob_width(mv.kind[mi]) * age_scale(host, mi)).to_f32())
     }
-    let has_wanted: bool = m.walk.op == MOVE_TO
+    // What a goal asked of the way, and what the way then asked of the legs.
+    if m.walk.pace != m.rabbit_pace { m.rabbit_way_pace = m.walk.pace }
+    m.walk.pace = m.rabbit_pace
+    if m.rabbit_flees { m.rabbit_way_pace = 2.2; rabbit_speed(mut m, wet, 2.2) }
+    m.rabbit_flees = false
+    let led: bool = !walk_done(m.walk)
+    if led { rabbit_speed(mut m, wet, m.rabbit_way_pace) }
+
+    if m.rabbit_jump_delay > 0 { m.rabbit_jump_delay -= 1 }
+    let more: i64 = pd_int(mob_tags(host, mi), "MoreCarrotTicks") ?? 0i64
+    if more > 0i64 {
+        let dice = mob_dice(host, mi)
+        set_mob_tag(mut host, mi, "MoreCarrotTicks", anvil.NbtTag.Int { v: std.num.max(more.to_i32() - java_next_int(mut dice, 3), 0) })
+        keep_dice(mut host, mi, dice)
+    }
     if grounded {
         if !m.rabbit_was_ground {
             m.rabbit_jumping = false
-            m.rabbit_jump_delay = if m.rabbit_next_speed < 2.2 { 10 } else { 1 }
-            m.rabbit_can_jump = false
+            m.rabbit_jump_delay = if m.walk.pace < 2.2 { 10 } else { 1 }
         }
-        if !m.rabbit_want_jump {
-            if has_wanted && m.rabbit_jump_delay == 0 {
-                let face: f32 = (game_atan2(m.walk.wanted[2u64] - z, m.walk.wanted[0u64] - x) * 57.2957763671875).to_f32() - 90.0f32
-                let rmv = host.mobs.mobs.view_of_mut()
-                rmv.yaw[mi] = if face < 0.0f32 { face + 360.0f32 } else { face }
-                m.rabbit_jumping = true
-                m.rabbit_want_jump = true
-                m.rabbit_can_jump = true
-                m.rabbit_jump_dur = 10
-                m.rabbit_jump_ticks = 0
-                let dice = mob_dice(host, mi)
-                m.rabbit_jump_pitch = ((next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32) * 0.8f32
-                keep_dice(mut host, mi, dice)
+        if m.target != 0 && m.rabbit_jump_delay == 0 && (pd_int(mob_tags(host, mi), "RabbitType") ?? 0i64) == 99i64 && host.mobs.find_index_by_id(m.target) is .Some(ti) {
+            let prey = brain_feet(host, ti)
+            if far_apart([x, y, z], prey) < 16.0 {
+                rabbit_faces(mut host, mi, prey)
+                m.walk.wanted = prey
+                rabbit_speed(mut m, wet, m.walk.pace)
+                rabbit_jumps(mut host, mi, mut m)
             }
-        } else if !m.rabbit_can_jump {
-            m.rabbit_can_jump = true
+        }
+        if !m.swim_jump && m.walk.op == MOVE_TO && m.rabbit_jump_delay == 0 {
+            rabbit_faces(mut host, mi, if led { node_point(m.walk.path[m.walk.next], wide) } else { m.walk.wanted })
+            rabbit_jumps(mut host, mi, mut m)
         }
     }
     m.rabbit_was_ground = grounded
-    // RabbitMoveControl.tick
-    if grounded && !m.rabbit_jumping && !m.rabbit_want_jump {
-        m.walk.pace = 0.0
-        if m.walk.op != MOVE_JUMPS && walk_done(m.walk) { m.walk.op = MOVE_TO }
-    } else if has_wanted || (!grounded && m.rabbit_next_speed > 0.0 && !walk_done(m.walk)) {
-        m.walk.pace = m.rabbit_next_speed
-        m.walk.op = MOVE_TO
-    }
-    let want_climb: bool = walk_steer(mut host, mut m.walk, mi)
-    // Rabbit.aiStep jumpTicks
-    if m.rabbit_jump_ticks != m.rabbit_jump_dur {
-        m.rabbit_jump_ticks += 1
-    } else if m.rabbit_jump_dur != 0 {
+
+    if grounded && !m.rabbit_jumping && !m.swim_jump { m.rabbit_way_pace = 0.0; rabbit_speed(mut m, wet, 0.0) }
+    else if m.walk.op == MOVE_TO { m.rabbit_way_pace = m.rabbit_next_speed; rabbit_speed(mut m, wet, m.rabbit_next_speed) }
+    if walk_steer(mut host, mut m.walk, mi) { m.swim_jump = true }
+    m.rabbit_pace = m.walk.pace
+    if m.swim_jump { rabbit_jumps(mut host, mi, mut m) }
+    m.swim_jump = m.rabbit_jumping
+    if m.rabbit_jump_ticks != m.rabbit_jump_dur { m.rabbit_jump_ticks += 1 }
+    else if m.rabbit_jump_dur != 0 {
         m.rabbit_jump_ticks = 0
         m.rabbit_jump_dur = 0
         m.rabbit_jumping = false
     }
-    // RabbitJumpControl.tick + jumpFromGround
-    if m.swim_jump {
-        let dice = mob_dice(host, mi)
-        m.rabbit_jump_pitch = ((next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32) * 0.8f32
-        keep_dice(mut host, mi, dice)
-        jump(mut host, mut m, mi)
-    } else if (m.rabbit_want_jump || want_climb) && grounded && m.jump_wait == 0 {
-        let jp: f64 = if has_wanted && m.walk.wanted[1u64] > y + 0.5 { 0.5 }
-            else if m.rabbit_next_speed <= 0.6 { 0.2 }
-            else { 0.3 }
-        let jmv = host.mobs.mobs.view_of_mut()
-        jmv.vy[mi] = jp
-        if m.rabbit_next_speed > 0.0 && jmv.vx[mi] * jmv.vx[mi] + jmv.vz[mi] * jmv.vz[mi] < 0.01 {
-            let rad: f32 = jmv.yaw[mi] * (std.f64.PI.to_f32() / 180.0f32)
-            jmv.vx[mi] -= game_sin(rad).to_f64() * 0.1
-            jmv.vz[mi] += game_cos(rad).to_f64() * 0.1
-        }
-        m.jump_wait = 10
-        m.rabbit_want_jump = false
-    }
-    if !m.rabbit_can_jump { m.rabbit_want_jump = false }
+}
+
+/// How strong a rabbit's jump is.
+///
+/// @derived net/minecraft/world/entity/animal/Rabbit.getJumpPower
+priv fn rabbit_leap(host: WorldHost, mi: u64, m: Mind) -> f64 {
+    let mv = host.mobs.mobs.view_of()
+    let wide: f32 = (mob_width(mv.kind[mi]) * age_scale(host, mi)).to_f32()
+    let high: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_BLOCK_X != 0u8 || m.walk.op == MOVE_TO && m.walk.wanted[1u64] > mv.y[mi] + 0.5
+        || !walk_done(m.walk) && node_point(m.walk.path[m.walk.next], wide)[1u64] > mv.y[mi] + 0.5
+    let part: f32 = if m.walk.pace <= 0.6 { 0.2f32 } else if high { 0.5f32 } else { 0.3f32 }
+    (part / 0.42f32 * 0.42f32).to_f64()
 }
 
 /// Turns every thinking mob's body after it has moved, as the game does at the end of its tick.

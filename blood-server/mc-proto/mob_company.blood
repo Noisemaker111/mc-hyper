@@ -183,9 +183,13 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             slime_voice(mut slots, host, mi, "jump", host.mech.minds[mi].slime.sound)
             host.mech.minds[mi].slime.sound = 0.0f32
         }
-        if host.mech.minds[mi].rabbit_jump_pitch > 0.0f32 {
-            play_named(mut slots, DIM_OVERWORLD, "entity.rabbit.jump", mob_sound_source(kind), x, y, z, 1.0f32, host.mech.minds[mi].rabbit_jump_pitch, 0)
-            host.mech.minds[mi].rabbit_jump_pitch = 0.0f32
+        if !host.mech.minds[mi].rabbit_cries.is_empty() {
+            for pitch in host.mech.minds[mi].rabbit_cries.clone() { play_named(mut slots, DIM_OVERWORLD, "entity.rabbit.jump", mob_sound_source(kind), x, y, z, 1.0f32, pitch, 0) }
+            host.mech.minds[mi].rabbit_cries.clear()
+        }
+        if host.mech.minds[mi].rabbit_leapt {
+            host.mech.minds[mi].rabbit_leapt = false
+            send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(eid, 1u8).view_of())
         }
         if host.mech.minds[mi].eat_start {
             host.mech.minds[mi].eat_start = false
@@ -344,13 +348,6 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             host.mech.minds[mi].anger_sound = false
             let (vol, pitch) = mob_pitch(mut host, mi)
             play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.zombified_piglin.angry", mob_sound_source(kind), x, y, z, vol * 2.0f32, pitch * 1.8f32, 0)
-        }
-        if host.mech.minds[mi].rabbit_jump_sound {
-            host.mech.minds[mi].rabbit_jump_sound = false
-            let dice = mob_dice(host, mi)
-            let pitch: f32 = ((next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32) * 0.8f32
-            keep_dice(mut host, mi, dice)
-            play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.rabbit.jump", mob_sound_source(kind), x, y, z, 1.0f32, pitch, 0)
         }
         if host.mech.minds[mi].swell_dir_changed {
             host.mech.minds[mi].swell_dir_changed = false
