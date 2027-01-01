@@ -1,0 +1,32 @@
+name: speed-measure
+on:
+  push:
+    branches: [speed-measure-play]
+permissions:
+  contents: read
+jobs:
+  play:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with: {bun-version: 1.4.5}
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/mc-hyper/truth/files
+            ~/.cache/mc-hyper/truth/folders
+            ~/.cache/mc-hyper/truth/stock-1.21.1
+            ~/.mmt
+          key: score-files-${{ hashFiles('truth-pack/server/**') }}
+          restore-keys: score-files-
+      - run: |
+          command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
+          curl -fsSL --retry 6 https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/b.sh"; sh "$RUNNER_TEMP/b.sh" --version 0.0.19; export PATH="$HOME/.blood/bin:$PATH"
+          du -sh ~/.cache/mc-hyper/truth/* ~/.mmt/*
+          t() { s=$(date +%s%N); bun truth-pack/server/score.ts "${@:2}" > o 2>e; echo "TIME $1 rc=$? $(( ($(date +%s%N)-s)/1000000 )) ms"; sed 's/^/TIME  /' e | tail -12; tail -1 o | cut -c1-300; }
+          t cold-flat --against HEAD flat
+          du -sh ~/.cache/mc-hyper/truth/build/*; s=$(date +%s%N); tar -cf - ~/.cache/mc-hyper/truth/build | zstd -T0 -q > /tmp/x.zst; echo "TIME pack $(( ($(date +%s%N)-s)/1000000 )) ms"; ls -la /tmp/x.zst
+          sed -i '57s/$/ let _speedprobe = 1u32/' blood-server/mc-proto/mob_attack.blood
+          t whole-after-edit --json
