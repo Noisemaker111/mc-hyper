@@ -123,22 +123,6 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         out.push_str("answer=${player_cry(source, asks == "getDeathSound")}")
         return true
     }
-    if name == "player" && asks == "handleEntityEvent" {
-        let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
-        let ev: i32 = (std.num.parse_i64(asked_word(words, "event")) catch { _ => 0i64 }).to_i32()
-        asked_scene(mut host, mut slots, seed)
-        for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
-        let dice = JavaRandom.from_long(seed)
-        player_handle_entity_event(mut slots, 1u64, mut dice, ev)
-        let seen: Map<str, str> = Map.new<str, str>()
-        let sent: Vec<u8> = slots[0u64].conn.tx.view_of().to_vec()
-        let unused: Map<str, str> = Map.new()
-        let heard: str = asked_messages(sent.view_of(), mut unused)
-        if !heard.is_empty() { seen.insert("heard", heard) }
-        asked_clear(mut host, mut slots)
-        asked_say(seen, mut out)
-        return true
-    }
     if asks == "playerTouch" {
         let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
         a.asked_ground(mut host, asked_word(words, "in"))
@@ -331,346 +315,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         }
     }
     if name == "player" {
-        if asks == "causeFallDamage" {
-            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
-            let far: f32 = (std.num.parse_f64(asked_word(words, "far")) catch { _ => 0.0 }).to_f32()
-            a.asked_ground(mut host, asked_word(words, "in"))
-            asked_scene(mut host, mut slots, seed)
-            slots[1].conn.game_mode = 0
-            slots[1].conn.x = ASKED_X.to_f64() + 0.5
-            slots[1].conn.y = ASKED_Y.to_f64()
-            slots[1].conn.z = ASKED_Z.to_f64() + 0.5
-            slots[1].conn.health = 20.0f32
-            slots[1].conn.is_dead = false
-            slots[1].conn.hurt_cooldown = 0
-            slots[1].conn.spawn_guard = 0
-            for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
-            let before_hp: f32 = slots[1].conn.health
-            let floor_state: u32 = get_block_or_air(host, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y - 1, z: ASKED_Z })
-            player_lands_on(mut slots, 1u64, far, state_around(host.books.pack.facts, floor_state), floor_state)
-            let hurt: bool = slots[1].conn.health < before_hp
-            if hurt { player_fall_sound(mut slots, 1u64, host) }
-            let seen: Map<str, str> = Map.new<str, str>()
-            seen.insert("answer", yes_no(hurt))
-            let heard: str = asked_heard(slots[0].conn.tx.view_of())
-            if !heard.is_empty() { seen.insert("heard", heard) }
-            asked_clear(mut host, mut slots)
-            asked_say(seen, mut out)
-            return true
-        }
-        if asks == "actuallyHurt" {
-            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
-            let much: f32 = (std.num.parse_f64(asked_word(words, "much")) catch { _ => 0.0 }).to_f32()
-            let by: str = asked_word(words, "by")
-            let types = vanilla_1_21_1_damage_type_ids()
-            let source: i32 = 16
-            for i in 0u64..types.len() { if types[i] == by { source = i.to_i64().to_i32() } }
-            a.asked_ground(mut host, asked_word(words, "in"))
-            asked_scene(mut host, mut slots, seed)
-            slots[1].conn.game_mode = 0
-            slots[1].conn.health = 20.0f32
-            slots[1].conn.is_dead = false
-            slots[1].conn.hurt_cooldown = 0
-            slots[1].conn.spawn_guard = 0
-            slots[1].conn.exhaustion = 0.0f32
-            slots[1].conn.absorption = (std.num.parse_f64(asked_word(words, "absorption")) catch { _ => 0.0 }).to_f32()
-            slots[1].conn.armor = [ItemStack.empty(), ItemStack.empty(), ItemStack.empty(), ItemStack.empty()]
-            if asked_word(words, "armour") == "1" {
-                let boots = asked_item("golden_boots")
-                if enchantment_name_to_id("feather_falling") is .Some(ff) { set_enchants(mut boots.data, [ItemEnchantment { id: ff, level: 4 }]) }
-                let chest = asked_item("diamond_chestplate")
-                if enchantment_name_to_id("protection") is .Some(pr) { set_enchants(mut chest.data, [ItemEnchantment { id: pr, level: 4 }]) }
-                slots[1].conn.armor = [asked_item("iron_helmet"), chest, asked_item("iron_leggings"), boots]
-            }
-            slots[1].conn.effects.clear()
-            let eff: str = asked_word(words, "effect")
-            if !eff.is_empty() {
-                let parts = eff.split(":")
-                let eid_eff: i32 = if parts[0u64] == "resistance" { 10 } else { 0 }
-                let amp: i32 = if parts.len() > 1u64 { (std.num.parse_i64(parts[1u64]) catch { _ => 0i64 }).to_i32() } else { 0 }
-                slots[1].conn.effects.push(ActiveEffect { id: eid_eff, amplifier: amp, ticks: 200 })
-            }
-            let before_hp: f32 = slots[1].conn.health
-            let before_abs: f32 = slots[1].conn.absorption
-            let _ = apply_damage_to_player(mut slots, 1u64, much, source, 0, "")
-            let seen: Map<str, str> = Map.new<str, str>()
-            if slots[1].conn.absorption != before_abs {
-                seen.insert("AbsorptionAmount", asked_number(slots[1].conn.absorption.to_f64()))
-            }
-            if slots[1].conn.health != before_hp {
-                seen.insert("Health", asked_number(slots[1].conn.health.to_f64()))
-            }
-            if slots[1].conn.exhaustion > 0.0f32 {
-                seen.insert("foodExhaustionLevel", asked_number(slots[1].conn.exhaustion.to_f64()))
-            }
-            for ai in 0u64..4u64 {
-                let dmg: i32 = slots[1].conn.armor[3u64 - ai].data.damage
-                if dmg > 0 { seen.insert("Inventory.$ai.components.damage", "$dmg") }
-            }
-            asked_clear(mut host, mut slots)
-            asked_say(seen, mut out)
-            return true
-        }
-        if asks == "die" {
-            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
-            let by: str = asked_word(words, "by")
-            let types = vanilla_1_21_1_damage_type_ids()
-            let source: i32 = 16
-            for i in 0u64..types.len() { if types[i] == by { source = i.to_i64().to_i32() } }
-            a.asked_ground(mut host, asked_word(words, "in"))
-            asked_scene(mut host, mut slots, seed)
-            slots[1].conn.game_mode = 0
-            slots[1].conn.username = "hero"
-            slots[1].conn.x = ASKED_X.to_f64() + 0.5
-            slots[1].conn.y = ASKED_Y.to_f64()
-            slots[1].conn.z = ASKED_Z.to_f64() + 0.5
-            slots[1].conn.dies_untold = false
-            slots[1].conn.fire_ticks = 0
-            for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
-            player_dies(mut slots, 1u64, 0, 17, 0, "")
-            let seen: Map<str, str> = Map.new<str, str>()
-            seen.insert("Fire", "${slots[1].conn.fire_ticks}")
-            if slots[1].conn.last_death is .Some((_, dp)) {
-                seen.insert("LastDeathLocation.dimension", "overworld")
-                seen.insert("LastDeathLocation.pos.0", "${dp.x}")
-                seen.insert("LastDeathLocation.pos.1", "${dp.y}")
-                seen.insert("LastDeathLocation.pos.2", "${dp.z}")
-            }
-            let unused: Map<str, str> = Map.new<str, str>()
-            let heard: str = asked_messages(slots[1].conn.tx.view_of(), mut unused)
-            if !heard.is_empty() { seen.insert("heard", heard) }
-            asked_clear(mut host, mut slots)
-            asked_say(seen, mut out)
-            return true
-        }
-        if asks == "push" {
-            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
-            let by: str = asked_word(words, "by")
-            a.asked_ground(mut host, asked_word(words, "in"))
-            asked_scene(mut host, mut slots, seed)
-            slots[1].conn.game_mode = 0
-            slots[1].conn.x = ASKED_X.to_f64() + 0.5
-            slots[1].conn.y = ASKED_Y.to_f64()
-            slots[1].conn.z = ASKED_Z.to_f64() + 0.5
-            slots[1].conn.speed = [0.0, 0.0, 0.0]
-            if by.is_empty() {
-                slots[1].conn.speed[0] += 0.5
-                slots[1].conn.speed[1] += 0.25
-                slots[1].conn.speed[2] += -0.5
-            } else {
-                host.mobs.next_entity_id = 1001
-                let other: i32 = asked_helper(mut host, by, 0.3, 0.1)
-                if other != 0 { push_player_by_mob(mut slots, 1u64, host, other) }
-            }
-            let seen: Map<str, str> = Map.new<str, str>()
-            for si in 0u64..3u64 {
-                if slots[1].conn.speed[si] != 0.0 { seen.insert("Motion.$si", asked_number(slots[1].conn.speed[si])) }
-            }
-            asked_clear(mut host, mut slots)
-            asked_say(seen, mut out)
-            return true
-        }
-        if asks == "hurt" {
-            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
-            let much: f32 = (std.num.parse_f64(asked_word(words, "much")) catch { _ => 0.0 }).to_f32()
-            let by: str = asked_word(words, "by")
-            let types = vanilla_1_21_1_damage_type_ids()
-            let source: i32 = 16
-            for i in 0u64..types.len() { if types[i] == by { source = i.to_i64().to_i32() } }
-            a.asked_ground(mut host, asked_word(words, "in"))
-            asked_scene(mut host, mut slots, seed)
-            slots[1].conn.game_mode = 0
-            slots[1].conn.x = ASKED_X.to_f64() + 0.5
-            slots[1].conn.y = ASKED_Y.to_f64()
-            slots[1].conn.z = ASKED_Z.to_f64() + 0.5
-            slots[1].conn.health = 20.0f32
-            slots[1].conn.is_dead = false
-            slots[1].conn.hurt_cooldown = 0u8
-            slots[1].conn.spawn_guard = 60
-            slots[1].conn.dice = JavaRandom.from_long(seed).seed
-            for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
-            let _ = apply_damage_to_player(mut slots, 1u64, much, source, 0, "")
-            let hurt: bool = slots[1].conn.health < 20.0f32
-            let seen: Map<str, str> = Map.new<str, str>()
-            seen.insert("answer", yes_no(hurt))
-            if hurt {
-                seen.insert("Health", asked_number(slots[1].conn.health.to_f64()))
-                if slots[1].conn.hurt_cooldown > 0u8 { seen.insert("safe-ticks", "${slots[1].conn.hurt_cooldown}") }
-                let heard: str = asked_heard(slots[0].conn.tx.view_of())
-                if !heard.is_empty() { seen.insert("heard", heard) }
-            }
-            asked_clear(mut host, mut slots)
-            asked_say(seen, mut out)
-            return true
-        }
-        if asks == "rideTick" {
-            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
-            a.asked_ground(mut host, asked_word(words, "in"))
-            asked_scene(mut host, mut slots, seed)
-            slots[1].conn.warden_ticks_since_warning = 0
-            player_ride_tick(mut slots[1].conn)
-            let seen: Map<str, str> = Map.new<str, str>()
-            seen.insert("warden_spawn_tracker.ticks_since_last_warning", "${slots[1].conn.warden_ticks_since_warning}")
-            asked_clear(mut host, mut slots)
-            asked_say(seen, mut out)
-            return true
-        }
-        if asks == "baseTick" {
-            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
-            let in_kind: str = asked_word(words, "in")
-            a.asked_ground(mut host, in_kind)
-            asked_scene(mut host, mut slots, seed)
-            slots[1].conn.game_mode = 0
-            slots[1].conn.x = ASKED_X.to_f64() + 0.5
-            slots[1].conn.y = ASKED_Y.to_f64()
-            slots[1].conn.z = ASKED_Z.to_f64() + 0.5
-            slots[1].conn.on_ground = in_kind == "ground" || in_kind.is_empty()
-            slots[1].conn.fire_ticks = (std.num.parse_i64(asked_word(words, "fire")) catch { _ => 0i64 }).to_i32()
-            slots[1].conn.air = 300
-            slots[1].conn.health = if !asked_word(words, "health").is_empty() {
-                (std.num.parse_f64(asked_word(words, "health")) catch { _ => 20.0 }).to_f32()
-            } else { 20.0f32 }
-            slots[1].conn.is_dead = false
-            slots[1].conn.effects.clear()
-            for one in asked_word(words, "effects").split(",") {
-                if one == "" { continue }
-                let parts = one.split(":")
-                let which: i32 = if parts[0u64] == "poison" { 18 } else if parts[0u64] == "speed" { 0 } else { 9 }
-                slots[1].conn.effects.push(ActiveEffect { id: which, amplifier: if parts[1u64] == "1" { 1 } else { 0 }, ticks: 25 })
-            }
-            let before_hp: f32 = slots[1].conn.health
-            let before_fire: i32 = slots[1].conn.fire_ticks
-            player_base_tick(mut slots, 1u64, host)
-            let seen: Map<str, str> = Map.new<str, str>()
-            if slots[1].conn.fire_ticks != before_fire || (in_kind == "water" && slots[1].conn.fire_ticks == 0) {
-                seen.insert("Fire", "${slots[1].conn.fire_ticks}")
-            }
-            if slots[1].conn.air != 300 {
-                seen.insert("Air", "${slots[1].conn.air}")
-            }
-            if slots[1].conn.health != before_hp {
-                seen.insert("Health", asked_number(slots[1].conn.health.to_f64()))
-            }
-            for e in slots[1].conn.effects.view_of() {
-                let ename: str = if e.id == 18 { "poison" } else if e.id == 0 { "speed" } else { "regeneration" }
-                seen.insert("effect.$ename.duration", "${e.ticks}")
-            }
-            asked_clear(mut host, mut slots)
-            asked_say(seen, mut out)
-            return true
-        }
-        if asks == "travel" {
-            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
-            let in_kind: str = asked_word(words, "in")
-            a.asked_ground(mut host, in_kind)
-            asked_scene(mut host, mut slots, seed)
-            let parts = asked_word(words, "motion").split(",")
-            let vx: f64 = if parts.len() > 0u64 { std.num.parse_f64(parts[0u64]) catch { _ => 0.0 } } else { 0.0 }
-            let vy: f64 = if parts.len() > 1u64 { std.num.parse_f64(parts[1u64]) catch { _ => 0.0 } } else { 0.0 }
-            let vz: f64 = if parts.len() > 2u64 { std.num.parse_f64(parts[2u64]) catch { _ => 0.0 } } else { 0.0 }
-            let ax: f64 = std.num.parse_f64(asked_word(words, "x")) catch { _ => 0.0 }
-            let az: f64 = std.num.parse_f64(asked_word(words, "z")) catch { _ => 0.0 }
-            let bx: f64 = ASKED_X.to_f64() + 0.5
-            let by_p: f64 = ASKED_Y.to_f64()
-            let bz: f64 = ASKED_Z.to_f64() + 0.5
-            slots[1].conn.x = bx
-            slots[1].conn.y = by_p
-            slots[1].conn.z = bz
-            slots[1].conn.yaw = 0.0f32
-            slots[1].conn.pitch = 0.0f32
-            slots[1].conn.on_ground = in_kind == "ground"
-            let (nvx, nvy, nvz) = player_travel(mut slots[1].conn, vx, vy, vz, ax, 0.0, az)
-            let seen: Map<str, str> = Map.new<str, str>()
-            if nvx != 0.0 { seen.insert("Motion.0", asked_number(nvx)) }
-            if nvy != 0.0 { seen.insert("Motion.1", asked_number(nvy)) }
-            if nvz != 0.0 { seen.insert("Motion.2", asked_number(nvz)) }
-            if in_kind == "ground" && !slots[1].conn.on_ground { seen.insert("OnGround", "0") }
-            if slots[1].conn.x != bx { seen.insert("x", asked_number(slots[1].conn.x - bx)) }
-            if slots[1].conn.y != by_p { seen.insert("y", asked_number(slots[1].conn.y - by_p)) }
-            if slots[1].conn.z != bz { seen.insert("z", asked_number(slots[1].conn.z - bz)) }
-            asked_clear(mut host, mut slots)
-            asked_say(seen, mut out)
-            return true
-        }
-        if asks == "aiStep" {
-            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
-            let in_kind: str = asked_word(words, "in")
-            a.asked_ground(mut host, in_kind)
-            asked_scene(mut host, mut slots, seed)
-            slots[1].conn.on_ground = true
-            let (nvx, nvy, nvz) = player_ai_step(mut slots[1].conn, 0.0, 0.0, 0.0)
-            let seen: Map<str, str> = Map.new<str, str>()
-            if nvx != 0.0 { seen.insert("Motion.0", asked_number(nvx)) }
-            if nvy != 0.0 { seen.insert("Motion.1", asked_number(nvy)) }
-            if nvz != 0.0 { seen.insert("Motion.2", asked_number(nvz)) }
-            if !slots[1].conn.on_ground { seen.insert("OnGround", "0") }
-            asked_clear(mut host, mut slots)
-            asked_say(seen, mut out)
-            return true
-        }
-        if asks == "addAdditionalSaveData" || asks == "readAdditionalSaveData" {
-            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
-            a.asked_ground(mut host, asked_word(words, "in"))
-            asked_scene(mut host, mut slots, seed)
-            slots[1].conn.game_mode = 0
-            slots[1].conn.health = 20.0f32
-            slots[1].conn.food = 20
-            slots[1].conn.saturation = 5.0f32
-            slots[1].conn.exhaustion = 0.0f32
-            slots[1].conn.food_ticks = 0u16
-            slots[1].conn.absorption = 0.0f32
-            slots[1].conn.hurt_cooldown = 0u8
-            slots[1].conn.xp_level = 0
-            slots[1].conn.xp_total = 0
-            slots[1].conn.xp_progress = 0.0f32
-            slots[1].conn.score = 0
-            slots[1].conn.held_slot = 0i16
-            slots[1].conn.enchant_seed = 0
-            slots[1].conn.dimension = DIM_OVERWORLD
-            slots[1].conn.warnings = WardenWarnings {}
-            slots[1].conn.last_death = .None
-            slots[1].conn.respawn_pos = .None
-            slots[1].conn.effects.clear()
-            for hi in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[hi] = ItemStack.empty() }
-            slots[1].conn.offhand = ItemStack.empty()
-            slots[1].conn.armor = [ItemStack.empty(), ItemStack.empty(), ItemStack.empty(), ItemStack.empty()]
-            if asked_word(words, "armour") == "1" {
-                let boots = asked_item("golden_boots")
-                if enchantment_name_to_id("feather_falling") is .Some(ff) { set_enchants(mut boots.data, [ItemEnchantment { id: ff, level: 4 }]) }
-                let chest = asked_item("diamond_chestplate")
-                if enchantment_name_to_id("protection") is .Some(pr) { set_enchants(mut chest.data, [ItemEnchantment { id: pr, level: 4 }]) }
-                slots[1].conn.armor = [asked_item("iron_helmet"), chest, asked_item("iron_leggings"), boots]
-            }
-            if asks == "readAdditionalSaveData" && slots[1].conn.enchant_seed == 0 {
-                let r = JavaRandom.from_long(77i64)
-                slots[1].conn.enchant_seed = next_bits(mut r, 32u64).to_u32().to_i32()
-            }
-            let saved = player_tags(slots[1].conn, anvil.NbtCompound.new(), mut host.books)
-            let seen: Map<str, str> = Map.new<str, str>()
-            asked_flat("", saved, mut seen)
-            for gone in ["Pos.0", "Pos.1", "Pos.2", "Rotation.0", "Rotation.1", "Fire", "Air", "FallDistance", "TicksFrozen", "Invulnerable", "OnGround", "PortalCooldown"] {
-                let _ = seen.remove(gone)
-            }
-            let attr_keys: Vec<str> = []
-            for k in seen.keys_view() { if k.starts_with("attributes.") { attr_keys.push(k.clone()) } }
-            for k in attr_keys.view_of() { let _ = seen.remove(k) }
-            asked_clear(mut host, mut slots)
-            asked_say(seen, mut out)
-            return true
-        }
-        if asks == "tick" {
-            let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
-            let in_kind: str = asked_word(words, "in")
-            a.asked_ground(mut host, in_kind)
-            asked_scene(mut host, mut slots, seed)
-            slots[1].conn.warden_ticks_since_warning = 0
-            player_tick(mut slots, 1u64, host)
-            let seen: Map<str, str> = Map.new<str, str>()
-            seen.insert("warden_spawn_tracker.ticks_since_last_warning", "${slots[1].conn.warden_ticks_since_warning}")
-            asked_clear(mut host, mut slots)
-            asked_say(seen, mut out)
-            return true
-        }
+        return a.answer_hero(mut host, mut slots, mut out, asks, words)
     }
     let .Some(kind) = mc_tick.parse_mob_kind(name) else { return false }
     let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
@@ -781,7 +426,7 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         let own = anvil.NbtCompound.new()
         let common: Vec<str> = ["id", "UUID", "Pos", "Motion", "Rotation", "OnGround", "Fire", "FallDistance", "Air", "PortalCooldown", "Invulnerable"]
         for e in saved.entries.view_of() { if !common.contains(e.name) && (e.name != "Health" || mc_world.kind_is(id, mc_world.KIND_LIVES) || mob_tags(host, mi).contains("Health")) { own.push(e.name.clone(), e.tag.clone()) } }
-        asked_saved(own, kind, mut all)
+        asked_saved(own, mc_tick.mob_kind_entity_type(kind), mut all)
         asked_clear(mut host, mut slots)
         asked_say(all, mut out)
         return true
@@ -1300,7 +945,7 @@ priv fn asked_state_of(host: WorldHost, mi: u64, keep_proj_gone: bool) -> Map<st
         }
     }
     let saved: anvil.NbtCompound = if mc_world.save_entity_tag(mob_record(host, mi)) is .Compound { compound } { compound.clone() } else { anvil.NbtCompound.new() }
-    asked_saved(saved, mv.kind[mi], mut out)
+    asked_saved(saved, mc_tick.mob_kind_entity_type(mv.kind[mi]), mut out)
     for gone in ["id", "UUID", "Pos.0", "Pos.1", "Pos.2"] { let _ = out.remove(gone) }
     for i in 0u64..4u64 { let _ = out.remove("UUID.$i") }
     out.insert("x", asked_number(mv.x[mi] - ASKED_X.to_f64() - 0.5))
@@ -1325,9 +970,13 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
     let b = std.bytes.Bytes.new()
     write_animal_data(mut b, host, mi)
     if host.mech.looks.get_view(mv.id[mi]) is .Some(look) { b.push_bytes(look.values.view_of()) }
-    let raw = b.view_of()
+    asked_read_told(b.view_of(), mut out)
+}
+
+/// The words of entity metadata, each by its number, as a client reads them.
+fn asked_read_told(raw: [u8], mut out: Map<str, str>) {
     let at: u64 = 0u64
-    while at < raw.len() {
+    while at < raw.len() && raw[at] != 255u8 {
         let index: u8 = raw[at]
         let (what, next) = read_varint(raw, at + 1u64) catch { _ => return }
         at = next
@@ -1449,7 +1098,7 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
 }
 
 /// As `Watch.strengths` and `Watch.flat` tell what it is saved as.
-fn asked_saved(saved: anvil.NbtCompound, kind: u8, mut out: Map<str, str>) {
+fn asked_saved(saved: anvil.NbtCompound, type_id: i32, mut out: Map<str, str>) {
     for e in saved.entries.view_of() {
         if e.name == "active_effects" && e.tag is .List { list } {
             for one in list.items.view_of() { if one is .Compound { compound: c } { asked_flat("effect.${pd_str(c, "id").replace("minecraft:", "")}", c, mut out) } }
@@ -1464,7 +1113,7 @@ fn asked_saved(saved: anvil.NbtCompound, kind: u8, mut out: Map<str, str>) {
                 let name: str = pd_str(c, "id").replace("minecraft:", "")
                 let base: f64 = pd_float(c, "base") ?? 0.0
                 let at: i32 = place_of(ATTRIBUTE_NAMES, name)
-                let own: f64 = mc_world.kind_attribute(mc_tick.mob_kind_entity_type(kind), at) ?? -999.0
+                let own: f64 = mc_world.kind_attribute(type_id, at) ?? -999.0
                 if !mods.is_empty() || (base - own).abs() > 0.000001 { out.insert("attribute.$name", "${asked_number(base)}${std.text.join(mods, "")}") }
             }
         } else { asked_flat_one(e.name.replace("minecraft:", ""), e.tag, mut out) }
@@ -1548,6 +1197,231 @@ fn Asking.asked_ground(mut a: Asking, mut host: WorldHost, place: str) needs { s
     }
     for p in a.laid.keys_view() { let _ = try host.set_block(p, a.laid.lookup(p) ?? mc_world.AIR_STATE) }
     asked_quiet(mut host)
+}
+
+// ---- the player: the same methods, asked of somebody who plays ----
+
+/// As `AskMobs.make` leaves its hero: just come, in the middle, looking south, with dice set.
+fn Asking.asked_hero(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, words: Vec<str>) needs { std.sys.Fs } {
+    let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+    a.asked_ground(mut host, asked_word(words, "in"))
+    asked_scene(mut host, mut slots, seed)
+    slots[1].conn.username = "hero"
+    slots[1].conn.x = ASKED_X.to_f64() + 0.5
+    slots[1].conn.y = ASKED_Y.to_f64()
+    slots[1].conn.z = ASKED_Z.to_f64() + 0.5
+    slots[1].conn.yaw = 0.0f32
+    slots[1].conn.pitch = 0.0f32
+    slots[1].conn.spawn_guard = 60
+    slots[1].conn.acts = true
+    slots[1].conn.personal = JavaRandom.from_long(seed)
+    for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
+    slots[1].conn.armor = [ItemStack.empty(), ItemStack.empty(), ItemStack.empty(), ItemStack.empty()]
+    if asked_word(words, "armour") == "1" {
+        let boots = asked_item("golden_boots")
+        if enchantment_name_to_id("feather_falling") is .Some(ff) { set_enchants(mut boots.data, [ItemEnchantment { id: ff, level: 4 }]) }
+        let chest = asked_item("diamond_chestplate")
+        if enchantment_name_to_id("protection") is .Some(pr) { set_enchants(mut chest.data, [ItemEnchantment { id: pr, level: 4 }]) }
+        slots[1].conn.armor = [asked_item("iron_helmet"), chest, asked_item("iron_leggings"), boots]
+    }
+    slots[1].conn.effects.clear()
+    for one in "${asked_word(words, "effects")},${asked_word(words, "effect")}".split(",") {
+        if one == "" { continue }
+        let parts = one.split(":")
+        let id: i32 = match parts[0u64] { "poison" => 18, "speed" => 0, "regeneration" => 9, _ => 10 }
+        slots[1].conn.effects.push(ActiveEffect { id, amplifier: if parts[1u64] == "1" { 1 } else { 0 }, ticks: if id == 10 { 200 } else { 25 } })
+    }
+    slots[1].conn.absorption = (std.num.parse_f64(asked_word(words, "absorption")) catch { _ => 0.0 }).to_f32()
+    if asked_word(words, "health") == "1" { slots[1].conn.health = 1.0f32 }
+    if asked_word(words, "fire") == "100" { slots[1].conn.fire_ticks = 100 }
+    if asked_word(words, "safe") == "20" {
+        slots[1].conn.hurt_cooldown = 20u8
+        slots[1].conn.last_hurt = 3.0f32
+    }
+    // The one who hears has them in view.
+    slots[0].conn.known_peers.push(slots[1].conn.entity_id)
+}
+
+/// As `Watch.state` tells it: what the server would save of the player, and what it would tell somebody who came to see them now.
+fn asked_hero_state(mut host: WorldHost, slots: [SessionSlot]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    let saved = player_tags(slots[1].conn, anvil.NbtCompound.new(), mut host.books)
+    for gone in ["UUID", "Pos"] { if saved.find_index(gone) is .Some(at) { let _ = try saved.entries.remove(at) } }
+    asked_saved(saved, mc_world.entity_number("player") ?? 0, mut out)
+    out.insert("x", asked_number(slots[1].conn.x - ASKED_X.to_f64() - 0.5))
+    out.insert("y", asked_number(slots[1].conn.y - ASKED_Y.to_f64()))
+    out.insert("z", asked_number(slots[1].conn.z - ASKED_Z.to_f64() - 0.5))
+    let told = player_body_packet(slots[1].conn)
+    if (try read_varint(told.view_of(), 0u64)) is .Ok((_, from)) { asked_read_told(told[from..told.len()], mut out) }
+    if slots[1].conn.hurt_cooldown > 0u8 { out.insert("safe-ticks", "${slots[1].conn.hurt_cooldown}") }
+    out
+}
+
+/// One pass of the server's tick over every player, as far as it is the body's own.
+fn asked_hero_body_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>) {
+    step_players_effects(mut slots, mut host)
+    step_burning(mut slots, host)
+    step_ground_under_players(mut slots, mut host)
+    step_environment(mut slots, host)
+    step_effects(mut slots)
+    settle_swirls(mut slots)
+}
+
+/// Whether `asks` was something a player does or has done to them, now answered.
+fn Asking.answer_hero(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, asks: str, words: Vec<str>) -> bool needs { std.sys.Fs } {
+    a.asked_hero(mut host, mut slots, words)
+    if asks == "addAdditionalSaveData" || asks == "readAdditionalSaveData" {
+        let saved = player_tags(slots[1].conn, anvil.NbtCompound.new(), mut host.books)
+        if asks == "readAdditionalSaveData" {
+            // Read by another, whose own dice are set by 77 as `AskMobs.saves` sets them.
+            let other: SessionSlot = empty_session_slot()
+            for i in 0u64..other.conn.hotbar.len() { other.conn.hotbar[i] = ItemStack.empty() }
+            other.conn.personal = JavaRandom.from_long(77i64)
+            read_player_tags(mut other.conn, saved, mut host.books)
+            saved = player_tags(other.conn, anvil.NbtCompound.new(), mut host.books)
+        }
+        // What every entity is saved with is no part of these questions.
+        for gone in ["UUID", "Pos", "Rotation", "Motion", "Fire", "Air", "FallDistance", "TicksFrozen", "Invulnerable", "OnGround", "PortalCooldown"] { if saved.find_index(gone) is .Some(at) { let _ = try saved.entries.remove(at) } }
+        let all: Map<str, str> = Map.new<str, str>()
+        asked_saved(saved, mc_world.entity_number("player") ?? 0, mut all)
+        asked_clear(mut host, mut slots)
+        asked_say(all, mut out)
+        return true
+    }
+    let types = vanilla_1_21_1_damage_type_ids()
+    let by: str = asked_word(words, "by")
+    let source: i32 = place_of_word(types.view_of(), by)
+    let much: f32 = (std.num.parse_f64(asked_word(words, "much")) catch { _ => 0.0 }).to_f32()
+    let far: f32 = (std.num.parse_f64(asked_word(words, "far")) catch { _ => 0.0 }).to_f32()
+    if asks == "travel" {
+        slots[1].conn.speed = [0.1, 0.2, 0.0]
+        slots[1].conn.on_ground = asked_word(words, "in") == "ground"
+    }
+    let whom: i32 = 0
+    if asks == "doHurtTarget" {
+        whom = if asked_word(words, "whom") == "player" { slots[0].conn.entity_id } else { asked_helper(mut host, asked_word(words, "whom"), 0.0, 1.0) }
+        if asked_word(words, "held") != "" { slots[1].conn.hotbar[slots[1].conn.held_slot.to_i64().to_u64()] = asked_item("diamond_sword") }
+    }
+    let unfallen: Option<Map<str, str>> = .None
+    let pusher: i32 = if asks == "push" && !by.is_empty() { asked_helper(mut host, by, 0.3, 0.1) } else { 0 }
+    if asks == "checkFallDamage" {
+        // What the fall itself does is told from the same move by one who has not fallen.
+        let (x, y, z, speed, grounded) = (slots[1].conn.x, slots[1].conn.y, slots[1].conn.z, slots[1].conn.speed, slots[1].conn.on_ground)
+        let _ = travel(mut slots[1].conn, host, [0.0; 3])
+        unfallen = .Some(asked_hero_state(mut host, slots.view_of()))
+        slots[1].conn.x = x
+        slots[1].conn.y = y
+        slots[1].conn.z = z
+        slots[1].conn.speed = speed
+        slots[1].conn.on_ground = grounded
+        slots[1].conn.fall_distance = far
+    }
+    let before = asked_hero_state(mut host, slots.view_of())
+    if unfallen is .Some(still) {
+        let fell: str = before.lookup("FallDistance") ?? ""
+        before = move still
+        before.insert("FallDistance", fell)
+    }
+    let (drops, orbs): (u64, u64) = (host.drops.items.len(), host.mech.orbs.len())
+    for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+    let answer: str = match asks {
+        "tick" | "rideTick" => {
+            step_player_data(mut slots)
+            step_hurt_cooldowns(mut slots)
+            ""
+        },
+        "baseTick" => {
+            asked_hero_body_tick(mut host, mut slots)
+            ""
+        },
+        "aiStep" => {
+            step_player_speeds(mut slots, mut host)
+            ""
+        },
+        "checkFallDamage" => {
+            let _ = travel(mut slots[1].conn, host, [0.0; 3])
+            ""
+        },
+        "travel" => {
+            // Where a player stands is their client's word: how far the move itself goes is what it says.
+            let went: [f64; 3] = travel(mut slots[1].conn, host, [std.num.parse_f64(asked_word(words, "x")) catch { _ => 0.0 }, 0.0, std.num.parse_f64(asked_word(words, "z")) catch { _ => 0.0 }])
+            slots[1].conn.x += went[0u64]
+            slots[1].conn.y += went[1u64]
+            slots[1].conn.z += went[2u64]
+            ""
+        },
+        "hurt" => {
+            let had: f32 = slots[1].conn.health
+            let _ = apply_damage_to_player(mut slots, 1u64, much, source, 0, "")
+            yes_no(slots[1].conn.health < had)
+        },
+        "actuallyHurt" => {
+            let left: f32 = damage_taken(slots[1].conn, much, source)
+            let _ = player_actually_hurt(mut slots[1].conn, much, source, left)
+            ""
+        },
+        "causeFallDamage" => {
+            let floor: u32 = get_block_or_air(host, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y - 1, z: ASKED_Z })
+            yes_no(player_lands_on(mut slots, 1u64, host, far, state_around(host.books.pack.facts, floor), floor))
+        },
+        "push" => {
+            if pusher != 0 { push_player_by_mob(mut slots, 1u64, host, pusher) } else { shove_player(mut slots[1].conn, 0.5, 0.25, -0.5) }
+            ""
+        },
+        "die" => {
+            // No blow was counted against them, so their death is told as one by nothing in particular.
+            player_dies(mut slots, 1u64, 0, DAMAGE_TYPE_GENERIC, 0, "")
+            ""
+        },
+        // All that lies there once a player is dead: what their table gives, what they carried, what they had learnt.
+        "dropAllDeathLoot" | "dropCustomDeathLoot" => {
+            slots[1].conn.is_dead = true
+            slots[1].conn.death_loot_due = true
+            drop_the_dead(mut slots, mut host)
+            slots[1].conn.is_dead = false
+            ""
+        },
+        "getBaseExperienceReward" | "getExperienceReward" => "${player_experience(slots[1].conn, host)}",
+        "doHurtTarget" => yes_no(living_strikes(mut slots[1].conn, whom)),
+        "remove" => {
+            leave_view(mut slots, 1u64, host)
+            ""
+        },
+        "handleEntityEvent" => {
+            handle_entity_event(mut slots, mut host, slots[1].conn.entity_id, (std.num.parse_i64(asked_word(words, "event")) catch { _ => 0i64 }).to_i32())
+            ""
+        },
+        _ => "?",
+    }
+    let seen: Map<str, str> = Map.new<str, str>()
+    if answer == "?" {
+        asked_clear(mut host, mut slots)
+        out.push_str("?")
+        return true
+    }
+    if !answer.is_empty() { seen.insert("answer", answer) }
+    let now = asked_hero_state(mut host, slots.view_of())
+    for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
+    for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } }
+    if !vec_contains_i32(slots[0].conn.known_peers.view_of(), slots[1].conn.entity_id) { seen.insert("removed", asked_word(words, "why")) }
+    let came: Vec<str> = []
+    for i in drops..host.drops.items.len() { came.push("${item_name_1211(host.drops.items[i].item_id)}*${host.drops.items[i].count}") }
+    for i in orbs..host.mech.orbs.len() { came.push("orb*${host.mech.orbs[i].value}") }
+    came.sort()
+    if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
+    send_world_notes(mut slots, mut host)
+    let unused: Map<str, str> = Map.new<str, str>()
+    let heard: str = asked_messages(slots[0].conn.tx.view_of(), mut unused)
+    if !heard.is_empty() { seen.insert("heard", heard) }
+    asked_clear(mut host, mut slots)
+    asked_say(seen, mut out)
+    true
+}
+
+/// The place of `word` among `all`, or -1.
+fn place_of_word(all: [str], word: str) -> i32 {
+    for i in 0u64..all.len() { if all[i] == word { return i.to_i64().to_i32() } }
+    -1
 }
 
 fn Asking.route_mobs(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
