@@ -46,10 +46,13 @@ jobs:
           (
             bun run check tools && bun tools/parity-diff.ts --check-guard origin/hyper-v1...HEAD
           ) > "$RUNNER_TEMP/tools.log" 2>&1 & tools=$!
-          git diff --quiet origin/hyper-v1...HEAD -- 'blood-*' ':!blood-client' workspace.blood package.lock .github/blood-tests.sh .github/workflows/checks.yml || bash .github/blood-tests.sh; blood=$?
+          changed() { ! git diff --quiet origin/hyper-v1...HEAD -- "$@"; }
+          blood=0
+          if changed 'blood-*' ':!blood-client' workspace.blood package.lock .github/blood-tests.sh .github/workflows/checks.yml; then bash .github/blood-tests.sh || blood=$?
+          elif changed truth-pack/server-numbers; then bash .github/blood-tests.sh asked || blood=$?; fi
           client=0
           # Not for blood-rules: the client builds with the commit of it that blood-client/client/package.blood names.
-          if ! git diff --quiet origin/hyper-v1...HEAD -- blood-client .github/workflows/checks.yml; then
+          if changed blood-client .github/workflows/checks.yml; then
             (
               set -uo pipefail
               command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
