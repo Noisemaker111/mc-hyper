@@ -25,11 +25,6 @@ struct Body {
     speed: [f64; 3]
 }
 
-/// The game counts twenty ticks from a blow and lets the next one land after ten of them; the Blood server counts the ten.
-///
-/// @derived net/minecraft/world/entity/LivingEntity.hurt
-priv const SORE_AFTER: i32 = 10
-
 /// @derived net/minecraft/world/entity/player/Player.addAdditionalSaveData
 priv fn body_of(conn: ConnState) -> Body {
     Body {
@@ -43,7 +38,7 @@ priv fn body_of(conn: ConnState) -> Body {
         air: conn.air,
         may: conn.abilities(),
         guard: conn.spawn_guard,
-        sore: if conn.hurt_cooldown > 0u8 { conn.hurt_cooldown.to_i32() + SORE_AFTER } else { 0 },
+        sore: conn.hurt_cooldown.to_i32(),
         last_hurt: conn.last_hurt,
         speed: conn.speed,
     }
@@ -334,7 +329,7 @@ fn pack_take_body(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldHost) ne
     slots[idx].conn.fly_speed = now.may.fly_speed
     slots[idx].conn.walk_speed = now.may.walk_speed
     slots[idx].conn.spawn_guard = now.guard
-    if now.sore != told.sore { slots[idx].conn.hurt_cooldown = std.num.min(std.num.max(now.sore - SORE_AFTER, 0), 255).to_i64().to_u64().to_u8() }
+    if now.sore != told.sore { slots[idx].conn.hurt_cooldown = std.num.min(std.num.max(now.sore, 0), 255).to_i64().to_u64().to_u8() }
     slots[idx].conn.last_hurt = now.last_hurt
     let change: f32 = now.health - told.health
     if change > 0.0f32 {
@@ -423,13 +418,4 @@ test "a player may do what the game mode says until a mod says otherwise" {
     assert encode_player_abilities(conn.abilities())[0u64] == 13u8
     conn.game_mode = 3
     assert encode_player_abilities(conn.abilities())[0u64] == 7u8
-}
-
-test "the double counts twenty ticks from a blow where the player counts ten" {
-    let conn = new_conn_state(1u64, 7, 0.0, 64.0, 0.0)
-    assert body_of(conn).sore == 0
-    conn.hurt_cooldown = 10u8
-    assert body_of(conn).sore == 20
-    conn.hurt_cooldown = 1u8
-    assert body_of(conn).sore == 11
 }

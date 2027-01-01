@@ -774,20 +774,20 @@ priv fn arrow_hits_body(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a:
     let ti: u64 = struck_player ?? 0u64
     if shield_stops(mut slots, ti, at.x - a.vx, at.z - a.vz, points, false, source, a.owner, host.books) { return .ThrownBack }
     let death: str = if slot_of(slots, a.owner) is .Some(oi) { "was shot by ${slots[oi].conn.username}" } else { "was shot" }
-    let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
+    let unhurt: bool = !sore(slots[ti].conn)
     let had: f32 = slots[ti].conn.health + slots[ti].conn.absorption
     let lit: i32 = slots[ti].conn.fire_ticks
     if a.burning > 0 { set_burning(mut slots, mut host, target, 100) }
     slots[ti].conn.pierced = armor_pierced(slots, mut host, shot_weapon(a), b)
     strike_and_shove(mut slots, ti, points, source, a.owner, death, a.vx, a.vz)
     slots[ti].conn.pierced = UNPIERCED
-    let hurt: bool = slots[ti].conn.damage_heard || slots[ti].conn.is_dead || slots[ti].conn.health + slots[ti].conn.absorption < had || unhurt && slots[ti].conn.hurt_cooldown > 0u8
+    let hurt: bool = slots[ti].conn.damage_heard || slots[ti].conn.is_dead || slots[ti].conn.health + slots[ti].conn.absorption < had || unhurt && sore(slots[ti].conn)
     if hurt { shot_follows(mut slots, mut host, a, b) } else {
         if a.burning > 0 { slots[ti].conn.fire_ticks = lit }
         if !a.trident { return .ThrownBack }
     }
     arrow_knocks(mut slots, mut host, from, true)
-    if !a.trident && a.pierces <= 0 && unhurt && slots[ti].conn.hurt_cooldown > 0u8 {
+    if !a.trident && a.pierces <= 0 && unhurt && sore(slots[ti].conn) {
         slots[ti].conn.arrows += 1
         if slots[ti].conn.arrow_ticks <= 0 { slots[ti].conn.arrow_ticks = arrow_falls_after(slots[ti].conn.arrows) }
     }
@@ -925,6 +925,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     if a.guidance is .Hook { line } {
         let before = line
         if a.age_ticks < 1200u16 { a.age_ticks += 1u16 }
+        shot_base_tick(mut slots, host, mut a)
         if step_hook(mut slots, mut host, mut a, mut line) { return true }
         if before.hooked != line.hooked || (before.bite > 0) != (line.bite > 0) {
             send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_DATA, hook_data(a.entity_id, line).view_of())
@@ -933,16 +934,11 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
         return false
     }
     a.age_ticks += 1u16
+    shot_base_tick(mut slots, host, mut a)
     if a.shake > 0u8 { a.shake -= 1u8 }
     // A trident someone may collect waits for them.
     if a.trident && a.pickup == ARROW_PICKUP_ALLOWED && a.age_ticks >= ARROW_LIFE_TICKS { a.age_ticks = ARROW_SHAKE_TICKS }
     if a.age_ticks >= ARROW_LIFE_TICKS || a.y < -128.0 { return true }
-    if a.burning > 0 {
-        a.burning -= 1
-        let here = mc_world.BlockPos { x: floor_f64_i32(a.x), y: floor_f64_i32(a.y), z: floor_f64_i32(a.z) }
-        if (facts_at(host, a.dim, a.x, a.y, a.z) & FACT_WATER) != 0u16 || a.dim == DIM_OVERWORLD && rained_on(host, here) { a.burning = 0 }
-        if a.burning == 0 { shot_flames(mut slots, a, false) }
-    }
     if a.trident && (a.dealt || (a.stuck && a.age_ticks > 4u16)) && enchanted_with(host.loot, shot_weapon(a), "trident_return_acceleration") {
         if slot_of(slots, a.owner) is .Some(si) && !slots[si].conn.is_dead && slots[si].conn.dimension == a.dim {
             return return_trident(mut slots, mut host, mut a, si)
@@ -1114,6 +1110,20 @@ pub fn step_arrows(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         } else {
             host.mech.arrows[ai] = a
         }
+    }
+}
+
+/// What every shot does first in its tick: one that burns burns on, and water or rain puts it out.
+///
+/// @derived net/minecraft/world/entity/Entity.baseTick
+priv fn shot_base_tick(mut slots: Vec<SessionSlot>, host: WorldHost, mut a: ArrowEntity) {
+    let here = mc_world.BlockPos { x: floor_f64_i32(a.x), y: floor_f64_i32(a.y), z: floor_f64_i32(a.z) }
+    let wet: bool = (facts_at(host, a.dim, a.x, a.y, a.z) & FACT_WATER) != 0u16 || a.dim == DIM_OVERWORLD && rained_on(host, here)
+    if wet { a.burning = 0 } else if a.burning > 0 { a.burning -= 1 }
+    let lit: bool = a.burning > 0
+    if lit != a.flames {
+        a.flames = lit
+        shot_flames(mut slots, a, lit)
     }
 }
 

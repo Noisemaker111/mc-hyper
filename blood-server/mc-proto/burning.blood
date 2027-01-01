@@ -52,10 +52,14 @@ pub fn step_burning(mut slots: Vec<SessionSlot>, host: WorldHost) {
     let harmful: bool = host.rules.is_on("fireDamage")
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
+        sample_fluids(mut slots[si].conn, host)
+        let first: bool = !slots[si].conn.begun
+        slots[si].conn.begun = true
         if slots[si].conn.game_mode == 1 || slots[si].conn.game_mode == 3 || slots[si].conn.is_dead {
             slots[si].conn.fire_ticks = 0 - FIRE_IMMUNE_TICKS
         } else {
-            let (lava, water, fire) = touching(host, slots[si].conn)
+            let (in_lava, water, fire) = touching(host, slots[si].conn)
+            let lava: bool = in_lava && !first
             if slots[si].conn.fire_ticks > 0 {
                 if slots[si].conn.fire_ticks % 20 == 0 && !lava {
                     burn(mut slots, si, 1.0f32, DAMAGE_TYPE_ON_FIRE, "burned to death", harmful)
@@ -67,13 +71,30 @@ pub fn step_burning(mut slots: Vec<SessionSlot>, host: WorldHost) {
                 if slots[si].conn.fire_ticks < lit { slots[si].conn.fire_ticks = lit }
                 burn(mut slots, si, 4.0f32, DAMAGE_TYPE_LAVA, "tried to swim in lava", harmful)
             }
-            if water && !lava {
-                slots[si].conn.fire_ticks = 0 - FIRE_IMMUNE_TICKS
-            } else if fire == 0.0f32 && !lava && slots[si].conn.fire_ticks <= 0 {
-                slots[si].conn.fire_ticks = 0 - FIRE_IMMUNE_TICKS
-            }
+            // @derived net/minecraft/world/entity/Entity.clearFire
+            if water && !lava { slots[si].conn.fire_ticks = 0 }
         }
+        slots[si].conn.flames = slots[si].conn.fire_ticks > 0
     }
+}
+
+/// A player who has moved clear of fire and lava has all the time again that it takes to catch.
+///
+/// @derived net/minecraft/world/entity/Entity.move
+pub fn cools_off(mut conn: ConnState, host: WorldHost) {
+    if conn.fire_ticks > 0 { return }
+    let (lava, _, fire) = touching(host, conn)
+    if fire == 0.0f32 && !lava { conn.fire_ticks = 0 - FIRE_IMMUNE_TICKS }
+}
+
+/// How far up a player the water and the lava stand. Flying, they are in neither.
+///
+/// @derived net/minecraft/world/entity/Entity.updateInWaterStateAndDoFluidPushing
+priv fn sample_fluids(mut conn: ConnState, host: WorldHost) {
+    let at: [f64; 3] = [conn.x, conn.y, conn.z]
+    let tall: f64 = if conn.gliding { 0.6 } else if conn.sneaking { 1.5 } else { 1.8 }
+    conn.water_deep = fluid_height_in(host, conn.dimension, at, 0.6, tall, FLUID_WATER_KIND)
+    conn.lava_deep = fluid_height_in(host, conn.dimension, at, 0.6, tall, FLUID_LAVA_KIND)
 }
 
 /// Immediately extinguishes a burning player who has just been placed into water.
@@ -84,6 +105,7 @@ pub fn extinguish_if_in_water(mut slots: Vec<SessionSlot>, si: u64, host: WorldH
     let (lava, water, _) = touching(host, slots[si].conn)
     if water && !lava {
         slots[si].conn.fire_ticks = 0 - FIRE_IMMUNE_TICKS
+        slots[si].conn.flames = false
         tell_stance(mut slots, si)
     }
 }

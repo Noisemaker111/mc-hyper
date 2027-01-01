@@ -391,14 +391,20 @@ pub fn mob_handle_entity_event(mut slots: Vec<SessionSlot>, mut host: WorldHost,
     }
 }
 
+/// What an entity makes of an event told of it: one that lives has its death cry and dies, a cart of TNT is lit. For all others
+/// every event is a client's to show.
+///
+/// @derived net/minecraft/world/entity/Entity.handleEntityEvent
+pub fn handle_entity_event(mut slots: Vec<SessionSlot>, mut host: WorldHost, eid: i32, event: i32) {
+    if slot_of(slots, eid) is .Some(si) { player_handle_entity_event(mut slots, si, event) }
+    else if host.mobs.find_index_by_id(eid) is .Some(mi) { mob_handle_entity_event(mut slots, mut host, mi, event) }
+}
+
 /// Handles an entity status event byte on a player, matching `LivingEntity.handleEntityEvent`.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.handleEntityEvent
-pub fn player_handle_entity_event(mut slots: Vec<SessionSlot>, si: u64, mut dice: JavaRandom, event: i32) {
-    if event == 3 {
-        let pitch: f32 = (next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32
-        play_named(mut slots, DIM_OVERWORLD, "entity.player.death", SOURCE_PLAYERS, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 1.0f32, pitch, 0)
-    }
+pub fn player_handle_entity_event(mut slots: Vec<SessionSlot>, si: u64, event: i32) {
+    if event == EVENT_DEATH.to_i32() { player_cries(mut slots, si, -1, true) }
 }
 
 /// Vehicle attachment Y-offset (`EntityAttachment.VEHICLE`) for a 1.21.1 entity kind.

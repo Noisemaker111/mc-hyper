@@ -236,25 +236,23 @@ priv fn harm(mut slots: Vec<SessionSlot>, si: u64, amount: f32, kind: i32, death
     let _died: bool = apply_damage_to_player(mut slots, si, amount, kind, 0, death)
 }
 
-/// A fall can be heard by nearby players even if spawn protection absorbs the hit.
+/// A fall can be heard by nearby players even if spawn protection absorbs the hit. Says whether it was one to hurt.
+///
 /// @derived net/minecraft/world/entity/player/Player.causeFallDamage
-pub fn player_lands(mut slots: Vec<SessionSlot>, si: u64, landed: f32, floor: u16) {
-    player_lands_on(mut slots, si, landed, floor, mc_world.AIR_STATE)
-}
-
 /// @derived net/minecraft/world/level/block/PowderSnowBlock.fallOn
 /// @derived net/minecraft/world/level/block/HoneyBlock.fallOn
-pub fn player_lands_on(mut slots: Vec<SessionSlot>, si: u64, landed: f32, floor: u16, state: u32) {
+pub fn player_lands_on(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, landed: f32, floor: u16, state: u32) -> bool {
     let (dim, x, y, z, id) = (slots[si].conn.dimension, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, slots[si].conn.entity_id)
     let honey = is_block(state, "honey_block")
     let powder = is_block(state, "powder_snow")
     if honey { hit_honey(mut slots, dim, id, x, y, z, SOURCE_PLAYERS, false, id) }
     let surface = landing_on(state, floor)
     let lost = fall_damage(slots[si].conn, landed, surface)
-    if (if powder { landed < 4.0f32 } else { lost <= 0 }) { return }
+    if (if powder { landed < 4.0f32 } else { lost <= 0 }) { return false }
     let big = if powder { landed >= 7.0f32 } else { lost > 4 }
     play_named(mut slots, dim, if big { "entity.player.big_fall" } else { "entity.player.small_fall" }, SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, id)
-    if powder { return }
+    if powder { return true }
+    player_fall_sound(mut slots, si, host)
     forget_caught(mut slots[si].conn)
     if surface == .Spike {
         harm(mut slots, si, lost.to_f32(), DAMAGE_TYPE_STALAGMITE, "was impaled on a stalagmite")
@@ -265,10 +263,12 @@ pub fn player_lands_on(mut slots: Vec<SessionSlot>, si: u64, landed: f32, floor:
     if honey {
         play_named(mut slots, dim, "block.honey_block.fall", SOURCE_PLAYERS, x, y, z, 0.5f32, 0.75f32, id)
     }
+    true
 }
 
 /// @derived net/minecraft/world/entity/LivingEntity.playBlockFallSound
-pub fn player_fall_sound(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
+priv fn player_fall_sound(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
+    if slots[si].conn.silent { return }
     let state: u32 = underfoot(host, slots[si].conn)
     if state == mc_world.AIR_STATE { return }
     let (step, loud, pitch) = step_sound(state)
@@ -276,72 +276,6 @@ pub fn player_fall_sound(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) 
     let fall: str = if step == "block.vine.step" { "block.grass.fall" } else { step.replace(".step", ".fall") }
     let (dim, x, y, z, id) = (slots[si].conn.dimension, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, slots[si].conn.entity_id)
     play_named(mut slots, dim, fall, SOURCE_PLAYERS, x, y, z, loud * 0.5f32, pitch * 0.75f32, id)
-}
-
-/// One `Entity.baseTick` / `LivingEntity.baseTick` for a single player.
-///
-/// @derived net/minecraft/world/entity/player/Player.baseTick
-pub fn player_base_tick(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
-    if si >= slots.len() || !slots[si].active || slots[si].conn.is_dead { return }
-    let body: u16 = inside(host, slots[si].conn)
-    if (body & FACT_WATER) != 0u16 { slots[si].conn.fire_ticks = 0 }
-    else if slots[si].conn.fire_ticks > 0 { slots[si].conn.fire_ticks -= 1 }
-    let eye_y: f64 = slots[si].conn.y + (if slots[si].conn.sneaking { 1.27 } else { 1.62 })
-    let under: bool = eyes_in_water(host, slots[si].conn, eye_y)
-    breathe(mut slots, si, under, host.rules.is_on("drowningDamage"))
-    step_effects(mut slots)
-}
-
-/// One `LivingEntity.travel` step for a player with input `(xx, yy, zz)` and velocity `(vx, vy, vz)`.
-///
-/// @derived net/minecraft/world/entity/player/Player.travel
-pub fn player_travel(mut conn: ConnState, vx: f64, vy: f64, vz: f64, xx: f64, yy: f64, zz: f64) -> (f64, f64, f64) {
-    let mvx: f64 = vx
-    let mvy: f64 = vy
-    let mvz: f64 = vz
-    let speed: f64 = if conn.on_ground { 0.1 } else { 0.02 }
-    let len_sq: f64 = xx * xx + yy * yy + zz * zz
-    if len_sq > 1.0e-7 {
-        let scale: f64 = speed / (if len_sq > 1.0 { std.f64.sqrt(len_sq) } else { 1.0 })
-        let rx: f64 = xx * scale
-        let ry: f64 = yy * scale
-        let rz: f64 = zz * scale
-        let rad: f64 = conn.yaw.to_f64() * 0.017453292519943295
-        let s: f64 = std.f64.sin(rad)
-        let c: f64 = std.f64.cos(rad)
-        mvx += rx * c - rz * s
-        mvy += ry
-        mvz += rz * c + rx * s
-    }
-    conn.x += mvx
-    conn.y += mvy
-    conn.z += mvz
-    let drag: f64 = if conn.on_ground { 0.6 * 0.91 } else { 0.91 }
-    conn.on_ground = false
-    (mvx * drag, (mvy - 0.08) * 0.9800000190734863, mvz * drag)
-}
-
-/// One `Player.aiStep` step.
-///
-/// @derived net/minecraft/world/entity/player/Player.aiStep
-pub fn player_ai_step(mut conn: ConnState, vx: f64, vy: f64, vz: f64) -> (f64, f64, f64) {
-    player_travel(mut conn, vx, vy, vz, 0.0, 0.0, 0.0)
-}
-
-/// One `ServerPlayer.rideTick` step.
-///
-/// @derived net/minecraft/server/level/ServerPlayer.rideTick
-pub fn player_ride_tick(mut conn: ConnState) {
-    conn.warden_ticks_since_warning += 1
-}
-
-/// One `ServerPlayer.tick` step.
-///
-/// @derived net/minecraft/server/level/ServerPlayer.tick
-pub fn player_tick(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
-    if si >= slots.len() || !slots[si].active || slots[si].conn.is_dead { return }
-    player_base_tick(mut slots, si, host)
-    slots[si].conn.warden_ticks_since_warning += 1
 }
 
 /// One tick of the world acting on every player.
@@ -396,7 +330,7 @@ pub fn step_environment(mut slots: Vec<SessionSlot>, host: WorldHost) {
         } else if fell > 0.0f32 && falls {
             if fell >= 2.0f32 { count(mut slots[si].conn, "fall_one_cm", (fell.to_f64() * 100.0 + 0.5).floor().to_i64().to_i32()) }
             let floor = underfoot(host, slots[si].conn)
-            player_lands_on(mut slots, si, landed, state_around(host.books.pack.facts, floor), floor)
+            let _ = player_lands_on(mut slots, si, host, landed, state_around(host.books.pack.facts, floor), floor)
         }
 
         let swimming: bool = is_swimming(host, slots[si].conn)
