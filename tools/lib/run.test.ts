@@ -1,6 +1,6 @@
 // The run lifecycle against real processes, one test per incident class in docs/HISTORY.md Stage 0 (Calcite's bench-common.sh
 // promises the same: one exit path, every child stopped). Fake children are tiny bun scripts so this runs anywhere in
-// seconds; the OOM case needs a systemd user session (build host) and is skipped elsewhere.
+// seconds; those that mostly wait for a child to be given up on wait together. The OOM case needs a systemd user session (build host) and is skipped elsewhere.
 import { test, expect, beforeAll } from "bun:test";
 import { mkdirSync, writeFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -41,7 +41,7 @@ test("stop: console line first, and a clean exit needs nothing more", async () =
   expect(c.lines).toContain("got hello");
 });
 
-test("stop never cuts off a child that is still working at exit (the JVM exit hook / AOT cache dump)", async () => {
+test.concurrent("stop never cuts off a child that is still working at exit (the JVM exit hook / AOT cache dump)", async () => {
   const done = join(T, "hook-done");
   // on "stop": 5 s of CPU work (an exit hook writing a cache), then a file, then exit 0
   const c = run.spawn("exithook", [process.execPath, script("exithook", `for await (const l of console) if (l === "stop") { const t = Date.now(); let x = 0; while (Date.now() - t < 5000) x += Math.sqrt(x + 1); require("node:fs").writeFileSync(${JSON.stringify(done)}, String(x)); process.exit(0); }`)], { cwd: T, stdin: "pipe", stopLine: "stop", quiet: true });
@@ -53,7 +53,7 @@ test("stop never cuts off a child that is still working at exit (the JVM exit ho
   expect(Date.now() - t0).toBeGreaterThan(4500);
 }, 20_000);
 
-test("stop escalates: ignored console -> SIGTERM (handled) on stall", async () => {
+test.concurrent("stop escalates: ignored console -> SIGTERM (handled) on stall", async () => {
   const c = run.spawn("termer", [process.execPath, script("termer", `process.on("SIGTERM", () => { console.log("term handled"); process.exit(0); }); setInterval(() => {}, 1000);`)], { cwd: T, stdin: "pipe", stopLine: "stop", quiet: true });
   await Bun.sleep(300);
   const t0 = Date.now();
@@ -63,7 +63,7 @@ test("stop escalates: ignored console -> SIGTERM (handled) on stall", async () =
   expect(Date.now() - t0).toBeLessThan(8000);
 }, 20_000);
 
-test("stop escalates to SIGKILL for a hung child, in bounded time", async () => {
+test.concurrent("stop escalates to SIGKILL for a hung child, in bounded time", async () => {
   const c = run.spawn("hung", [process.execPath, script("hung", `process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);`)], { cwd: T, stdin: "pipe", stopLine: "stop", quiet: true });
   await Bun.sleep(300);
   const t0 = Date.now();
@@ -75,7 +75,7 @@ test("stop escalates to SIGKILL for a hung child, in bounded time", async () => 
 
 // ATM10 8.7 after `stop`: the server thread spins in ChunkMap.processUnloads at 100% CPU, prints and writes nothing,
 // never exits; CPU alone counted as progress, so the stop never reached SIGTERM (agent-atm10 report, 2026-12-14).
-test("stop escalates to SIGKILL for a child that spins (CPU busy, nothing written), in bounded time", async () => {
+test.concurrent("stop escalates to SIGKILL for a child that spins (CPU busy, nothing written), in bounded time", async () => {
   const c = run.spawn("spinner", [process.execPath, script("spinner", `process.on("SIGTERM", () => {}); for await (const l of console) if (l === "stop") { let x = 0; for (;;) x += Math.sqrt(x + 1); }`)], { cwd: T, stdin: "pipe", stopLine: "stop", quiet: true });
   await Bun.sleep(300);
   const t0 = Date.now();
@@ -84,7 +84,7 @@ test("stop escalates to SIGKILL for a child that spins (CPU busy, nothing writte
   expect(Date.now() - t0).toBeLessThan(15_000);
 }, 30_000);
 
-test("a busy exit that keeps writing (a world save) is not mistaken for a spin", async () => {
+test.concurrent("a busy exit that keeps writing (a world save) is not mistaken for a spin", async () => {
   const out = join(T, "save-out");
   // on "stop": 6 s of CPU work writing a chunk to a file every ~100 ms, then exit 0; spinS is 3
   const c = run.spawn("saver", [process.execPath, script("saver", `const fs = require("node:fs"); for await (const l of console) if (l === "stop") { const t = Date.now(); let x = 0, last = 0; while (Date.now() - t < 6000) { x += Math.sqrt(x + 1); if (Date.now() - last > 100) { fs.appendFileSync(${JSON.stringify(out)}, "chunk\\n"); last = Date.now(); } } process.exit(0); }`)], { cwd: T, stdin: "pipe", stopLine: "stop", quiet: true });
@@ -93,7 +93,7 @@ test("a busy exit that keeps writing (a world save) is not mistaken for a spin",
   expect(e.signal).toBeNull();
 }, 30_000);
 
-test("a chatty child with nothing to save (the bot swarm) that ignores stop is killed, not waited on forever", async () => {
+test.concurrent("a chatty child with nothing to save (the bot swarm) that ignores stop is killed, not waited on forever", async () => {
   // keeps printing and writing, ignores "stop" and SIGTERM: under progress counting this would wait forever
   const c = run.spawn("chatty", [process.execPath, script("chatty", `process.on("SIGTERM", () => {}); setInterval(() => console.log("packet"), 50); for await (const l of console) {}`)], { cwd: T, stdin: "pipe", stopLine: "stop", quiet: true });
   await Bun.sleep(300);
@@ -103,7 +103,7 @@ test("a chatty child with nothing to save (the bot swarm) that ignores stop is k
   expect(Date.now() - t0).toBeLessThan(15_000);
 }, 30_000);
 
-test("the whole process group stops, not just the leader", async () => {
+test.concurrent("the whole process group stops, not just the leader", async () => {
   const c = run.spawn("tree", ["bash", "-c", "sleep 300 & sleep 300 & wait"], { cwd: T, quiet: true });
   await Bun.sleep(300);
   const pids = c.pids();
@@ -139,7 +139,7 @@ test("preflight lists every problem at once, with its fix, in well under a secon
   expect(performance.now() - t0).toBeLessThan(1000);
 });
 
-test("an RCON request to a frozen server ends with the cause instead of waiting forever", async () => {
+test.concurrent("an RCON request to a frozen server ends with the cause instead of waiting forever", async () => {
   const { Rcon } = await import("./server.ts");
   const { createServer } = await import("node:net");
   const silent = createServer(() => {}); // accepts, never answers: a SIGSTOPped JVM's RCON port looks like this
@@ -154,7 +154,7 @@ test("an RCON request to a frozen server ends with the cause instead of waiting 
   silent.close();
 }, 30_000);
 
-test("--no-wait runs still queue for the server slot: a second game run waits until the first one ends (build host load 37, 2026-12-14)", async () => {
+test.concurrent("--no-wait runs still queue for the server slot: a second game run waits until the first one ends (build host load 37, 2026-12-14)", async () => {
   const cache = join(T, "slot-cache");
   rmSync(cache, { recursive: true, force: true });
   const holder = script("slot-holder", `import { acquireServerSlot } from ${JSON.stringify(join(ROOT, "tools/lib/lock.ts"))};
