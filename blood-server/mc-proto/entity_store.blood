@@ -15,7 +15,7 @@ priv fn entities_file_path(world_dir: str, dim: u8, rp: mc_world.RegionPos) -> s
 /// (`minecraft:item`), keeping each one's original compound for a lossless rewrite.
 ///
 /// @derived net/minecraft/world/level/entity/PersistentEntitySectionManager.processPendingLoads
-priv fn hydrate_disk_entities_into(
+fn hydrate_disk_entities_into(
     entities: [mc_world.DiskEntity],
     dim: u8,
     mut mobs: mc_tick.MobPool,
@@ -562,11 +562,17 @@ priv fn save_entities_in(
                 }
             }
 
-            if !had && existing.is_empty() && dim != DIM_OVERWORLD {
+            if dim != DIM_OVERWORLD {
                 let made = if dim == DIM_NETHER { host.nether.placed.lookup(cp) } else { host.the_end.placed.lookup(cp) }
                 if made is .Some(nbt) {
-                    existing.push_bytes(nbt.view_of())
-                    had = true
+                    if had {
+                        // A structure put there by hand, long after the chunk was made.
+                        let more = mc_world.entity_tags(nbt.view_of())
+                        existing = mc_world.with_entities(existing.view_of(), more.view_of())
+                    } else if existing.is_empty() {
+                        existing.push_bytes(nbt.view_of())
+                        had = true
+                    }
                 }
             }
             if dim == DIM_END && had {

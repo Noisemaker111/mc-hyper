@@ -49,6 +49,16 @@ priv fn NoiseTable.add_perlin(mut t: NoiseTable, mut r: worldgen.Xoroshiro128Plu
     }
 }
 
+/// The octaves of a noise seeded the old way.
+///
+/// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise.<init>
+priv fn NoiseTable.add_old(mut t: NoiseTable, octaves: Vec<OldOctave>) {
+    for i in 0u64..octaves.len() {
+        for v in [octaves[i].input, octaves[i].amplitude, octaves[i].value, octaves[i].noise.xo, octaves[i].noise.yo, octaves[i].noise.zo] { t.octaves.push(v) }
+        for b in 0u64..256u64 { t.permutations.push(octaves[i].noise.p[b]) }
+    }
+}
+
 /// The octaves of one old noise. The game makes the highest first and keeps the lowest first.
 ///
 /// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise.createLegacyForBlendedNoise
@@ -90,11 +100,16 @@ priv fn NoiseTable.add_blended(mut t: NoiseTable, mut r: worldgen.Xoroshiro128Pl
 /// Seeds the noises a table lists as "name first-octave amplitudes..." or "blended", in order.
 ///
 /// @derived net/minecraft/world/level/levelgen/Noises.instantiate
-pub fn NoiseTable.new(random: worldgen.XoroshiroPositionalFactory, listed: [str]) -> NoiseTable {
+pub fn NoiseTable.new(random: worldgen.XoroshiroPositionalFactory, listed: [str]) -> NoiseTable { NoiseTable.of(SpotRandoms { fresh: random, old: .None }, listed) }
+
+/// The same, of a world seeded in either way. No old world lists "blended": theirs is `OldTerrain`.
+///
+/// @derived net/minecraft/world/level/levelgen/Noises.instantiate
+fn NoiseTable.of(randoms: SpotRandoms, listed: [str]) -> NoiseTable {
     let t = NoiseTable { octaves: [], permutations: [] }
     for i in 0u64..listed.len() {
         if listed[i] == "blended" {
-            let old = random.from_hash_of("minecraft:terrain")
+            let old = randoms.fresh.from_hash_of("minecraft:terrain")
             t.add_blended(mut old)
             continue
         }
@@ -106,7 +121,13 @@ pub fn NoiseTable.new(random: worldgen.XoroshiroPositionalFactory, listed: [str]
             let amplitude: Option<f64> = try std.num.parse_f64(words[w])
             amplitudes.push(amplitude ?? 0.0)
         }
-        let r = random.from_hash_of(words[0])
+        if randoms.old is .Some(all) {
+            let n = OldNoise.new(all, words[0], first, amplitudes.view_of())
+            t.add_old(n.first)
+            t.add_old(n.second)
+            continue
+        }
+        let r = randoms.fresh.from_hash_of(words[0])
         t.add_perlin(mut r, first, amplitudes.view_of())
         t.add_perlin(mut r, first, amplitudes.view_of())
     }

@@ -1,0 +1,179 @@
+/// Strongholds: not on a grid but on rings round the middle of the world, each drawn to ground it likes nearby.
+namespace overworld
+
+/// How many 4-block cells each way a place on a ring looks for ground it likes.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGeneratorStructureState.generateRingPositions
+const RING_REACH: i32 = 28
+
+/// How many chunks that can move it.
+priv const RING_PULL: i32 = 8
+
+/// A place on a ring: the chunk it falls in first, and once its ground was looked at the chunk it is in.
+@derive(Copy)
+pub struct RingPlace {
+    x: i32
+    z: i32
+    /// The random its ground is picked with.
+    seed: i64
+    known: bool
+}
+
+/// The places of a set on rings, before any looked at its ground.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGeneratorStructureState.generateRingPositions
+fn ring_plan(seed: i64, set: u64) -> Vec<RingPlace> {
+    let out: Vec<RingPlace> = []
+    let apart: f64 = SETS[set * 7u64 + 1u64].to_f64()
+    let on_ring = SETS[set * 7u64 + 2u64]
+    let count = SETS[set * 7u64 + 3u64]
+    let r = worldgen.LegacyRandomSource.from_seed(seed)
+    let angle: f64 = r.next_double() * 3.141592653589793 * 2.0
+    let placed: i32 = 0
+    let ring: i32 = 0
+    for i in 0..count {
+        let far: f64 = 4.0 * apart + apart * ring.to_f64() * 6.0 + (r.next_double() - 0.5) * apart * 2.5
+        let x = std.f64.floor(std.f64.cos(angle) * far + 0.5).to_i32()
+        let z = std.f64.floor(std.f64.sin(angle) * far + 0.5).to_i32()
+        out.push(RingPlace { x, z, seed: r.next_long(), known: false })
+        angle += 6.283185307179586 / on_ring.to_f64()
+        placed += 1
+        if placed == on_ring {
+            ring += 1
+            placed = 0
+            on_ring += 2 * on_ring / (ring + 1)
+            on_ring = std.num.min(on_ring, count - i)
+            angle += r.next_double() * 3.141592653589793 * 2.0
+        }
+    }
+    out
+}
+
+/// One of the cells round a block whose biome is among some, each as likely as another; its chunk, or `.None` where there is none.
+///
+/// @derived net/minecraft/world/level/biome/BiomeSource.findBiomeHorizontal
+priv fn Climate.pick_near(mut c: Climate, among: u64, x: i32, z: i32, seed: i64) -> Option<(i32, i32)> {
+    let r = worldgen.LegacyRandomSource.from_seed(seed)
+    let found: Option<(i32, i32)> = .None
+    let hits: u32 = 0u32
+    let wide: i32 = RING_REACH * 2 + 1
+    let at: i32 = 0
+    while at < wide * wide {
+        // Sixteen columns at a time, which is what the noise kernel takes.
+        let xs: [i32; 16] = [0; 16]
+        let zs: [i32; 16] = [0; 16]
+        for i in 0i32..16i32 {
+            let n: i32 = std.num.min(at + i, wide * wide - 1)
+            xs[i.to_i64().to_u64()] = ((x >> 2) - RING_REACH + n % wide) * 4
+            zs[i.to_i64().to_u64()] = ((z >> 2) - RING_REACH + n / wide) * 4
+        }
+        let climate = c.columns(xs, zs)
+        for i in 0u64..std.num.min(16i32, wide * wide - at).to_i64().to_u64() {
+            if (among >> c.biome_at(climate[i * 6u64..i * 6u64 + 6u64], 0).to_u32()) & 1u64 == 0u64 { continue }
+            if found is .None || r.next_int_bound(hits + 1u32) == 0u32 { found = .Some((xs[i] >> 4, zs[i] >> 4)) }
+            hits += 1u32
+        }
+        at += 16
+    }
+    found
+}
+
+/// Whether every cell within so many blocks of one, up and down too, is of some biomes.
+///
+/// @derived net/minecraft/world/level/biome/BiomeSource.getBiomesWithin
+fn Climate.only_within(mut c: Climate, among: u64, x: i32, y: i32, z: i32, reach: i32) -> bool {
+    let low: (i32, i32) = ((x - reach) >> 2, (z - reach) >> 2)
+    let wide: i32 = ((x + reach) >> 2) - low.0 + 1
+    let count: i32 = wide * (((z + reach) >> 2) - low.1 + 1)
+    let at: i32 = 0
+    while at < count {
+        let xs: [i32; 16] = [0; 16]
+        let zs: [i32; 16] = [0; 16]
+        for i in 0i32..16i32 {
+            let n: i32 = std.num.min(at + i, count - 1)
+            xs[i.to_i64().to_u64()] = (low.0 + n % wide) * 4
+            zs[i.to_i64().to_u64()] = (low.1 + n / wide) * 4
+        }
+        let climate = c.columns(xs, zs)
+        for i in 0u64..std.num.min(16i32, count - at).to_i64().to_u64() {
+            for cell in (y - reach) >> 2..((y + reach) >> 2) + 1 {
+                if (among >> c.biome_at(climate[i * 6u64..i * 6u64 + 6u64], cell * 4).to_u32()) & 1u64 == 0u64 { return false }
+            }
+        }
+        at += 16
+    }
+    true
+}
+
+/// Has the places of a set on rings ready to be asked for.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGeneratorStructureState.ensureStructuresGenerated
+priv fn Land.ready_rings(mut l: Land, set: u64) { if l.rings.len() == 0u64 { l.rings = ring_plan(l.seed, set) } }
+
+/// The chunk one of the places on rings is in.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGeneratorStructureState.generateRingPositions
+priv fn Land.ring_place(mut l: Land, i: u64) -> (i32, i32) {
+    let p = l.rings[i]
+    if !p.known {
+        if l.climate.pick_near(RING_BIOMES, p.x * 16 + 8, p.z * 16 + 8, p.seed) is .Some((x, z)) {
+            p.x = x
+            p.z = z
+        }
+        p.known = true
+        l.rings[i] = p
+    }
+    (p.x, p.z)
+}
+
+/// The chunks of a set on rings, in the order the game keeps them.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGeneratorStructureState.getRingPositionsFor
+pub fn Land.ring_places(mut l: Land, set: u64) -> Vec<(i32, i32)> {
+    l.ready_rings(set)
+    let out: Vec<(i32, i32)> = []
+    for i in 0u64..l.rings.len() { out.push(l.ring_place(i)) }
+    out
+}
+
+/// Whether one of a set's places on rings is a chunk: only those that could be drawn there look at their ground.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/placement/ConcentricRingsStructurePlacement.isPlacementChunk
+fn Land.on_ring(mut l: Land, set: u64, cx: i32, cz: i32) -> bool {
+    l.ready_rings(set)
+    for i in 0u64..l.rings.len() {
+        let p = l.rings[i]
+        if std.i32.abs(p.x - cx) > RING_PULL || std.i32.abs(p.z - cz) > RING_PULL { continue }
+        if l.ring_place(i) == (cx, cz) { return true }
+    }
+    false
+}
+
+/// Where the nearest structure of a set on rings is.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.getNearestGeneratedStructure
+fn Land.nearest_on_rings(mut l: Land, set: u64, bx: i32, bz: i32) -> Option<(i32, i32)> {
+    l.ready_rings(set)
+    let best: Option<(i32, i32)> = .None
+    let near: i64 = std.i64.MAX
+    let known: u64 = l.starts.len()
+    for i in 0u64..l.rings.len() {
+        let p = l.rings[i]
+        // One too far off to be nearer, wherever its ground draws it, is not looked at.
+        let pull: i64 = if p.known { 0i64 } else { RING_PULL.to_i64() * 16i64 }
+        let dx: i64 = std.num.max(std.i64.abs((p.x * 16 + 8 - bx).to_i64()) - pull, 0i64)
+        let dz: i64 = std.num.max(std.i64.abs((p.z * 16 + 8 - bz).to_i64()) - pull, 0i64)
+        if dx * dx + dz * dz >= near { continue }
+        let (x, z) = l.ring_place(i)
+        let ex: i64 = (x * 16 + 8 - bx).to_i64()
+        let ez: i64 = (z * 16 + 8 - bz).to_i64()
+        if ex * ex + ez * ez >= near { continue }
+        l.begin_set(set, x, z)
+        let hit: bool = l.starts.len() > known
+        while l.starts.len() > known { let _ = try l.starts.pop() }
+        if !hit { continue }
+        near = ex * ex + ez * ez
+        best = .Some((x * 16, z * 16))
+    }
+    best
+}

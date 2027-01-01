@@ -7,7 +7,7 @@ namespace overworld
 const NO_WATER: i32 = -2147483648
 
 /// @derived net/minecraft/world/level/levelgen/SurfaceSystem.makeBands
-priv fn add_bands(mut r: worldgen.Xoroshiro128PlusPlus, mut bands: Vec<u16>, least: u64, state: u16) {
+priv fn add_bands(mut r: SpotRandom, mut bands: Vec<u16>, least: u64, state: u16) {
     let count: u32 = 6u32 + r.next_int_bound(10u32)
     for _ in 0u32..count {
         let tall: u64 = least + r.next_int_bound(3u32).to_u64()
@@ -23,8 +23,8 @@ priv fn add_bands(mut r: worldgen.Xoroshiro128PlusPlus, mut bands: Vec<u16>, lea
 /// The badlands' layers of clay.
 ///
 /// @derived net/minecraft/world/level/levelgen/SurfaceSystem.generateBands
-priv fn clay_bands(random: worldgen.XoroshiroPositionalFactory) -> Vec<u16> {
-    let r = random.from_hash_of("minecraft:clay_bands")
+priv fn clay_bands(random: SpotRandoms) -> Vec<u16> {
+    let r = random.named("minecraft:clay_bands")
     let bands: Vec<u16> = Vec.filled<u16>(192u64, CLAY[0])
     let at: u64 = 0u64
     while at < 192u64 {
@@ -146,7 +146,10 @@ priv fn Ground.steep(g: Ground, at: u64) -> bool {
 /// @derived net/minecraft/world/level/levelgen/SurfaceRules$SequenceRule.tryApply
 /// @derived net/minecraft/world/level/levelgen/SurfaceRules$TestRule.tryApply
 /// @derived net/minecraft/world/level/levelgen/SurfaceSystem.getBand
+/// @derived net/minecraft/data/worldgen/SurfaceRuleData.overworldLike
 fn Ground.rule_at(mut g: Ground, field: BiomeField, mut c: Column) -> Option<u16> {
+    // What `overworldLike` is told not to do is left out, and a roof comes before everything.
+    if g.roof is .Some(roof) && !roof.fades(c.x, c.y, c.z, 122, 127) { return .Some(NETHER_BEDROCK) }
     let biome: Option<u8> = .None
     let end: u64 = RULES.len()
     let at: u64 = 0u64
@@ -168,13 +171,10 @@ fn Ground.rule_at(mut g: Ground, field: BiomeField, mut c: Column) -> Option<u16
             let v = g.cover(a.to_i64().to_u64(), c.at)
             v >= RULE_LIMITS[b.to_i64().to_u64()] && v <= RULE_LIMITS[b.to_i64().to_u64() + 1u64]
         } else if op == 4 {
-            if c.y <= b { true } else if c.y >= d { false } else {
-                let own = g.gradients[a.to_i64().to_u64()].at(c.x, c.y, c.z)
-                own.next_float().to_f64() < mapped(c.y.to_f64(), b.to_f64(), d.to_f64(), 1.0, 0.0)
-            }
+            !(a == 0 && !g.floored) && g.gradients[a.to_i64().to_u64()].fades(c.x, c.y, c.z, b, d)
         } else if op == 5 { c.y + (if d != 0 { c.above } else { 0 }) >= a + c.depth * b } else if op == 6 { c.water == NO_WATER || c.y + (if d != 0 { c.above } else { 0 }) >= c.water + a + c.depth * b } else if op == 7 {
             !(g.warmth.at(here, c.x, c.y, c.z) >= 0.15f32)
-        } else if op == 8 { g.steep(c.at) } else if op == 9 { c.depth <= 0 } else if op == 10 { c.y >= g.surface_floor(mut c) } else {
+        } else if op == 8 { g.steep(c.at) } else if op == 9 { c.depth <= 0 } else if op == 10 { g.old.is_some() || c.y >= g.surface_floor(mut c) } else {
             let thick: i32 = if e != 0 { c.below } else { c.above }
             let more: i32 = if b != 0 { c.depth } else { 0 }
             let second: i32 = if d == 0 { 0 } else { mapped(c.second, -1.0, 1.0, 0.0, d.to_f64()).to_i32() }
@@ -223,18 +223,18 @@ priv fn Ground.iceberg(mut g: Ground, floor: i32, biome: u8, at: u64, x: i32, z:
     if g.warmth.at(biome, x, 63, z) > 0.1f32 { top -= 2.0 }
     let bottom: f64 = 0.0
     if top > 2.0 {
-        bottom = 63.0 - top - 7.0
-        top += 63.0
+        bottom = g.sea.to_f64() - top - 7.0
+        top += g.sea.to_f64()
     } else { top = 0.0 }
     let r = g.random.at(x, 0, z)
     let snow: i32 = 2 + r.next_int_bound(4u32).to_i64().to_i32()
-    let snow_from: i32 = 81 + r.next_int_bound(10u32).to_i64().to_i32()
+    let snow_from: i32 = g.sea + 18 + r.next_int_bound(10u32).to_i64().to_i32()
     let capped: i32 = 0
     let y: i32 = if height > top.to_i32() + 1 { height } else { top.to_i32() + 1 }
     while y >= floor {
         // The game reads air above and below the world.
         let state: u16 = if y < -64 || y > 319 { 0u16 } else { g.blocks[block_place(at, y)] }
-        if state == 0u16 && y < top.to_i32() && r.next_double() > 0.01 || state == GROUND_STATES[9] && y > bottom.to_i32() && y < 63 && bottom != 0.0 && r.next_double() > 0.15 {
+        if state == 0u16 && y < top.to_i32() && r.next_double() > 0.01 || state == GROUND_STATES[9] && y > bottom.to_i32() && y < g.sea && bottom != 0.0 && r.next_double() > 0.15 {
             if capped <= snow && y > snow_from {
                 g.cover_with(at, y, SNOW_BLOCK)
                 capped += 1
@@ -318,7 +318,7 @@ pub fn Ground.build_surface(mut g: Ground, field: BiomeField) {
             let x: i32 = g.cx * 16 + lx.to_i64().to_i32()
             let z: i32 = g.cz * 16 + lz.to_i64().to_i32()
             let height: i32 = g.heights[at]
-            let biome = g.biome(field, x, height, z)
+            let biome = g.biome(field, x, if g.old.is_some() { 0 } else { height }, z)
             let name = BIOME_NAMES[biome.to_u64()]
             if name == "minecraft:eroded_badlands" { g.badlands_pillar(at, height) }
             let c = g.column(at, x, z)

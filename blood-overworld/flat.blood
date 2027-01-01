@@ -1,0 +1,39 @@
+/// The ground of a flat world, which the structures put there by hand ask about.
+namespace overworld
+
+/// How high a flat world says its sea is.
+///
+/// @derived net/minecraft/world/level/levelgen/FlatLevelSource.getSeaLevel
+const FLAT_SEA: i32 = -63
+
+/// A flat world's land, of one block a height from the lowest up, all of it plains.
+///
+/// @derived net/minecraft/world/level/levelgen/FlatLevelSource.<init>
+/// @derived net/minecraft/world/level/levelgen/FlatLevelSource.getMinY
+pub fn Land.of_layers(seed: i64, layers: [u32]) -> Land {
+    let l = Land.of_world(seed, OVERWORLD)
+    for i in 0u64..std.num.min(layers.len(), 384u64) { l.ground.layers.push(layers[i].to_u16()) }
+    // One of nothing at all still has a lowest block: air.
+    if l.ground.layers.len() == 0u64 { l.ground.layers.push(0u16) }
+    l.ground.sea = FLAT_SEA
+    l.ground.base = 0
+    for b in 0u64..BIOME_NAMES.len() { if BIOME_NAMES[b] == "minecraft:plains" { l.climate.every = .Some(b.to_u8()) } }
+    l
+}
+
+/// Lays the blocks of a flat world's chunk.
+///
+/// @derived net/minecraft/world/level/levelgen/FlatLevelSource.fillFromNoise
+/// @derived net/minecraft/world/level/levelgen/FlatLevelSource.getBaseHeight
+fn Ground.fill_flat(mut g: Ground) {
+    let top: i32 = -64
+    for y in 0u64..384u64 {
+        let state: u16 = if y < g.layers.len() { g.layers[y] } else { 0u16 }
+        if state != 0u16 { top = y.to_i64().to_i32() - 63 }
+        for i in 0u64..256u64 { g.blocks[y * 256u64 + i] = state }
+    }
+    for i in 0u64..256u64 { g.heights[i] = top }
+    g.unsettled.clear()
+    g.bare = true
+    g.roomy = false
+}

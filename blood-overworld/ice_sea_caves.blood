@@ -148,13 +148,13 @@ priv fn Land.berg_block(mut l: Land, b: Berg, tall: i32, dx: i32, dy: i32, dz: i
     if !(out < 0.0) { return }
     let edge: f64 = if b.long { -0.5 } else { (-6 - l.dice.under(3)).to_f64() }
     if out > edge && l.dice.double() > 0.9 { return }
-    let here = l.block(b.x + dx, 63 + dy, b.z + dz)
+    let here = l.block(b.x + dx, l.ground.sea + dy, b.z + dz)
     let wet = l.is(here, SET_WATER)
     if !l.is(here, SET_AIR) && here != SNOW_BLOCK && here != ICE && !wet { return }
     let may: bool = !b.long || l.dice.double() > 0.05
     let state: u16 = b.main
     if b.snowy && !wet && (tall - dy).to_f64() <= l.dice.under(std.num.max(1, tall / (if b.long { 3 } else { 2 }))).to_f64() + tall.to_f64() * 0.6 && may { state = SNOW_BLOCK }
-    l.put(b.x + dx, 63 + dy, b.z + dz, state)
+    l.put(b.x + dx, l.ground.sea + dy, b.z + dz, state)
 }
 
 /// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.isIcebergState
@@ -172,7 +172,7 @@ priv fn Land.smooth(mut l: Land, b: Berg, wide: i32, tall: i32) {
     let r: i32 = if b.long { b.size } else { wide / 2 }
     for x in b.x - r..b.x + r + 1 {
         for z in b.z - r..b.z + r + 1 {
-            for y in 63..63 + tall + 1 {
+            for y in l.ground.sea..l.ground.sea + tall + 1 {
                 let here = l.block(x, y, z)
                 if !of_berg(here) && !lies(here) { continue }
                 if l.has(x, y - 1, z, SET_AIR) {
@@ -222,8 +222,8 @@ priv fn Land.carve_berg(mut l: Land, b: Berg, reach: i32, dy: i32, under: bool, 
     let lesser: i32 = std.num.min(reach - 3, 3) + b.lesser / 2 - 1
     for dx in -r..r {
         for dz in -r..r {
-            if !(oval(dx - ox, dz - oz, r, lesser, turn) < 0.0) || !of_berg(l.block(b.x + dx, 63 + dy, b.z + dz)) { continue }
-            l.put(b.x + dx, 63 + dy, b.z + dz, if under { GROUND_STATES[9] } else { 0u16 })
+            if !(oval(dx - ox, dz - oz, r, lesser, turn) < 0.0) || !of_berg(l.block(b.x + dx, l.ground.sea + dy, b.z + dz)) { continue }
+            l.put(b.x + dx, l.ground.sea + dy, b.z + dz, if under { GROUND_STATES[9] } else { 0u16 })
             if !under && lies(l.block(b.x + dx, 64 + dy, b.z + dz)) { l.put(b.x + dx, 64 + dy, b.z + dz, 0u16) }
         }
     }
@@ -231,7 +231,7 @@ priv fn Land.carve_berg(mut l: Land, b: Berg, reach: i32, dy: i32, under: bool, 
 
 /// @derived net/minecraft/world/level/levelgen/feature/BlueIceFeature.place
 pub fn Land.blue_ice(mut l: Land, x: i32, y: i32, z: i32) -> bool {
-    if y > 62 || !l.has(x, y, z, SET_WATER) && !l.has(x, y - 1, z, SET_WATER) { return false }
+    if y >= l.ground.sea || !l.has(x, y, z, SET_WATER) && !l.has(x, y - 1, z, SET_WATER) { return false }
     let beside = false
     for i in 1u64..6u64 { if l.block(x + WAYS[i].0, y + WAYS[i].1, z + WAYS[i].2) == PACKED_ICE { beside = true } }
     if !beside { return false }

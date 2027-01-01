@@ -88,6 +88,16 @@ pub struct Start {
     seams: Vec<Seam>
     /// For each piece of one made of templates, which.
     pub casts: Vec<Cast>
+    /// The inside of a monument.
+    sea: Vec<SeaPlan>
+}
+
+/// A structure of some pieces.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructureStart.<init>
+fn Start.new(which: u64, cx: i32, cz: i32, move pieces: Vec<Piece>) -> Start {
+    let box: Box = if pieces.len() > 0u64 { pieces[0u64].box } else { Box { x0: cx * 16, y0: 90, z0: cz * 16, x1: cx * 16, y1: 90, z1: cz * 16 } }
+    Start { which, cx, cz, box, pieces: move pieces, doors: [], placed: [], seams: [], casts: [], sea: [] }
 }
 
 /// Works out the box round all pieces.
@@ -107,12 +117,22 @@ pub fn Start.lift(mut s: Start, by: i32) {
     s.box = s.box.moved(0, by, 0)
 }
 
+/// Sinks it under the ground: its top somewhere up to `most`, its foot over the lowest block.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/pieces/StructurePiecesBuilder.moveBelowSeaLevel
+fn Start.sink(mut s: Start, most: i32, lowest: i32, mut r: worldgen.LegacyRandomSource) {
+    s.measure()
+    let top: i32 = s.box.y1 - s.box.y0 + 1 + lowest + 1
+    if top < most { top += r.next_int_bound((most - top).to_i64().to_u32()).to_i64().to_i32() }
+    s.lift(top - s.box.y1)
+}
+
 /// Whether a structure may begin where a biome is.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/Structure.isValidBiome
 pub fn Land.welcomes(mut l: Land, which: u64, x: i32, y: i32, z: i32) -> bool {
-    if STRUCTURE_WORLDS[which] != l.world { return false }
     if l.anywhere { return true }
+    if STRUCTURE_WORLDS[which] != l.world { return false }
     let biome: u8 = if l.world == NETHER { l.nether[0].biome_at(x >> 2, z >> 2) } else if l.world == END { l.end[0].biome_at(x >> 4, z >> 4) } else { l.climate.at_block(x, y, z) }
     (STRUCTURE_BIOMES[which] >> biome.to_u32()) & 1u64 == 1u64
 }
@@ -191,7 +211,7 @@ priv fn turn_of(x: i32, z: i32) -> u64 {
 /// @derived net/minecraft/world/level/levelgen/structure/StructureStart.placeInChunk
 @overflow(wrap)
 fn Land.raise(mut l: Land, step: u64, seed: i64) {
-    let here = Box { x0: l.cx * 16, y0: l.low + 1, z0: l.cz * 16, x1: l.cx * 16 + 15, y1: l.high, z1: l.cz * 16 + 15 }
+    let here = Box { x0: l.cx * 16, y0: l.least, z0: l.cz * 16, x1: l.cx * 16 + 15, y1: l.high, z1: l.cz * 16 + 15 }
     let near: Vec<u64> = []
     for i in 0u64..l.starts.len() {
         let s = l.starts[i]
@@ -214,20 +234,29 @@ fn Land.raise(mut l: Land, step: u64, seed: i64) {
         l.dice.set(seed + STRUCTURE_ORDER[which].cast_signed() + 10000i64 * step.cast_signed())
         for back in 0u64..33u64 {
             let .Some(i) = table[32u64 - back] else { continue }
-            for p in 0u64..l.starts[i].pieces.len() {
-                if !l.starts[i].pieces[p].box.meets(here) { continue }
-                if STRUCTURE_KINDS[which] == SHAFT { l.shaft_piece(i, p) } else if STRUCTURE_KINDS[which] == JOINED { l.joined_piece(i, p, here) } else if STRUCTURE_KINDS[which] == FORT { l.fort_piece(i, p) } else if STRUCTURE_KINDS[which] < IGLOO { l.single_piece(i) } else { l.cast_piece(i, p, here) }
-            }
-            if STRUCTURE_KINDS[which] == PYRAMID { l.fill_cellar(i) }
+            l.raise_start(i, here)
         }
     }
+}
+
+/// Builds what a structure has in a box of the chunk being decorated.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructureStart.placeInChunk
+fn Land.raise_start(mut l: Land, i: u64, here: Box) {
+    let kind = STRUCTURE_KINDS[l.starts[i].which]
+    for p in 0u64..l.starts[i].pieces.len() {
+        if !l.starts[i].pieces[p].box.meets(here) { continue }
+        if kind == SHAFT { l.shaft_piece(i, p) } else if kind == JOINED { l.joined_piece(i, p, here) } else if kind == FORT { l.fort_piece(i, p) } else if kind == HOLD { l.hold_piece(i, p) } else if kind == MONUMENT { l.monument_piece(i, here) } else if kind < IGLOO { l.single_piece(i) } else { l.cast_piece(i, p, here) }
+    }
+    if kind == PYRAMID { l.fill_cellar(i) }
+    if kind == MANSION { l.found_mansion(i) }
 }
 
 /// Whether a place is in the chunk being decorated, where structures may build.
 ///
 /// @derived net/minecraft/world/level/chunk/ChunkGenerator.getWritableArea
 @inline(always)
-fn Land.own(l: Land, at: (i32, i32, i32)) -> bool { at.0 >> 4 == l.cx && at.2 >> 4 == l.cz && at.1 > l.low && at.1 <= l.high }
+fn Land.own(l: Land, at: (i32, i32, i32)) -> bool { at.0 >> 4 == l.cx && at.2 >> 4 == l.cz && at.1 >= l.least && at.1 <= l.high }
 
 /// A place of a piece, which counts from its own corner and along its own way, in the world.
 ///
