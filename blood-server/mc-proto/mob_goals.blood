@@ -96,6 +96,10 @@ pub struct Mind {
     pub guardian_target: i32 = 0
     pub tongue_target: i32 = 0
     pub playing_dead: bool = false
+    /// Nothing slows it in the air, as after a long leap.
+    ///
+    /// @derived net/minecraft/world/entity/LivingEntity.setDiscardFriction
+    pub glides: bool = false
     pub wolf_begging: bool = false
     pub rabbit_jump_ticks: i32 = 0
     pub rabbit_jump_dur: i32 = 0
@@ -899,11 +903,12 @@ priv fn frightened(host: WorldHost, goal: Goal, mi: u64) -> bool {
     is_among(mv.harm[mi], if world_only { PANIC_WORLD_CAUSES_1211 } else { PANIC_CAUSES_1211 })
 }
 
-/// The nearest water within `reach` to the side and a block up or down, none for one standing inside something.
+/// The nearest water within `reach` to the side and a block up or down, none for one standing inside something; where `big`, two
+/// blocks each way, for one so big.
 ///
 /// @derived net/minecraft/core/BlockPos.findClosestMatch
 /// @derived net/minecraft/core/BlockPos.withinManhattan
-priv fn water_near(host: WorldHost, mi: u64, reach: i32) -> Option<[f64; 3]> {
+priv fn water_near(host: WorldHost, mi: u64, reach: i32, big: bool = false) -> Option<[f64; 3]> {
     let mv = host.mobs.mobs.view_of()
     let (cx, cy, cz): (i32, i32, i32) = (floor_f64_i32(mv.x[mi]), floor_f64_i32(mv.y[mi]), floor_f64_i32(mv.z[mi]))
     if walk_solid(walk_block(host, cx, cy, cz)) { return .None }
@@ -915,7 +920,11 @@ priv fn water_near(host: WorldHost, mi: u64, reach: i32) -> Option<[f64; 3]> {
                 let z: i32 = depth - std.num.max(x, 0 - x) - std.num.max(y, 0 - y)
                 if z > reach { continue }
                 for side in [z, 0 - z] {
-                    if mc_world.is_water_state(walk_block(host, cx + x, cy + y, cz + side)) { return .Some([(cx + x).to_f64(), (cy + y).to_f64(), (cz + side).to_f64()]) }
+                    let holds = true
+                    for (ex, ez) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)] {
+                        if (big || ex + ez == 0) && fluid_of(walk_block(host, cx + x + ex, cy + y, cz + side + ez)).kind != FLUID_WATER { holds = false }
+                    }
+                    if holds { return .Some([(cx + x).to_f64(), (cy + y).to_f64(), (cz + side).to_f64()]) }
                     if z == 0 { break }
                 }
             }
@@ -1058,8 +1067,9 @@ priv fn jump(mut host: WorldHost, mut m: Mind, mi: u64) {
 /// The head turns to what is wanted, or back in line with the body; the new tilt.
 ///
 /// @derived net/minecraft/world/entity/ai/control/LookControl.tick
-priv fn turn_head(mut m: Mind, x: f64, y: f64, z: f64, walks: bool) -> f32 {
-    let pitch: f32 = 0.0f32
+/// @derived net/minecraft/world/entity/animal/frog/Frog$FrogLookControl.resetXRotOnTick
+priv fn turn_head(mut m: Mind, x: f64, y: f64, z: f64, walks: bool, tilted: f32 = 0.0f32) -> f32 {
+    let pitch: f32 = tilted
     if m.wait > 0 {
         m.wait -= 1
         let (dx, dy, dz): (f64, f64, f64) = (m.wanted[0u64] - x, m.wanted[1u64] - (y + m.eyes), m.wanted[2u64] - z)
@@ -1068,7 +1078,7 @@ priv fn turn_head(mut m: Mind, x: f64, y: f64, z: f64, walks: bool) -> f32 {
         }
         let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
         if std.f64.abs(dy) > 1.0e-5 || flat > 1.0e-5 {
-            pitch = turned_towards(0.0f32, (0.0 - game_atan2(dy, flat) * 57.2957763671875).to_f32(), m.tilt)
+            pitch = turned_towards(pitch, (0.0 - game_atan2(dy, flat) * 57.2957763671875).to_f32(), m.tilt)
         }
     } else {
         m.head = turned_towards(m.head, m.body, m.turn_rate)
@@ -1205,7 +1215,7 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
             m.body = pyaw
         }
         let prev_head: f32 = m.head
-        let pitch: f32 = if grazes || is_phantom || looks_as_it_swims(mut host, mut m, mi, mname_h) { host.mobs.mobs.view_of().pitch[mi] } else { turn_head(mut m, x, y, z, walks || hunts || !walk_done(m.walk)) }
+        let pitch: f32 = if grazes || is_phantom || looks_as_it_swims(mut host, mut m, mi, mname_h) { host.mobs.mobs.view_of().pitch[mi] } else { turn_head(mut m, x, y, z, walks || hunts || !walk_done(m.walk), if m.tongue_target != 0 { host.mobs.mobs.view_of().pitch[mi] } else { 0.0f32 }) }
         if mname_h == "armadillo" && pd_str(mob_tags(host, mi), "state") != "idle" { m.head = prev_head }
         host.mech.minds[mi] = m
         let mv_set = host.mobs.mobs.view_of_mut()

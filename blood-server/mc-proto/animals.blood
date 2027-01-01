@@ -135,8 +135,8 @@ pub fn write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
         7
     } else if sleeping {
         2
-    } else if has_mind && kname == "frog" && host.mech.minds[mi].brain.pose_change == "croaking" {
-        8
+    } else if has_mind && host.mech.minds[mi].brain.stance != STANCE_PLAIN {
+        host.mech.minds[mi].brain.stance
     } else if has_mind && kname == "warden" && host.mech.minds[mi].brain.pose_change == "roaring" {
         11
     } else if has_mind && kname == "warden" && host.mech.minds[mi].brain.pose_change == "sniffing" {
@@ -474,6 +474,24 @@ fn breed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pi: u64) {
     let eid: i32 = mv.id[mi]
     let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
     let feeders: [i32; 2] = [mv.fed_by[mi], mv.fed_by[pi]]
+    // A frog has no young with it, only spawn to lay.
+    // @derived net/minecraft/world/entity/animal/frog/Frog.spawnChildFromBreeding
+    if mc_tick.mob_kind_name(kind) == "frog" {
+        let rest = host.mobs.mobs.view_of_mut()
+        for i in [mi, pi] {
+            rest.age[i] = PARENT_AGE
+            rest.in_love[i] = 0u16
+            rest.courting[i] = 0u8
+        }
+        count_bred(mut slots, mut host, mi, pi, feeders)
+        show_hearts(mut slots, mi, eid)
+        if host.rules.is_on("doMobLoot") {
+            let points: i32 = mob_roll(mut host, mi, 7) + 1
+            drop_orb(mut host.mech, mut host.mobs.next_entity_id, DIM_OVERWORLD, x, y, z, points)
+        }
+        brain_remember_int(mut host, mi, "is_pregnant", 1i64)
+        return
+    }
     let .Some(ci) = breed_offspring(mut host, mi, pi) else { return }
     let mv = host.mobs.mobs.view_of_mut()
     let child = mv.id[ci]

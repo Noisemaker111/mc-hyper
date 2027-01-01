@@ -20,6 +20,15 @@ pub enum SeaDeed {
     Beam { at: i32, harm: f32 }
     Weary
     Drop { turn: f32, push: f32 }
+    /// A sound the world makes where the mob is.
+    Heard { name: str, volume: f32 }
+    /// How it stands, and whom its tongue is for.
+    Stance { stance: i32 }
+    Tongue { at: i32 }
+    Spawn { at: mc_world.BlockPos }
+    Eats { who: i32 }
+    Revives
+    Thanks { to: i32 }
 }
 
 /// Whether a goal is one of this file's.
@@ -1040,6 +1049,7 @@ priv fn do_sea_deeds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
             .Beam { at, harm } => beam_strikes(mut slots, mut host, mi, at, harm),
             .Weary => elder_wearies(mut slots, mut host, mi, silent),
             .Drop { turn, push } => drop_toy(mut slots, mut host, mi, turn, push),
+            _ => do_brain_deed(mut slots, mut host, mi, deed),
         }
         if host.mobs.mobs.view_of().id[mi] != eid { return }
     }
@@ -1099,14 +1109,7 @@ priv fn turtle_bears(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, 
     let mv = host.mobs.mobs.view_of()
     let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
     let feeders: [i32; 2] = [mv.fed_by[mi], mv.fed_by[pi]]
-    for who in feeders {
-        if slot_of(slots, who) is .Some(si) {
-            let (parent, partner) = (see_mob(mut host, mi), see_mob(mut host, pi))
-            count(mut slots[si].conn, "animals_bred", 1)
-            did(mut slots[si].conn, Feat { trigger: "bred_animals", who: [("parent", [move parent]), ("partner", [move partner])] })
-            break
-        }
-    }
+    count_bred(mut slots, mut host, mi, pi, feeders)
     set_mob_tag(mut host, mi, "HasEgg", nbt_flag(true))
     show_animal(mut slots, host, mi, 18u8, 8, 1u8)
     let rest = host.mobs.mobs.view_of_mut()
@@ -1118,6 +1121,20 @@ priv fn turtle_bears(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, 
     if !host.rules.is_on("doMobLoot") { return }
     let points: i32 = mob_roll(mut host, mi, 7) + 1
     drop_orb(mut host.mech, mut host.mobs.next_entity_id, DIM_OVERWORLD, x, y, z, points)
+}
+
+/// Whoever fed one of two that bred is credited with it, no young being there yet.
+///
+/// @derived net/minecraft/world/entity/animal/Animal.finalizeSpawnChildFromBreeding
+priv fn count_bred(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pi: u64, feeders: [i32; 2]) {
+    for who in feeders {
+        if slot_of(slots, who) is .Some(si) {
+            let (parent, partner) = (see_mob(mut host, mi), see_mob(mut host, pi))
+            count(mut slots[si].conn, "animals_bred", 1)
+            did(mut slots[si].conn, Feat { trigger: "bred_animals", who: [("parent", [move parent]), ("partner", [move partner])] })
+            return
+        }
+    }
 }
 
 /// The beam burns out: its own harm, and a blow with it.

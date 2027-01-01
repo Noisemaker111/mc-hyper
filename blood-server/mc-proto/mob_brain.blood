@@ -26,6 +26,20 @@ struct Behavior {
     delay: i32 = 0
     random: JavaRandom = JavaRandom.new(0)
     shuffled: bool = false
+    /// The walk's own: how long it rests once stuck, and where what it walks to was when it set out.
+    rest: i32 = 0
+    last: [i32; 3] = [0; 3]
+    /// The leap's and the tongue's own: where it stood as it began, the places left to leap to and those it likes less, the push it
+    /// settled on and when, how often it still looks, and how far along it is.
+    stood: [f64; 3] = [0.0; 3]
+    leaps: Vec<Leap> = []
+    spare: Vec<Leap> = []
+    picky: bool = false
+    chosen: Option<[f64; 3]> = .None
+    began: i64 = 0i64
+    tries: i32 = 0
+    count: i32 = 0
+    stage: i32 = 0
 }
 
 pub struct MobBrain {
@@ -52,6 +66,17 @@ pub struct MobBrain {
     pose_change: str = ""
     pose_voiced: str = ""
     pose_ticks: i32 = 0
+    /// How it stands (`STANCE_PLAIN` and the like).
+    stance: i32 = 0
+    /// What its tongue did not get to lately, and until when it leaves them alone.
+    ///
+    /// @derived net/minecraft/world/entity/ai/memory/MemoryModuleType.UNREACHABLE_TONGUE_TARGETS
+    unreached: Vec<i32> = []
+    unreached_until: i64 = 0i64
+    /// What each of its choices is first drawn by.
+    ///
+    /// @derived net/minecraft/world/entity/ai/behavior/ShufflingList.ShufflingList
+    luck: Option<JavaRandom> = .None
 }
 
 priv fn brain_of(kind: str) -> MobBrain {
@@ -239,8 +264,6 @@ priv fn brain_species(host: WorldHost, id: i32) -> str {
 
 priv fn brain_prey(kind: str, other: str) -> bool {
     match kind {
-        "frog" => other == "slime" || other == "magma_cube",
-        "axolotl" => "cod salmon squid glow_squid pufferfish tropical_fish drowned guardian elder_guardian".split(" ").contains(other),
         "breeze" => other == "player" || other == "iron_golem",
         "hoglin" => other == "player",
         "piglin" | "piglin_brute" => other == "player" || other == "wither" || other == "wither_skeleton",
@@ -274,7 +297,7 @@ priv fn nearby(slots: [SessionSlot], host: WorldHost, mi: u64, filter: str, limi
     found
 }
 
-priv fn sense_brain(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind) {
+priv fn sense_brain(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
     let mv = host.mobs.mobs.view_of()
     if m.brain.registered.contains("mobs") {
         let near = nearby(slots, host, mi, "", 256.0, false)
@@ -287,12 +310,17 @@ priv fn sense_brain(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind)
         else { let _ = m.brain.known.remove("nearest_visible_player") }
     }
     if m.brain.registered.contains("nearest_attackable") {
-        let prey_id = nearby(slots, host, mi, "", 576.0, true)
+        if m.brain.unreached_until <= m.brain.now { m.brain.unreached = [] }
+        let prey_id = if m.brain.kind == "frog" || m.brain.kind == "axolotl" { quarry_near(slots, host, mi, m.brain) } else { nearby(slots, host, mi, "", 576.0, true) }
         if prey_id != 0 { m.brain.known.insert("nearest_attackable", Recollection { entity: prey_id }) }
         else { let _ = m.brain.known.remove("nearest_attackable") }
     }
     if m.brain.registered.contains("visible_mobs") {
         m.brain.known.insert("visible_mobs", Recollection { entity: nearby(slots, host, mi, "", 256.0, false) })
+    }
+    // @derived net/minecraft/world/entity/ai/sensing/IsInWaterSensor.doTick
+    if m.brain.registered.contains("is_in_water") {
+        if wet_by(host, mi) { remember_number(mut host, mi, mut m.brain, "is_in_water", 1i64, 0i64) } else { forget(mut host, mi, mut m.brain, "is_in_water") }
     }
     if m.brain.registered.contains("hurt_by") {
         if frightened(host, Goal {}, mi) { m.brain.known.insert("hurt_by", Recollection { value: mv.harm[mi].to_i64() }) }
@@ -329,42 +357,6 @@ priv fn sense_brain(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind)
 
 priv fn remember_walk(mut b: MobBrain, target: Recollection, speed: f64, close: i32) {
     b.known.insert("walk_target", Recollection { entity: target.entity, at: target.at, speed, close })
-}
-
-/// The nearest dry block a swimmer can climb onto, or the nearest one on a shore; `BlockPos.withinManhattan` gives the order.
-///
-/// @derived net/minecraft/core/BlockPos.withinManhattan
-/// @derived net/minecraft/world/entity/ai/behavior/TryFindLand.create
-/// @derived net/minecraft/world/entity/ai/behavior/TryFindLandNearWater.create
-priv fn land_to_reach(host: WorldHost, from: mc_world.BlockPos, reach: i32, near_water: bool) -> Option<mc_world.BlockPos> {
-    for ring in 0i32..reach * 3 + 1 {
-        let wide: i32 = if ring < reach { ring } else { reach }
-        for dx in 0i32 - wide..wide + 1 {
-            let left: i32 = ring - abs_i32(dx)
-            let high: i32 = if left < reach { left } else { reach }
-            for dy in 0i32 - high..high + 1 {
-                let deep: i32 = left - abs_i32(dy)
-                if deep > reach { continue }
-                for side in 0i32..(if deep == 0 { 1i32 } else { 2i32 }) {
-                    let at = mc_world.BlockPos { x: from.x + dx, y: from.y + dy, z: from.z + (if side == 0 { deep } else { 0 - deep }) }
-                    if at.x == from.x && at.z == from.z { continue }
-                    let here: u32 = get_block_or_air(host, at)
-                    if walk_solid(here) { continue }
-                    let under: u32 = get_block_or_air(host, step(at, DOWN))
-                    if !near_water {
-                        if !mc_world.is_fluid_state(here) && sturdy(host, under, UP) { return .Some(at) }
-                        continue
-                    }
-                    if !walk_solid(under) { continue }
-                    for way in [NORTH, EAST, SOUTH, WEST] {
-                        let beside = step(at, way)
-                        if mc_world.is_air_state(get_block_or_air(host, beside)) && is_block(get_block_or_air(host, step(beside, DOWN)), "water") { return .Some(at) }
-                    }
-                }
-            }
-        }
-    }
-    .None
 }
 
 priv fn behavior_arg(n: Behavior, at: u64) -> f64 {
@@ -539,7 +531,7 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
         },
         "StartAttacking" => {
             if m.brain.known.contains("breed_target") || m.brain.known.contains("pacified") || young && (kind == "piglin" || kind == "hoglin") { return false }
-            let id = if m.brain.known.contains("angry_at") && recall(m.brain, "angry_at").entity != 0 { recall(m.brain, "angry_at").entity } else if kind == "breeze" && n.activity == "idle" && m.brain.known.contains("hurt_by_entity") { recall(m.brain, "hurt_by_entity").entity } else { nearby(slots, host, mi, "", 256.0, true) }
+            let id = if m.brain.known.contains("angry_at") && recall(m.brain, "angry_at").entity != 0 { recall(m.brain, "angry_at").entity } else if kind == "breeze" && n.activity == "idle" && m.brain.known.contains("hurt_by_entity") { recall(m.brain, "hurt_by_entity").entity } else if kind == "frog" || kind == "axolotl" { recall(m.brain, "nearest_attackable").entity } else { nearby(slots, host, mi, "", 256.0, true) }
             if id == 0 || !may_attack(slots, host, id) { return false }
             m.target = id
             m.brain.known.insert("attack_target", Recollection { entity: id })
@@ -558,6 +550,7 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             if invalid || !may_attack(slots, host, target) || n.args[0] == "true" && tired > 0i64 && m.brain.now - tired > 200i64 {
                 m.target = 0
                 let _ = m.brain.known.remove("attack_target")
+                if kind == "axolotl" { thanks_helper(host, mi, mut m, target) }
             }
         },
         "BecomePassive" => {
@@ -582,34 +575,14 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             return false
         },
         "TriggerGate" => return true,
-        // @derived net/minecraft/world/entity/ai/behavior/TryFindLand.create
-        // @derived net/minecraft/world/entity/ai/behavior/TryFindLandNearWater.create
-        "TryFindLand" | "TryFindLandNearWater" => {
-            let near_water: bool = n.action == "TryFindLandNearWater"
-            let pause: i64 = if near_water { 40i64 } else { 60i64 }
-            let p = feet_of(host, mi)
-            if (fluid_of(get_block_or_air(host, p)).kind == FLUID_WATER) == near_water { return false }
-            if m.brain.now >= n.until && land_to_reach(host, p, behavior_arg(n, 1u64).to_i32(), near_water) is .Some(to) {
-                let at = Recollection { at: [to.x.to_f64() + 0.5, to.y.to_f64() + 0.5, to.z.to_f64() + 0.5] }
-                m.brain.known.insert("look_target", at)
-                remember_walk(mut m.brain, at, behavior_arg(n, 2u64), if near_water { 0 } else { 1 })
-            }
-            n.until = m.brain.now + pause
-            return true
-        },
-        "TryFindWater" => {
-            if mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 || m.brain.known.contains("walk_target") { return false }
-            if water_near(host, mi, 6) is .Some(to) {
-                remember_walk(mut m.brain, Recollection { at: to }, 1.0, 0)
-                return true
-            }
-            return false
-        },
+        "TryFindLand" | "TryFindLandNearWater" | "TryFindWater" => return finds_ground(mut host, mi, mut m, mut n),
+        // @derived net/minecraft/world/entity/animal/axolotl/ValidatePlayDead.create
         "ValidatePlayDead" => {
             let left = recall(m.brain, "play_dead_ticks").value
             if left <= 0i64 {
                 forget(mut host, mi, mut m.brain, "play_dead_ticks")
                 forget(mut host, mi, mut m.brain, "hurt_by_entity")
+                let _ = activate(mut host, mi, mut m.brain, "idle")
                 return true
             }
             remember_number(mut host, mi, mut m.brain, "play_dead_ticks", left - 1i64, 0i64)
@@ -720,9 +693,12 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
                 if found is .Some(to) { remember_walk(mut m.brain, Recollection { at: to }, behavior_arg(n, 0u64), 0) }
                 return true
             }
+            // Nothing but that it swims, or stands.
             if kind == "frog" && (n.activity == "idle" || n.activity == "lay_spawn") {
                 return host.mobs.mobs.view_of().on_ground[mi] != 0u8
             }
+            if kind == "frog" || kind == "tadpole" { return wet_by(host, mi) }
+            if kind == "axolotl" { return wet_by(host, mi) || host.mobs.mobs.view_of().on_ground[mi] != 0u8 }
             if kind == "villager" && n.activity == "raid" {
                 let raid = nearby_raid(host, feet_of(host, mi), 9216)
                 let .Some(ri) = raid else { return false }
@@ -738,8 +714,7 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             return false
         },
         "TryLaySpawnOnWaterNearLand" => {
-            if !m.brain.known.contains("is_pregnant") || host.mobs.mobs.view_of().on_ground[mi] == 0u8 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 { return false }
-            return true
+            return lays_spawn(mut host, mi, mut m)
         },
         "SetWardenLookTarget" => {
             let at = if m.brain.known.contains("roar_target") { recall(m.brain, "roar_target") } else { recall(m.brain, "disturbance_location") }
@@ -787,20 +762,24 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             let dist = far_apart(from, to)
             if dist < min * min || dist >= max * max { return false }
             m.brain.known.insert("look_target", target)
-            remember_walk(mut m.brain, target, if n.args.len() > 2u64 { behavior_arg(n, 2u64) } else { 1.0 }, min.to_i64().to_i32() - 1)
+            remember_walk(mut m.brain, target, if n.args.len() > 2u64 { behavior_arg(n, 2u64) } else if kind == "axolotl" { axolotl_pace(host, mi, 0.6000000238418579) } else { 1.0 }, min.to_i64().to_i32() - 1)
         },
         "SetWalkTargetFromLookTarget" => {
             let to = recall(m.brain, "look_target")
-            remember_walk(mut m.brain, to, if n.args.len() > 1u64 { behavior_arg(n, 0u64) } else { 1.0 }, behavior_arg(n, n.args.len() - 1u64).to_i64().to_i32())
+            // @derived net/minecraft/world/entity/animal/axolotl/AxolotlAi.canSetWalkTargetFromLookTarget
+            if kind == "axolotl" {
+                let .Some(at) = tracked(slots, host, to, false) else { return false }
+                if (fluid_of(mob_block(host, at[0u64], at[1u64], at[2u64])).kind == FLUID_WATER) != wet_by(host, mi) { return false }
+            }
+            remember_walk(mut m.brain, to, if n.args.len() > 1u64 { behavior_arg(n, 0u64) } else if kind == "axolotl" { axolotl_pace(host, mi, 0.5) } else { 1.0 }, behavior_arg(n, n.args.len() - 1u64).to_i64().to_i32())
         },
         "SetWalkTargetFromAttackTargetIfTargetOutOfReach" => {
             let target = recall(m.brain, "attack_target")
-            let .Some(to) = tracked(slots, host, target, false) else { return false }
-            let reach = mob_width(host.mobs.mobs.view_of().kind[mi]) + 0.8
-            if far_apart(from, to) <= reach * reach { let _ = m.brain.known.remove("walk_target") }
+            let .Some(at) = sighted_again(slots, host, target.entity) else { return false }
+            if in_blow_reach(mut host, mi, at, 1.0) && aim_sees(host, mi, m.eyes, at) { let _ = m.brain.known.remove("walk_target") }
             else {
                 m.brain.known.insert("look_target", target)
-                let speed = if kind == "axolotl" { if mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 { 0.6 } else { 0.15 } } else { behavior_arg(n, 0u64) }
+                let speed = if kind == "axolotl" { axolotl_pace(host, mi, 0.6000000238418579) } else { behavior_arg(n, 0u64) }
                 remember_walk(mut m.brain, target, speed, 0)
             }
         },
@@ -822,9 +801,12 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
                     found = place_towards(mut host, mut dice, mi, who, 16, 7, true, .Some((from[0] - to[0], from[2] - to[2])))
                     if found.is_some() { break }
                 }
-            } else if who.swims {
-                if !who.in_water { return false }
+            } else if strolls_swimming(kind, behavior_arg(n, 0u64)) {
+                if !wet_by(host, mi) { return false }
                 found = swim_destination(mut host, mut dice, mi, who)
+            // An axolotl strolls on land only.
+            } else if kind == "axolotl" && wet_by(host, mi) {
+                return false
             } else {
                 let reach = if n.args.len() == 3u64 { behavior_arg(n, 0u64).to_i64().to_i32() } else { 10 }
                 let climb = if n.args.len() == 3u64 { behavior_arg(n, 1u64).to_i64().to_i32() } else { 7 }
@@ -938,8 +920,10 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
             if host.mobs.mobs.view_of().on_ground[mi] == 0u8 { return false }
             if !curled(host, mi) { m.brain.pose_change = "rolling" }
         },
+        // @derived net/minecraft/world/entity/ai/behavior/AnimalPanic.start
         "ArmadilloPanic" | "AnimalPanic" | "CamelPanic" => {
-            if n.action == "ArmadilloPanic" {
+            if m.brain.known.contains("is_panicking") {
+            } else if n.action == "ArmadilloPanic" {
                 if !is_among(host.mobs.mobs.view_of().harm[mi], PANIC_WORLD_CAUSES_1211) { return false }
                 if curled(host, mi) { m.brain.pose_change = "idle" }
                 if !m.brain.known.contains("hurt_by") && !(m.alone && frightened(host, Goal {}, mi)) { return false }
@@ -957,21 +941,18 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         "FollowTemptation" => remember_number(mut host, mi, mut m.brain, "is_tempted", 1i64, 0i64),
         "MoveToTargetSink" => {
             if m.brain.kind == "armadillo" && pd_str(mob_tags(host, mi), "state") != "idle" { return false }
-            let target = recall(m.brain, "walk_target")
-            let .Some(to) = tracked(slots, host, target, false) else { return false }
-            if walk_reached(host, mi, to, target.close) || !walk_within(mut host, mut m.walk, mi, to, target.speed, 0) {
-                let _ = m.brain.known.remove("walk_target")
-                return false
-            }
-            m.brain.known.insert("path", Recollection { at: to })
+            if !walk_begins(slots, mut host, mi, mut m, mut n) { return false }
         },
         "PlayDead" => {
-            if mob_fluid_height(host, mi, FLUID_WATER_KIND) <= 0.0 { return false }
-            if !m.brain.known.contains("play_dead_ticks") { return false }
-            host.mech.mob_effects.push(MobEffect { mob_id: m.id, e: ActiveEffect { id: 9, amplifier: 0, ticks: 200 } })
+            // @derived net/minecraft/world/entity/animal/axolotl/PlayDead.start
+            if !wet_by(host, mi) { return false }
+            for key in ["walk_target", "look_target"] { forget(mut host, mi, mut m.brain, key) }
+            m.deeds.push(.Revives)
         },
         "LongJumpMidJump" => {
-            if !m.brain.known.contains("long_jump_mid_jump") { return false }
+            // @derived net/minecraft/world/entity/ai/behavior/LongJumpMidJump.start
+            m.glides = true
+            takes_stance(mut m, STANCE_LEAPS)
         },
         "CrossbowAttack" => {
             if !m.brain.known.contains("attack_target") || !is_crossbow(read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books)) { return false }
@@ -997,20 +978,14 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         "SlideToTargetSink" => {
             let target = recall(m.brain, "walk_target")
             let .Some(to) = tracked(slots, host, target, false) else { return false }
-            if walk_reached(host, mi, to, target.close) || !walk_within(mut host, mut m.walk, mi, to, target.speed, 0) {
-                let _ = m.brain.known.remove("walk_target")
-                return false
-            }
-            m.brain.known.insert("path", Recollection { at: to })
+            if !walk_begins(slots, mut host, mi, mut m, mut n) { return false }
             m.brain.pose_change = "sliding"
         },
         "ShootTongue" => {
-            if !m.brain.known.contains("attack_target") { return false }
-            m.tongue_target = recall(m.brain, "attack_target").entity
+            if !tongue_begins(mut host, mi, mut m, mut n) { return false }
         },
         "LongJumpToPreferredBlock" | "LongJumpToRandomPos" => {
-            if m.brain.known.contains("long_jump_cooling_down") || host.mobs.mobs.view_of().on_ground[mi] == 0u8 { return false }
-            if n.action == "LongJumpToPreferredBlock" { n.delay = 1 } else { n.delay = 200 }
+            if !leap_begins(mut host, mi, mut m, mut n) { return false }
         },
         "RamTarget" => {
             if !m.brain.known.contains("ram_target") || m.brain.known.contains("ram_cooldown_ticks") { return false }
@@ -1074,8 +1049,12 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
             }
         },
         "Croak" => {
-            if host.mobs.mobs.view_of().on_ground[mi] == 0u8 || m.riding || mob_vehicle(host, m.id) != 0 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 || mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0 || m.brain.known.contains("is_panicking") { return false }
-            m.brain.pose_change = "croaking"
+            // @derived net/minecraft/world/entity/ai/behavior/Croak.start
+            if m.brain.stance != STANCE_PLAIN { return false }
+            if !in_liquid(host, mi) {
+                takes_stance(mut m, STANCE_CROAKS)
+                n.count = 0
+            }
         },
         "Roar" => {
             if !m.brain.known.contains("roar_target") { return false }
@@ -1099,7 +1078,7 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         "CountDownCooldownTicks" | "LookAtTargetSink" | "DoNothing" => {},
         _ => return false,
     }
-    n.until = if n.action == "LongJumpToRandomPos" { m.brain.now + 200i64 } else { m.brain.now + n.low.to_i64() + java_next_int(mut host.dice, (n.high - n.low) + 1).to_i64() }
+    n.until = m.brain.now + n.low.to_i64() + java_next_int(mut host.dice, (n.high - n.low) + 1).to_i64()
     true
 }
 
@@ -1111,7 +1090,7 @@ priv fn try_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: 
     let n = std.mem.replace(mut m.brain.nodes[at], Behavior {})
     let began = false
     if !n.children.is_empty() {
-        if n.args[0] == "SHUFFLED" { shuffle_behaviors(m.brain, mut n, mob_dice(host, mi)) }
+        if n.args[0] == "SHUFFLED" { shuffle_behaviors(m.brain, mut n, m.brain.luck ?? mob_dice(host, mi)) }
         for child in n.children.view_of() {
             if try_behavior(slots, mut host, mi, mut m, child) && n.args[1] == "RUN_ONE" { break }
         }
@@ -1200,14 +1179,7 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             look_at(mut m, to[0], to[1], to[2], rate, tilt)
         },
         "MoveToTargetSink" | "SlideToTargetSink" => {
-            if walk_done(m.walk) || !m.brain.known.contains("walk_target") { return false }
-            let target = recall(m.brain, "walk_target")
-            let .Some(to) = tracked(slots, host, target, false) else { return false }
-            if walk_reached(host, mi, to, target.close) { return false }
-            if far_apart(to, recall(m.brain, "path").at) > 4.0 {
-                let _ = walk_within(mut host, mut m.walk, mi, to, target.speed, 0)
-                m.brain.known.insert("path", Recollection { at: to })
-            }
+            return walk_goes_on(slots, mut host, mi, mut m, mut n)
         },
         "Swim" => {
             if !brain_swims(host, mi) { return false }
@@ -1225,14 +1197,8 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             else if state == "unrolling" && left > 30i64 { m.brain.pose_change = "scared" }
         },
         "ArmadilloPanic" | "AnimalPanic" | "CamelPanic" => {
-            if walk_done(m.walk) {
-                let dice = mob_dice(host, mi)
-                if takes_fright(mut host, mut m, Goal {}, mut dice, mi) {
-                    let to = m.stroll_to
-                    remember_walk(mut m.brain, Recollection { at: to }, 2.0, 0)
-                }
-                keep_dice(mut host, mi, dice)
-            }
+            // @derived net/minecraft/world/entity/ai/behavior/AnimalPanic.tick
+            if walk_done(m.walk) && panic_place(mut host, mi) is .Some(to) { remember_walk(mut m.brain, Recollection { at: to }, fright_pace(m.brain.kind), 0) }
         },
         "AnimalMakeLove" => {
             let mate = recall(m.brain, "breed_target")
@@ -1249,29 +1215,23 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             let target = recall(m.brain, "tempting_player")
             let .Some(to) = tracked(slots, host, target, false) else { return false }
             m.brain.known.insert("look_target", target)
-            if far_apart(brain_feet(host, mi), to) < 6.25 { let _ = m.brain.known.remove("walk_target") }
-            else { remember_walk(mut m.brain, target, 1.0, 2) }
+            let near: f64 = tempt_near(m.brain.kind, host.mobs.mobs.view_of().age[mi] < 0)
+            let pace: f64 = tempt_pace(host, mi, m.brain.kind)
+            if far_apart(brain_feet(host, mi), to) < near * near { let _ = m.brain.known.remove("walk_target") }
+            else { remember_walk(mut m.brain, target, pace, 2) }
         },
         "LongJumpMidJump" => {
-            let mv = host.mobs.mobs.view_of()
-            if mv.on_ground[mi] != 0u8 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 { return false }
+            if host.mobs.mobs.view_of().on_ground[mi] != 0u8 { return false }
         },
-        "LongJumpToRandomPos" => {
-            if host.mobs.mobs.view_of().on_ground[mi] == 0u8 || n.delay <= 0 { return false }
-            n.delay -= 1
-            if n.until <= m.brain.now { n.until = m.brain.now + 200i64 }
-        },
-        "LongJumpToPreferredBlock" => {
-            if n.delay <= 0 { return false }
-            n.delay -= 1
-        },
+        "LongJumpToRandomPos" | "LongJumpToPreferredBlock" => return leap_goes_on(mut host, mi, mut m, mut n),
+        "ShootTongue" => return tongue_goes_on(mut host, mi, mut m, mut n),
         "ShootWhenStuck" | "Slide" => return false,
         "Shoot" => {
             if !m.brain.known.contains("attack_target") || n.delay <= 0 { return false }
             n.delay -= 1
             if n.delay == 11 { m.brain.pose_change = "breeze_shoot" }
         },
-        "PlayDead" => return mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 && m.brain.known.contains("play_dead_ticks"),
+        "PlayDead" => return wet_by(host, mi) && m.brain.known.contains("play_dead_ticks"),
         "PrepareRamNearestTarget" => {
             if m.brain.known.contains("ram_cooldown_ticks") { return false }
             n.delay -= 1
@@ -1308,45 +1268,30 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
                 if m.brain.known.contains("attack_target") || m.brain.pose_change == "agitated_discard" { return false }
             }
         },
-        "Emerging" | "Sniffing" | "Scenting" | "FeelingHappy" | "Croak" | "DoNothing" => {},
+        // @derived net/minecraft/world/entity/ai/behavior/Croak.tick
+        "Croak" => {
+            if n.count >= 60 { return false }
+            n.count += 1
+        },
+        "Emerging" | "Sniffing" | "Scenting" | "FeelingHappy" | "DoNothing" => {},
         _ => return false,
     }
     true
 }
 
-priv fn end_behavior(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+priv fn end_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
     match n.action {
         "Shoot" => {
             m.brain.known.insert("breeze_shoot_cooldown", Recollection { value: 1i64, until: m.brain.now + 40i64 })
             let _ = m.brain.known.remove("breeze_shoot")
         },
-        "LongJumpMidJump" => {
-            let cd: i64 = if m.brain.kind == "goat" { (600 + java_next_int(mut host.dice, 601)).to_i64() } else { (100 + java_next_int(mut host.dice, 41)).to_i64() }
-            remember_number(mut host, mi, mut m.brain, "long_jump_cooling_down", cd, 0i64)
-            forget(mut host, mi, mut m.brain, "long_jump_mid_jump")
-            let mv_lj = host.mobs.mobs.view_of_mut()
-            if mv_lj.on_ground[mi] != 0u8 {
-                mv_lj.vx[mi] *= 0.1
-                mv_lj.vz[mi] *= 0.1
-            }
-            m.brain.pose_change = if m.brain.kind == "goat" { "land_goat" } else { "land_frog" }
-        },
-        "LongJumpToPreferredBlock" => {
-            let dice = mob_dice(host, mi)
-            let cd: i64 = ((100 + java_next_int(mut dice, 41)) / 2).to_i64()
-            keep_dice(mut host, mi, dice)
-            remember_number(mut host, mi, mut m.brain, "long_jump_cooling_down", cd, 0i64)
-        },
-        "LongJumpToRandomPos" => {
-            let dice = mob_dice(host, mi)
-            let cd: i64 = ((600 + java_next_int(mut dice, 601)) / 2).to_i64()
-            keep_dice(mut host, mi, dice)
-            remember_number(mut host, mi, mut m.brain, "long_jump_cooling_down", cd, 0i64)
-        },
+        "LongJumpMidJump" => leap_lands(mut host, mi, mut m),
+        "ShootTongue" => tongue_ends(mut host, mi, mut m),
+        // @derived net/minecraft/world/entity/ai/behavior/Croak.stop
+        "Croak" => takes_stance(mut m, STANCE_PLAIN),
         "PrepareRamNearestTarget" => {
             if n.delay > 0 { remember_number(mut host, mi, mut m.brain, "ram_cooldown_ticks", 600i64, 0i64) }
         },
-        "SlideToTargetSink" => if m.brain.known.contains("attack_target") { remember_number(mut host, mi, mut m.brain, "breeze_shoot", 1i64, 60i64) },
         "SleepInBed" => {
             m.brain.bed_change = -1
             n.until = m.brain.now + 40i64
@@ -1359,10 +1304,11 @@ priv fn end_behavior(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior)
         "GoToPotentialJobSite" => forget(mut host, mi, mut m.brain, "potential_job_site"),
         "CountDownCooldownTicks" => forget(mut host, mi, mut m.brain, n.args[0]),
         "LookAtTargetSink" => forget(mut host, mi, mut m.brain, "look_target"),
-        "MoveToTargetSink" | "SlideToTargetSink" => {
-            walk_stop(mut m.walk)
-            let _ = m.brain.known.remove("walk_target")
-            let _ = m.brain.known.remove("path")
+        "MoveToTargetSink" => walk_ends(slots, mut host, mi, mut m, mut n),
+        // @derived net/minecraft/world/entity/monster/breeze/BreezeAi$SlideToTargetSink.stop
+        "SlideToTargetSink" => {
+            walk_ends(slots, mut host, mi, mut m, mut n)
+            if m.brain.known.contains("attack_target") { remember_number(mut host, mi, mut m.brain, "breeze_shoot", 1i64, 60i64) }
         },
         "ArmadilloPanic" | "AnimalPanic" | "CamelPanic" => forget(mut host, mi, mut m.brain, "is_panicking"),
         "FollowTemptation" | "AnimalMakeLove" => {
@@ -1388,7 +1334,7 @@ priv fn tick_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
     if !n.children.is_empty() {
         for child in n.children.view_of() { if tick_behavior(slots, mut host, mi, mut m, child) { runs = true } }
     } else if n.high > 0 { runs = tick_timed(slots, mut host, mi, mut m, mut n) }
-    if !runs { end_behavior(mut host, mi, mut m, mut n) }
+    if !runs { end_behavior(slots, mut host, mi, mut m, mut n) }
     n.running = runs
     m.brain.nodes[at] = n
     runs
@@ -1417,13 +1363,31 @@ priv fn has_brain(host: WorldHost, mi: u64) -> bool {
 /// Whether one behaviour of its brain is all it has (`keep_one_behavior`).
 priv fn one_behavior(m: Mind) -> bool { m.alone && m.goals.is_empty() && m.aims.is_empty() }
 
+/// @derived net/minecraft/world/entity/LivingEntity.makeBrain
+priv fn brain_begins(mut m: Mind, kind: str, luck: JavaRandom) {
+    m.brain = brain_of(kind)
+    install_behaviors(mut m.brain, "")
+    m.brain.luck = .Some(luck)
+}
+
+/// Gives the mob in slot `mi` the mind it has from birth, where it has not yet begun to think.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.LivingEntity
+pub fn wake_mind(mut host: WorldHost, mi: u64) {
+    while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+    let mv = host.mobs.mobs.view_of()
+    if host.mech.minds[mi].id == mv.id[mi] { return }
+    let m = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
+    if has_brain(host, mi) { brain_begins(mut m, mc_tick.mob_kind_name(mv.kind[mi]), mob_dice(host, mi)) }
+    host.mech.minds[mi] = m
+}
+
 priv fn prepare_brain(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
     let mv = host.mobs.mobs.view_of()
     let kind = mc_tick.mob_kind_name(mv.kind[mi])
     if m.id != mv.id[mi] { m = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi]) }
     if m.brain.kind.is_empty() && !one_behavior(m) {
-        m.brain = brain_of(kind)
-        install_behaviors(mut m.brain, "")
+        brain_begins(mut m, kind, mob_dice(host, mi))
     }
     if m.brain.now - m.brain.sensed >= 20i64 {
         // Sensors and the behaviors they feed share the incoming tick's clock.
@@ -1433,7 +1397,7 @@ priv fn prepare_brain(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
             restore_memories(host, mi, mut m.brain)
             if kind == "villager" { follow_schedule(mut host, mi, mut m.brain) }
         }
-        sense_brain(slots, host, mi, mut m)
+        sense_brain(slots, mut host, mi, mut m)
         if kind == "villager" { sense_village(mut host, mi, mut m.brain) }
         sense_loot(mut host, mi, mut m.brain)
         m.brain.now -= 1i64
@@ -1450,6 +1414,7 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     run_brain(slots.view_of(), mut host, mi, mut m)
     host.mech.minds[mi] = m
     tell_brain(mut slots, mut host, mi)
+    do_sea_deeds(mut slots, mut host, mi)
 }
 
 /// What the brain does in a mob's own turn: between its navigation and its controls.
@@ -1477,6 +1442,12 @@ priv fn run_brain(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Min
     for i in 0u64..m.brain.roots.len() {
         let at = m.brain.roots[i]
         let _ = tick_behavior(slots, mut host, mi, mut m, at)
+    }
+    // @derived net/minecraft/world/entity/animal/axolotl/Axolotl.customServerAiStep
+    if kind == "axolotl" {
+        let dead: bool = recall(m.brain, "play_dead_ticks").value > 0i64
+        if dead != m.playing_dead { m.deeds.push(.Flag { index: 18u8, on: dead }) }
+        m.playing_dead = dead
     }
 }
 
@@ -1544,14 +1515,6 @@ priv fn tell_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             shoot_arrow(mut slots, mut host, shot)
         }
     }
-    if m.brain.pose_change == "land_goat" || m.brain.pose_change == "land_frog" {
-        let lsnd: str = if m.brain.pose_change == "land_goat" { "entity.goat.step" } else { "entity.frog.step" }
-        m.brain.pose_change = ""
-        let mv_l = host.mobs.mobs.view_of()
-        if mv_l.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
-            play_named(mut slots, DIM_OVERWORLD, lsnd, SOURCE_NEUTRAL, mv_l.x[mi], mv_l.y[mi], mv_l.z[mi], 2.0f32, 1.0f32, 0)
-        }
-    }
     if kind == "breeze" && m.brain.pose_change == "sliding" {
         m.brain.pose_change = ""
         let mv_bz = host.mobs.mobs.view_of()
@@ -1570,10 +1533,6 @@ priv fn tell_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             let ssnd: str = if m.brain.pose_change == "scenting" { "entity.sniffer.scenting" } else if m.brain.pose_change == "feeling_happy" { "entity.sniffer.happy" } else { "entity.sniffer.sniffing" }
             play_named(mut slots, DIM_OVERWORLD, ssnd, SOURCE_NEUTRAL, mv_s.x[mi], mv_s.y[mi], mv_s.z[mi], 1.0f32, 1.0f32, 0)
         }
-    }
-    if kind == "axolotl" && m.brain.pose_change == "play_dead_regen" {
-        m.brain.pose_change = ""
-        add_mob_effect(mut slots, mut host, mi, ActiveEffect { id: EFFECT_REGENERATION, amplifier: 0, ticks: 200 })
     }
     if kind == "warden" && (m.brain.pose_change == "digging" || m.brain.pose_change == "emerging" || m.brain.pose_change == "sniff_sound" || m.brain.pose_change == "agitated_discard") && m.brain.pose_voiced != m.brain.pose_change {
         m.brain.pose_voiced = m.brain.pose_change.clone()
