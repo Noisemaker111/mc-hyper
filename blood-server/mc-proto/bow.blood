@@ -380,10 +380,10 @@ priv fn send_in_dim(mut slots: Vec<SessionSlot>, dim: u8, packet_id: i32, payloa
 priv fn arrow_data(a: ArrowEntity) -> Option<Vec<u8>> {
     let loyalty: i32 = if a.trident { enchant_level(a.held, enchantment_name_to_id("loyalty") ?? -1i32) } else { 0 }
     let glints: bool = a.trident && a.held.enchants != (ItemData {}).enchants
-    if !a.crit && loyalty == 0 && !glints && a.burning <= 0 && a.pierces <= 0 { return .None }
+    if !a.crit && loyalty == 0 && !glints && !a.flames && a.pierces <= 0 { return .None }
     let out = std.bytes.Bytes.with_capacity(20u64)
     write_varint(mut out, a.entity_id)
-    if a.burning > 0 {
+    if a.flames {
         out.push_byte(0u8)
         write_varint(mut out, 0)
         out.push_byte(1u8)
@@ -1113,13 +1113,18 @@ pub fn step_arrows(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     }
 }
 
-/// What every shot does first in its tick: one that burns burns on, and water or rain puts it out.
+/// What every shot does first in its tick: one that burns burns on, water or rain puts it out, and lava, but in its first tick, sets it
+/// alight for fifteen seconds.
 ///
 /// @derived net/minecraft/world/entity/Entity.baseTick
 priv fn shot_base_tick(mut slots: Vec<SessionSlot>, host: WorldHost, mut a: ArrowEntity) {
     let here = mc_world.BlockPos { x: floor_f64_i32(a.x), y: floor_f64_i32(a.y), z: floor_f64_i32(a.z) }
     let wet: bool = (facts_at(host, a.dim, a.x, a.y, a.z) & FACT_WATER) != 0u16 || a.dim == DIM_OVERWORLD && rained_on(host, here)
-    if wet { a.burning = 0 } else if a.burning > 0 { a.burning -= 1 }
+    if wet { a.burning = 0 }
+    let id: i32 = shot_type(a)
+    let proof: bool = mc_world.kind_is(id, mc_world.KIND_FIREPROOF)
+    if a.burning > 0 { a.burning = if proof { std.num.max(a.burning - 4, 0) } else { a.burning - 1 } }
+    if !proof && a.age_ticks > 1u16 && fluid_height_in(host, a.dim, [a.x, a.y, a.z], mc_world.kind_width(id), mc_world.kind_height(id), FLUID_LAVA_KIND) > 0.0 { a.burning = std.num.max(a.burning, 300) }
     let lit: bool = a.burning > 0
     if lit != a.flames {
         a.flames = lit

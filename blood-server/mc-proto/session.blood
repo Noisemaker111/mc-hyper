@@ -1129,6 +1129,26 @@ priv fn think_and_move(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     host.mobs.commit_sent_positions()
 }
 
+/// Takes out of every player's sight the kinds that no client is ever told of, and says how many sights that were.
+///
+/// @derived net/minecraft/server/level/ChunkMap.addEntity
+priv fn keep_from_clients(mut host: WorldHost, viewers: u64, words: u64) -> u64 {
+    let kept: u64 = 0u64
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == mc_tick.MOB_GONE || mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8 || mc_world.kind_seen_from(mc_tick.mob_kind_entity_type(mv.kind[mi])) != 0 { continue }
+        let bit: u64 = 1u64 << (mi & 63u64)
+        for vi in 0u64..viewers {
+            let at: u64 = vi * words + (mi >> 6u64)
+            if host.mob_visibility_bits[at] & bit != 0u64 {
+                host.mob_visibility_bits[at] = host.mob_visibility_bits[at] & (bit ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+                kept += 1u64
+            }
+        }
+    }
+    kept
+}
+
 /// Steps all `@derive(std.SoA)` mobs via `@budget(max_heap_allocs: 0)` `MobPool.tick_zero_alloc`,
 /// runs AVX2 `std.simd.f64x4` spatial AOI culling (`sweep_track_xz_simd`), and broadcasts
 /// `AddEntity` (0x01), pre-encoded `MoveEntityPosRot` (0x2F), and batched `RemoveEntities` (0x42)
@@ -1189,6 +1209,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
         mut host.mob_visibility_bits.slice_mut(0u64, need_words),
         mut host.mob_track_scratch,
     )
+    vis_pairs -= keep_from_clients(mut host, n_play, words)
     host.metrics.last_mob_visible_pairs = vis_pairs
 
     // 2. Compute union mask of all mobs visible to at least one player
