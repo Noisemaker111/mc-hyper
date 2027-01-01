@@ -48,7 +48,12 @@ priv fn answer_uses(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.N
         let cx = q.int().to_f32() / 100.0f32; let cy = q.int().to_f32() / 100.0f32; let cz = q.int().to_f32() / 100.0f32
         let yaw = q.int().to_f32() / 100.0f32
         let pitch = q.int().to_f32() / 100.0f32
-        let sneaking = q.byte() != 0u8
+        // Whether the player sneaks, then what is lent: arrows, a game master's rights, a glide, a full bundle, a name.
+        let lent = q.byte()
+        let sneaking = lent & 1u8 != 0u8
+        conn.game_mode = if lent & 4u8 != 0u8 { 1u8 } else { 0u8 }
+        conn.combat.permission = if lent & 4u8 != 0u8 { PERMISSION_GAME_MASTER } else { 0u8 }
+        let opens = false
 
         conn.tx.clear()
         conn.wire.clear()
@@ -57,8 +62,14 @@ priv fn answer_uses(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.N
             let held = ContainerSlotItem.empty()
             held.item_id = item
             held.count = count
+            let stone: Vec<u8> = [1u8, 1u8, 1u8, 0u8, 0u8]
+            let named = std.bytes.Bytes.with_capacity(16u64)
+            named.push_byte(8u8); named.push_byte(0u8); named.push_byte(10u8); named.push_str("Dinnerbone")
+            if lent & 16u8 != 0u8 { held = conn.slot_components.with(held, [(30, stone)]) }
+            if lent & 32u8 != 0u8 { held = conn.slot_components.with(held, [(5, std.bytes.Bytes.into_vec(move named))]) }
             conn.container.player_slots[36u64] = held
         }
+        if lent & 2u8 != 0u8 { conn.container.player_slots[9u64] = ContainerSlotItem { item_id: book_item("arrow"), count: 5 } }
         let block: Option<RaycastHit> = .None
         if clicks {
             let faces: [(i32, i32, i32); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
@@ -85,7 +96,8 @@ priv fn answer_uses(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.N
         } else if how == 9u8 {
             predict_attack(mut world, 8 + x, 64 + y, 8 + z)
         } else if how < 2u8 {
-            let _ = conn.start_use(mut world, 0u32, UseAim { block, sneaking, yaw, pitch, feet })
+            let did = conn.start_use(mut world, 0u32, UseAim { block, sneaking, gliding: lent & 8u8 != 0u8, yaw, pitch, feet })
+            opens = (match did.commands { .Some(c) => c.open, .None => false }) || (match did.area { .Some(a) => a.open, .None => false })
         }
         let after = cells_about(world)
         let changed = 0u8
@@ -101,7 +113,7 @@ priv fn answer_uses(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.N
         let moved: Vec<(u8, u32, u8)> = Vec.new()
         for i in 0u64..41u64 {
             let now = conn.container.player_slots[menu_slot(i)]
-            let was: (i32, i32) = if i == 0u64 && item != 0 { (item, count) } else { (0, 0) }
+            let was: (i32, i32) = if i == 0u64 && item != 0 { (item, count) } else if i == 9u64 && lent & 2u8 != 0u8 { (book_item("arrow"), 5) } else { (0, 0) }
             let holds: (i32, i32) = if now.is_empty() { (0, 0) } else { (now.item_id, now.count) }
             if holds != was { moved.push((i.to_u32().to_u8(), holds.0.to_u32(), holds.1.to_u32().to_u8())) }
         }
@@ -126,6 +138,7 @@ priv fn answer_uses(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.N
         if how < 2u8 || how == 7u8 || how == 8u8 {
             if conn.using_hand != 0u8 { began.push(9u8 + conn.using_hand) }
             for i in 0u64..conn.combat.cooldowns.len() { if conn.combat.cooldowns[i].item_id == item { began.push(12u8); break } }
+            if opens { began.push(14u8) }
         }
         out.push_byte(began.len().to_u32().to_u8())
         for i in 0u64..began.len() { out.push_byte(began[i]) }

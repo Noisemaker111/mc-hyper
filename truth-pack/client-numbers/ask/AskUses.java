@@ -42,9 +42,26 @@ public class AskUses {
     /** Every packet the client gave its connection since this was last emptied. */
     static final List<net.minecraft.network.protocol.Packet<?>> sent = new ArrayList<>();
 
+    static boolean opened;
+    /** What a press needs beside its item: arrows in the bag, a game master in creative, a glide, something in the
+     *  bundle, a name on the item. Told with whether the player sneaks, a bit each. */
+    static final int ARROWS = 2, MASTER = 4, GLIDES = 8, FULL = 16, NAMED = 32;
+    static int lent;
+
+    static void lend(ItemStack held) throws Exception {
+        boolean master = (lent & MASTER) != 0;
+        if ((lent & ARROWS) != 0) me.getInventory().setItem(9, new ItemStack(Items.ARROW, 5));
+        me.getAbilities().instabuild = master;
+        me.setPermissionLevel(master ? 2 : 0);
+        Vanilla.set(mode, MultiPlayerGameMode.class, "localPlayerMode", master ? GameType.CREATIVE : GameType.SURVIVAL);
+        if (!held.isEmpty() && (lent & FULL) != 0) held.set(net.minecraft.core.component.DataComponents.BUNDLE_CONTENTS, new net.minecraft.world.item.component.BundleContents(List.of(new ItemStack(Items.STONE))));
+        if (!held.isEmpty() && (lent & NAMED) != 0) held.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME, net.minecraft.network.chat.Component.literal("Dinnerbone"));
+    }
+
     /** One press of the use key as the game itself takes it, at what the crosshair is on, or at nothing. */
     static void use(HitResult on) throws Exception {
         sent.clear();
+        opened = false;
         Vanilla.minecraft.hitResult = on;
         Vanilla.call(net.minecraft.client.Minecraft.class, Vanilla.minecraft, "startUseItem");
     }
@@ -64,6 +81,7 @@ public class AskUses {
         }
         if (me.isUsingItem()) out.write(10 + me.getUsedItemHand().ordinal());
         if (me.getCooldowns().isOnCooldown(item)) out.write(12);
+        if (opened) out.write(14);
         return out.toByteArray();
     }
 
@@ -98,7 +116,14 @@ public class AskUses {
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "mouseHandler", Vanilla.blank(net.minecraft.client.MouseHandler.class));
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "window", Vanilla.blank(com.mojang.blaze3d.platform.Window.class));
         stage.silentEvents = true;
-        me = new LocalPlayer(mc, stage, Stage.connection, new StatsCounter(), new ClientRecipeBook(), false, false);
+        me = new LocalPlayer(mc, stage, Stage.connection, new StatsCounter(), new ClientRecipeBook(), false, false) {
+            // What a use opens is told and not drawn.
+            @Override public void openCommandBlock(net.minecraft.world.level.block.entity.CommandBlockEntity b) { opened = true; }
+            @Override public void openStructureBlock(net.minecraft.world.level.block.entity.StructureBlockEntity b) { opened = true; }
+            @Override public void openJigsawBlock(net.minecraft.world.level.block.entity.JigsawBlockEntity b) { opened = true; }
+            @Override public boolean isFallFlying() { return (lent & GLIDES) != 0; }
+            @Override public void openItemGui(ItemStack stack, InteractionHand hand) { opened = true; }
+        };
         me.input = new net.minecraft.client.player.Input();
         mode = Vanilla.blank(MultiPlayerGameMode.class);
         Vanilla.set(mode, MultiPlayerGameMode.class, "minecraft", mc);
@@ -108,11 +133,13 @@ public class AskUses {
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "level", stage);
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameMode", mode);
         recipes();
+        Vanilla.bindTags(Stage.access.registryOrThrow(net.minecraft.core.registries.Registries.PAINTING_VARIANT));
         // The arm that dips after a use, which has nothing to draw here.
         var eyes = Vanilla.blank(net.minecraft.client.renderer.GameRenderer.class);
         Vanilla.set(eyes, net.minecraft.client.renderer.GameRenderer.class, "itemInHandRenderer", Vanilla.blank(net.minecraft.client.renderer.ItemInHandRenderer.class));
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameRenderer", eyes);
         hands();
+        lending();
         breaks();
         swings();
         durations();
@@ -235,6 +262,7 @@ public class AskUses {
         me.getInventory().clearContent();
         me.getInventory().selected = 0;
         me.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(item, Math.min(5, item.getDefaultMaxStackSize())));
+        lend(me.getMainHandItem());
         me.getCooldowns().removeCooldown(item);
         me.stopUsingItem();
         // Over the middle of the ground, looking down, when nothing is clicked.
@@ -275,7 +303,7 @@ public class AskUses {
         ask.writeByte(face.get3DDataValue());
         // In hundredths, as is the look.
         for (double d : new double[] { x, y, z, yaw, pitch }) ask.writeInt((int) Math.round(d * 100));
-        ask.writeByte(sneaks ? 1 : 0);
+        ask.writeByte(lent | (sneaks ? 1 : 0));
         String pressed = BuiltInRegistries.ITEM.getKey(item).getPath();
         say.writeUTF(where);
         say.writeUTF("press " + n + " with " + pressed + (at == null ? " into the air" : " on the " + face + " face of " + scene.stands.getOrDefault(at, of(Blocks.AIR)).toString().replace("Block{minecraft:", "").replace("}", "")) + (sneaks ? ", sneaking" : "") + ", yaw " + yaw + " pitch " + pitch);
@@ -335,10 +363,9 @@ public class AskUses {
                 if (with) for (Item item : offered) attempt("block " + name + " useItemOn", scene, item, BlockPos.ZERO, Direction.from2DDataValue(i + looks));
             }
         }
-        List<Block> grounds = List.of(Blocks.STONE, Blocks.GRASS_BLOCK, Blocks.DIRT, Blocks.OAK_LOG, Blocks.COPPER_BLOCK, Blocks.WAXED_COPPER_BLOCK, Blocks.EXPOSED_COPPER, Blocks.SAND, Blocks.ICE, Blocks.OBSIDIAN, Blocks.END_PORTAL_FRAME, Blocks.RAIL, Blocks.CAMPFIRE, Blocks.CANDLE, Blocks.TNT, Blocks.PUMPKIN, Blocks.DIRT_PATH, Blocks.WATER, Blocks.LAVA, Blocks.POWDER_SNOW, Blocks.WATER_CAULDRON, Blocks.BEEHIVE, Blocks.VINE);
+        List<Block> grounds = List.of(Blocks.STONE, Blocks.GRASS_BLOCK, Blocks.DIRT, Blocks.OAK_LOG, Blocks.COPPER_BLOCK, Blocks.WAXED_COPPER_BLOCK, Blocks.EXPOSED_COPPER, Blocks.SAND, Blocks.ICE, Blocks.OBSIDIAN, Blocks.END_PORTAL_FRAME, Blocks.RAIL, Blocks.CAMPFIRE, Blocks.CANDLE, Blocks.TNT, Blocks.PUMPKIN, Blocks.DIRT_PATH, Blocks.WATER, Blocks.LAVA, Blocks.POWDER_SNOW, Blocks.WATER_CAULDRON, Blocks.BEEHIVE, Blocks.VINE, Blocks.LODESTONE, Blocks.WHITE_BANNER, Blocks.OAK_FENCE);
         for (Item item : BuiltInRegistries.ITEM) {
-            // A painting picks its picture from a tag the server sends; with none here it would never hang.
-            if (item instanceof BlockItem || item == Items.AIR || item == Items.PAINTING) continue;
+            if (item instanceof BlockItem || item == Items.AIR) continue;
             String name = BuiltInRegistries.ITEM.getKey(item).getPath();
             where = "an item on a block";
             for (Block g : grounds) {
@@ -349,6 +376,27 @@ public class AskUses {
             where = "an item in the air";
             for (Block g : List.of(Blocks.AIR, Blocks.WATER, Blocks.LAVA, Blocks.STONE)) attempt("item " + name + " use", new Scene().floor(of(g)), item, null, Direction.UP);
         }
+    }
+
+    /** The presses that come to something only with what is lent for them. */
+    static void lending() throws Exception {
+        Scene stone = new Scene().floor(of(Blocks.STONE));
+        try {
+            where = "an item in the air";
+            lent = ARROWS;
+            for (Item item : List.of(Items.BOW, Items.CROSSBOW)) attempt("item " + BuiltInRegistries.ITEM.getKey(item).getPath() + " use", stone, item, null, Direction.UP);
+            lent = GLIDES;
+            attempt("item firework_rocket use", stone, Items.FIREWORK_ROCKET, null, Direction.UP);
+            lent = FULL;
+            attempt("item bundle use", stone, Items.BUNDLE, null, Direction.UP);
+            lent = MASTER;
+            for (Block b : List.of(Blocks.COMMAND_BLOCK, Blocks.CHAIN_COMMAND_BLOCK, Blocks.REPEATING_COMMAND_BLOCK, Blocks.STRUCTURE_BLOCK, Blocks.JIGSAW)) {
+                where = "a block clicked";
+                for (Direction face : Direction.values()) attempt("block " + BuiltInRegistries.BLOCK.getKey(b).getPath() + " useWithoutItem", new Scene().floor(of(Blocks.STONE)).put(0, 0, 0, of(b)), Items.AIR, BlockPos.ZERO, face);
+                where = "put down by a game master";
+                for (Direction face : Direction.values()) for (int n = 0; n < 4; n++) attempt(null, new Scene().floor(of(Blocks.STONE)).put(0, 0, 0, of(Blocks.STONE)), b.asItem(), BlockPos.ZERO, face);
+            }
+        } finally { lent = 0; }
     }
 
     /** Every block with something of its own to do when a player breaks it, broken: the block, its other half beside it. */
@@ -374,7 +422,7 @@ public class AskUses {
                     scene.put(to.getX(), 0, to.getZ(), s.setValue(BedBlock.PART, foot ? net.minecraft.world.level.block.state.properties.BedPart.HEAD : net.minecraft.world.level.block.state.properties.BedPart.FOOT));
                 }
                 try { broken(thing, scene); }
-                catch (Throwable e) { AskUses.broken.add(thing); failed.merge(thing + ": " + root(e), 1, Integer::sum); }
+                catch (Throwable e) { AskUses.broken.add(String.valueOf(thing)); failed.merge(thing + ": " + root(e), 1, Integer::sum); }
             }
         }
     }
@@ -399,8 +447,7 @@ public class AskUses {
     /** How long a use of each item with its own say lasts, as its plain stack tells it. */
     static void durations() throws Exception {
         for (Item item : BuiltInRegistries.ITEM) {
-            // A goat horn lasts as long as the instrument the server gives it, which a plain stack has none of.
-            if (!overrides(item, "getUseDuration") || item == Items.GOAT_HORN) continue;
+            if (!overrides(item, "getUseDuration")) continue;
             var q = new ByteArrayOutputStream(); var a = new ByteArrayOutputStream();
             var ask = new DataOutputStream(q); var say = new DataOutputStream(a);
             ask.writeShort(BuiltInRegistries.ITEM.getId(item));
@@ -449,6 +496,7 @@ public class AskUses {
             me.getInventory().clearContent();
             me.getInventory().selected = 0;
             me.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(item, count));
+            lend(me.getMainHandItem());
             me.getCooldowns().removeCooldown(item);
             me.stopUsingItem();
             me.setPos(MID.getX() + 0.5, MID.getY(), MID.getZ() + 0.5);
@@ -471,7 +519,7 @@ public class AskUses {
             cell(ask, BlockPos.ZERO);
             ask.writeByte(1);
             for (int i = 0; i < 5; i++) ask.writeInt(0);
-            ask.writeByte(0);
+            ask.writeByte(lent);
             say.writeUTF(where);
             say.writeUTF(count + " of " + name + ", " + where);
             say.writeByte(0);
@@ -485,7 +533,7 @@ public class AskUses {
             finally { plain = false; }
             told(say, how > 6 ? !mine.equals(left) : !moved.isEmpty(), did);
             clicks.add(new Object[] { new LinkedHashSet<>(List.of(thing)), q.toByteArray(), a.toByteArray() });
-        } catch (Throwable e) { broken.add(thing); failed.merge(thing + ": " + root(e), 1, Integer::sum); }
+        } catch (Throwable e) { broken.add(String.valueOf(thing)); failed.merge(thing + ": " + root(e), 1, Integer::sum); }
     }
 
     /** Every item with something to say to a living thing, offered to a sheep and to a pig. */
@@ -499,6 +547,15 @@ public class AskUses {
                 mob.setPos(MID.getX() + 1.5, MID.getY(), MID.getZ() + 0.5);
                 use(new EntityHitResult(mob));
             });
+            if (item == Items.NAME_TAG && lent == 0) {
+                lent = NAMED;
+                held("item " + name + " interactLivingEntity", "offered to a pig", name, item, 1, 8, () -> {
+                    var mob = net.minecraft.world.entity.EntityType.PIG.create(stage);
+                    mob.setPos(MID.getX() + 1.5, MID.getY(), MID.getZ() + 0.5);
+                    use(new EntityHitResult(mob));
+                });
+                lent = 0;
+            }
         }
     }
 
@@ -509,7 +566,7 @@ public class AskUses {
             String thing = "block " + BuiltInRegistries.BLOCK.getKey(b).getPath() + " attack";
             for (BlockState s : b.getStateDefinition().getPossibleStates()) {
                 try { broken(thing, new Scene().floor(of(Blocks.STONE)).put(0, 0, 0, s), Items.AIR, 9); }
-                catch (Throwable e) { broken.add(thing); failed.merge(thing + ": " + root(e), 1, Integer::sum); }
+                catch (Throwable e) { broken.add(String.valueOf(thing)); failed.merge(thing + ": " + root(e), 1, Integer::sum); }
             }
         }
     }
@@ -563,7 +620,7 @@ public class AskUses {
 
     static void attempt(String thing, Scene scene, Item item, BlockPos at, Direction face) {
         try { press(thing, scene, item, at, face, false); }
-        catch (Throwable e) { broken.add(thing); failed.merge(thing + ": " + root(e), 1, Integer::sum); }
+        catch (Throwable e) { broken.add(String.valueOf(thing)); failed.merge(thing + ": " + root(e), 1, Integer::sum); }
     }
 
     /** Every slot the client holds: the item and how many. */
