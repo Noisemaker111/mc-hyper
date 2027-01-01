@@ -1,0 +1,210 @@
+/// Asks the client's own functions the questions vanilla was asked (truth-pack/client-numbers) and writes down what they return.
+/// The scorer compiles this file into a copy of the client; it draws nothing and decides nothing.
+namespace voxel_client
+
+pub struct Question {
+    raw: Vec<u8>
+    at: u64
+}
+
+pub fn Question.byte(mut q: Question) -> u8 {
+    let v = q.raw[q.at]
+    q.at += 1u64
+    v
+}
+
+pub fn Question.short(mut q: Question) -> u32 {
+    let v = (q.raw[q.at].to_u32() << 8u32) | q.raw[q.at + 1u64].to_u32()
+    q.at += 2u64
+    v
+}
+
+pub fn Question.int(mut q: Question) -> i32 {
+    let hi = q.short()
+    let lo = q.short()
+    ((hi << 16u32) | lo).to_i32()
+}
+
+/// One quad: four vertices as the mesher made them, then which diagonal splits it.
+priv fn write_quads(mut out: std.bytes.Bytes, mesh: ChunkMesh) {
+    let quads = mesh.vertices.len() / 4u64
+    out.push_u32_le(quads.to_u32())
+    for q in 0u64..quads {
+        for k in 0u64..4u64 {
+            let v = mesh.vertices[q * 4u64 + k]
+            out.push_u32_le(v.x.to_bits())
+            out.push_u32_le(v.y.to_bits())
+            out.push_u32_le(v.z.to_bits())
+            out.push_u32_le(v.u.to_bits())
+            out.push_u32_le(v.v.to_bits())
+            out.push_u32_le(v.tile_id)
+            out.push_u32_le(v.packed_color)
+            out.push_u32_le(v.packed_meta)
+        }
+        let first = mesh.indices[q * 6u64]
+        out.push_u32_le(first & 3u32)
+    }
+}
+
+/// The name of every packed texture, so a tile number can be compared with vanilla's sprite.
+priv fn write_tiles(mut out: std.bytes.Bytes, packer: DynamicAtlasPacker) {
+    out.push_u32_le(packer.tile_cache.len().to_u32())
+    for key in packer.tile_cache.keys_view() {
+        let tile = if packer.tile_cache.lookup(key) is .Some(t) { t.0 } else { 0u32 }
+        out.push_u32_le(tile)
+        out.push_u32_le(key.len().to_u32())
+        out.push_str(key)
+    }
+}
+
+/// How each state was baked: shape, pass, and the flags the mesher decides by.
+priv fn write_models(mut out: std.bytes.Bytes, reg: BakedRegistry) {
+    let n = VANILLA_BLOCK_STATE_COUNT
+    out.push_u32_le(n.to_u32())
+    for i in 0u64..n {
+        let m = reg.model_for_state(i.to_u16())
+        out.push_byte(m.shape_kind)
+        out.push_byte(m.render_pass)
+        out.push_byte((if m.is_opaque_occluder { 1u8 } else { 0u8 }) | (if m.is_solid_collider { 2u8 } else { 0u8 }))
+        out.push_byte(m.light_emission)
+    }
+}
+
+/// One entity's quads: four vertices, then the atlas pixels they show at sixteen points across them.
+priv fn write_drawn(mut out: std.bytes.Bytes, mesh: ChunkMesh, pixels: Vec<u8>) {
+    let quads = mesh.vertices.len() / 4u64
+    out.push_u32_le(quads.to_u32())
+    let across: [f32; 4] = [0.08f32, 0.31f32, 0.69f32, 0.92f32]
+    let aw = ATLAS_WIDTH.to_f32(); let ah = ATLAS_HEIGHT.to_f32()
+    for q in 0u64..quads {
+        let v: [Vertex; 4] = [mesh.vertices[q * 4u64], mesh.vertices[q * 4u64 + 1u64], mesh.vertices[q * 4u64 + 2u64], mesh.vertices[q * 4u64 + 3u64]]
+        for k in 0u64..4u64 {
+            out.push_u32_le(v[k].x.to_bits())
+            out.push_u32_le(v[k].y.to_bits())
+            out.push_u32_le(v[k].z.to_bits())
+            out.push_u32_le(v[k].packed_color)
+            // A beam's glow and a bolt are drawn with what lets light through, whatever their quads say.
+            out.push_u32_le(if v[k].tile_id == 4_093u32 || v[k].tile_id == LIGHTNING_TILE { v[k].packed_meta | 24u32 } else { v[k].packed_meta })
+        }
+        let tile = v[0u64].tile_id & 4_095u32
+        let raw = (v[0u64].packed_meta & 64u32) != 0u32
+        for j in 0u64..4u64 {
+            for i in 0u64..4u64 {
+                let s = across[i]; let t = across[j]
+                let u = (v[0u64].u * (1.0f32 - s) + v[1u64].u * s) * (1.0f32 - t) + (v[3u64].u * (1.0f32 - s) + v[2u64].u * s) * t
+                let w = (v[0u64].v * (1.0f32 - s) + v[1u64].v * s) * (1.0f32 - t) + (v[3u64].v * (1.0f32 - s) + v[2u64].v * s) * t
+                // As `sample_voxel_tile` in shaders.blood: a raw UV is of the whole atlas, any other of its tile.
+                let px = if raw { u * aw } else { (tile & 63u32).to_f32() * 16.0f32 + u * 16.0f32 }
+                let py = if raw { w * ah } else { ((tile >> 6u32) & 31u32).to_f32() * 16.0f32 + w * 16.0f32 }
+                // As the comparer reads vanilla's: a corner within a thirty-second of a pixel is on it.
+                let x = (std.f32.floor(px * 32.0f32 + 0.5f32) / 32.0f32).max(0.0f32).min(aw - 1.0f32).to_u64()
+                let y = (std.f32.floor(py * 32.0f32 + 0.5f32) / 32.0f32).max(0.0f32).min(ah - 1.0f32).to_u64()
+                let at = (y * ATLAS_WIDTH.to_u64() + x) * 4u64
+                // As `fs_translucent` draws a bolt: its colour with no picture, three tenths of it.
+                if v[0u64].tile_id == LIGHTNING_TILE {
+                    for _ in 0..3 { out.push_byte(255u8) }
+                    out.push_byte(76u8)
+                    continue
+                }
+                for c in 0u64..3u64 { out.push_byte(pixels[at + c]) }
+                // As `fs_translucent` draws a beam's glow, and a raw quad's own opacity.
+                let a = pixels[at + 3u64]
+                out.push_byte(if v[0u64].tile_id == 4_093u32 { (a.to_u32() * 32u32 / 255u32).to_u8() } else if raw && tile >= 2_816u32 && tile < 3_072u32 { (a.to_u32() * (tile - 2_816u32) / 255u32).to_u8() } else { a })
+            }
+        }
+    }
+}
+
+/// The air around the eye at 8.5, 100, 8.5, which stands in quart 2 of each axis, with another biome from quart `edge` on along one axis.
+priv fn border_world(dim: u8, home: u8, other: u8, axis: u8, edge: i32) -> VoxelWorld {
+    let world = VoxelWorld.new()
+    world.dimension = dim
+    for i in 0i32..27i32 {
+        let (cx, sy, cz) = (i % 3i32 - 1i32, i / 3i32 % 3i32 + 5i32, i / 9i32 - 1i32)
+        let c = Chunk.new_empty()
+        for y in 0u64..4u64 { for z in 0u64..4u64 { for x in 0u64..4u64 {
+            let along = if axis == 1u8 { cx * 4i32 + x.to_i32() } else if axis == 2u8 { sy * 4i32 + y.to_i32() - 23i32 } else { cz * 4i32 + z.to_i32() }
+            let over = if edge > 2i32 { along >= edge } else { along <= edge }
+            c.set_biome_quart(x, y, z, if over { other } else { home })
+        } } }
+        world.sections.insert(SectionKey { cx, sy, cz }, c)
+        world.column_ys.insert(ChunkColKey { cx, cz }, [5i32, 6i32, 7i32])
+    }
+    world
+}
+
+/// The next item stack, as a server sends it.
+fn Question.stack(mut q: Question) -> ContainerSlotItem {
+    let len = q.short().to_u64()
+    q.at += len
+    let .Ok((item, _)) = try mc_read_wire_slot_1211(q.raw.slice(q.at - len, q.at), 0u64) else { return ContainerSlotItem.empty() }
+    item
+}
+
+/// Whoever holds what is asked about: vanilla's stands where the viewer does, as the first entity there is.
+priv fn asked_holder() -> Holder { Holder { id: 1, x: 8.5, y: 65.0, z: 8.5, yaw_deg: 20.0f32, dimension: DIM_OVERWORLD } }
+
+/// A text of the question: its length, then its letters.
+pub fn Question.text(mut q: Question) -> str {
+    let n = q.short().to_u64()
+    let from = q.at
+    q.at += n
+    try { std.text.from_utf8_slice(q.raw[from..from + n])? } catch { _e => "" }
+}
+
+pub fn Question.double(mut q: Question) -> f64 {
+    let hi = q.int().to_u32().to_u64()
+    let lo = q.int().to_u32().to_u64()
+    f64.from_bits((hi << 32u32) | lo)
+}
+
+priv fn write_text(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    out.push_byte((b.len() & 255u64).to_u8())
+    out.push_byte((b.len() >> 8u32).to_u8())
+    out.push_bytes(b)
+}
+
+/// A picture as numbers: its fingerprint and its mean colour.
+priv fn write_sum(mut out: std.bytes.Bytes, pixels: [u8]) {
+    let print: u64 = 2_166_136_261u64
+    let mean: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    for i in 0u64..pixels.len() {
+        print = ((print ^ pixels[i].to_u64()) * 16_777_619u64) & 4_294_967_295u64
+        mean[i % 4u64] = mean[i % 4u64] + pixels[i].to_u64()
+    }
+    out.push_u32_le(print.to_u32())
+    for c in 0u64..4u64 { out.push_byte((mean[c] * 4u64 / pixels.len()).to_u8()) }
+}
+
+/// A cell of an asked scene, by its place from the middle one.
+fn Question.cell(mut q: Question) -> mc_rules.BlockPos {
+    let x = q.signed(); let y = q.signed(); let z = q.signed()
+    mc_rules.BlockPos { x: 8 + x, y: 64 + y, z: 8 + z }
+}
+
+fn Question.signed(mut q: Question) -> i32 {
+    let v = q.byte().to_i32()
+    if v > 127 { v - 256 } else { v }
+}
+
+/// `answer <client.jar> <family> <questions> <answers>`, called by the line the scorer puts at the top of the client's `main`.
+pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let raw = try { std.sys.Fs.read(args[1u64])? } catch { std.sys.IoError { .. } => return 3u8 }
+    let questions = try { std.sys.Fs.read(args[3u64])? } catch { std.sys.IoError { .. } => return 4u8 }
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(raw.view_of(), opts)? } catch { _e => return 5u8 }
+    let scratch = zip.DecodeScratch.new()
+    let raw_buf: Vec<u8> = Vec.with_capacity(8_192u64)
+    let png_buf: Vec<u8> = Vec.with_capacity(16_384u64)
+    let packer = DynamicAtlasPacker.new_from_jar(archive, opts, mut scratch, mut png_buf)
+    let reg = build_vanilla_registry_with_packer(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer)
+    load_remaining_jar_models_and_anims(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
+    packer.load_conduit(archive, opts, mut scratch, mut png_buf)
+    let q = Question { raw: questions, at: 0u64 }
+    let out = std.bytes.Bytes.with_capacity(67_108_864u64)
+    let status = answer_family(args, raw.view_of(), mut q, mut out, reg, packer)
+    if status != 0u8 { return status }
+    try { std.sys.Fs.write(args[4u64], std.bytes.Bytes.into_vec(move out))? } catch { std.sys.IoError { .. } => return 6u8 }
+    0u8
+}
