@@ -372,7 +372,7 @@ final class EveryScreen {
         return all;
     }
 
-    private static GuiGraphics drawing(Minecraft mc) { return new GuiGraphics(mc, Signed.of()); }
+    static GuiGraphics drawing(Minecraft mc) { return new GuiGraphics(mc, Signed.of()); }
     private static boolean c(Ask a, String name) { return a.type.getSimpleName().equals(name); }
     /** The saved worlds: folder, name, when last played (UTC, ms), game mode, hardcore, commands. */
     static final List<String> WORLDS = new ArrayList<>();
