@@ -37,4 +37,4 @@ It prints the first tick and field that differ and never writes a trace.
 
 ## Changing a trace
 
-Never change an expected trace in the same pull request as the code it judges, or broken code could approve its own output. `bun tools/parity-diff.ts --check-guard` is meant to catch this and runs in `.github/workflows/checks.yml`. It only looks for code under `crates/` and `native/`, folders of the former Rust server that no longer exist, so it cannot catch a change to the Blood code. Until that is mended, the rule is yours to keep.
+Never change an expected trace in the same pull request as the code it judges, or broken code could approve its own output. `bun tools/parity-diff.ts --check-guard <base>...HEAD` catches this, and `.github/workflows/checks.yml` runs it on every branch. It fails when one change touches both what judges (`truth-pack/`, this folder, `tools/playable/`, the replay drivers, `.github/`) and what is judged (any `blood-*` folder, `agent/`, `door-two/`). Markdown files count as neither.

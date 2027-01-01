@@ -8,7 +8,7 @@ The goal is a Minecraft 1.21.1 server and client, rewritten in Blood from the re
 - No stubs, hardcoded answers, answer tables, filters that hide differences, or silent skips. If something cannot be done honestly, stop and say what is needed. Known dead ends are in [`docs/rejected-fixes.md`](docs/rejected-fixes.md).
 - Write new code in Blood. C exists in two places, and both are linked into what we ship: the bridges in `blood-jvm/*.c` (with zlib), which every server build links, and `blood-client/client/c/` over the prebuilt `wgpu-native` library. Do not add to it without need, and do not call the server or client free of C. Shared loader/version tooling lives in `../modding-accelerator` (MMT).
 - Fix shared root causes in the generator, engine, or compiler rather than hand-patching individual entries. Recordings are regression alarms only, never the target list.
-- Leave `truth-pack/**`, locked scorers, replay drivers, and `.github/workflows/**` untouched in builder changes; only the recorder lane updates them.
+- Leave `truth-pack/**`, locked scorers, replay drivers, and `.github/workflows/**` untouched in builder changes; only the recorder lane updates them. `checks` fails a pull request that changes them together with product code.
 - Mods, modpacks and the Java drop-in (`agent/`, `blood-dropin/`, `blood-mixin/`, `blood-mod-aot/`, `door-two/`) are paused. Keep their code, and start no work or runs there unless asked. `blood-engine/` and the terrain kernels in `blood-dropin/` are also used by the server.
 
 ## Working in this repo
