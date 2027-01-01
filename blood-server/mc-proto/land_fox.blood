@@ -40,8 +40,8 @@ priv fn fox_wakes_up(host: WorldHost, mi: u64, mut m: Mind) {
 ///
 /// @derived net/minecraft/world/entity/animal/Fox.setTargetGoals
 priv fn fox_prefers(host: WorldHost, mi: u64, mut m: Mind) {
+    if host.mech.unborn.contains(host.mobs.mobs.view_of().id[mi]) { return }
     let tags = mob_tags(host, mi)
-    if !tags.contains("Type") { return }
     let snowy: bool = pd_str(tags, "Type") == "snow"
     let (land, sea): (i32, i32) = if snowy { (6, 4) } else { (4, 6) }
     m.aims.push(Aim { sort: AIM_NEAREST, priority: land, variant: 1u8, whom: WHOM_LAND_PREY, interval: 5 })
@@ -408,13 +408,11 @@ priv fn fox_before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u
     }
 }
 
-/// What a fox does once it has moved.
+/// What a fox does once it has moved and been pushed about: it takes up what lies there, and growls for whom it defends.
 ///
 /// @derived net/minecraft/world/entity/animal/Fox.aiStep
-/// @derived net/minecraft/world/entity/animal/Fox.tick
-priv fn fox_after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
-    let (id, kind): (i32, u8) = (host.mobs.mobs.view_of().id[mi], host.mobs.mobs.view_of().kind[mi])
-    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != id { return }
+priv fn fox_after_shoves(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { return }
     fox_collects(mut slots, mut host, mi)
     if host.mech.minds[mi].temper.marks & FOX_DEFENDS != 0u8 {
         let dice = mob_dice(host, mi)
@@ -422,6 +420,14 @@ priv fn fox_after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u
         keep_dice(mut host, mi, dice)
         if growls { blow_sound(mut slots, host, mi, "entity.fox.aggro", 1.0f32, 1.0f32) }
     }
+    fox_shows(mut slots, mut host, mi)
+}
+
+/// What wakes a fox and gets it up, and how deep it crouches, at the end of its tick.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.tick
+priv fn fox_after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { return }
     let wet: bool = host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
     if wet || host.mech.minds[mi].target != 0 || host.thunders() { host.mech.minds[mi].temper.marks &= ~FOX_SLEEPS }
     if wet || host.mech.minds[mi].temper.marks & FOX_SLEEPS != 0u8 { host.mech.minds[mi].temper.marks &= ~FOX_SITS }
@@ -430,6 +436,14 @@ priv fn fox_after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u
         note_level_event(mut host, 2001, at, host.books.pack.blocks.number_sent(get_block_or_air(host, at)).to_i32())
     }
     host.mech.minds[mi].temper.crouch = if host.mech.minds[mi].temper.marks & FOX_CROUCHES != 0u8 { std.f32.min(host.mech.minds[mi].temper.crouch + 0.2f32, 3.0f32) } else { 0.0f32 }
+    fox_shows(mut slots, mut host, mi)
+}
+
+/// Clients are told how a fox holds itself when that has changed, and it is kept so.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.setFlag
+priv fn fox_shows(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let (id, kind): (i32, u8) = (host.mobs.mobs.view_of().id[mi], host.mobs.mobs.view_of().kind[mi])
     let now: u8 = host.mech.minds[mi].temper.marks
     let was: u8 = host.mech.minds[mi].temper.marks_told
     if now == was { return }

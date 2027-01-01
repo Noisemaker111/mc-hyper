@@ -160,7 +160,7 @@ pub fn mob_throw(host: WorldHost, mi: u64) -> u64 {
 /// @derived net/minecraft/world/entity/Mob.isSunBurnTick
 priv fn catches_sun(mut host: WorldHost, mi: u64, eid: i32, kind: u8, x: f64, y: f64, z: f64) -> bool {
     if !sun_burns(kind, host.begun_in) || host.rains() { return false }
-    let eyes: f64 = mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)) * age_scale(host, mi)
+    let eyes: f64 = mob_eyes(host, mi)
     let (bx, by, bz): (i32, i32, i32) = (floor_f64_i32(x), floor_f64_i32(y + eyes), floor_f64_i32(z))
     let top: i32 = host.surface_y_at(bx, bz)
     let wet_above: i32 = 0
@@ -253,6 +253,7 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 /// @derived net/minecraft/world/entity/LivingEntity.baseTick
 pub fn step_mob_base_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let stop = host.mobs.len()
+    for mi in 0u64..stop { creeper_ticks(mut slots, mut host, mi) }
     expose_mobs(mut slots, mut host, 0u64, stop)
     for mi in 0u64..stop {
         let mv = host.mobs.mobs.view_of()
@@ -300,7 +301,7 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         let contact = host.mobs.mobs.view_of_mut()
         if wet { contact.wall_flags[mi] |= mc_tick.WALL_FLAG_IN_WATER }
         else { contact.wall_flags[mi] &= ~mc_tick.WALL_FLAG_IN_WATER }
-        if e.splash_pitch > 0.0f32 || e.stroke_pitch > 0.0f32 {
+        if e.splash_pitch > 0.0f32 || e.stroke_pitch > 0.0f32 || e.quench_pitch > 0.0f32 {
             water_sounds(mut slots, mut host, mi, mut e)
         }
         let was_lit: bool = e.flames
@@ -328,7 +329,7 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         if proof { e.fire_ticks = 0 }
         e.doused = wet || proof
         e.previous_eyes_wet = e.eyes_wet
-        e.eyes_wet = under_water(host, DIM_OVERWORLD, x, y + mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)) * age_scale(host, mi), z)
+        e.eyes_wet = under_water(host, DIM_OVERWORLD, x, y + mob_eyes(host, mi), z)
         let drowning: bool = if !dying {
             if mc_tick.mob_kind_name(kind) == "axolotl" && no_ai & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { false }
             else { mob_breathes(mut slots, mut host, mi, eid, kind, mut e, e.eyes_wet) }
@@ -439,7 +440,7 @@ priv fn mob_in_wall(host: WorldHost, mi: u64) -> bool {
         if ps == 0i64 { 0.5 } else if ps == 1i64 { 0.7 } else { 1.0 }
     } else { 1.0 })
     let half: f64 = (mob_width(kind).to_f32() * 0.8f32).to_f64() * scale * 0.5
-    let eye: f64 = mv.y[mi] + mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)) * scale
+    let eye: f64 = mv.y[mi] + mob_eyes(host, mi)
     for x in floor_f64_i32(mv.x[mi] - half)..=floor_f64_i32(mv.x[mi] + half) {
         for z in floor_f64_i32(mv.z[mi] - half)..=floor_f64_i32(mv.z[mi] + half) {
             let state: u32 = walk_block(host, x, floor_f64_i32(eye), z)

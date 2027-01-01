@@ -1,0 +1,61 @@
+/// A creeper's fuse and its blast.
+namespace mc_proto
+
+/// The fuse burns on or dies down, and at its end the creeper bursts. This comes ahead of all else it does in a tick.
+///
+/// @derived net/minecraft/world/entity/monster/Creeper.tick
+fn creeper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.kind[mi] != mc_tick.MOB_KIND_CREEPER || mv.alive[mi] != mc_tick.MOB_LIVING { return }
+    let id: i32 = mv.id[mi]
+    while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+    if host.mech.minds[mi].id != id {
+        let made = fresh_mind(host, mi)
+        host.mech.minds[mi] = move made
+    }
+    if host.mech.minds[mi].ignited && host.mech.minds[mi].swell_dir != 1 {
+        host.mech.minds[mi].swell_dir = 1
+        host.mech.minds[mi].swell_dir_changed = true
+    }
+    let (way, was): (i32, i32) = (host.mech.minds[mi].swell_dir, host.mech.minds[mi].swell)
+    if way > 0 && was == 0 { blow_sound(mut slots, host, mi, "entity.creeper.primed", 1.0f32, 0.5f32) }
+    let now: i32 = std.num.max(0, was + way)
+    if now > 0 && way > 0 {
+        let most: i32 = creeper_fuse(host, mi)
+        if now >= most {
+            host.mech.minds[mi].swell = most
+            creeper_bursts(mut slots, mut host, mi)
+            return
+        }
+    }
+    host.mech.minds[mi].swell = now
+}
+
+/// How many ticks its fuse takes.
+///
+/// @derived net/minecraft/world/entity/monster/Creeper.readAdditionalSaveData
+priv fn creeper_fuse(host: WorldHost, mi: u64) -> i32 { (pd_int(mob_tags(host, mi), "Fuse") ?? 30i64).to_i32() }
+
+/// A fall sets a creeper's fuse on, though never to its end.
+///
+/// @derived net/minecraft/world/entity/monster/Creeper.causeFallDamage
+fn creeper_falls(mut host: WorldHost, mi: u64, fallen: f32) {
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { return }
+    let shaken: i32 = (host.mech.minds[mi].swell.to_f32() + fallen * 1.5f32).to_i32()
+    host.mech.minds[mi].swell = std.num.min(shaken, creeper_fuse(host, mi) - 5)
+}
+
+/// The creeper in slot `mi` is gone with its own blast, twice as strong when lightning has struck it.
+///
+/// @derived net/minecraft/world/entity/monster/Creeper.explodeCreeper
+fn creeper_bursts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, x, y, z): (i32, f64, f64, f64) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    let tags = mob_tags(host, mi)
+    let power: f32 = (pd_int(tags, "ExplosionRadius") ?? 3i64).to_f32() * (if tag_is_on(tags, "powered") { 2.0f32 } else { 1.0f32 })
+    host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x, y, z, power, source: eid })
+    step_explosions(mut slots, mut host)
+    let carried: Vec<ActiveEffect> = mob_effect_list(host.mech.mob_effects.view_of(), eid)
+    effects_when_gone(mut slots, mut host, eid, DIM_OVERWORLD, carried.view_of())
+    remove_mob(mut slots, mut host, eid)
+}

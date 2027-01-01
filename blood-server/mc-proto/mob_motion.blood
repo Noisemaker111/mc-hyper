@@ -104,9 +104,12 @@ priv fn move_mob_range(mut host: WorldHost, riders: [SessionSlot], first: u64, s
             }
             continue
         }
-        let (way_x, way_z): (f64, f64) = (mv.way_x[mi], mv.way_z[mi])
+        // One that lies dying goes nowhere by itself.
+        // @derived net/minecraft/world/entity/LivingEntity.isImmobile
+        let dying: bool = mv.alive[mi] == mc_tick.MOB_DYING
+        let (way_x, way_z): (f64, f64) = if dying { (0.0, 0.0) } else { (mv.way_x[mi], mv.way_z[mi]) }
         let thinking: bool = mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi]
-        if !thinking { clamp_mob_velocity(mut host, mi) }
+        if !thinking || dying { clamp_mob_velocity(mut host, mi) }
         let push: [f64; 3] = [0.0, 0.0, 0.0]
         let pace: f32 = 0.0f32
         if way_x != 0.0 || way_z != 0.0 {
@@ -114,7 +117,7 @@ priv fn move_mob_range(mut host: WorldHost, riders: [SessionSlot], first: u64, s
             push = [way_x * speed * WILL, 0.0, way_z * speed * WILL]
             pace = (speed * std.f64.sqrt(way_x * way_x + way_z * way_z)).to_f32()
         }
-        if walk_push(host, mi) is .Some((legs, speed)) && way_x == 0.0 && way_z == 0.0 {
+        if !dying && walk_push(host, mi) is .Some((legs, speed)) && way_x == 0.0 && way_z == 0.0 {
             push = legs
             pace = speed
         }
@@ -314,6 +317,9 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
         if name == "spider" || name == "cave_spider" {
             let was_climbing = host.mech.mob_exposure[mi].spider_climbing
             host.mech.mob_exposure[mi].clung = was_climbing
+            // Whoever clings to a wall does not fall.
+            // @derived net/minecraft/world/entity/LivingEntity.handleOnClimbable
+            if was_climbing { host.mech.mob_exposure[mi].fallen = 0.0f32 }
             host.mech.mob_exposure[mi].spider_climbing = bumped
             if was_climbing && bumped { v[1u64] = 0.2 }
         }
@@ -770,7 +776,9 @@ pub fn move_active_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64
         if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].no_physics = false }
         let kind = mc_tick.mob_kind_name(mv.kind[mi])
         if kind == "snow_golem" { snow_trail(mut slots, mut host, mi) }
+        enters_heard(mut slots, mut host, mi)
         after_travel(mut slots, mut host, mi)
+        mob_chills(mut slots, mut host, mi)
     }
     jostle(mut slots, mut host)
     for mi in 0u64..host.mobs.len() {
@@ -785,8 +793,40 @@ pub fn move_active_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64
 /// What a kind does at the very end of its tick, once it has moved and been pushed about.
 ///
 /// @derived net/minecraft/world/entity/animal/Panda.tick
+/// @derived net/minecraft/world/entity/animal/Fox.aiStep
+/// @derived net/minecraft/world/entity/animal/IronGolem.aiStep
+/// @derived net/minecraft/world/entity/animal/PolarBear.tick
+/// @derived net/minecraft/world/entity/animal/Wolf.aiStep
+/// @derived net/minecraft/world/entity/animal/Bee.aiStep
 fn after_shoves(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
-    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "panda" { panda_after_travel(mut slots, mut host, mi) }
+    let mv = host.mobs.mobs.view_of()
+    let id: i32 = mv.id[mi]
+    match mc_tick.mob_kind_name(mv.kind[mi]) {
+        "panda" => panda_after_travel(mut slots, mut host, mi),
+        "fox" => fox_after_shoves(mut slots, mut host, mi),
+        "iron_golem" | "polar_bear" | "wolf" | "bee" => {
+            if mi >= host.mech.minds.len() || host.mech.minds[mi].id != id || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
+            let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind { id })
+            if m.neutral { update_anger(slots.view_of(), mut host, mut m, mi) }
+            host.mech.minds[mi] = move m
+        },
+        _ => {},
+    }
+}
+
+/// A mob is heard to fall into the water, and to swim, where it does so: before the water has hurt it or sent it elsewhere.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.checkFallDamage
+fn enters_heard(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if mi >= host.mech.mob_exposure.len() || host.mech.mob_exposure[mi].mob_id != host.mobs.mobs.view_of().id[mi] { return }
+    let e: MobExposure = host.mech.mob_exposure[mi]
+    if e.splash_pitch <= 0.0f32 && e.stroke_pitch <= 0.0f32 { return }
+    // Its flames hiss a tick later, as it finds itself out of fire.
+    let hiss: f32 = e.quench_pitch
+    e.quench_pitch = 0.0f32
+    water_sounds(mut slots, mut host, mi, mut e)
+    e.quench_pitch = hiss
+    host.mech.mob_exposure[mi] = e
 }
 
 /// Whether powder snow is anywhere in the body.

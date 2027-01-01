@@ -339,6 +339,7 @@ pub fn remove_mob_at(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
     host.mech.health_due = move kept_due
     let _ = host.mech.looks.remove(eid)
     let _ = host.mech.turning.remove(eid)
+    let _ = host.mech.unborn.remove(eid)
     let _ = host.preserved_entity_nbt.remove(eid)
     let _ = host.entity_plugin_values.remove(eid)
     host.entities_dirty = true
@@ -421,7 +422,11 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     }
     let glancing: bool = host.mobs.mobs.view_of().invulnerable_time[mi] > 10u8 || host.mobs.mobs.view_of().hurt_cooldown[mi] > 0u8
     let before: f32 = host.mobs.mobs.view_of().last_hurt[mi]
-    if glancing && dealt <= before { return if name == "ender_dragon" { .Some(false) } else { .None } }
+    if glancing && dealt <= before {
+        // What an enderman does about being hurt it does whether or not it was.
+        if name == "enderman" { after_blow(mut slots, mut host, mi, name, hit, had) }
+        return if name == "ender_dragon" { .Some(false) } else { .None }
+    }
     let after: [f64; 3] = if glancing { let now: Moving = mob_now(host, mi)
         [now.vx, now.vy, now.vz] } else { speed_after(mut host, mi, hit) }
     let weapon: ItemStack = weapon_behind(slots, mut host, hit.cause_eid, hit.direct_eid)
@@ -714,16 +719,6 @@ fn strike_player(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, best
     }
     if golem { golem_clangs(mut slots, host, mi) }
     hurt
-}
-
-/// The creeper in slot `mi` is gone with its own blast.
-///
-/// @derived net/minecraft/world/entity/monster/Creeper.explodeCreeper
-fn creeper_bursts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
-    let mv = host.mobs.mobs.view_of()
-    let (eid, x, y, z): (i32, f64, f64, f64) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi])
-    host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x, y, z, power: 3.0f32, source: eid })
-    remove_mob(mut slots, mut host, eid)
 }
 
 /// The mob in slot `mi` hits a player, whose shield may stop it.

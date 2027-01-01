@@ -211,16 +211,17 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         g.left = 0
         return true
     }
+    // @derived net/minecraft/world/entity/ai/goal/SwellGoal.canUse
+    // @derived net/minecraft/world/entity/ai/goal/SwellGoal.start
     if g.sort == SWELL {
-        if g.running { return true }
-        if m.swell_dir > 0 { return true }
-        if m.target == 0 { return false }
-        let .Some(at) = sighted_again(slots, host, m.target) else { return false }
-        if far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 9.0 {
+        let near: bool = m.target != 0 && sighted_again(slots, host, m.target) is .Some(at) && far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 9.0
+        if m.swell_dir <= 0 && !near { return false }
+        // Whom it is after as it begins is whom it watches to the end.
+        if !g.running {
             g.seen = m.target
-            return true
+            walk_stop(mut m.walk)
         }
-        return false
+        return true
     }
     if g.sort == SQUID_SWIM { return true }
     if g.sort == SQUID_FLEE {
@@ -749,26 +750,13 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         }
         return
     }
+    // @derived net/minecraft/world/entity/ai/goal/SwellGoal.tick
     if g.sort == SWELL {
-        m.swell += m.swell_dir
-        if m.swell < 0 { m.swell = 0 }
-        if m.swell >= 30 {
-            m.swell = 30
-            m.swell_boom = true
-            return
-        }
-        let dir: i32 = -1
-        if m.target != 0 {
-            if sighted_again(slots, host, m.target) is .Some(at) {
-                if far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) <= 49.0 && aim_sees(host, mi, m.eyes, at) {
-                    dir = 1
-                }
-            }
-        }
-        if dir != m.swell_dir {
-            m.swell_dir = dir
+        let hot: bool = g.seen != 0 && sighted_again(slots, host, g.seen) is .Some(at) && far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) <= 49.0 && aim_sees(host, mi, m.eyes, at)
+        let way: i32 = if hot { 1 } else { -1 }
+        if way != m.swell_dir {
+            m.swell_dir = way
             m.swell_dir_changed = true
-            if dir > 0 && m.swell == 0 { m.swell_primed = true }
         }
         return
     }

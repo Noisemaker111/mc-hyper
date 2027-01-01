@@ -155,3 +155,37 @@ priv fn tells_it_went(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, fro
     // @derived net/minecraft/world/entity/Entity.moveTo
     for _ in 0i32..2i32 { play_named(mut slots, DIM_OVERWORLD, "entity.enderman.teleport", mob_sound_source(kind), x, y, z, 1.0f32, 1.0f32, 0) }
 }
+
+/// How high above its feet it has its eyes: a young one's are its own kind's or half as high, and some kinds fold, swell or grow.
+///
+/// @derived net/minecraft/world/entity/Entity.getEyeHeight
+/// @derived net/minecraft/world/entity/LivingEntity.getDefaultDimensions
+fn mob_eyes(host: WorldHost, mi: u64) -> f64 {
+    let mv = host.mobs.mobs.view_of()
+    let (id, kind, young): (i32, u8, bool) = (mv.id[mi], mv.kind[mi], mv.age[mi] < 0)
+    let name: str = mc_tick.mob_kind_name(kind)
+    let grown: f32 = mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)).to_f32()
+    let eyes: f32 = match name {
+        "slime" | "magma_cube" => grown * cube_size(host, id).to_f32(),
+        "pufferfish" => {
+            let puffed: i64 = pd_int(mob_tags(host, mi), "PuffState") ?? 0i64
+            grown * (if puffed == 0i64 { 0.5f32 } else if puffed == 1i64 { 0.7f32 } else { 1.0f32 })
+        },
+        "camel" => {
+            let high: f32 = if (pd_int(mob_tags(host, mi), "LastPoseTick") ?? 0i64) < 0i64 { 0.845f32 } else { grown }
+            if young { high * 0.45f32 } else { high }
+        },
+        _ => if !young { grown } else {
+            match name {
+                "zombie" | "husk" | "drowned" | "zombie_villager" => 0.93f32,
+                "piglin" | "zombified_piglin" => 0.97f32,
+                "cow" | "mooshroom" => 0.665f32,
+                "chicken" | "fox" => 0.2975f32,
+                "turtle" => grown * 0.3f32,
+                "armadillo" => grown * 0.6f32,
+                _ => grown * 0.5f32,
+            }
+        },
+    }
+    eyes.to_f64()
+}
