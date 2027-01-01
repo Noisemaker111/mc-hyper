@@ -53,7 +53,7 @@ pub fn Land.set_place(l: Land, set: u64, cx: i32, cz: i32) -> (i32, i32) {
 /// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.isStructureChunk
 /// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.legacyArbitrarySaltProbabilityReducer
 /// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.legacyProbabilityReducerWithDouble
-pub fn Land.set_begins(l: Land, set: u64, cx: i32, cz: i32) -> bool {
+pub fn Land.set_begins(mut l: Land, set: u64, cx: i32, cz: i32) -> bool {
     if !l.set_drawn(set, cx, cz) { return false }
     let other = SETS[set * 7u64 + 5u64]
     if other < 0 { return true }
@@ -69,8 +69,9 @@ pub fn Land.set_begins(l: Land, set: u64, cx: i32, cz: i32) -> bool {
 /// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.applyAdditionalChunkRestrictions
 /// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.legacyPillagerOutpostReducer
 @overflow(wrap)
-priv fn Land.set_drawn(l: Land, set: u64, cx: i32, cz: i32) -> bool {
+priv fn Land.set_drawn(mut l: Land, set: u64, cx: i32, cz: i32) -> bool {
     let k: u64 = set * 7u64
+    if SETS[k] == 0 { return l.on_ring(set, cx, cz) }
     if SETS[k] > 1 && l.set_place(set, cx, cz) != (cx, cz) { return false }
     let odds = SET_ODDS[set]
     if odds >= 1.0 { return true }
@@ -107,7 +108,7 @@ fn Land.begin_structures(mut l: Land, cx: i32, cz: i32) {
 ///
 /// @derived net/minecraft/world/level/chunk/ChunkGenerator.createStructures
 /// @derived net/minecraft/world/level/chunk/ChunkGenerator.tryGenerateStructure
-priv fn Land.begin_set(mut l: Land, set: u64, cx: i32, cz: i32) {
+fn Land.begin_set(mut l: Land, set: u64, cx: i32, cz: i32) {
     let first = SET_FIRST[set]
     let count: u64 = SET_FIRST[set + 1u64] - first
     if count == 1u64 {
@@ -144,7 +145,7 @@ priv fn Land.begin_set(mut l: Land, set: u64, cx: i32, cz: i32) {
 /// @derived net/minecraft/world/level/chunk/ChunkGenerator.findNearestMapStructure
 /// @derived net/minecraft/world/level/chunk/ChunkGenerator.getNearestGeneratedStructure
 /// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.getLocatePos
-pub fn Land.nearest(mut l: Land, which: u64, any: bool, cx: i32, cz: i32, reach: i32) -> Option<(i32, i32)> {
+pub fn Land.nearest(mut l: Land, which: u64, any: bool, x: i32, z: i32, reach: i32) -> Option<(i32, i32)> {
     if STRUCTURE_WORLDS[which] != l.world { return .None }
     let set: u64 = for i in 0u64..SET_ODDS.len() {
         let has = false
@@ -152,19 +153,22 @@ pub fn Land.nearest(mut l: Land, which: u64, any: bool, cx: i32, cz: i32, reach:
         if has { break i }
     } else { return .None }
     let spacing = SETS[set * 7u64]
+    if spacing == 0 { return l.nearest_on_rings(set, x, z) }
+    let cx: i32 = x >> 4
+    let cz: i32 = z >> 4
     let known: u64 = l.starts.len()
     for ring in 0..reach + 1 {
         for dx in -ring..ring + 1 {
             for dz in -ring..ring + 1 {
                 if dx != -ring && dx != ring && dz != -ring && dz != ring { continue }
-                let (x, z) = l.set_place(set, cx + spacing * dx, cz + spacing * dz)
-                if !l.set_begins(set, x, z) { continue }
-                l.begin_set(set, x, z)
+                let (px, pz) = l.set_place(set, cx + spacing * dx, cz + spacing * dz)
+                if !l.set_begins(set, px, pz) { continue }
+                l.begin_set(set, px, pz)
                 let hit: bool = l.starts.len() > known && (any || l.starts[known].which == which)
                 while l.starts.len() > known { let _ = try l.starts.pop() }
                 if !hit { continue }
                 let off: i32 = if STRUCTURE_KINDS[which] == TREASURE { 9 } else { 0 }
-                return .Some((x * 16 + off, z * 16 + off))
+                return .Some((px * 16 + off, pz * 16 + off))
             }
         }
     }
@@ -190,18 +194,16 @@ pub struct PieceSaid {
     pub part: Option<u64>
 }
 
-/// Lays out a structure in a chunk whatever the biome, and says its pieces: none where the ground has no place for it, `.None` when it is
-/// not one this makes or not of this world.
+/// Lays out a structure in a chunk whatever the biome, and says its pieces: none where the ground has no place for it, `.None` for a name the
+/// game has not.
 ///
 /// @derived net/minecraft/server/commands/PlaceCommand.placeStructure
 pub fn Land.laid_out(mut l: Land, name: str, cx: i32, cz: i32) -> Option<Vec<PieceSaid>> {
     let found: Option<u64> = for i in 0u64..STRUCTURE_NAMES.len() { if STRUCTURE_NAMES[i] == name { break .Some(i) } } else { .None }
     let .Some(which) = found else { return .None }
     let kind = STRUCTURE_KINDS[which]
-    if kind == 0u64 || STRUCTURE_WORLDS[which] != l.world { return .None }
-    l.anywhere = true
-    let made = l.lay(which.cast_signed().to_i32(), cx, cz)
-    l.anywhere = false
+    if kind == 0u64 { return .None }
+    let made = l.begin_anywhere(which, cx, cz)
     let out: Vec<PieceSaid> = []
     let .Some(s) = made else { return .Some(out) }
     for i in 0u64..s.pieces.len() {
@@ -213,10 +215,10 @@ pub fn Land.laid_out(mut l: Land, name: str, cx: i32, cz: i32) -> Option<Vec<Pie
             one.turn = .Some(s.placed[i].turn)
             one.part = .Some(s.placed[i].part)
         } else if s.casts.len() > 0u64 {
-            one.id = if kind == IGLOO { "Iglu" } else if kind == SHIP { "Shipwreck" } else if kind == RUIN { "ORP" } else if kind == PORTAL { "RUPO" } else if kind == CITY { "ECP" } else { "NeFos" }
+            one.id = if kind == IGLOO { "Iglu" } else if kind == SHIP { "Shipwreck" } else if kind == RUIN { "ORP" } else if kind == PORTAL { "RUPO" } else if kind == CITY { "ECP" } else if kind == MANSION { "WMP" } else { "NeFos" }
             one.turn = .Some(s.casts[i].s.turn)
             one.template = l.templates[s.casts[i].template].id.clone()
-        } else if kind == FORT { one.id = FORT_IDS[p.kind.to_u64()].clone() } else if kind == SHAFT {
+        } else if kind == FORT { one.id = FORT_IDS[p.kind.to_u64()].clone() } else if kind == HOLD { one.id = HOLD_IDS[p.kind.to_u64()].clone() } else if kind == MONUMENT { one.id = "OMB" } else if kind == SHAFT {
             one.id = if p.kind == ROOM { "MSRoom" } else if p.kind == CORRIDOR { "MSCorridor" } else if p.kind == CROSSING { "MSCrossing" } else { "MSStairs" }
             if p.kind == ROOM || p.kind == CROSSING {
                 one.way = .None
@@ -237,10 +239,10 @@ pub fn Land.laid_out(mut l: Land, name: str, cx: i32, cz: i32) -> Option<Vec<Pie
 /// Lays out one structure in a chunk, if it can be there.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/Structure.generate
-priv fn Land.lay(mut l: Land, which: i32, cx: i32, cz: i32) -> Option<Start> {
+fn Land.lay(mut l: Land, which: i32, cx: i32, cz: i32) -> Option<Start> {
     let w: u64 = which.to_i64().to_u64()
-    if STRUCTURE_WORLDS[w] != l.world { return .None }
-    if STRUCTURE_KINDS[w] == SHAFT { l.lay_shaft(w, cx, cz) } else if STRUCTURE_KINDS[w] < IGLOO { l.lay_single(w, cx, cz) } else if STRUCTURE_KINDS[w] == JOINED { l.lay_joined(w, cx, cz) } else if STRUCTURE_KINDS[w] == FORT { l.lay_fort(w, cx, cz) } else { l.lay_cast(w, cx, cz) }
+    if STRUCTURE_WORLDS[w] != l.world && !l.anywhere { return .None }
+    if STRUCTURE_KINDS[w] == SHAFT { l.lay_shaft(w, cx, cz) } else if STRUCTURE_KINDS[w] < IGLOO { l.lay_single(w, cx, cz) } else if STRUCTURE_KINDS[w] == JOINED { l.lay_joined(w, cx, cz) } else if STRUCTURE_KINDS[w] == FORT { l.lay_fort(w, cx, cz) } else if STRUCTURE_KINDS[w] == HOLD { l.lay_hold(w, cx, cz) } else if STRUCTURE_KINDS[w] == MONUMENT { l.lay_monument(w, cx, cz) } else { l.lay_cast(w, cx, cz) }
 }
 
 /// Has the bare ground of a chunk at hand, for what reads its blocks: `base_height` may know a height without it.

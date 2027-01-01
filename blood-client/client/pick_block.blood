@@ -1,0 +1,116 @@
+/// Picking what is looked at: its item comes to the hand out of the inventory, or in creative out of nowhere.
+namespace voxel_client
+
+priv const BOAT_WOODS: str = "oak spruce birch jungle acacia cherry dark_oak mangrove bamboo"
+priv const BLOCK_STATE: i32 = 53
+
+/// The item an entity is picked as, 0 for none.
+/// @derived net/minecraft/world/entity/Mob.getPickResult & net/minecraft/world/entity/decoration/ItemFrame.getPickResult & net/minecraft/world/entity/vehicle/Boat.getDropItem
+fn entity_as_item(e: RemoteEntity) -> i32 {
+    let names = ENTITY_TYPE_NAMES.split(" ")
+    if e.entity_type < 0 || e.entity_type.to_u64() >= names.len() { return 0 }
+    let name = names[e.entity_type.to_u64()]
+    if name == "item_frame" || name == "glow_item_frame" { return if e.item_state > 0u16 { e.item_state.to_i32() } else { book_item(name) } }
+    if name == "boat" || name == "chest_boat" {
+        let woods = BOAT_WOODS.split(" ")
+        let wood = woods[if e.variant > 0 && e.variant.to_u64() < woods.len() { e.variant.to_u64() } else { 0u64 }]
+        let kind = if wood == "bamboo" { "raft" } else { "boat" }
+        return book_item(if name == "boat" { "${wood}_${kind}" } else { "${wood}_chest_${kind}" })
+    }
+    if name == "leash_knot" { return book_item("lead") }
+    if name == "painting" || name == "armor_stand" || name == "end_crystal" || name.ends_with("minecart") { return book_item(name) }
+    book_item("${name}_spawn_egg")
+}
+
+/// Where the inventory has the first stack that is this but for how many, counted as the inventory does: the hotbar first.
+/// @derived net/minecraft/world/entity/player/Inventory.findSlotMatchingItem
+priv fn ContainerScreenState.slot_with(st: ContainerScreenState, item: ContainerSlotItem) -> Option<u64> {
+    for i in 0u64..36u64 {
+        let there = st.player_slots[kept_at(i)]
+        if there.is_empty() { continue }
+        there.count = item.count
+        if there == item { return .Some(i) }
+    }
+    .None
+}
+
+/// The inventory's own number for a slot as the player's menu has it.
+/// @derived net/minecraft/world/inventory/InventoryMenu
+priv fn kept_at(i: u64) -> u64 { if i < 9u64 { 36u64 + i } else { i } }
+
+/// @derived net/minecraft/world/entity/player/Inventory.getSuitableHotbarSlot
+priv fn ContainerScreenState.suited(st: ContainerScreenState, selected: u32) -> u32 {
+    for i in 0u32..9u32 { let at = (selected + i) % 9u32; if st.player_slots[36u64 + at.to_u64()].is_empty() { return at } }
+    for i in 0u32..9u32 { let at = (selected + i) % 9u32; if !st.player_slots[36u64 + at.to_u64()].enchanted { return at } }
+    selected
+}
+
+/// Puts `item` into the hand, from where the inventory has it or as a new one; which slot of the bar that is.
+/// @derived net/minecraft/world/entity/player/Inventory.setPickedItem
+fn ContainerScreenState.take_up(mut st: ContainerScreenState, item: ContainerSlotItem, selected: u32) -> u32 {
+    let found = st.slot_with(item)
+    if found is .Some(i) && i < 9u64 { return i.to_u32() }
+    let hand = st.suited(selected)
+    let at = 36u64 + hand.to_u64()
+    let was = st.player_slots[at]
+    if found is .Some(i) {
+        st.player_slots[at] = st.player_slots[kept_at(i)]
+        st.player_slots[kept_at(i)] = was
+    } else {
+        if !was.is_empty() { for i in 0u64..36u64 { if st.player_slots[kept_at(i)].is_empty() { st.player_slots[kept_at(i)] = was; break } } }
+        st.player_slots[at] = item
+    }
+    hand
+}
+
+/// The stack a block is picked as.
+/// @derived net/minecraft/world/level/block/Block.getCloneItemStack & net/minecraft/world/level/block/LightBlock.setLightOnStack
+fn SlotComponents.block_as_stack(mut pool: SlotComponents, state: u16) -> ContainerSlotItem {
+    let item = mc_rules.pick_item(state.to_u32()) ?? 0
+    if item <= 0 { return ContainerSlotItem.empty() }
+    let stack = ContainerSlotItem { item_id: item, count: 1 }
+    if item_name_of(stack) != "light" { return stack }
+    let level = mc_rules.state_get_prop_1211(state, "level") ?? "15"
+    if level == "15" { return stack }
+    let said = std.bytes.Bytes.with_capacity(10u64)
+    mc_write_varint(mut said, 1)
+    mc_write_string(mut said, "level")
+    mc_write_string(mut said, level)
+    pool.with(stack, [(BLOCK_STATE, std.bytes.Bytes.into_vec(move said))])
+}
+
+/// Picks what is looked at; which slot of the bar is in hand from then on.
+/// @derived net/minecraft/client/Minecraft.pickBlock
+pub fn McClientConn.pick_block(mut conn: McClientConn, block: Option<u16>, entity: Option<RemoteEntity>, selected: u32) -> u32 needs { std.sys.Net } {
+    let creative = conn.game_mode == 1u8
+    let item = if entity is .Some(e) {
+        let id = if creative { entity_as_item(e) } else { 0 }
+        ContainerSlotItem { item_id: id, count: if id > 0 { 1 } else { 0 } }
+    } else if block is .Some(state) { conn.slot_components.block_as_stack(state) } else { ContainerSlotItem.empty() }
+    if item.is_empty() { return selected }
+    if creative {
+        let hand = conn.container.take_up(item, selected)
+        let held = conn.container.player_slots[36u64 + hand.to_u64()]
+        let _ = conn.send_set_creative_slot(36i16 + hand.to_i16(), held.item_id, held.count, held.patch)
+        return hand
+    }
+    if conn.container.slot_with(item) is .Some(i) {
+        if i < 9u64 { return i.to_u32() }
+        let _ = conn.send_pick_item(i.to_u32().to_i32())
+    }
+    selected
+}
+
+test "what is picked comes to the hand from the bar, out of the bag or out of nowhere" {
+    let st = ContainerScreenState.new()
+    let stone = ContainerSlotItem { item_id: 1, count: 1 }
+    st.player_slots[36] = ContainerSlotItem { item_id: 9, count: 4 }
+    st.player_slots[12] = ContainerSlotItem { item_id: 1, count: 30 }
+    // The bar's next free slot takes it, and what was there goes where it came from.
+    assert st.take_up(stone, 0u32) == 1u32
+    assert st.player_slots[37].count == 30 && st.player_slots[12].is_empty()
+    assert st.take_up(stone, 5u32) == 1u32
+    for i in 36u64..45u64 { st.player_slots[i] = ContainerSlotItem { item_id: 9, count: 4 } }
+    assert st.take_up(stone, 3u32) == 3u32
+    assert st.player_slots[39] == stone && st.player_slots[9].item_id == 9
+}

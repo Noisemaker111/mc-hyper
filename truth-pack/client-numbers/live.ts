@@ -131,6 +131,7 @@ export function used(client: string, answers: string): Use {
     const fields = [...new Set([...text.matchAll(/\b(?:conn|world|c|proto|combat)((?:\.[a-z_]\w*\b(?!\s*\())+)/g)].map(([, chain]) => chain!.split(".").filter((w) => w && !["combat", "proto", "len"].includes(w))[0]).filter((w): w is string => !!w))];
     if (fields.length && !fields.some(read)) packets.set(`handles ${name.includes("/") ? name : `play/${name}`}`, `kept as ${fields.join(", ")}, which nothing in the client reads`);
   }
+  const named = new Map<string, boolean>(), registries = (kind: string) => { let is = named.get(kind); if (is === undefined) named.set(kind, (is = source.includes(`"minecraft:${kind}"`))); return is; };
   // Its path as live code writes it, whole or after the folder of a name space: `assets/minecraft/lang/en_us.json`,
   // `"textures/map"`. Or the folder above it with the rest put in, and the rest: `minecraft/shaders/${path}` and `"core/`.
   const stacks = [...live].some((i) => i.name === "stacked_packs");
@@ -139,7 +140,7 @@ export function used(client: string, answers: string): Use {
     const at = kind.lastIndexOf("/"), above = kind.slice(0, at), last = kind.slice(at + 1);
     return stacks && (says('(?:minecraft/|")', kind, '["/.]') || (at > 0 && says('(?:minecraft/|")', above, '(?:/\\$\\{|", \\w)') && says('["}]', last, "/")) || [...live].some((i) => i.name === FOLLOWS[kind]));
   };
-  return { functions, packets, registries: (kind) => source.includes(`"minecraft:${kind}"`), packKinds };
+  return { functions, packets, registries, packKinds };
 }
 
 if (import.meta.main) {

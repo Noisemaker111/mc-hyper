@@ -1,11 +1,30 @@
-/// The kinds of overworld the game makes: the usual one, one with large biomes and an amplified one. What differs is the program of
-/// the ground and that of the climate; `ground_1211.blood`, `climate_1211.blood` and `world_kinds_1211.blood` hold them.
+/// The kinds of overworld the game makes: the usual one, one with large biomes, an amplified one, one that is all caves and one of
+/// floating islands. In the first three what differs is the program of the ground and that of the climate; `ground_1211.blood`,
+/// `climate_1211.blood` and `world_kinds_1211.blood` hold them. The last two are in `old_ground.blood`.
 namespace overworld
 
 /// @derived net/minecraft/world/level/levelgen/NoiseGeneratorSettings.LARGE_BIOMES
 /// @derived net/minecraft/world/level/levelgen/NoiseGeneratorSettings.AMPLIFIED
+/// @derived net/minecraft/world/level/levelgen/NoiseGeneratorSettings.CAVES
+/// @derived net/minecraft/world/level/levelgen/NoiseGeneratorSettings.FLOATING_ISLANDS
 @derive(Copy, Eq)
-pub enum LandKind { Usual, Wide, Tall }
+pub enum LandKind { Usual, Wide, Tall, Hollow, Adrift }
+
+/// Whether it is seeded the old way.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseGeneratorSettings.useLegacyRandomSource
+pub fn LandKind.is_old(k: LandKind) -> bool { k == .Hollow || k == .Adrift }
+
+/// Its lowest block, how many are made up from there, and up to where it is under water.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseSettings.minY
+pub fn LandKind.lowest(k: LandKind) -> i32 { if k == .Adrift { 0 } else { -64 } }
+
+/// @derived net/minecraft/world/level/levelgen/NoiseSettings.height
+pub fn LandKind.height(k: LandKind) -> i32 { if k == .Hollow { 192 } else if k == .Adrift { 256 } else { 384 } }
+
+/// @derived net/minecraft/world/level/levelgen/NoiseGeneratorSettings.seaLevel
+pub fn LandKind.sea(k: LandKind) -> i32 { if k == .Hollow { 32 } else if k == .Adrift { -64 } else { 63 } }
 
 /// The kind of overworld some noise settings are, `.None` for settings of another world.
 ///
@@ -14,6 +33,8 @@ pub fn land_kind(settings: str) -> Option<LandKind> {
     if settings == "minecraft:overworld" { return .Some(.Usual) }
     if settings == "minecraft:large_biomes" { return .Some(.Wide) }
     if settings == "minecraft:amplified" { return .Some(.Tall) }
+    if settings == "minecraft:caves" { return .Some(.Hollow) }
+    if settings == "minecraft:floating_islands" { return .Some(.Adrift) }
     .None
 }
 
@@ -221,10 +242,10 @@ pub fn NamedNoises.noise(mut n: NamedNoises, name: str, x: i32, y: i32, z: i32) 
 /// @derived net/minecraft/world/level/levelgen/DensityFunction.compute
 pub fn NamedNoises.density(mut n: NamedNoises, name: str, x: i32, y: i32, z: i32) -> Option<f64> {
     for i in 0u64..NAMED_FUNCTIONS.len() { if NAMED_FUNCTIONS[i] == name { return .Some(n.register(i, x, y, z)) } }
-    if name == "nether/base_3d_noise" { return .Some(NetherGround.new(n.seed).terrain.column(x, z, y, 2u64)[1]) }
+    if name == "nether/base_3d_noise" { return .Some(NetherGround.new(n.seed).terrain.column(x, z, y, 0, 1u64)[0]) }
     if !name.starts_with("end/") { return .None }
     let end = EndGround.new(n.seed)
-    let old = end.terrain.column(x, z, y, 2u64)[1]
+    let old = end.terrain.column(x, z, y, 0, 1u64)[0]
     if name == "end/base_3d_noise" { return .Some(old) }
     if name == "end/sloped_cheese" { return .Some(end.island(x / 8, z / 8) + old) }
     .None

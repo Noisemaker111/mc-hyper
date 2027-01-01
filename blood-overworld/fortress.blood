@@ -101,20 +101,40 @@ struct FortPlan {
     pending: Vec<u64>
 }
 
-/// The box of a piece that is gone into at a place, going a way.
+/// The box of a piece that is gone into at a place, going a way: how far across and up the way in is from its corner, and its size.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/BoundingBox.orientBox
-priv fn way_box(at: (i32, i32, i32), p: FortPart, way: u64) -> Box {
+fn way_box(at: (i32, i32, i32), across: i32, up: i32, size: (i32, i32, i32), way: u64) -> Box {
     let (x, z): (i32, i32) = (at.0, at.2)
-    let y0: i32 = at.1 + p.up
-    let y1: i32 = y0 + p.size.1 - 1
-    let (wide, deep): (i32, i32) = (p.size.0, p.size.2)
+    let y0: i32 = at.1 + up
+    let y1: i32 = y0 + size.1 - 1
+    let (wide, deep): (i32, i32) = (size.0, size.2)
     match way {
-        2u64 => Box { x0: x + p.across, y0, z0: z - deep + 1, x1: x + wide - 1 + p.across, y1, z1: z },
-        3u64 => Box { x0: x + p.across, y0, z0: z, x1: x + wide - 1 + p.across, y1, z1: z + deep - 1 },
-        4u64 => Box { x0: x - deep + 1, y0, z0: z + p.across, x1: x, y1, z1: z + wide - 1 + p.across },
-        _ => Box { x0: x, y0, z0: z + p.across, x1: x + deep - 1, y1, z1: z + wide - 1 + p.across },
+        2u64 => Box { x0: x + across, y0, z0: z - deep + 1, x1: x + wide - 1 + across, y1, z1: z },
+        3u64 => Box { x0: x + across, y0, z0: z, x1: x + wide - 1 + across, y1, z1: z + deep - 1 },
+        4u64 => Box { x0: x - deep + 1, y0, z0: z + across, x1: x, y1, z1: z + wide - 1 + across },
+        _ => Box { x0: x, y0, z0: z + across, x1: x + deep - 1, y1, z1: z + wide - 1 + across },
     }
+}
+
+/// The place beside a piece where another goes on, and the way it goes: ahead (0), to the left (1) or the right (2), so far along
+/// that side and up.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$NetherBridgePiece.generateChildLeft
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$NetherBridgePiece.generateChildRight
+fn Piece.beside(from: Piece, to: u8, along: i32, up: i32) -> ((i32, i32, i32), u64) {
+    let b = from.box
+    let y: i32 = b.y0 + up
+    if to == 0u8 {
+        return (match from.way {
+            2u64 => (b.x0 + along, y, b.z0 - 1),
+            3u64 => (b.x0 + along, y, b.z1 + 1),
+            4u64 => (b.x0 - 1, y, b.z0 + along),
+            _ => (b.x1 + 1, y, b.z0 + along),
+        }, from.way)
+    }
+    if from.way < 4u64 { return ((if to == 1u8 { b.x0 - 1 } else { b.x1 + 1 }, y, b.z0 + along), if to == 1u8 { 4u64 } else { 5u64 }) }
+    ((b.x0 + along, y, if to == 1u8 { b.z0 - 1 } else { b.z1 + 1 }), if to == 1u8 { 2u64 } else { 3u64 })
 }
 
 /// A piece of a kind at a place, if nothing is in its way.
@@ -124,7 +144,7 @@ priv fn way_box(at: (i32, i32, i32), p: FortPart, way: u64) -> Box {
 /// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$NetherBridgePiece.isOkBox
 /// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.findCollisionPiece
 priv fn FortPlan.fit(f: FortPlan, s: Start, kind: u64, at: (i32, i32, i32), way: u64, depth: i32, mut r: worldgen.LegacyRandomSource) -> Option<Piece> {
-    let box = way_box(at, f.parts[kind], way)
+    let box = way_box(at, f.parts[kind].across, f.parts[kind].up, f.parts[kind].size, way)
     if box.y0 <= 10 { return .None }
     for i in 0u64..s.pieces.len() { if s.pieces[i].box.meets(box) { return .None } }
     let p = Piece.new(kind.to_u8(), box, way)
@@ -170,22 +190,8 @@ priv fn FortPlan.pick(mut f: FortPlan, s: Start, inside: bool, at: (i32, i32, i3
 /// Goes on from a side of a piece.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$NetherBridgePiece.generateAndAddPiece
-/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$NetherBridgePiece.generateChildLeft
-/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$NetherBridgePiece.generateChildRight
 priv fn FortPlan.add(mut f: FortPlan, mut s: Start, from: Piece, o: Onward, mut r: worldgen.LegacyRandomSource) {
-    let b = from.box
-    let y: i32 = b.y0 + o.up
-    let along_z: bool = from.way < 4u64
-    let (at, way): ((i32, i32, i32), u64) = if o.to == 0u8 {
-        (match from.way {
-            2u64 => (b.x0 + o.along, y, b.z0 - 1),
-            3u64 => (b.x0 + o.along, y, b.z1 + 1),
-            4u64 => (b.x0 - 1, y, b.z0 + o.along),
-            _ => (b.x1 + 1, y, b.z0 + o.along),
-        }, from.way)
-    } else if along_z { ((if o.to == 1u8 { b.x0 - 1 } else { b.x1 + 1 }, y, b.z0 + o.along), if o.to == 1u8 { 4u64 } else { 5u64 }) } else {
-        ((b.x0 + o.along, y, if o.to == 1u8 { b.z0 - 1 } else { b.z1 + 1 }), if o.to == 1u8 { 2u64 } else { 3u64 })
-    }
+    let (at, way) = from.beside(o.to, o.along, o.up)
     let first = s.pieces[0u64].box
     if std.i32.abs(at.0 - first.x0) > 112 || std.i32.abs(at.2 - first.z0) > 112 {
         // The game makes an end here and forgets it.
@@ -224,7 +230,7 @@ fn Land.lay_fort(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
     let r = large_feature_random(l.seed, cx, cz)
     let way = FACINGS[r.next_int_bound(4u32).to_u64()]
     let box = Box { x0: cx * 16 + 2, y0: 64, z0: cz * 16 + 2, x1: cx * 16 + 20, y1: 73, z1: cz * 16 + 20 }
-    let s = Start { which, cx, cz, box, pieces: [Piece.new(1u8, box, way)], doors: [], casts: [], placed: [], seams: [] }
+    let s = Start { which, cx, cz, box, pieces: [Piece.new(1u8, box, way)], doors: [], casts: [], placed: [], seams: [], sea: [] }
     let f = FortPlan { parts: fort_parts(), counts: [0; 14], outside: [0u64, 1u64, 2u64, 3u64, 4u64, 5u64], inside: [6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64], last: .None, pending: [] }
     f.go_on(mut s, 0u64, mut r)
     while f.pending.len() > 0u64 {

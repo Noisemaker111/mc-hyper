@@ -12,11 +12,12 @@ fn load_place_templates(mut host: WorldHost) needs { std.sys.Fs } {
 
 /// @derived net/minecraft/server/commands/PlaceCommand.placeFeature
 /// @derived net/minecraft/server/commands/PlaceCommand.placeTemplate
+/// @derived net/minecraft/server/commands/PlaceCommand.register
 fn place_command(asker: Asker, tokens: [str], mut host: WorldHost) -> str needs { std.sys.Fs } {
     if tokens.len() < 3u64 { return unfinished_command(std.text.join(tokens.to_vec(), " ")) }
     let kind = tokens[1]
     if kind == "jigsaw" { return place_joint_command(asker, tokens, mut host) }
-    if kind != "feature" && kind != "template" { return cannot("Unsupported placement kind") }
+    if kind != "feature" && kind != "template" && kind != "structure" { return cannot("Unsupported placement kind") }
     let name = plain_name(tokens[2])
     let pos = mc_world.BlockPos { x: floor_f64_i32(asker.x), y: floor_f64_i32(asker.y), z: floor_f64_i32(asker.z) }
     if tokens.len() > 3u64 {
@@ -45,6 +46,10 @@ fn place_command(asker: Asker, tokens: [str], mut host: WorldHost) -> str needs 
         host.swap_dim(asker.dim)
         let .Some(ok) = placed else { return refused("$key.invalid", [full_id(name)]) }
         if !ok { return refused("$key.failed", []) }
+    } else if kind == "structure" {
+        if tokens.len() > 6u64 { return unknown_command(std.text.join(tokens.to_vec(), " ")) }
+        let why = place_structure(mut host, asker.dim, name, pos)
+        if !why.is_empty() { return why }
     } else {
         let why = place_template(mut host, asker.dim, pos, name, tokens)
         if !why.is_empty() { return why }
@@ -80,7 +85,7 @@ priv fn put_template(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, build
     // Check the entire target before making the first edit.
     for (offset, _) in build.blocks.view_of() {
         let at = off(pos, offset.0, offset.1, offset.2)
-        if at.y < mc_world.CHUNK_MIN_Y || at.y >= mc_world.CHUNK_MAX_Y { continue }
+        if at.y < mc_world.CHUNK_MIN_Y || at.y > mc_world.CHUNK_MAX_Y { continue }
         if (try host.get_block_in_dim(dim, at)) is .Err(_) { return refused("argument.pos.unloaded", []) }
         if integrity >= 1.0 || dice.next_float() <= integrity.to_f32() { let _ = placed.insert(at) }
     }

@@ -1,0 +1,57 @@
+/// What the pieces built by hand are built with: boxes of blocks counted from a piece's own corner and along its own way.
+namespace overworld
+
+/// Puts one block of a piece down, turned its way.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.placeBlock
+fn Land.set_at(mut l: Land, p: Piece, x: i32, y: i32, z: i32, state: u16) {
+    let at = p.at(x, y, z)
+    if !l.own(at) { return }
+    let (turn, flip) = p.turning()
+    l.set_piece(at, worldgen.rotate_mirror_state_1211(state, turn, flip))
+}
+
+/// Fills a box with a block.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.generateBox
+fn Land.fill(mut l: Land, p: Piece, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state: u16) {
+    let (turn, flip) = p.turning()
+    let turned = worldgen.rotate_mirror_state_1211(state, turn, flip)
+    for y in y0..y1 + 1 { for x in x0..x1 + 1 { for z in z0..z1 + 1 { l.set_piece(p.at(x, y, z), turned) } } }
+}
+
+/// Stands one block of a piece on a column of its own down to the ground.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.fillColumnDown
+fn Land.stand_at(mut l: Land, p: Piece, x: i32, y: i32, z: i32, state: u16) { l.stand(p.at(x, y, z), state) }
+
+/// Walls a box with old bricks, some cracked, mossy or lived in, and empties its inside. With `solid_only` what is air stays so.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.generateBox
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$SmoothStoneSelector.next
+fn Land.bricks(mut l: Land, p: Piece, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, solid_only: bool) {
+    for y in y0..y1 + 1 {
+        for x in x0..x1 + 1 {
+            for z in z0..z1 + 1 {
+                let at = p.at(x, y, z)
+                if solid_only && l.is(l.own_block(at), SET_AIR) { continue }
+                let state: u16 = CAVE_AIR
+                if y == y0 || y == y1 || x == x0 || x == x1 || z == z0 || z == z1 {
+                    let roll: f32 = l.dice.float()
+                    state = if roll < 0.2f32 { CRACKED_BRICKS } else if roll < 0.5f32 { MOSSY_BRICKS } else if roll < 0.55f32 { INFESTED_BRICKS } else { STONE_BRICKS }
+                }
+                l.set_piece(at, state)
+            }
+        }
+    }
+}
+
+/// Puts a block in some places of a box.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.generateMaybeBox
+fn Land.scatter(mut l: Land, p: Piece, chance: f32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state: u16) {
+    for y in y0..y1 + 1 { for x in x0..x1 + 1 { for z in z0..z1 + 1 { if l.dice.float() <= chance { l.set_at(p, x, y, z, state) } } } }
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.maybeGenerateBlock
+fn Land.perhaps(mut l: Land, p: Piece, chance: f32, x: i32, y: i32, z: i32, state: u16) { if l.dice.float() < chance { l.set_at(p, x, y, z, state) } }

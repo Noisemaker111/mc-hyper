@@ -1,0 +1,722 @@
+/// Strongholds: how their rooms and corridors are laid out, and how each is built.
+namespace overworld
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const HOLD: u64 = 14
+
+/// The kinds of piece with their weights: how often each is drawn, how many there may be (0 for any number), how deep in it must be,
+/// how far across and up its way in is from its corner, and how wide, high and deep it is.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces.<clinit>
+const HOLD_PARTS: [(i32, i32, i32, i32, i32, (i32, i32, i32)); 11] = [
+    (40, 0, 0, -1, -1, (5, 5, 7)),
+    (5, 5, 0, -1, -1, (9, 5, 11)),
+    (20, 0, 0, -1, -1, (5, 5, 5)),
+    (20, 0, 0, -1, -1, (5, 5, 5)),
+    (10, 6, 0, -4, -1, (11, 7, 11)),
+    (5, 5, 0, -1, -7, (5, 11, 8)),
+    (5, 5, 0, -1, -7, (5, 11, 5)),
+    (5, 4, 0, -4, -3, (10, 9, 11)),
+    (5, 4, 0, -1, -1, (5, 5, 7)),
+    (10, 2, 5, -4, -1, (14, 11, 15)),
+    (20, 1, 6, -4, -1, (11, 8, 16)),
+]
+
+/// The kinds as they are saved: those of `HOLD_PARTS`, the filler, and the stairs it all begins with.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/pieces/StructurePieceType.<clinit>
+const HOLD_IDS: [str; 13] = ["SHS", "SHPH", "SHLT", "SHRT", "SHRC", "SHSSD", "SHSD", "SH5C", "SHCC", "SHLi", "SHPR", "SHFC", "SHStart"]
+
+/// Places in `HOLD_IDS`.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$Straight
+const SH_STRAIGHT: u64 = 0
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$LeftTurn
+const SH_LEFT: u64 = 2
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$RightTurn
+const SH_RIGHT: u64 = 3
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$RoomCrossing
+const SH_ROOM: u64 = 4
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$FiveCrossing
+const SH_CROSSING: u64 = 7
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$Library
+const SH_LIBRARY: u64 = 9
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$PortalRoom
+const SH_PORTAL: u64 = 10
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$FillerCorridor
+const SH_FILLER: u64 = 11
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StartPiece
+const SH_START: u64 = 12
+
+/// The ways into a piece: open, a wooden door, bars, an iron door.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StrongholdPiece$SmallDoorType
+const DOOR_OPEN: i32 = 0
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StrongholdPiece$SmallDoorType
+const DOOR_WOOD: i32 = 1
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StrongholdPiece$SmallDoorType
+const DOOR_BARS: i32 = 2
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StrongholdPiece$SmallDoorType
+const DOOR_IRON: i32 = 3
+
+/// A stronghold being laid out: how many of each kind there are, the kinds left to draw, the last one drawn, one that must come
+/// next, the pieces still to go on, and whether the way to the End is in it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StartPiece
+struct HoldPlan {
+    counts: [i32; 11]
+    left: Vec<u64>
+    last: Option<u64>
+    next: Option<u64>
+    pending: Vec<u64>
+    portal: bool
+}
+
+/// The way into a piece, drawn.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StrongholdPiece.randomSmallDoor
+priv fn any_door(mut r: worldgen.LegacyRandomSource) -> i32 {
+    match r.next_int_bound(5u32) {
+        2u32 => DOOR_WOOD,
+        3u32 => DOOR_BARS,
+        4u32 => DOOR_IRON,
+        _ => DOOR_OPEN,
+    }
+}
+
+/// @derived net/minecraft/util/RandomSource.nextBoolean
+@inline(always)
+priv fn one_bit(mut r: worldgen.LegacyRandomSource) -> i32 { r.next_bits(1u32).to_i64().to_i32() }
+
+/// Whether nothing of a structure is in a box.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.findCollisionPiece
+priv fn Start.is_free(s: Start, box: Box) -> bool {
+    for i in 0u64..s.pieces.len() { if s.pieces[i].box.meets(box) { return false } }
+    true
+}
+
+/// A piece of a kind at a place, if nothing is in its way and it is not too deep. `seed` keeps its way in, two bits, and over those
+/// what else of it was drawn: the sides it is open to, what a room is, whether a library is tall.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces.findAndCreatePieceFactory
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$Library.createPiece
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StrongholdPiece.isOkBox
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$FiveCrossing.<init>
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$Straight.<init>
+priv fn hold_fit(s: Start, kind: u64, at: (i32, i32, i32), way: u64, depth: i32, mut r: worldgen.LegacyRandomSource) -> Option<Piece> {
+    let (_, _, _, across, up, size) = HOLD_PARTS[kind]
+    let box = way_box(at, across, up, size, way)
+    let tall: i32 = 1
+    if box.y0 <= 10 || !s.is_free(box) {
+        if kind != SH_LIBRARY { return .None }
+        tall = 0
+        box = way_box(at, across, up, (size.0, 6, size.2), way)
+        if box.y0 <= 10 || !s.is_free(box) { return .None }
+    }
+    let p = Piece.new(kind.to_u8(), box, way)
+    p.depth = depth
+    if kind == SH_PORTAL { return .Some(p) }
+    let door = any_door(mut r)
+    let how: i32 = 0
+    if kind == SH_STRAIGHT {
+        if r.next_int_bound(2u32) == 0u32 { how = 1 }
+        if r.next_int_bound(2u32) == 0u32 { how += 2 }
+    } else if kind == SH_CROSSING {
+        how = one_bit(mut r)
+        how += one_bit(mut r) * 2
+        how += one_bit(mut r) * 4
+        if r.next_int_bound(3u32) > 0u32 { how += 8 }
+    } else if kind == SH_ROOM { how = r.next_int_bound(5u32).to_i64().to_i32() } else if kind == SH_LIBRARY { how = tall }
+    p.seed = how * 4 + door
+    .Some(p)
+}
+
+/// A corridor as long as there is room for before what is in the way, when that is as low as the corridor.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$FillerCorridor.findPieceBox
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$FillerCorridor.<init>
+priv fn hold_end(s: Start, at: (i32, i32, i32), way: u64, depth: i32) -> Option<Piece> {
+    let whole = way_box(at, -1, -1, (5, 5, 4), way)
+    let other: Box = for i in 0u64..s.pieces.len() { if s.pieces[i].box.meets(whole) { break s.pieces[i].box } } else { return .None }
+    if other.y0 != whole.y0 { return .None }
+    for long in [2i32, 1i32] {
+        if other.meets(way_box(at, -1, -1, (5, 5, long), way)) { continue }
+        let p = Piece.new(SH_FILLER.to_u8(), way_box(at, -1, -1, (5, 5, long + 1), way), way)
+        if p.box.y0 <= 1 { return .None }
+        p.depth = depth
+        p.seed = (long + 1) * 4
+        return .Some(p)
+    }
+    .None
+}
+
+/// Draws the next piece: five times one of the kinds left by their weight, and those after it where it does not fit; else a filler.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces.generatePieceFromSmallDoor
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces.updatePieceWeight
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$PieceWeight.doPlace
+priv fn HoldPlan.pick(mut h: HoldPlan, s: Start, at: (i32, i32, i32), way: u64, depth: i32, mut r: worldgen.LegacyRandomSource) -> Option<Piece> {
+    let total: i32 = 0
+    let more = false
+    for i in 0u64..h.left.len() {
+        let part = HOLD_PARTS[h.left[i]]
+        total += part.0
+        if part.1 > 0 && h.counts[h.left[i]] < part.1 { more = true }
+    }
+    if !more { return .None }
+    if h.next is .Some(kind) {
+        h.next = .None
+        if hold_fit(s, kind, at, way, depth, mut r) is .Some(piece) { return .Some(piece) }
+    }
+    for _ in 0i32..5i32 {
+        let roll: i32 = r.next_int_bound(total.to_i64().to_u32()).to_i64().to_i32()
+        for i in 0u64..h.left.len() {
+            let kind = h.left[i]
+            let part = HOLD_PARTS[kind]
+            roll -= part.0
+            if roll >= 0 { continue }
+            let again: bool = if h.last is .Some(was) { was == kind } else { false }
+            if part.1 > 0 && h.counts[kind] >= part.1 || depth < part.2 || again { break }
+            let .Some(piece) = hold_fit(s, kind, at, way, depth, mut r) else { continue }
+            h.counts[kind] += 1
+            h.last = .Some(kind)
+            if part.1 > 0 && h.counts[kind] >= part.1 { let _ = try h.left.remove(i) }
+            return .Some(piece)
+        }
+    }
+    hold_end(s, at, way, depth)
+}
+
+/// Goes on from a side of a piece: ahead (0), to the left (1) or the right (2), so far along it and up.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces.generateAndAddPiece
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StrongholdPiece.generateSmallDoorChildForward
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StrongholdPiece.generateSmallDoorChildLeft
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StrongholdPiece.generateSmallDoorChildRight
+priv fn HoldPlan.add(mut h: HoldPlan, mut s: Start, from: Piece, to: u8, along: i32, up: i32, mut r: worldgen.LegacyRandomSource) {
+    let (at, way) = from.beside(to, along, up)
+    let first = s.pieces[0u64].box
+    if from.depth > 50 || std.i32.abs(at.0 - first.x0) > 112 || std.i32.abs(at.2 - first.z0) > 112 { return }
+    let .Some(p) = h.pick(s, at, way, from.depth + 1, mut r) else { return }
+    s.pieces.push(p)
+    h.pending.push(s.pieces.len() - 1u64)
+}
+
+/// Goes on from every open side of a piece.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$Straight.addChildren
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$LeftTurn.addChildren
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$RightTurn.addChildren
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$RoomCrossing.addChildren
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$FiveCrossing.addChildren
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StairsDown.addChildren
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$PortalRoom.addChildren
+priv fn HoldPlan.go_on(mut h: HoldPlan, mut s: Start, piece: u64, mut r: worldgen.LegacyRandomSource) {
+    let from = s.pieces[piece]
+    let how: i32 = from.seed >> 2
+    match from.kind.to_u64() {
+        SH_STRAIGHT => {
+            h.add(mut s, from, 0u8, 1, 1, mut r)
+            if how & 1 != 0 { h.add(mut s, from, 1u8, 2, 1, mut r) }
+            if how & 2 != 0 { h.add(mut s, from, 2u8, 2, 1, mut r) }
+        },
+        SH_LEFT | SH_RIGHT => {
+            let to_left: bool = (from.way == 2u64 || from.way == 5u64) == (from.kind.to_u64() == SH_LEFT)
+            h.add(mut s, from, if to_left { 1u8 } else { 2u8 }, 1, 1, mut r)
+        },
+        SH_ROOM => {
+            h.add(mut s, from, 0u8, 4, 1, mut r)
+            h.add(mut s, from, 1u8, 4, 1, mut r)
+            h.add(mut s, from, 2u8, 4, 1, mut r)
+        },
+        SH_CROSSING => {
+            let (low, high): (i32, i32) = if from.way == 4u64 || from.way == 2u64 { (5, 3) } else { (3, 5) }
+            h.add(mut s, from, 0u8, 5, 1, mut r)
+            if how & 1 != 0 { h.add(mut s, from, 1u8, 1, low, mut r) }
+            if how & 2 != 0 { h.add(mut s, from, 1u8, 7, high, mut r) }
+            if how & 4 != 0 { h.add(mut s, from, 2u8, 1, low, mut r) }
+            if how & 8 != 0 { h.add(mut s, from, 2u8, 7, high, mut r) }
+        },
+        SH_LIBRARY | SH_FILLER => {},
+        SH_PORTAL => h.portal = true,
+        _ => {
+            if from.kind.to_u64() == SH_START { h.next = .Some(SH_CROSSING) }
+            h.add(mut s, from, 0u8, 1, 1, mut r)
+        },
+    }
+}
+
+/// Lays out a stronghold, again and again until the way to the End is in it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdStructure.findGenerationPoint
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdStructure.generatePieces
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StairsDown.<init>
+@overflow(wrap)
+fn Land.lay_hold(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
+    if !l.welcomes(which, cx * 16, 0, cz * 16) { return .None }
+    let tries: i64 = 0i64
+    loop {
+        let r = large_feature_random(l.seed + tries, cx, cz)
+        tries += 1i64
+        let way = FACINGS[r.next_int_bound(4u32).to_u64()]
+        let box = Box { x0: cx * 16 + 2, y0: 64, z0: cz * 16 + 2, x1: cx * 16 + 6, y1: 74, z1: cz * 16 + 6 }
+        let s = Start.new(which, cx, cz, [Piece.new(SH_START.to_u8(), box, way)])
+        let h = HoldPlan { counts: [0; 11], left: [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64], last: .None, next: .None, pending: [], portal: false }
+        h.go_on(mut s, 0u64, mut r)
+        while h.pending.len() > 0u64 {
+            let i: u64 = r.next_int_bound(h.pending.len().to_u32()).to_u64()
+            let next = h.pending[i]
+            let _ = try h.pending.remove(i)
+            h.go_on(mut s, next, mut r)
+        }
+        s.sink(l.ground.sea - 10, l.ground.base, mut r)
+        if h.portal { return .Some(move s) }
+    }
+}
+
+/// Builds this chunk's part of a piece of a stronghold.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.postProcess
+fn Land.hold_piece(mut l: Land, start: u64, piece: u64) {
+    let p = l.starts[start].pieces[piece]
+    let door: i32 = p.seed & 3
+    let how: i32 = p.seed >> 2
+    match p.kind.to_u64() {
+        0u64 => l.hold_straight(p, door, how),
+        1u64 => l.hold_prison(p, door),
+        2u64 | 3u64 => l.hold_turn(p, door, p.kind.to_u64()),
+        4u64 => l.hold_room(p, door, how),
+        5u64 => l.hold_stairs(p, door),
+        6u64 | 12u64 => l.hold_winding_stairs(p, door),
+        7u64 => l.hold_crossing(p, door, how),
+        8u64 => l.hold_chest_corridor(p, door),
+        9u64 => l.hold_library(p, door, how),
+        10u64 => l.hold_portal_room(p),
+        _ => l.hold_filler(p, how),
+    }
+}
+
+/// Builds the way into or out of a piece.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StrongholdPiece.generateSmallDoor
+priv fn Land.small_door(mut l: Land, p: Piece, door: i32, x: i32, y: i32, z: i32) {
+    if door == DOOR_OPEN { return l.fill(p, x, y, z, x + 2, y + 2, z, CAVE_AIR) }
+    if door == DOOR_BARS {
+        l.fill(p, x + 1, y, z, x + 1, y + 1, z, CAVE_AIR)
+        l.fill(p, x, y, z, x, y + 1, z, IRON_BARS_WEST)
+        l.fill(p, x, y + 2, z, x + 2, y + 2, z, IRON_BARS_WEST_EAST)
+        return l.fill(p, x + 2, y, z, x + 2, y + 1, z, IRON_BARS_EAST)
+    }
+    l.fill(p, x, y, z, x, y + 2, z, STONE_BRICKS)
+    l.set_at(p, x + 1, y + 2, z, STONE_BRICKS)
+    l.fill(p, x + 2, y, z, x + 2, y + 2, z, STONE_BRICKS)
+    l.set_at(p, x + 1, y, z, if door == DOOR_WOOD { OAK_DOOR } else { IRON_DOOR })
+    l.set_at(p, x + 1, y + 1, z, if door == DOOR_WOOD { OAK_DOOR_UPPER } else { IRON_DOOR_UPPER })
+    if door == DOOR_WOOD { return }
+    l.set_at(p, x + 2, y + 1, z + 1, STONE_BUTTON_NORTH)
+    l.set_at(p, x + 2, y + 1, z - 1, STONE_BUTTON_SOUTH)
+}
+
+/// A straight corridor.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$Straight.postProcess
+priv fn Land.hold_straight(mut l: Land, p: Piece, door: i32, how: i32) {
+    l.bricks(p, 0, 0, 0, 4, 4, 6, true)
+    l.small_door(p, door, 1, 1, 0)
+    l.small_door(p, DOOR_OPEN, 1, 1, 6)
+    l.perhaps(p, 0.1f32, 1, 2, 1, WALL_TORCH_EAST)
+    l.perhaps(p, 0.1f32, 3, 2, 1, WALL_TORCH_WEST)
+    l.perhaps(p, 0.1f32, 1, 2, 5, WALL_TORCH_EAST)
+    l.perhaps(p, 0.1f32, 3, 2, 5, WALL_TORCH_WEST)
+    if how & 1 != 0 {
+        l.fill(p, 0, 1, 2, 0, 3, 4, CAVE_AIR)
+    }
+    if how & 2 != 0 {
+        l.fill(p, 4, 1, 2, 4, 3, 4, CAVE_AIR)
+    }
+}
+
+/// A hall with cells.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$PrisonHall.postProcess
+priv fn Land.hold_prison(mut l: Land, p: Piece, door: i32) {
+    l.bricks(p, 0, 0, 0, 8, 4, 10, true)
+    l.small_door(p, door, 1, 1, 0)
+    l.fill(p, 1, 1, 10, 3, 3, 10, CAVE_AIR)
+    l.bricks(p, 4, 1, 1, 4, 3, 1, false)
+    l.bricks(p, 4, 1, 3, 4, 3, 3, false)
+    l.bricks(p, 4, 1, 7, 4, 3, 7, false)
+    l.bricks(p, 4, 1, 9, 4, 3, 9, false)
+    for i in 1i32..4i32 {
+        l.set_at(p, 4, i, 4, IRON_BARS_NORTH_SOUTH)
+        l.set_at(p, 4, i, 5, IRON_BARS_NORTH_SOUTH_EAST)
+        l.set_at(p, 4, i, 6, IRON_BARS_NORTH_SOUTH)
+        l.set_at(p, 5, i, 5, IRON_BARS_WEST_EAST)
+        l.set_at(p, 6, i, 5, IRON_BARS_WEST_EAST)
+        l.set_at(p, 7, i, 5, IRON_BARS_WEST_EAST)
+    }
+    l.set_at(p, 4, 3, 2, IRON_BARS_NORTH_SOUTH)
+    l.set_at(p, 4, 3, 8, IRON_BARS_NORTH_SOUTH)
+    l.set_at(p, 4, 1, 2, IRON_DOOR_WEST)
+    l.set_at(p, 4, 2, 2, IRON_DOOR_WEST_UPPER)
+    l.set_at(p, 4, 1, 8, IRON_DOOR_WEST)
+    l.set_at(p, 4, 2, 8, IRON_DOOR_WEST_UPPER)
+}
+
+/// A turn to the left or the right.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$LeftTurn.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$RightTurn.postProcess
+priv fn Land.hold_turn(mut l: Land, p: Piece, door: i32, kind: u64) {
+    l.bricks(p, 0, 0, 0, 4, 4, 4, true)
+    l.small_door(p, door, 1, 1, 0)
+    let to_left: bool = (p.way == 2u64 || p.way == 5u64) == (kind == SH_LEFT)
+    if to_left { l.fill(p, 0, 1, 1, 0, 3, 3, CAVE_AIR) } else { l.fill(p, 4, 1, 1, 4, 3, 3, CAVE_AIR) }
+}
+
+/// A room: with a pillar, a fountain, a store, or nothing.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$RoomCrossing.postProcess
+priv fn Land.hold_room(mut l: Land, p: Piece, door: i32, how: i32) {
+    l.bricks(p, 0, 0, 0, 10, 6, 10, true)
+    l.small_door(p, door, 4, 1, 0)
+    l.fill(p, 4, 1, 10, 6, 3, 10, CAVE_AIR)
+    l.fill(p, 0, 1, 4, 0, 3, 6, CAVE_AIR)
+    l.fill(p, 10, 1, 4, 10, 3, 6, CAVE_AIR)
+    if how == 0 {
+        l.set_at(p, 5, 1, 5, STONE_BRICKS)
+        l.set_at(p, 5, 2, 5, STONE_BRICKS)
+        l.set_at(p, 5, 3, 5, STONE_BRICKS)
+        l.set_at(p, 4, 3, 5, WALL_TORCH_WEST)
+        l.set_at(p, 6, 3, 5, WALL_TORCH_EAST)
+        l.set_at(p, 5, 3, 4, WALL_TORCH_SOUTH)
+        l.set_at(p, 5, 3, 6, WALL_TORCH_NORTH)
+        l.set_at(p, 4, 1, 4, SMOOTH_STONE_SLAB)
+        l.set_at(p, 4, 1, 5, SMOOTH_STONE_SLAB)
+        l.set_at(p, 4, 1, 6, SMOOTH_STONE_SLAB)
+        l.set_at(p, 6, 1, 4, SMOOTH_STONE_SLAB)
+        l.set_at(p, 6, 1, 5, SMOOTH_STONE_SLAB)
+        l.set_at(p, 6, 1, 6, SMOOTH_STONE_SLAB)
+        l.set_at(p, 5, 1, 4, SMOOTH_STONE_SLAB)
+        l.set_at(p, 5, 1, 6, SMOOTH_STONE_SLAB)
+    } else if how == 1 {
+        for i in 0i32..5i32 {
+            l.set_at(p, 3, 1, 3 + i, STONE_BRICKS)
+            l.set_at(p, 7, 1, 3 + i, STONE_BRICKS)
+            l.set_at(p, 3 + i, 1, 3, STONE_BRICKS)
+            l.set_at(p, 3 + i, 1, 7, STONE_BRICKS)
+        }
+        l.set_at(p, 5, 1, 5, STONE_BRICKS)
+        l.set_at(p, 5, 2, 5, STONE_BRICKS)
+        l.set_at(p, 5, 3, 5, STONE_BRICKS)
+        l.set_at(p, 5, 4, 5, WATER)
+    } else if how == 2 {
+        for j in 1i32..10i32 {
+            l.set_at(p, 1, 3, j, COBBLESTONE)
+            l.set_at(p, 9, 3, j, COBBLESTONE)
+        }
+        for k in 1i32..10i32 {
+            l.set_at(p, k, 3, 1, COBBLESTONE)
+            l.set_at(p, k, 3, 9, COBBLESTONE)
+        }
+        l.set_at(p, 5, 1, 4, COBBLESTONE)
+        l.set_at(p, 5, 1, 6, COBBLESTONE)
+        l.set_at(p, 5, 3, 4, COBBLESTONE)
+        l.set_at(p, 5, 3, 6, COBBLESTONE)
+        l.set_at(p, 4, 1, 5, COBBLESTONE)
+        l.set_at(p, 6, 1, 5, COBBLESTONE)
+        l.set_at(p, 4, 3, 5, COBBLESTONE)
+        l.set_at(p, 6, 3, 5, COBBLESTONE)
+        for m in 1i32..4i32 {
+            l.set_at(p, 4, m, 4, COBBLESTONE)
+            l.set_at(p, 6, m, 4, COBBLESTONE)
+            l.set_at(p, 4, m, 6, COBBLESTONE)
+            l.set_at(p, 6, m, 6, COBBLESTONE)
+        }
+        l.set_at(p, 5, 3, 5, WALL_TORCH)
+        for n in 2i32..9i32 {
+            l.set_at(p, 2, 3, n, OAK_PLANKS)
+            l.set_at(p, 3, 3, n, OAK_PLANKS)
+            if n <= 3 || n >= 7 {
+                l.set_at(p, 4, 3, n, OAK_PLANKS)
+                l.set_at(p, 5, 3, n, OAK_PLANKS)
+                l.set_at(p, 6, 3, n, OAK_PLANKS)
+            }
+            l.set_at(p, 7, 3, n, OAK_PLANKS)
+            l.set_at(p, 8, 3, n, OAK_PLANKS)
+        }
+        l.set_at(p, 9, 1, 3, LADDER_WEST)
+        l.set_at(p, 9, 2, 3, LADDER_WEST)
+        l.set_at(p, 9, 3, 3, LADDER_WEST)
+        l.stow(p.at(3, 4, 8), LOOT_STRONGHOLD_CROSSING)
+    }
+}
+
+/// Stairs going down ahead.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StraightStairsDown.postProcess
+priv fn Land.hold_stairs(mut l: Land, p: Piece, door: i32) {
+    l.bricks(p, 0, 0, 0, 4, 10, 7, true)
+    l.small_door(p, door, 1, 7, 0)
+    l.small_door(p, DOOR_OPEN, 1, 1, 7)
+    for i in 0i32..6i32 {
+        l.set_at(p, 1, 6 - i, 1 + i, COBBLESTONE_STAIRS_SOUTH)
+        l.set_at(p, 2, 6 - i, 1 + i, COBBLESTONE_STAIRS_SOUTH)
+        l.set_at(p, 3, 6 - i, 1 + i, COBBLESTONE_STAIRS_SOUTH)
+        if i < 5 {
+            l.set_at(p, 1, 5 - i, 1 + i, STONE_BRICKS)
+            l.set_at(p, 2, 5 - i, 1 + i, STONE_BRICKS)
+            l.set_at(p, 3, 5 - i, 1 + i, STONE_BRICKS)
+        }
+    }
+}
+
+/// Stairs winding down.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$StairsDown.postProcess
+priv fn Land.hold_winding_stairs(mut l: Land, p: Piece, door: i32) {
+    l.bricks(p, 0, 0, 0, 4, 10, 4, true)
+    l.small_door(p, door, 1, 7, 0)
+    l.small_door(p, DOOR_OPEN, 1, 1, 4)
+    l.set_at(p, 2, 6, 1, STONE_BRICKS)
+    l.set_at(p, 1, 5, 1, STONE_BRICKS)
+    l.set_at(p, 1, 6, 1, SMOOTH_STONE_SLAB)
+    l.set_at(p, 1, 5, 2, STONE_BRICKS)
+    l.set_at(p, 1, 4, 3, STONE_BRICKS)
+    l.set_at(p, 1, 5, 3, SMOOTH_STONE_SLAB)
+    l.set_at(p, 2, 4, 3, STONE_BRICKS)
+    l.set_at(p, 3, 3, 3, STONE_BRICKS)
+    l.set_at(p, 3, 4, 3, SMOOTH_STONE_SLAB)
+    l.set_at(p, 3, 3, 2, STONE_BRICKS)
+    l.set_at(p, 3, 2, 1, STONE_BRICKS)
+    l.set_at(p, 3, 3, 1, SMOOTH_STONE_SLAB)
+    l.set_at(p, 2, 2, 1, STONE_BRICKS)
+    l.set_at(p, 1, 1, 1, STONE_BRICKS)
+    l.set_at(p, 1, 2, 1, SMOOTH_STONE_SLAB)
+    l.set_at(p, 1, 1, 2, STONE_BRICKS)
+    l.set_at(p, 1, 1, 3, SMOOTH_STONE_SLAB)
+}
+
+/// The crossing of five ways.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$FiveCrossing.postProcess
+priv fn Land.hold_crossing(mut l: Land, p: Piece, door: i32, how: i32) {
+    l.bricks(p, 0, 0, 0, 9, 8, 10, true)
+    l.small_door(p, door, 4, 3, 0)
+    if how & 1 != 0 {
+        l.fill(p, 0, 3, 1, 0, 5, 3, CAVE_AIR)
+    }
+    if how & 4 != 0 {
+        l.fill(p, 9, 3, 1, 9, 5, 3, CAVE_AIR)
+    }
+    if how & 2 != 0 {
+        l.fill(p, 0, 5, 7, 0, 7, 9, CAVE_AIR)
+    }
+    if how & 8 != 0 {
+        l.fill(p, 9, 5, 7, 9, 7, 9, CAVE_AIR)
+    }
+    l.fill(p, 5, 1, 10, 7, 3, 10, CAVE_AIR)
+    l.bricks(p, 1, 2, 1, 8, 2, 6, false)
+    l.bricks(p, 4, 1, 5, 4, 4, 9, false)
+    l.bricks(p, 8, 1, 5, 8, 4, 9, false)
+    l.bricks(p, 1, 4, 7, 3, 4, 9, false)
+    l.bricks(p, 1, 3, 5, 3, 3, 6, false)
+    l.fill(p, 1, 3, 4, 3, 3, 4, SMOOTH_STONE_SLAB)
+    l.fill(p, 1, 4, 6, 3, 4, 6, SMOOTH_STONE_SLAB)
+    l.bricks(p, 5, 1, 7, 7, 1, 8, false)
+    l.fill(p, 5, 1, 9, 7, 1, 9, SMOOTH_STONE_SLAB)
+    l.fill(p, 5, 2, 7, 7, 2, 7, SMOOTH_STONE_SLAB)
+    l.fill(p, 4, 5, 7, 4, 5, 9, SMOOTH_STONE_SLAB)
+    l.fill(p, 8, 5, 7, 8, 5, 9, SMOOTH_STONE_SLAB)
+    l.fill(p, 5, 5, 7, 7, 5, 9, SMOOTH_STONE_SLAB_DOUBLE)
+    l.set_at(p, 6, 5, 6, WALL_TORCH_SOUTH)
+}
+
+/// A corridor with a chest.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$ChestCorridor.postProcess
+priv fn Land.hold_chest_corridor(mut l: Land, p: Piece, door: i32) {
+    l.bricks(p, 0, 0, 0, 4, 4, 6, true)
+    l.small_door(p, door, 1, 1, 0)
+    l.small_door(p, DOOR_OPEN, 1, 1, 6)
+    l.fill(p, 3, 1, 2, 3, 1, 4, STONE_BRICKS)
+    l.set_at(p, 3, 1, 1, STONE_BRICK_SLAB)
+    l.set_at(p, 3, 1, 5, STONE_BRICK_SLAB)
+    l.set_at(p, 3, 2, 2, STONE_BRICK_SLAB)
+    l.set_at(p, 3, 2, 4, STONE_BRICK_SLAB)
+    for i in 2i32..5i32 {
+        l.set_at(p, 2, 1, i, STONE_BRICK_SLAB)
+    }
+    l.stow(p.at(3, 2, 3), LOOT_STRONGHOLD_CORRIDOR)
+}
+
+/// A library, with a gallery when it is tall.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$Library.postProcess
+priv fn Land.hold_library(mut l: Land, p: Piece, door: i32, how: i32) {
+    let tall: bool = how != 0
+    l.bricks(p, 0, 0, 0, 13, if tall { 10 } else { 5 }, 14, true)
+    l.small_door(p, door, 4, 1, 0)
+    l.scatter(p, 0.07f32, 2, 1, 1, 11, 4, 13, COBWEB)
+    for i in 1i32..14i32 {
+        if (i - 1) % 4 == 0 {
+            l.fill(p, 1, 1, i, 1, 4, i, OAK_PLANKS)
+            l.fill(p, 12, 1, i, 12, 4, i, OAK_PLANKS)
+            l.set_at(p, 2, 3, i, WALL_TORCH_EAST)
+            l.set_at(p, 11, 3, i, WALL_TORCH_WEST)
+            if tall {
+                l.fill(p, 1, 6, i, 1, 9, i, OAK_PLANKS)
+                l.fill(p, 12, 6, i, 12, 9, i, OAK_PLANKS)
+            }
+        } else {
+            l.fill(p, 1, 1, i, 1, 4, i, BOOKSHELF)
+            l.fill(p, 12, 1, i, 12, 4, i, BOOKSHELF)
+            if tall {
+                l.fill(p, 1, 6, i, 1, 9, i, BOOKSHELF)
+                l.fill(p, 12, 6, i, 12, 9, i, BOOKSHELF)
+            }
+        }
+    }
+    let j: i32 = 3
+    while j < 12 {
+        l.fill(p, 3, 1, j, 4, 3, j, BOOKSHELF)
+        l.fill(p, 6, 1, j, 7, 3, j, BOOKSHELF)
+        l.fill(p, 9, 1, j, 10, 3, j, BOOKSHELF)
+        j += 2
+    }
+    if tall {
+        l.fill(p, 1, 5, 1, 3, 5, 13, OAK_PLANKS)
+        l.fill(p, 10, 5, 1, 12, 5, 13, OAK_PLANKS)
+        l.fill(p, 4, 5, 1, 9, 5, 2, OAK_PLANKS)
+        l.fill(p, 4, 5, 12, 9, 5, 13, OAK_PLANKS)
+        l.set_at(p, 9, 5, 11, OAK_PLANKS)
+        l.set_at(p, 8, 5, 11, OAK_PLANKS)
+        l.set_at(p, 9, 5, 10, OAK_PLANKS)
+        l.fill(p, 3, 6, 3, 3, 6, 11, OAK_FENCE_NORTH_SOUTH)
+        l.fill(p, 10, 6, 3, 10, 6, 9, OAK_FENCE_NORTH_SOUTH)
+        l.fill(p, 4, 6, 2, 9, 6, 2, OAK_FENCE_WEST_EAST)
+        l.fill(p, 4, 6, 12, 7, 6, 12, OAK_FENCE_WEST_EAST)
+        l.set_at(p, 3, 6, 2, OAK_FENCE_NORTH_EAST)
+        l.set_at(p, 3, 6, 12, OAK_FENCE_SOUTH_EAST)
+        l.set_at(p, 10, 6, 2, OAK_FENCE_NORTH_WEST)
+        for k in 0i32..3i32 {
+            l.set_at(p, 8 + k, 6, 12 - k, OAK_FENCE_SOUTH_WEST)
+            if k != 2 {
+                l.set_at(p, 8 + k, 6, 11 - k, OAK_FENCE_NORTH_EAST)
+            }
+        }
+        l.fill(p, 10, 1, 13, 10, 7, 13, LADDER_SOUTH)
+        l.set_at(p, 6, 9, 7, OAK_FENCE_EAST)
+        l.set_at(p, 7, 9, 7, OAK_FENCE_WEST)
+        l.set_at(p, 6, 8, 7, OAK_FENCE_EAST)
+        l.set_at(p, 7, 8, 7, OAK_FENCE_WEST)
+        l.set_at(p, 6, 7, 7, OAK_FENCE_NORTH_SOUTH_WEST_EAST)
+        l.set_at(p, 7, 7, 7, OAK_FENCE_NORTH_SOUTH_WEST_EAST)
+        l.set_at(p, 5, 7, 7, OAK_FENCE_EAST)
+        l.set_at(p, 8, 7, 7, OAK_FENCE_WEST)
+        l.set_at(p, 6, 7, 6, OAK_FENCE_NORTH_EAST)
+        l.set_at(p, 6, 7, 8, OAK_FENCE_SOUTH_EAST)
+        l.set_at(p, 7, 7, 6, OAK_FENCE_NORTH_WEST)
+        l.set_at(p, 7, 7, 8, OAK_FENCE_SOUTH_WEST)
+        l.set_at(p, 5, 8, 7, TORCH)
+        l.set_at(p, 8, 8, 7, TORCH)
+        l.set_at(p, 6, 8, 6, TORCH)
+        l.set_at(p, 6, 8, 8, TORCH)
+        l.set_at(p, 7, 8, 6, TORCH)
+        l.set_at(p, 7, 8, 8, TORCH)
+    }
+    l.stow(p.at(3, 3, 5), LOOT_STRONGHOLD_LIBRARY)
+    if tall {
+        l.set_at(p, 12, 9, 1, CAVE_AIR)
+        l.stow(p.at(12, 8, 1), LOOT_STRONGHOLD_LIBRARY)
+    }
+}
+
+/// The room of the way to the End.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$PortalRoom.postProcess
+priv fn Land.hold_portal_room(mut l: Land, p: Piece) {
+    l.bricks(p, 0, 0, 0, 10, 7, 15, false)
+    l.small_door(p, DOOR_BARS, 4, 1, 0)
+    l.bricks(p, 1, 6, 1, 1, 6, 14, false)
+    l.bricks(p, 9, 6, 1, 9, 6, 14, false)
+    l.bricks(p, 2, 6, 1, 8, 6, 2, false)
+    l.bricks(p, 2, 6, 14, 8, 6, 14, false)
+    l.bricks(p, 1, 1, 1, 2, 1, 4, false)
+    l.bricks(p, 8, 1, 1, 9, 1, 4, false)
+    l.fill(p, 1, 1, 1, 1, 1, 3, LAVA)
+    l.fill(p, 9, 1, 1, 9, 1, 3, LAVA)
+    l.bricks(p, 3, 1, 8, 7, 1, 12, false)
+    l.fill(p, 4, 1, 9, 6, 1, 11, LAVA)
+    let i: i32 = 3
+    while i < 14 {
+        l.fill(p, 0, 3, i, 0, 4, i, IRON_BARS_NORTH_SOUTH)
+        l.fill(p, 10, 3, i, 10, 4, i, IRON_BARS_NORTH_SOUTH)
+        i += 2
+    }
+    let j: i32 = 2
+    while j < 9 {
+        l.fill(p, j, 3, 15, j, 4, 15, IRON_BARS_WEST_EAST)
+        j += 2
+    }
+    l.bricks(p, 4, 1, 5, 6, 1, 7, false)
+    l.bricks(p, 4, 2, 6, 6, 2, 7, false)
+    l.bricks(p, 4, 3, 7, 6, 3, 7, false)
+    for k in 4i32..7i32 {
+        l.set_at(p, k, 1, 4, STONE_BRICK_STAIRS_NORTH)
+        l.set_at(p, k, 2, 5, STONE_BRICK_STAIRS_NORTH)
+        l.set_at(p, k, 3, 6, STONE_BRICK_STAIRS_NORTH)
+    }
+    // Each frame may have its eye, and with all twelve of them the way is open.
+    let eyes: [bool; 12] = [false; 12]
+    let open = true
+    for i in 0u64..12u64 {
+        eyes[i] = l.dice.float() > 0.9f32
+        open = open && eyes[i]
+    }
+    for i in 0u64..12u64 {
+        let n: i32 = (i % 3u64).to_i64().to_i32()
+        let (x, z, state): (i32, i32, u16) = match i / 3u64 {
+            0u64 => (4 + n, 8, END_PORTAL_FRAME_NORTH),
+            1u64 => (4 + n, 12, END_PORTAL_FRAME_SOUTH),
+            2u64 => (3, 9 + n, END_PORTAL_FRAME_EAST),
+            _ => (7, 9 + n, END_PORTAL_FRAME_WEST),
+        }
+        // The four with an eye come before the four without.
+        l.set_at(p, x, 3, z, if eyes[i] { state - 4u16 } else { state })
+    }
+    if open { l.fill(p, 4, 3, 9, 6, 3, 11, END_PORTAL) }
+    let at = p.at(5, 3, 6)
+    if l.own(at) {
+        l.put(at.0, at.1, at.2, SPAWNER)
+        l.keep_spawner(at.0, at.1, at.2, 6u32)
+    }
+}
+
+/// A short corridor up to what is in the way.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/StrongholdPieces$FillerCorridor.postProcess
+priv fn Land.hold_filler(mut l: Land, p: Piece, how: i32) {
+    // Its floor and roof, its walls, and the way through.
+    for z in 0..how {
+        l.fill(p, 0, 0, z, 4, 0, z, STONE_BRICKS)
+        for y in 1i32..4i32 {
+            l.set_at(p, 0, y, z, STONE_BRICKS)
+            l.fill(p, 1, y, z, 3, y, z, CAVE_AIR)
+            l.set_at(p, 4, y, z, STONE_BRICKS)
+        }
+        l.fill(p, 0, 4, z, 4, 4, z, STONE_BRICKS)
+    }
+}

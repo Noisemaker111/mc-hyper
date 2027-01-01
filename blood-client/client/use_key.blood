@@ -12,6 +12,8 @@ pub struct UseStarted {
     pub commands: Option<CommandEdit> = .None
     /// The structure or jigsaw screen it opens.
     pub area: Option<AreaEdit> = .None
+    /// The hand whose book it opens to be written in.
+    pub book: Option<u64> = .None
 }
 
 /// Where the player is and what the crosshair is on.
@@ -120,8 +122,42 @@ pub fn ContainerScreenState.wear_used(mut st: ContainerScreenState, hotbar: u32,
     true
 }
 
-/// Whether an item held in use is one you keep the key down for.
-priv fn is_held_use(name: str) -> bool { item_use_of(name).0 != USE_NONE }
+/// Whether an item held in use is one you keep the key down for. An ender eye is, though it lasts no time.
+priv fn is_held_use(name: str) -> bool { item_use_of(name).0 != USE_NONE || name == "ender_eye" }
+
+/// How many ticks an item that was just used rests by the client's own count, before the server says so.
+/// @derived net/minecraft/world/item/ItemCooldowns.addCooldown
+priv fn rest_after(name: str) -> i32 {
+    match name { "ender_pearl" => 20, "wind_charge" => 10, "goat_horn" => 140, _ => 0 }
+}
+
+/// @derived net/minecraft/world/item/ItemCooldowns.isOnCooldown
+fn CombatSyncState.rests(combat: CombatSyncState, item_id: i32) -> bool {
+    for i in 0u64..combat.cooldowns.len() { if combat.cooldowns[i].item_id == item_id { return true } }
+    false
+}
+
+/// A knowledge book with nothing in it is used up all the same, and takes no press.
+/// @derived net/minecraft/world/item/KnowledgeBookItem.use
+priv fn SlotComponents.teaches(pool: SlotComponents, book: ContainerSlotItem) -> bool {
+    // The list as NBT: its tag, what it is of, and how many.
+    let list = pool.of(book, RECIPES_COMPONENT)
+    list.len() > 6u64 && (list[2u64] | list[3u64] | list[4u64] | list[5u64]) != 0u8
+}
+priv const RECIPES_COMPONENT: i32 = 43
+priv const BUNDLE_CONTENTS: i32 = 30
+priv const LODESTONE_TRACKER: i32 = 44
+
+/// The lodestone a compass is bound to, as its component says it: a place in a world, and that it is to be there still.
+/// @derived net/minecraft/world/item/component/LodestoneTracker
+priv fn tracker_to(dimension: u8, hit: RaycastHit) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    b.push_byte(1u8)
+    mc_write_string(mut b, dim_resource_name(dimension))
+    b.push_u64_be(mc_pack_block_pos_1211(hit.bx, hit.by, hit.bz))
+    b.push_byte(1u8)
+    std.bytes.Bytes.into_vec(move b)
+}
 
 /// Looked at with a stack that is not for putting down, a block is still used on: what comes of it.
 /// @derived net/minecraft/world/item/ItemStack.useOn
@@ -130,10 +166,24 @@ priv fn McClientConn.item_used_on(mut conn: McClientConn, mut world: VoxelWorld,
     let done = predict_item_on(mut world, mut conn.container, hand_slot(hotbar, hand), name, hit, creative, aim.sneaking)
     if !(done is .Pass) { return done }
     // A brush at work on a block is held there.
-    if name == "brush" { out.held = hand.to_u8() + 1u8; return .Still }
+    if name == "brush" {
+        if looked_at(world, aim.feet, aim.yaw, aim.pitch, false) is .Some(_) { out.held = hand.to_u8() + 1u8 }
+        return .Still
+    }
+    // @derived net/minecraft/world/item/CompassItem.useOn
+    if name == "compass" && mc_rules.state_name(hit.state_id.to_u32()) == "minecraft:lodestone" {
+        let set = conn.slot_components.with(ContainerSlotItem { item_id: item.item_id, count: 1, patch: item.patch }, [(LODESTONE_TRACKER, tracker_to(world.dimension, hit))])
+        if item.count == 1 && !creative { conn.container.player_slots[hand_slot(hotbar, hand)] = set } else {
+            conn.container.spend_one(hand_slot(hotbar, hand), creative)
+            conn.container.put_away(set)
+        }
+        return .Swing
+    }
+    // A debug stick's click is the server's to judge.
+    if name == "debug_stick" { return .Swing }
     // A bucket pours where its player looks, not where the click landed.
     if (name.ends_with("bucket") && name != "powder_snow_bucket") || name == "lily_pad" || name == "frogspawn" { return .Pass }
-    if predict_place(mut world, item.item_id, hit, aim.yaw, aim.pitch, aim.sneaking, aim.feet) is .Some(put) {
+    if predict_place(mut world, item.item_id, hit, aim.yaw, aim.pitch, aim.sneaking, aim.feet, false, creative && conn.combat.permission >= PERMISSION_GAME_MASTER) is .Some(put) {
         out.placed = .Some(put)
         if !creative { conn.container.spend_placed(hotbar, hand) }
         return .Swing
@@ -173,7 +223,7 @@ priv fn McClientConn.block_used(mut conn: McClientConn, mut world: VoxelWorld, h
             return .Swing
         }
     }
-    if item.is_empty() { .Pass } else { conn.item_used_on(mut world, hotbar, hand, name, aim, hit, creative, mut out) }
+    if item.is_empty() || conn.combat.rests(item.item_id) { .Pass } else { conn.item_used_on(mut world, hotbar, hand, name, aim, hit, creative, mut out) }
 }
 
 /// One press of the use key. Each hand in turn asks what is looked at, then its own item; the first to take the press
@@ -210,12 +260,23 @@ pub fn McClientConn.start_use(mut conn: McClientConn, mut world: VoxelWorld, hot
         }
         if !took.takes() && !item.is_empty() {
             let _ = conn.send_use_item(h.to_i32(), aim.yaw, aim.pitch)
+            // A bundle with anything in it throws it all out.
+            // @derived net/minecraft/world/item/BundleItem.use
+            let inside: Vec<u8> = if name == "bundle" { conn.slot_components.of(item, BUNDLE_CONTENTS) } else { [] }
+            if inside.len() > 0u64 && inside[0u64] > 0u8 {
+                let none: Vec<u8> = [0u8]
+                conn.container.player_slots[hand_slot(hotbar, h)] = conn.slot_components.with(item, [(BUNDLE_CONTENTS, none)])
+                took = .Swing
+            }
             // A loaded crossbow goes off at once.
             let loaded = name == "crossbow" && item.charged != 0u8
-            if (loaded || item_use_takes(name, conn.food, creative, has_arrow, aim.gliding)) && predict_use(mut world, mut conn.container, hand_slot(hotbar, h), hotbar, h, aim.yaw, aim.pitch, aim.feet, creative) {
+            if !conn.combat.rests(item.item_id) && (loaded || item_use_takes(name, conn.food, creative, has_arrow, aim.gliding)) && predict_use(mut world, mut conn.container, hand_slot(hotbar, h), hotbar, h, aim.yaw, aim.pitch, aim.feet, creative) {
                 let holds = is_held_use(name) && !loaded
                 if holds { out.held = h.to_u8() + 1u8 }
-                took = if holds || loaded || name == "ender_eye" { .Still } else { .Swing }
+                took = if holds || loaded { .Still } else if name == "knowledge_book" && !conn.slot_components.teaches(item) { .Pass } else { .Swing }
+                if name == "writable_book" { out.book = .Some(h) }
+                let rest = rest_after(name)
+                if rest > 0 { conn.combat.cooldowns.push(ItemCooldown { item_id: item.item_id, total: rest, left: rest }) }
             }
         }
         if !took.takes() { continue }
@@ -340,6 +401,45 @@ test "a placed block leaves the hand one short and a worn helmet changes places 
         conn.container.player_slots[5u64] = pressed_stack("leather_helmet")
         conn.container.wear_used(0u32, 0u64)
         assert item_name_of(conn.container.player_slots[5u64]) == "iron_helmet" && item_name_of(conn.container.player_slots[36u64]) == "leather_helmet"
+        conn.close()
+    }
+}
+
+test "a pearl that was just thrown rests, and the next press of it is said but does nothing" {
+    provide { std.sys.Host } {
+        let conn = McClientConn.offline()
+        let world = VoxelWorld.new()
+        conn.phase = ClientPhase.Play
+        while conn.container.player_slots.len() < 46u64 { conn.container.player_slots.push(ContainerSlotItem.empty()) }
+        conn.container.player_slots[36u64] = ContainerSlotItem { item_id: book_item("ender_pearl"), count: 3 }
+        let aim = UseAim { yaw: 0.0f32, pitch: 0.0f32, feet: math.Vec3 { x: 0.5f32, y: 64.0f32, z: 0.5f32 } }
+        assert conn.start_use(mut world, 0u32, aim).swing && conn.container.player_slots[36u64].count == 2
+        assert !conn.start_use(mut world, 0u32, aim).swing && conn.container.player_slots[36u64].count == 2
+        for _ in 0u32..20u32 { conn.combat.tick_titles() }
+        assert conn.start_use(mut world, 0u32, aim).swing && conn.container.player_slots[36u64].count == 1
+        conn.close()
+    }
+}
+
+test "a compass used on a lodestone is bound to it, and a full bundle is thrown empty" {
+    provide { std.sys.Host } {
+        let conn = McClientConn.offline()
+        let world = VoxelWorld.new()
+        conn.phase = ClientPhase.Play
+        while conn.container.player_slots.len() < 46u64 { conn.container.player_slots.push(ContainerSlotItem.empty()) }
+        let stone = default_of("lodestone") ?? 0u16
+        let _ = world.set_block(0, 64, 2, stone)
+        let hit = RaycastHit { bx: 0, by: 64, bz: 2, nx: 0, ny: 1, nz: 0, face_id: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, dist: 2.0f32, state_id: stone }
+        conn.container.player_slots[36u64] = ContainerSlotItem { item_id: book_item("compass"), count: 2 }
+        assert conn.start_use(mut world, 0u32, UseAim { block: .Some(hit), feet: math.Vec3 { x: 0.5f32, y: 64.0f32, z: 0.5f32 } }).swing
+        assert conn.container.player_slots[36u64].count == 1 && conn.slot_components.of(conn.container.player_slots[36u64], LODESTONE_TRACKER).is_empty()
+        assert conn.slot_components.of(conn.container.player_slots[37u64], LODESTONE_TRACKER).len() == 30u64
+
+        let one: Vec<u8> = [1u8, 1u8, 1u8, 0u8, 0u8]
+        conn.container.player_slots[36u64] = conn.slot_components.with(ContainerSlotItem { item_id: book_item("bundle"), count: 1 }, [(BUNDLE_CONTENTS, one)])
+        assert conn.start_use(mut world, 0u32, UseAim {}).swing
+        assert conn.slot_components.of(conn.container.player_slots[36u64], BUNDLE_CONTENTS) == [0u8]
+        assert !conn.start_use(mut world, 0u32, UseAim {}).swing
         conn.close()
     }
 }

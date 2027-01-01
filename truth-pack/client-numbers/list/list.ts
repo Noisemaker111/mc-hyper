@@ -25,15 +25,45 @@ export const things = (): Thing[] => rows(gunzipSync(readFileSync(join(import.me
 /** Entries whose checks cannot tell, and why: kind, a pattern of the whole name, reason. */
 export const notProven = () => rows(readFileSync(join(import.meta.dir, "not-proven.tsv"), "utf8")).map(([kind, name, why]) => ({ kind: kind!, name: new RegExp(`^(?:${name})$`), why: why! }));
 
+/** What every match of a pattern begins with, one text for each way it can begin; [""] when that cannot be told. */
+export function beginnings(pattern: string): string[] {
+  const ways: string[] = [];
+  let deep = 0, from = 0;
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i]!;
+    if (c === "\\") i++; else if (c === "[") { while (pattern[++i] !== "]") if (pattern[i] === "\\") i++; }
+    else if (c === "(") deep++; else if (c === ")") deep--; else if (c === "|" && !deep) { ways.push(pattern.slice(from, i)); from = i + 1; }
+  }
+  ways.push(pattern.slice(from));
+  const starts = ways.flatMap((way) => {
+    const [, either, rest] = /^\^(?:\(([\w|-]+)\)(?![*+?{]))?(.*)$/s.exec(way) ?? [];
+    if (rest === undefined) return [""];
+    let text = "";
+    for (let i = 0; i < rest.length; i++) {
+      const c = rest[i]!, plain = c === "\\" ? (/\W/.test(rest[i + 1] ?? "a") ? rest[++i]! : undefined) : /[\^$.*+?()[\]{}|]/.test(c) ? undefined : c;
+      if (plain === undefined || /[*?{]/.test(rest[i + 1] ?? "")) break;
+      text += plain;
+    }
+    return (either?.split("|") ?? [""]).map((e) => e + text);
+  });
+  // One that begins as another does is found with it.
+  return [...new Set(starts)].filter((s, _, all) => !all.some((o) => o !== s && s.startsWith(o)));
+}
+
 export function mark(list: Thing[], features: Feature[], weak = notProven()): Marked[] {
   for (const w of weak) if (!w.why || !list.some((t) => t.kind === w.kind && w.name.test(t.name))) throw new Error(`not-proven.tsv names nothing on the list, or gives no reason: ${w.kind} ${w.name.source}`);
-  const byFamily = Map.groupBy(features, (f) => f.id.slice(0, f.id.indexOf("."))), cache = new Map<string, Feature[]>();
+  // Each pattern is tried only on the checks that begin as it does, found in a sorted list: trying all of them took most of a run.
+  const sorted = features.map((f, nth) => ({ f, nth })).sort((a, b) => (a.f.id < b.f.id ? -1 : a.f.id > b.f.id ? 1 : a.nth - b.nth)), cache = new Map<string, Feature[]>();
   const asked = (proof: string) => {
     let got = cache.get(proof);
     if (!got) {
-      // Almost every pattern begins with one family's name: only its checks are looked through.
-      const family = /^\^([a-z_-]+)\\\.(?!.*\|\^)/.exec(proof)?.[1], re = new RegExp(proof);
-      cache.set(proof, (got = (family ? byFamily.get(family) ?? [] : features).filter((f) => re.test(f.id))));
+      const re = new RegExp(proof), found: typeof sorted = [];
+      for (const start of beginnings(proof)) {
+        let low = 0;
+        for (let high = sorted.length; low < high; ) { const mid = (low + high) >> 1; if (sorted[mid]!.f.id < start) low = mid + 1; else high = mid; }
+        for (; low < sorted.length && sorted[low]!.f.id.startsWith(start); low++) if (re.test(sorted[low]!.f.id)) found.push(sorted[low]!);
+      }
+      cache.set(proof, (got = found.sort((a, b) => a.nth - b.nth).map((x) => x.f)));
     }
     return got;
   };

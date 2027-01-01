@@ -2,7 +2,7 @@
 /**
  * How much of what the 1.21.1 client does ours does too, by what Mojang's own code answered (README.md).
  *
- *   bun truth-pack/client-numbers/score.ts                      # everything, by kind
+ *   bun truth-pack/client-numbers/score.ts                      # everything, by kind, and what changed since the last run here
  *   bun truth-pack/client-numbers/score.ts --family sky,clouds  # a few families, with each difference by its cause
  *   bun truth-pack/client-numbers/score.ts --kind "fog rule"    # one kind of the list: what is not proven, and why
  *   --out <folder>      writes score.json, marks.tsv (every entry) and checks.txt.gz (every check that passes)
@@ -147,15 +147,19 @@ if (import.meta.main) {
     }
     console.log(`\n${sum.matched} of ${sum.total} proven; ${sum.differs} differ, in ${sum.silent} nothing happens in vanilla, ${sum.unused} are right in code the client never runs, ${sum.unasked} are not asked well enough to tell`);
     if (out) write(out, marked, all);
-    if (against) {
-      const d = compare(against, marked, all), some = (v: string[], n = 40) => v.slice(0, n).map((l) => `  ${l}`).join("\n") + (v.length > n ? `\n  and ${v.length - n} more` : "");
-      if (d.won.length || d.wonChecks.length) console.log(`\nwon: ${d.won.length} entries, ${d.wonChecks.length} checks\n${some(d.won, 20)}`);
+    // Without a folder to hold it against, a run says what changed since the one before it here: that is what the edit did.
+    const last = path.join(CACHE, "last"), before = against ?? (!out && !kind && fs.existsSync(path.join(last, "checks.txt.gz")) ? last : undefined);
+    if (before) {
+      const d = compare(before, marked, all), some = (v: string[], n = 40) => v.slice(0, n).map((l) => `  ${l}`).join("\n") + (v.length > n ? `\n  and ${v.length - n} more` : "");
+      if (d.won.length || d.wonChecks.length) console.log(`\nwon${against ? "" : " since the last run"}: ${d.won.length} entries, ${d.wonChecks.length} checks\n${some(d.won, 20)}`);
       if (d.lost.length || d.lostChecks.length) {
-        console.log(`\nLOST: ${d.lost.length} entries, ${d.lostChecks.length} checks that trunk has right\n${some(d.lost)}\n${some(d.lostChecks)}`);
-        console.log(`\nsee why: bun truth-pack/client-numbers/score.ts --family ${[...new Set(d.lostChecks.map((id) => id.split(".")[0]))].join(",")}`);
-        process.exitCode = 1;
+        console.log(`\nLOST: ${d.lost.length} entries, ${d.lostChecks.length} checks that ${against ? "trunk has" : "the last run had"} right\n${some(d.lost)}\n${some(d.lostChecks)}`);
+        const where = new Set(d.lostChecks.map((id) => id.split(".")[0]));
+        if (against) { console.log(`\nsee why: bun truth-pack/client-numbers/score.ts --family ${[...where].join(",")}`); process.exitCode = 1; }
+        else for (const rep of reports) if (where.has(rep.family)) { console.log(); rep.print(); }
       }
     }
+    if (!out && !kind && !against) write(last, marked, all);
   }
   console.error(`${((Date.now() - t0) / 1000).toFixed(0)} s`);
 }

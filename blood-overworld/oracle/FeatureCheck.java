@@ -45,6 +45,10 @@ public class FeatureCheck {
     static final class ShyCat extends net.minecraft.world.entity.animal.Cat implements Shy { ShyCat() { super(null, null); } public String kind() { return "minecraft:cat"; } @Override public void load(net.minecraft.nbt.CompoundTag c) { } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
     static final class ShyDrowned extends net.minecraft.world.entity.monster.Drowned implements Shy { ShyDrowned() { super(null, null); } public String kind() { return "minecraft:drowned"; } @Override public void load(net.minecraft.nbt.CompoundTag c) { } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
 
+    static final class ShyEvoker extends net.minecraft.world.entity.monster.Evoker implements Shy { ShyEvoker() { super(null, null); } public String kind() { return "minecraft:evoker"; } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
+    static final class ShyVindicator extends net.minecraft.world.entity.monster.Vindicator implements Shy { ShyVindicator() { super(null, null); } public String kind() { return "minecraft:vindicator"; } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
+    static final class ShyAllay extends net.minecraft.world.entity.animal.allay.Allay implements Shy { ShyAllay() { super(null, null); } public String kind() { return "minecraft:allay"; } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
+    static final class ShyElder extends net.minecraft.world.entity.monster.ElderGuardian implements Shy { ShyElder() { super(null, null); } public String kind() { return "minecraft:elder_guardian"; } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } @Override public void heal(float by) { } @Override public double getAttributeValue(Holder<net.minecraft.world.entity.ai.attributes.Attribute> a) { return 0.0; } }
     static final class ShyShulker extends net.minecraft.world.entity.monster.Shulker implements Shy { ShyShulker() { super(null, null); } public String kind() { return "minecraft:shulker"; } @Override public void setPos(double x, double y, double z) { LAST.set(new double[]{x, y, z}); } }
     static final class Nobody extends net.minecraft.server.dedicated.DedicatedPlayerList { Nobody() { super(null, null, null); } @Override public void broadcast(net.minecraft.world.entity.player.Player p, double x, double y, double z, double far, ResourceKey<Level> in, net.minecraft.network.protocol.Packet<?> k) { } }
     static final String WORLD = System.getProperty("world", "overworld"); static final boolean OVER = WORLD.equals("overworld");
@@ -132,6 +136,7 @@ public class FeatureCheck {
             for (var v : com.google.gson.JsonParser.parseReader(new InputStreamReader(in)).getAsJsonObject().getAsJsonArray("values")) { String s = v.getAsString(); if (s.startsWith("#")) biomes(s.substring(s.indexOf(':') + 1), into); else into.add(s); }
         }
     }
+    @SuppressWarnings("unchecked")
     static void plan(String table) throws Exception {
         String[] names = list(table, "STRUCTURE_NAMES"), kinds = list(table, "STRUCTURE_KINDS"); Set<String> has = new HashSet<>();
         for (int i = 0; i < names.length; i++) if (!kinds[i].equals("0")) has.add(names[i].replace("\"", ""));
@@ -148,11 +153,18 @@ public class FeatureCheck {
         }
         biomes("mineshaft_blocking", new HashSet<>());
         Set<String> no = new HashSet<>(); biomes("mineshaft_blocking", no); for (String n : no) tags.computeIfAbsent(by.get(n), x -> new HashSet<>()).add(net.minecraft.tags.BiomeTags.MINESHAFT_BLOCKING);
+        Set<String> sea = new HashSet<>(); biomes("required_ocean_monument_surrounding", sea); for (String n : sea) tags.computeIfAbsent(by.get(n), x -> new HashSet<>()).add(net.minecraft.tags.BiomeTags.REQUIRED_OCEAN_MONUMENT_SURROUNDING);
+        all.lookupOrThrow(Registries.STRUCTURE_SET).listElements().toList().forEach(x -> { try { if (x.value().placement() instanceof net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStructurePlacement y) tag(y.preferredBiomes(), by, tags); } catch (Exception z) { throw new RuntimeException(z); } });
         Method b = Holder.Reference.class.getDeclaredMethod("bindTags", Collection.class); b.setAccessible(true); for (var e : tags.entrySet()) b.invoke(e.getKey(), e.getValue());
         List<Holder<StructureSet>> sets = new ArrayList<>();
         all.lookupOrThrow(Registries.STRUCTURE_SET).listElements().forEach(x -> { if (has.contains(called.get(x.value().structures().get(0).structure().value()))) sets.add(x); });
         Constructor<?> c = ChunkGeneratorStructureState.class.getDeclaredConstructor(RandomState.class, BiomeSource.class, long.class, long.class, List.class); c.setAccessible(true);
-        places = (ChunkGeneratorStructureState) c.newInstance(rs, src, seed, 0L, sets);
+        places = (ChunkGeneratorStructureState) c.newInstance(rs, src, seed, seed, sets);
+        // a tag nobody loaded cannot be listed, which the game does before it draws the rings; what it draws does not hang on that
+        Method draw = ChunkGeneratorStructureState.class.getDeclaredMethod("generateRingPositions", Holder.class, net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStructurePlacement.class); draw.setAccessible(true);
+        Field drawn = ChunkGeneratorStructureState.class.getDeclaredField("ringPositions"), ready = ChunkGeneratorStructureState.class.getDeclaredField("hasGeneratedPositions"); drawn.setAccessible(true); ready.setAccessible(true);
+        for (var x : sets) if (x.value().placement() instanceof net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStructurePlacement y) ((Map<Object, Object>) drawn.get(places)).put(y, draw.invoke(places, x, y));
+        ready.set(places, true);
         manager = new StructureManager(null, new WorldOptions(seed, true, false), null);
         var pools = new MappedRegistry<net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool>(Registries.TEMPLATE_POOL, Lifecycle.stable());
         all.lookupOrThrow(Registries.TEMPLATE_POOL).listElements().forEach(x -> pools.register(x.key(), x.value(), RegistrationInfo.BUILT_IN)); pools.freeze();
@@ -242,7 +254,7 @@ public class FeatureCheck {
         put(unsafe, manager, manager.getClass(), "structureRepository", known);
         var server = unsafe.allocateInstance(net.minecraft.server.dedicated.DedicatedServer.class);
         put(unsafe, server, net.minecraft.server.MinecraftServer.class, "structureTemplateManager", manager);
-        for (var e : List.of(Map.entry(EntityType.WITCH, ShyWitch.class), Map.entry(EntityType.CAT, ShyCat.class), Map.entry(EntityType.DROWNED, ShyDrowned.class), Map.entry(EntityType.END_CRYSTAL, ShyCrystal.class), Map.entry(EntityType.SHULKER, ShyShulker.class))) {
+        for (var e : List.of(Map.entry(EntityType.WITCH, ShyWitch.class), Map.entry(EntityType.CAT, ShyCat.class), Map.entry(EntityType.DROWNED, ShyDrowned.class), Map.entry(EntityType.END_CRYSTAL, ShyCrystal.class), Map.entry(EntityType.SHULKER, ShyShulker.class), Map.entry(EntityType.EVOKER, ShyEvoker.class), Map.entry(EntityType.VINDICATOR, ShyVindicator.class), Map.entry(EntityType.ALLAY, ShyAllay.class), Map.entry(EntityType.ELDER_GUARDIAN, ShyElder.class))) {
             Class<?> c = e.getValue(); EntityType.EntityFactory<?> make = (t, l) -> { try { return (Entity) unsafe.allocateInstance(c); } catch (InstantiationException x) { throw new RuntimeException(x); } };
             put(unsafe, e.getKey(), EntityType.class, "factory", make);
         }

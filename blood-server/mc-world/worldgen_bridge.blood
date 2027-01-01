@@ -1,9 +1,4 @@
-/// Bridge to `blood-worldgen` (`worldgen.*` SIMD 1.21.1 Overworld terrain/biome generator)
-/// and to `blood-overworld`'s lands of the Nether and the End.
-///
-/// Reuses a single `worldgen.OverworldNoiseRouter` + `worldgen.ChunkScratch` so exploring
-/// beyond existing `.mca` chunks generates real 1.21.1 Overworld chunks on the fly (~0.33 ms/chunk)
-/// and produces full Anvil NBT bytes ready for automatic `.mca` persistence.
+/// New ground: `blood-overworld`'s land of each world, as chunks the server serves and as they are saved.
 namespace mc_world
 
 // The exact Vanilla 1.21.1 `minecraft:worldgen/biome` protocol registry index of plains
@@ -11,19 +6,14 @@ namespace mc_world
 /// @derived net/minecraft/world/level/biome/Biomes
 pub const WIRE_BIOME_PLAINS: u16 = 39u16
 
-/// Reusable on-demand 1.21.1 Overworld generator backed by `blood-worldgen` (SIMD 3D density,
-/// 15 biomes, caves, aquifers, deepslate/bedrock gradients, ores, and trees).
+/// Makes the chunks of the overworld.
 ///
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator
 pub struct OverworldGenEngine {
     pub seed: i64
-    pub router: worldgen.OverworldNoiseRouter
     pub land: overworld.Land
-    /// The registry ID of each of `overworld.BIOME_NAMES`, and `worldgen`'s number for it.
+    /// The registry ID of each of `overworld.BIOME_NAMES`.
     pub biome_ids: Vec<u8>
-    pub decor_ids: Vec<u8>
-    pub scratch: worldgen.ChunkScratch
-    pub nbt_buf: Vec<u8>
     pub chunks_generated: u64
     pub total_gen_ns: u64
     /// The entity chunk NBT of what the last chunk's structures placed, empty when none did.
@@ -37,25 +27,16 @@ pub fn OverworldGenEngine.new(seed: i64) -> OverworldGenEngine { OverworldGenEng
 pub fn OverworldGenEngine.of_kind(seed: i64, kind: overworld.LandKind) -> OverworldGenEngine {
     let names = BIOME_IDS_1211.split(" ")
     let biome_ids: Vec<u8> = Vec.with_capacity<u8>(overworld.BIOME_NAMES.len())
-    let decor_ids: Vec<u8> = Vec.with_capacity<u8>(overworld.BIOME_NAMES.len())
     for b in 0u64..overworld.BIOME_NAMES.len() {
         let id: u64 = for i in 0u64..names.len() {
             if "minecraft:${names[i]}" == overworld.BIOME_NAMES[b] { break i }
         } else { WIRE_BIOME_PLAINS.to_u64() }
         biome_ids.push(id.to_u8())
-        let decor: u8 = for i in 0u8..=62u8 {
-            if worldgen.biome_name(i) == overworld.BIOME_NAMES[b] { break i }
-        } else { worldgen.BIOME_PLAINS }
-        decor_ids.push(decor)
     }
     OverworldGenEngine {
         seed,
-        router: worldgen.OverworldNoiseRouter.new(seed),
         land: overworld.Land.of_kind(seed, overworld.OVERWORLD, kind),
         biome_ids,
-        decor_ids,
-        scratch: worldgen.ChunkScratch.new(),
-        nbt_buf: Vec.with_capacity_u8(65_536u64),
         chunks_generated: 0u64,
         total_gen_ns: 0u64,
         placed_entities: [],
@@ -63,7 +44,7 @@ pub fn OverworldGenEngine.of_kind(seed: i64, kind: overworld.LandKind) -> Overwo
 }
 
 /// Gives the generator the real structure templates and pools of a 1.21.1 server jar, so ground it
-/// makes gets stock's villages and the rest instead of hand-built stand-ins. Returns what happened.
+/// makes gets stock's villages and the rest. Returns what happened.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager.get
 pub fn OverworldGenEngine.load_structures(mut eng: OverworldGenEngine, jar_path: str) -> str needs { std.sys.Fs } {
@@ -71,30 +52,8 @@ pub fn OverworldGenEngine.load_structures(mut eng: OverworldGenEngine, jar_path:
         std.sys.IoError { .. } => return "no stock structure templates: cannot read ${jar_path}",
         _ => return "no stock structure templates: cannot read ${jar_path}",
     }
-    let lib = worldgen.StructureLibrary.load_from_jar(jar)
     eng.land.learn(jar)
-    let templates: u64 = lib.templates.len()
-    eng.router.structures = .Some(move lib)
-    "structures from ${templates} stock templates"
-}
-
-/// Each kind of structure the old generator still places from a grid, with how many chunks it can reach.
-///
-/// @derived net/minecraft/data/worldgen/StructureSets.bootstrap
-const PLACED: [(i32, i32, i64, i32); 2] = [
-    (worldgen.OCEAN_MONUMENT_SPACING, worldgen.OCEAN_MONUMENT_SEPARATION, worldgen.OCEAN_MONUMENT_SALT, 2),
-    (worldgen.WOODLAND_MANSION_SPACING, worldgen.WOODLAND_MANSION_SEPARATION, worldgen.WOODLAND_MANSION_SALT, 2),
-]
-
-/// The biomes a structure is chosen by, in `worldgen`'s numbers: of the surface (from high above it, where no cave biome is), y -24 and y -51.
-///
-/// @derived net/minecraft/world/level/levelgen/structure/Structure.isValidBiome
-priv fn OverworldGenEngine.anchor_biomes(mut eng: OverworldGenEngine, x: i32, z: i32) -> (u8, u8, u8) {
-    (
-        eng.decor_ids[eng.land.climate.at_block(x, 256, z).to_u64()],
-        eng.decor_ids[eng.land.climate.at_block(x, -24, z).to_u64()],
-        eng.decor_ids[eng.land.climate.at_block(x, -51, z).to_u64()],
-    )
+    "structures from ${eng.land.templates.len()} stock templates"
 }
 
 /// The height a structure stands on.
@@ -103,47 +62,6 @@ priv fn OverworldGenEngine.anchor_biomes(mut eng: OverworldGenEngine, x: i32, z:
 priv fn OverworldGenEngine.anchor_height(mut eng: OverworldGenEngine, x: i32, z: i32) -> i32 {
     let y: i32 = eng.land.base_height(x, z)
     if y < 63 { 63 } else if y > 220 { 220 } else { y }
-}
-
-/// Works out the ground under every structure that can reach the chunk.
-///
-/// @derived net/minecraft/world/level/chunk/ChunkGenerator.createStructures
-priv fn OverworldGenEngine.know_anchors(mut eng: OverworldGenEngine, pos: ChunkPos) {
-    for i in 0u64..PLACED.len() {
-        let (spacing, separation, salt, reach) = PLACED[i]
-        for gx in wg_floor_div(pos.x - reach, spacing)..=wg_floor_div(pos.x + reach, spacing) {
-            for gz in wg_floor_div(pos.z - reach, spacing)..=wg_floor_div(pos.z + reach, spacing) {
-                let (cx, cz) = worldgen.potential_structure_chunk(eng.seed, gx, gz, spacing, separation, salt)
-                if std.i32.abs(cx - pos.x) > reach || std.i32.abs(cz - pos.z) > reach { continue }
-                let x: i32 = cx * 16 + 8
-                let z: i32 = cz * 16 + 8
-                if eng.router.known_anchor(x, z) is .Some(_) { continue }
-                let (surface, at_24, at_51) = eng.anchor_biomes(x, z)
-                let y = eng.anchor_height(x, z)
-                if eng.router.anchors.len() >= 512u64 { eng.router.anchors.clear() }
-                eng.router.anchors.push(worldgen.KnownAnchor { x, z, y, surface, at_24, at_51 })
-            }
-        }
-    }
-}
-
-/// Puts a chunk as stock makes it in the scratch the rest is added to, and says where it is in `land.protos`.
-///
-/// @derived net/minecraft/world/level/chunk/status/ChunkStatusTasks.generateFeatures
-priv fn OverworldGenEngine.shape_chunk(mut eng: OverworldGenEngine, pos: ChunkPos) -> u64 {
-    eng.know_anchors(pos)
-    let at = eng.land.finish(pos.x, pos.z)
-    eng.scratch.ground_given = true
-    for i in 0u64..eng.land.protos[at].blocks.len() { eng.scratch.blocks[i] = eng.land.protos[at].blocks[i] }
-    let biomes = eng.land.climate.cached_chunk_biomes(pos.x, pos.z)
-    for i in 0u64..biomes.len() { eng.scratch.biomes[i] = eng.decor_ids[biomes[i].to_u64()] }
-    for i in 0u64..256u64 {
-        let y: i32 = eng.land.protos[at].maps[overworld.FLOOR_BEFORE * 256u64 + i] - 1
-        let up: u64 = ((y + 64) >> 2).to_i64().to_u64()
-        eng.scratch.col_biomes[i] = eng.scratch.biomes[up * 16u64 + (i >> 6u32) * 4u64 + ((i & 15u64) >> 2u32)]
-        eng.scratch.surface_y[i] = y.to_i16()
-    }
-    at
 }
 
 /// The chests and dispensers features and hand-built structures left in a chunk.
@@ -185,8 +103,8 @@ priv fn feature_block_entities(p: overworld.Proto) -> Vec<DiskBlockEntity> {
 /// @derived net/minecraft/world/level/block/entity/BrushableBlockEntity.saveAdditional
 /// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity.saveAdditional
 /// @derived net/minecraft/world/level/BaseSpawner.save
-priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
-    let found: Vec<anvil.NbtTag> = []
+priv fn holder_tags(p: overworld.Proto) -> Vec<anvil.NbtCompound> {
+    let found: Vec<anvil.NbtCompound> = []
     for i in 0u64..p.keepers.len() {
         let k = p.keepers[i]
         let here: u16 = p.blocks[k.place.to_u64()]
@@ -201,7 +119,7 @@ priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
         if sand {
             c.push("LootTable", anvil.NbtTag.String { v: overworld.LOOTS[k.loot].clone() })
             c.push("LootTableSeed", anvil.NbtTag.Long { v: k.seed })
-            found.push(anvil.NbtTag.Compound { compound: move c })
+            found.push(move c)
             continue
         }
         if !k.spawner {
@@ -216,7 +134,7 @@ priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
                 bees.items.push(anvil.NbtTag.Compound { compound: move bee })
             }
             c.push("bees", anvil.NbtTag.List { list: move bees })
-            found.push(anvil.NbtTag.Compound { compound: move c })
+            found.push(move c)
             continue
         }
         c.push("Delay", anvil.NbtTag.Short { v: 20i16 })
@@ -232,7 +150,7 @@ priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
         data.push("entity", anvil.NbtTag.Compound { compound: move entity })
         c.push("SpawnData", anvil.NbtTag.Compound { compound: move data })
         c.push("SpawnPotentials", anvil.NbtTag.List { list: anvil.NbtList.empty(anvil.TAG_END) })
-        found.push(anvil.NbtTag.Compound { compound: move c })
+        found.push(move c)
     }
     for i in 0u64..p.fittings.len() {
         let .Ok(given) = try anvil.decode_nbt(p.fittings[i].data.view_of()) else { continue }
@@ -249,8 +167,17 @@ priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
         c.set("x", anvil.NbtTag.Int { v: p.cx * 16 + (place & 15) })
         c.set("y", anvil.NbtTag.Int { v: (place >> 8) - 64 })
         c.set("z", anvil.NbtTag.Int { v: p.cz * 16 + ((place >> 4) & 15) })
-        found.push(anvil.NbtTag.Compound { compound: move c })
+        found.push(move c)
     }
+    found
+}
+
+/// Adds those to what a chunk's NBT holds.
+///
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.write
+priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
+    let found: Vec<anvil.NbtTag> = []
+    for c in holder_tags(p).view_of() { found.push(anvil.NbtTag.Compound { compound: c.clone() }) }
     if found.len() == 0u64 { return }
     if root.value.find_index("block_entities") is .Some(at) {
         if root.value.entries[at].tag is .List { list } { for i in 0u64..list.items.len() { found.push(list.items[i].clone()) } }
@@ -260,10 +187,27 @@ priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
     }
 }
 
+/// What everything a structure left in a chunk holds, each with its place: for one put into a world already made.
+///
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.saveWithoutMetadata
+pub fn placed_holders(p: overworld.Proto) -> Vec<(BlockPos, anvil.NbtCompound)> {
+    let out: Vec<(BlockPos, anvil.NbtCompound)> = []
+    for b in feature_block_entities(p).view_of() {
+        let c = anvil.NbtCompound.with_capacity(2u64)
+        c.push("LootTable", anvil.NbtTag.String { v: b.loot_table.clone() })
+        c.push("LootTableSeed", anvil.NbtTag.Long { v: b.loot_table_seed })
+        out.push((BlockPos { x: b.x, y: b.y, z: b.z }, move c))
+    }
+    for c in holder_tags(p).view_of() {
+        out.push((BlockPos { x: compound_int_or(c, "x", 0), y: compound_int_or(c, "y", 0), z: compound_int_or(c, "z", 0) }, c.clone()))
+    }
+    out
+}
+
 /// The fluids of a new chunk that begin to run when it is first used, and the blocks that are looked at again.
 ///
 /// @derived net/minecraft/world/level/chunk/ProtoChunk.getTicksForSerialization
-priv fn feature_ticks(p: overworld.Proto) -> Vec<SavedTick> {
+pub fn feature_ticks(p: overworld.Proto) -> Vec<SavedTick> {
     let out: Vec<SavedTick> = []
     for i in 0u64..p.ticks.len() {
         let (at, fluid, state) = p.ticks[i]
@@ -279,24 +223,21 @@ priv fn feature_ticks(p: overworld.Proto) -> Vec<SavedTick> {
     out
 }
 
-/// Generates one authentic 1.21.1 Overworld chunk via `blood-worldgen` and returns both the
-/// live 24-section `mc_world.Chunk` (with mapped Vanilla 1.21.1 biome IDs) and its standard
-/// uncompressed 1.21.1 binary NBT bytes (ready for lossless `.mca` persistence if edited).
+/// Makes one chunk, as it is served and as it is saved.
 ///
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.fillFromNoise
 pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: ChunkPos) -> (Chunk, Vec<u8>) {
     let t0: u64 = std.perf.now_ns()
-    let at = eng.shape_chunk(pos)
+    let at = eng.land.finish(pos.x, pos.z)
     let biomes = eng.land.climate.cached_chunk_biomes(pos.x, pos.z)
-    worldgen.generate_chunk_into(eng.router, pos.x, pos.z, mut eng.scratch)
-    eng.placed_entities = structure_entities_nbt(eng.router, eng.scratch, eng.seed, eng.land.protos[at])
+    eng.placed_entities = entity_chunk_of(proto_entities(eng.seed, eng.land.protos[at]))
     let dt: u64 = std.perf.now_ns() - t0
     eng.chunks_generated += 1u64
     eng.total_gen_ns += dt
 
     let cells: Vec<u8> = Vec.with_capacity<u8>(biomes.len())
     for i in 0u64..biomes.len() { cells.push(eng.biome_ids[biomes[i].to_u64()]) }
-    let sections = ground_sections(eng.scratch.blocks.view_of(), cells.view_of())
+    let sections = ground_sections(eng.land.protos[at].blocks.view_of(), cells.view_of())
 
     let chunk = Chunk {
         pos,
@@ -309,51 +250,11 @@ pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: Chunk
     let root = chunk_to_anvil_nbt(chunk, 0i64, ModBlocks {})
     put_chunk_ticks(mut root, feature_ticks(eng.land.protos[at]).view_of())
     put_unsettled(mut root, eng.land.protos[at].unsettled.view_of(), 0u64, SECTIONS_PER_CHUNK)
-    let wg_bes = collect_worldgen_block_entities(eng.scratch)
-    for be in feature_block_entities(eng.land.protos[at]) { wg_bes.push(be.clone()) }
-    if wg_bes.len() > 0u64 {
-        apply_block_entities_to_nbt(mut root, wg_bes.view_of())
-    }
+    let holders = feature_block_entities(eng.land.protos[at])
+    if !holders.is_empty() { apply_block_entities_to_nbt(mut root, holders.view_of()) }
     put_spawners(mut root, eng.land.protos[at])
     let raw_nbt = anvil.encode_nbt(root)
     (move chunk, move raw_nbt)
-}
-
-/// Converts `blood-worldgen` `ChunkScratch.block_entities` (structure loot chests, furnaces,
-/// and brewing stands) into `DiskBlockEntity` records carrying authentic `LootTable` &
-/// `LootTableSeed` metadata.
-///
-/// @derived net/minecraft/world/level/chunk/ProtoChunk.setBlockEntity
-priv fn collect_worldgen_block_entities(scratch: worldgen.ChunkScratch) -> Vec<DiskBlockEntity> {
-    let out: Vec<DiskBlockEntity> = []
-    let lim: u64 = scratch.block_entities.len()
-    for i in 0u64..lim {
-        let be = scratch.block_entities[i]
-        if be.kind != worldgen.BE_CHEST && be.kind != worldgen.BE_FURNACE && be.kind != worldgen.BE_BREWING_STAND {
-            continue
-        }
-        let lt_name: str = if be.kind == worldgen.BE_CHEST && be.loot_table_id != worldgen.LOOT_NONE {
-            worldgen.loot_table_name(be.loot_table_id)
-        } else {
-            ""
-        }
-        out.push(DiskBlockEntity {
-            id: worldgen.block_entity_id_name(be.kind),
-            x: be.x,
-            y: be.y,
-            z: be.z,
-            items: [],
-            burn_time: 0i16,
-            cook_time: 0i16,
-            cook_time_total: 200i16,
-            transfer_cooldown: 0,
-            loot_table: move lt_name,
-            loot_table_seed: be.loot_seed,
-            front_lines: ["", "", "", ""],
-            removed: false,
-        })
-    }
-    out
 }
 
 /// The 24 sections of a chunk, of its blocks and the registry ID of each of its biome cells, both from y -64 up.
@@ -468,21 +369,15 @@ priv fn nearest_named(mut land: overworld.Land, name: str, x: i32, z: i32) -> Op
     }
     for i in 0u64..overworld.STRUCTURE_NAMES.len() {
         if overworld.STRUCTURE_NAMES[i] == named && overworld.STRUCTURE_KINDS[i] != 0u64 {
-            return land.nearest(i, kind == "village", floor_div_16(x), floor_div_16(z), 100)
+            return land.nearest(i, kind == "village", x, z, 100)
         }
     }
     .None
 }
 
-/// @derived net/minecraft/util/Mth.floorDiv
-priv fn wg_floor_div(a: i32, b: i32) -> i32 {
-    if a >= 0i32 { a / b } else { (a - b + 1i32) / b }
-}
-
-/// Locates the nearest authentic `blood-worldgen` structure of `kind` to `(origin_x, origin_z)`
-/// using Vanilla 1.21.1 `RandomSpreadStructurePlacement` & 8-ring Stronghold math.
+/// Where the nearest structure of a name is, and how high the ground is there.
 ///
-/// @derived net/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement.getPotentialStructureChunk
+/// @derived net/minecraft/server/commands/LocateCommand.locateStructure
 pub fn OverworldGenEngine.locate_structure(
     mut eng: OverworldGenEngine,
     raw_kind: str,
@@ -494,90 +389,8 @@ pub fn OverworldGenEngine.locate_structure(
     } else {
         raw_kind.clone()
     }
-    if nearest_named(mut eng.land, kind, origin_x, origin_z) is .Some((x, z)) { return .Some((x, eng.anchor_height(x, z), z)) }
-    if kind == "stronghold" {
-        let best_dist2: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
-        let best_x: i32 = 0
-        let best_z: i32 = 0
-        let found = false
-        for ring in 0u64..worldgen.STRONGHOLD_RING_COUNT {
-            let sz: u64 = worldgen.stronghold_ring_size(ring)
-            for idx in 0u64..sz {
-                let (cx, cz) = worldgen.stronghold_ring_chunk(eng.seed, ring, idx)
-                let wx: i32 = cx * 16 + 8
-                let wz: i32 = cz * 16 + 8
-                let dx: i64 = (wx - origin_x).to_i64()
-                let dz: i64 = (wz - origin_z).to_i64()
-                let d2: i64 = dx * dx + dz * dz
-                if d2 < best_dist2 {
-                    best_dist2 = d2
-                    best_x = wx
-                    best_z = wz
-                    found = true
-                }
-            }
-        }
-        return if found { .Some((best_x, 28, best_z)) } else { .None }
-    }
-
-    let (spacing, separation, salt, y_hint, max_r): (i32, i32, i64, i32, i32) = match kind {
-        "monument" | "ocean_monument" => (worldgen.OCEAN_MONUMENT_SPACING, worldgen.OCEAN_MONUMENT_SEPARATION, worldgen.OCEAN_MONUMENT_SALT, 39, 16i32),
-        "woodland_mansion" | "mansion" => (worldgen.WOODLAND_MANSION_SPACING, worldgen.WOODLAND_MANSION_SEPARATION, worldgen.WOODLAND_MANSION_SALT, 68, 24i32),
-        _ => return .None,
-    }
-
-    let world_seed: i64 = eng.seed
-    let ocx: i32 = floor_div_16(origin_x)
-    let ocz: i32 = floor_div_16(origin_z)
-    let gx0: i32 = wg_floor_div(ocx, spacing)
-    let gz0: i32 = wg_floor_div(ocz, spacing)
-    let best_dist2: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
-    let best_x: i32 = 0
-    let best_y: i32 = y_hint
-    let best_z: i32 = 0
-    let found = false
-
-    for r in 0i32..=max_r {
-        for dz in -r..=r {
-            for dx in -r..=r {
-                if r > 0i32 && dx != -r && dx != r && dz != -r && dz != r {
-                    continue
-                }
-                let (cx, cz) = worldgen.potential_structure_chunk(world_seed, gx0 + dx, gz0 + dz, spacing, separation, salt)
-                let wx: i32 = cx * 16 + 8
-                let wz: i32 = cz * 16 + 8
-                let (bio, _, _) = eng.anchor_biomes(wx, wz)
-                let biome_ok: bool = if kind == "monument" || kind == "ocean_monument" {
-                    worldgen.is_deep_ocean_biome(bio)
-                } else if kind == "woodland_mansion" || kind == "mansion" {
-                    bio == worldgen.BIOME_DARK_FOREST
-                } else {
-                    true
-                }
-                if !biome_ok {
-                    continue
-                }
-                let ddx: i64 = (wx - origin_x).to_i64()
-                let ddz: i64 = (wz - origin_z).to_i64()
-                let d2: i64 = ddx * ddx + ddz * ddz
-                if d2 < best_dist2 {
-                    best_dist2 = d2
-                    best_x = wx
-                    best_y = if kind == "monument" || kind == "ocean_monument" {
-                        39i32
-                    } else {
-                        eng.anchor_height(wx, wz)
-                    }
-                    best_z = wz
-                    found = true
-                }
-            }
-        }
-        if found {
-            break
-        }
-    }
-    if found { .Some((best_x, best_y, best_z)) } else { .None }
+    let .Some((x, z)) = nearest_named(mut eng.land, kind, origin_x, origin_z) else { return .None }
+    .Some((x, eng.anchor_height(x, z), z))
 }
 
 /// The nearest cell of an Overworld biome around a block, or `.None` within 6400 blocks.
@@ -587,34 +400,13 @@ pub fn OverworldGenEngine.locate_biome(mut eng: OverworldGenEngine, raw_biome: s
     eng.land.climate.locate(if raw_biome.contains(":") { raw_biome.clone() } else { "minecraft:${raw_biome}" }, x, y, z)
 }
 
-/// The minecarts, a hut's witch and cat, and the template entities placed in a chunk, moved to where they stand, each with an id of its own.
-///
-/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeEntities
-/// @derived net/minecraft/world/level/levelgen/structure/structures/SwampHutPiece.postProcess
-priv fn structure_entities_nbt(router: worldgen.OverworldNoiseRouter, scratch: worldgen.ChunkScratch, seed: i64, proto: overworld.Proto) -> Vec<u8> {
-    let items = proto_entities(seed, proto)
-    for i in 0u64..scratch.jigsaw.placed.len() {
-        let .Some(lib) = router.structures else { break }
-        let at = scratch.jigsaw.placed[i]
-        let e = lib.templates[at.template.to_u64()].entities[at.entity.to_u64()]
-        let .Ok(root) = try anvil.decode_nbt(e.nbt.view_of()) else { continue }
-        let c = move root.value
-        let (yaw, pitch) = read_float_pair(c, "Rotation")
-        c.set("Pos", double_triple_tag(at.x, at.y, at.z))
-        c.set("Rotation", float_pair_tag(yaw + at.turn, pitch))
-        c.set("UUID", anvil.NbtTag.IntArray { items: structure_uuid(seed, at.x, at.y, at.z) })
-        items.push(anvil.NbtTag.Compound { compound: move c })
-    }
-    entity_chunk_of(move items)
-}
-
-/// What generation put to live in a chunk, but for what the old generator of the overworld adds.
+/// What generation put to live in a chunk.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeEntities
 /// @derived net/minecraft/world/level/levelgen/structure/structures/SwampHutPiece.postProcess
 /// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces$EndCityPiece.handleDataMarker
 /// @derived net/minecraft/world/level/levelgen/feature/SpikeFeature.placeSpike
-priv fn proto_entities(seed: i64, proto: overworld.Proto) -> Vec<anvil.NbtTag> {
+pub fn proto_entities(seed: i64, proto: overworld.Proto) -> Vec<anvil.NbtTag> {
     let items: Vec<anvil.NbtTag> = []
     let carts = proto.carts
     for i in 0u64..carts.len() {
@@ -647,7 +439,12 @@ priv fn proto_entities(seed: i64, proto: overworld.Proto) -> Vec<anvil.NbtTag> {
         c.push("Rotation", float_pair_tag(d.turn, 0.0f32))
         // The two of a hut are told apart by more than their place.
         c.push("UUID", anvil.NbtTag.IntArray { items: structure_uuid(seed, x, y + (i + 1u64).to_f64(), z) })
-        if d.kind == "minecraft:witch" || d.kind == "minecraft:cat" { c.push("PersistenceRequired", anvil.NbtTag.Byte { v: 1i8 }) }
+        let stays: bool = match d.kind {
+            "minecraft:witch" | "minecraft:cat" | "minecraft:drowned" | "minecraft:evoker" | "minecraft:vindicator" | "minecraft:allay" | "minecraft:elder_guardian" => true,
+            _ => false,
+        }
+        if stays { c.push("PersistenceRequired", anvil.NbtTag.Byte { v: 1i8 }) }
+        if d.kind == "minecraft:vindicator" { c.push("HandItems", vindicator_hands()) }
         if d.kind == "minecraft:end_crystal" { c.push("ShowBottom", anvil.NbtTag.Byte { v: 1i8 }) }
         if d.kind == "minecraft:cat" { c.push("variant", anvil.NbtTag.String { v: "minecraft:all_black" }) }
         items.push(anvil.NbtTag.Compound { compound: move c })
@@ -655,10 +452,21 @@ priv fn proto_entities(seed: i64, proto: overworld.Proto) -> Vec<anvil.NbtTag> {
     items
 }
 
+/// What a vindicator of a mansion has in its hands.
+///
+/// @derived net/minecraft/world/entity/monster/Vindicator.populateDefaultEquipmentSlots
+priv fn vindicator_hands() -> anvil.NbtTag {
+    let axe = anvil.NbtCompound.with_capacity(2u64)
+    axe.push("id", anvil.NbtTag.String { v: "minecraft:iron_axe" })
+    axe.push("count", anvil.NbtTag.Int { v: 1 })
+    let hands: Vec<anvil.NbtTag> = [anvil.NbtTag.Compound { compound: move axe }, anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }]
+    anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move hands) }
+}
+
 /// An entity chunk of so many entities, as it is saved, or nothing when there are none.
 ///
 /// @derived net/minecraft/world/level/chunk/storage/EntityStorage.storeEntities
-priv fn entity_chunk_of(move items: Vec<anvil.NbtTag>) -> Vec<u8> {
+pub fn entity_chunk_of(move items: Vec<anvil.NbtTag>) -> Vec<u8> {
     if items.is_empty() { return [] }
     let top = anvil.NbtCompound.new()
     top.push("Entities", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) })

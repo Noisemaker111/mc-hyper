@@ -1,0 +1,52 @@
+/// The hearts flash white after they were lost or won back, and until then those they were before show behind.
+namespace voxel_client
+
+@derive(Copy, Eq)
+pub struct HeartFlash {
+    /// Whether the body has been told its health before: only from then on is a change one of its own.
+    pub told: bool = false
+    /// Ticks nothing else can hurt it for.
+    pub safe_for: i32 = 0
+    /// The health last drawn, what shows behind it, since when by the clock, and the tick the flashing ends on.
+    last: i32 = 0
+    behind: i32 = 0
+    since_ms: u64 = 0u64
+    until: i64 = 0i64
+}
+
+/// The server says what the health is now: whether that hurt.
+/// @derived net/minecraft/client/player/LocalPlayer.hurtTo
+pub fn HeartFlash.hear(mut h: HeartFlash, before: f32, now: f32) -> bool {
+    if !h.told { h.told = true; return false }
+    if now > before { h.safe_for = 10 } else if now < before { h.safe_for = 20; return true }
+    false
+}
+
+/// As a frame is drawn at `tick` and `now_ms`: whether the hearts are white in it, and the health behind them.
+/// @derived net/minecraft/client/gui/Gui.renderPlayerHealth
+pub fn HeartFlash.look(mut h: HeartFlash, health: f32, tick: i64, now_ms: u64) -> (bool, i32) {
+    let hearts = std.f32.ceil(health).to_i32()
+    let white = h.until > tick && (h.until - tick) / 3i64 % 2i64 == 1i64
+    if hearts != h.last && h.safe_for > 0 {
+        h.since_ms = now_ms
+        h.until = tick + (if hearts < h.last { 20i64 } else { 10i64 })
+    }
+    if now_ms - h.since_ms > 1000u64 {
+        h.behind = hearts
+        h.since_ms = now_ms
+    }
+    h.last = hearts
+    (white, h.behind)
+}
+
+test "a blow turns the hearts white in turns of three ticks, with what was lost behind them" {
+    let h = HeartFlash {}
+    assert !h.hear(20.0f32, 20.0f32)
+    assert h.look(20.0f32, 100i64, 50_000u64) == (false, 20)
+    assert h.hear(20.0f32, 12.5f32)
+    assert h.look(12.5f32, 101i64, 50_050u64) == (false, 20)
+    // Twenty ticks from there: white while what is left of them, in threes, is odd.
+    let seen = ""
+    for t in 102i64..122i64 { let (white, behind) = h.look(12.5f32, t, 50_000u64 + (t - 100i64).to_u64() * 50u64); seen = "${seen}${if white { "w" } else { "-" }}"; assert behind == 20 }
+    assert seen == "--www---www---www---"
+}

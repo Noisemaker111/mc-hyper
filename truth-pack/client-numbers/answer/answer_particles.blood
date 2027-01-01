@@ -14,13 +14,25 @@ priv fn step_particles(mut engine: ParticleEngine, mut luck: ParticleRandom, wor
     if kind == 3u8 {
         engine.animate_tick(world, reg, 8, 65, 8)
     } else {
+        // `luck.below(4_096)` and `luck.below(32_768)` without a division: this is asked billions of times.
         for _ in 0u32..667u32 {
-            if luck.below(4_096u32) == 0 { engine.animate_block(world, reg, 8, 65, 8) }
-            if luck.below(32_768u32) == 0 { engine.animate_block(world, reg, 8, 65, 8) }
+            if (luck.bits() >> 33u32) & 4_095u64 == 0u64 { engine.animate_block(world, reg, 8, 65, 8) }
+            if (luck.bits() >> 33u32) & 32_767u64 == 0u64 { engine.animate_block(world, reg, 8, 65, 8) }
         }
         engine.tick_block_entity(world, reg, 8, 65, 8)
     }
     engine.tick(world, reg)
+}
+
+/// The quads the scorer draws: all of them up to a thousand, and of more a thousand picked by lot, since all of it says the
+/// same. Writing out the rest took most of a gigabyte.
+priv fn tell_drawn(mut out: std.bytes.Bytes, all: [u8]) {
+    let n = all.len() / 80u64
+    if n <= 1_000u64 { out.push_bytes(all); return }
+    for k in 0u64..1_000u64 {
+        let at = (k * 2_654_435_761u64) % 4_294_967_296u64 % n * 80u64
+        out.push_bytes(all[at..at + 80u64])
+    }
 }
 
 /// How many particles say where they go and how they look, whatever the luck.
@@ -92,10 +104,10 @@ pub fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, reg: BakedReg
             out.push_u32_le(1u32)
             out.push_u32_le(moments)
             out.push_u32_le(all.len().to_u32() / 80u32)
-            out.push_bytes(std.bytes.Bytes.into_vec(move all).view_of())
+            tell_drawn(mut out, all.view_of())
         } else {
-            let seen: Vec<Vec<u8>> = Vec.new()
-            for _ in 0u64..ticks.len() { seen.push(Vec.new()) }
+            let seen: Vec<std.bytes.Bytes> = Vec.new()
+            for _ in 0u64..ticks.len() { seen.push(std.bytes.Bytes.new()) }
             let tries: u32 = 0u32
             let more = true
             while tries < 60u32 || (tries < 1_000u32 && more) {
@@ -114,8 +126,7 @@ pub fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, reg: BakedReg
                     if t == ticks[i] {
                         let now = std.bytes.Bytes.new()
                         look_at_particles(engine, world, reg, cam, mut now)
-                        let bytes = now.view_of()
-                        for k in 0u64..bytes.len() { seen[i].push(bytes[k]) }
+                        seen[i].push_bytes(now.view_of())
                         i += 1u64
                     }
                     t += 1u32
@@ -127,7 +138,7 @@ pub fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, reg: BakedReg
             for i in 0u64..ticks.len() {
                 out.push_u32_le(tries)
                 out.push_u32_le(seen[i].len().to_u32() / 80u32)
-                out.push_bytes(seen[i].view_of())
+                tell_drawn(mut out, seen[i].view_of())
             }
         }
     }
