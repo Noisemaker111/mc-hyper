@@ -170,7 +170,7 @@ fn WorldHost.spawn_place(mut host: WorldHost, salt: i32) -> (f64, f64, f64) need
 /// is a charge the poorer for it. A place a command chose needs neither, only room.
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.findRespawnAndUseSpawnBlock
-priv fn own_place(mut host: WorldHost, conn: ConnState) -> Option<(f64, f64, f64, f32)> needs { std.sys.Fs } {
+priv fn own_place(mut host: WorldHost, conn: ConnState, rose: bool = true) -> Option<(f64, f64, f64, f32)> needs { std.sys.Fs } {
     let .Some(pos) = conn.respawn_pos else { return .None }
     let dim: u8 = conn.respawn_dim
     for dx in [-3i32, 3i32] { for dz in [-3i32, 3i32] {
@@ -180,7 +180,7 @@ priv fn own_place(mut host: WorldHost, conn: ConnState) -> Option<(f64, f64, f64
     let charges: i32 = if short_name(state) == "respawn_anchor" { number_prop(state, "charges") } else { 0 }
     if short_name(state) == "respawn_anchor" && dim == DIM_NETHER && (conn.respawn_forced || charges > 0) {
         let .Some((x, y, z)) = find_anchor_stand_up(host, dim, pos) else { return .None }
-        if !conn.respawn_forced { change_in(mut host, dim, pos, shape_with(state, "charges", "${charges - 1}"), 3u32) }
+        if !conn.respawn_forced && rose { change_in(mut host, dim, pos, shape_with(state, "charges", "${charges - 1}"), 3u32) }
         return .Some((x, y, z, looks_at(pos, x, z)))
     }
     if kind_of(state) == KIND_BED && dim == DIM_OVERWORLD {
@@ -237,6 +237,20 @@ priv fn leave_view(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
 /// @derived net/minecraft/server/players/PlayerList.respawn
 pub fn handle_player_perform_respawn(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) needs { std.sys.Fs } {
     if si >= slots.len() || !slots[si].active || slots[si].conn.phase != ConnPhase.Play { return }
+    // Through the credits they come home as they are.
+    if slots[si].conn.journeys.won {
+        slots[si].conn.journeys.won = false
+        // Nobody died, so no anchor pays for it.
+        let own: Option<(f64, f64, f64, f32)> = own_place(mut host, slots[si].conn, false)
+        let (to, place): (u8, (f64, f64, f64, f32)) = if own is .Some(bed) { (slots[si].conn.respawn_dim, bed) } else {
+            let (sx, sy, sz) = host.spawn_place(slots[si].conn.entity_id)
+            (DIM_OVERWORLD, (sx, sy, sz, host.spawn_angle))
+        }
+        slots[si].conn.yaw = place.3
+        slots[si].conn.pitch = 0.0f32
+        change_worlds(mut slots, si, to, place.0, place.1, place.2, mut host, false)
+        return
+    }
     // They may rise before their body is gone, and while what it died under still is among their effects.
     if slots[si].conn.is_dead {
         for e in slots[si].conn.effects.view_of() { slots[si].conn.died_under.push(e) }
@@ -273,7 +287,10 @@ pub fn handle_player_perform_respawn(mut slots: Vec<SessionSlot>, si: u64, mut h
     slots[si].conn.in_combat = false
     slots[si].conn.food = 20
     slots[si].conn.saturation = 5.0f32
-    slots[si].conn.hurt_cooldown = 20u8
+    slots[si].conn.hurt_cooldown = 0u8
+    slots[si].conn.hurt_time = 0u8
+    slots[si].conn.flames = false
+    slots[si].conn.begun = false
     slots[si].conn.food_ticks = 0u16
     slots[si].conn.fire_ticks = 0 - FIRE_IMMUNE_TICKS
     slots[si].conn.air = MAX_AIR

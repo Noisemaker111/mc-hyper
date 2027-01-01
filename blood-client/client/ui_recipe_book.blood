@@ -21,6 +21,8 @@ const TAB_SEARCH: i32 = -1
 
 /// One recipe a book can show. `width` is 0 for one whose ingredients go anywhere.
 pub struct BookRecipe {
+    /// Where it stands among the others, its group's place for one of a group.
+    place: u64 = 0u64
     pub id: str
     pub book: u8
     pub category: i32
@@ -39,6 +41,8 @@ pub struct BookRecipe {
 pub struct RecipeShelf {
     pub all: Vec<BookRecipe> = []
     pub known: Vec<str> = []
+    /// Those learnt and not yet shown in the book.
+    pub unseen: Vec<str> = []
     /// Which books are open and which show only what can be made, a bit each.
     pub open: u8 = 0u8
     pub filtering: u8 = 0u8
@@ -51,6 +55,8 @@ pub struct BookEntry {
     pub craftable: bool
     /// Its group has more than this one recipe.
     pub many: bool
+    /// All of its group that the page stands for.
+    pub group: Vec<u64> = []
 }
 
 /// The book as it is on the screen now.
@@ -77,7 +83,7 @@ pub fn RecipeBookView.copy_of(v: RecipeBookView) -> RecipeBookView {
     let tabs: Vec<i32> = []
     for i in 0u64..v.tabs.len() { tabs.push(v.tabs[i]) }
     let entries: Vec<BookEntry> = []
-    for i in 0u64..v.entries.len() { let e = v.entries[i]; entries.push(BookEntry { recipe: e.recipe, item: e.item, craftable: e.craftable, many: e.many }) }
+    for i in 0u64..v.entries.len() { let e = v.entries[i]; entries.push(BookEntry { recipe: e.recipe, item: e.item, craftable: e.craftable, many: e.many, group: e.group.clone() }) }
     let ghost: Vec<(u64, ContainerSlotItem)> = []
     for i in 0u64..v.ghost.len() { ghost.push(v.ghost[i]) }
     RecipeBookView {
@@ -208,8 +214,14 @@ pub fn decode_recipes(raw: [u8]) -> Vec<BookRecipe> fails { NetError } {
     let (n, at) = mc_read_varint(raw, 0u64)?
     if n < 0 || n > 100000 { fail .InvalidLength }
     let out: Vec<BookRecipe> = []
+    let places: Map<str, u64> = Map.new()
     for _ in 0i32..n {
         let (recipe, next) = read_recipe(raw, at)?
+        // A group stands where the first of its recipes does, known or not.
+        // @derived net/minecraft/client/ClientRecipeBook.categorizeAndGroupRecipes
+        let key = "${recipe.book}/${recipe.category}/${recipe.group}"
+        recipe.place = out.len()
+        if !recipe.group.is_empty() { if places.lookup(key) is .Some(first) { recipe.place = first } else { places.insert(key, out.len()) } }
         out.push(move recipe)
         at = next
     }
@@ -236,6 +248,10 @@ pub fn RecipeShelf.learn(mut shelf: RecipeShelf, raw: [u8], mut up: PopUps) fail
     for _ in 0i32..n { let (id, next) = mc_read_string(raw, p)?; named.push(id); p = next }
     if state == 0 {
         shelf.known = named
+        let (marked, q) = mc_read_varint(raw, p)?
+        p = q
+        shelf.unseen = []
+        for _ in 0i32..marked { let (id, next) = mc_read_string(raw, p)?; shelf.unseen.push(id); p = next }
     } else {
         let kept: Vec<str> = []
         for i in 0u64..shelf.known.len() {
@@ -246,6 +262,7 @@ pub fn RecipeShelf.learn(mut shelf: RecipeShelf, raw: [u8], mut up: PopUps) fail
         if state == 1 {
             for j in 0u64..named.len() {
                 kept.push(named[j].clone())
+                shelf.unseen.push(named[j].clone())
                 for r in 0u64..shelf.all.len() { if shelf.all[r].id == named[j] && shelf.all[r].told { up.add_recipe(shelf.all[r].made_on(), shelf.all[r].result) } }
             }
         }
@@ -320,6 +337,23 @@ pub fn refresh_recipe_book(mut st: ContainerScreenState, shelf: RecipeShelf, gui
         if shelf.all[i].book != book || !fits(shelf.all[i], st) { continue }
         for k in 0u64..shelf.known.len() { if shelf.known[k] == shelf.all[i].id { mine.push(i); break } }
     }
+    // The tab that shows everything goes through the categories in the order of their tabs.
+    // @derived net/minecraft/client/RecipeBookCategories.AGGREGATE_CATEGORIES
+    let sorted: Vec<u64> = []
+    for c in 0u64..4u64 {
+        for i in 0u64..mine.len() {
+            if shelf.all[mine[i]].category != order[c] { continue }
+            sorted.push(mine[i])
+            let k = sorted.len() - 1u64
+            while k > 0u64 && shelf.all[sorted[k - 1u64]].category == order[c] && shelf.all[sorted[k - 1u64]].place > shelf.all[sorted[k]].place {
+                let later = sorted[k - 1u64]
+                sorted[k - 1u64] = sorted[k]
+                sorted[k] = later
+                k -= 1u64
+            }
+        }
+    }
+    mine = sorted
     let tabs: Vec<i32> = [TAB_SEARCH]
     for c in 0u64..4u64 {
         for i in 0u64..mine.len() { if shelf.all[mine[i]].category == order[c] { tabs.push(order[c]); break } }
@@ -352,21 +386,45 @@ pub fn refresh_recipe_book(mut st: ContainerScreenState, shelf: RecipeShelf, gui
                     let first = shelf.all[found[e].recipe]
                     if "${first.category}/${first.group}" != key { continue }
                     let better = craftable && !found[e].craftable
-                    found[e] = BookEntry { recipe: if better { mine[i] } else { found[e].recipe }, item: if better { recipe.result } else { found[e].item }, craftable: craftable || found[e].craftable, many: true }
+                    let group = found[e].group.clone()
+                    group.push(mine[i])
+                    found[e] = BookEntry { recipe: if better { mine[i] } else { found[e].recipe }, item: if better { recipe.result } else { found[e].item }, craftable: craftable || found[e].craftable, many: true, group }
                 }
                 continue
             }
             groups.push(key)
         }
-        found.push(BookEntry { recipe: mine[i], item: recipe.result, craftable, many: false })
+        found.push(BookEntry { recipe: mine[i], item: recipe.result, craftable, many: false, group: [mine[i]] })
     }
     st.recipes.pages = ((found.len() + 19u64) / 20u64).to_u32().to_i32()
     if st.recipes.page >= st.recipes.pages { st.recipes.page = 0 }
     let entries: Vec<BookEntry> = []
     let first = (st.recipes.page * 20).to_u32().to_u64()
     let i = first
-    while i < found.len() && i < first + 20u64 { let e = found[i]; entries.push(BookEntry { recipe: e.recipe, item: e.item, craftable: e.craftable, many: e.many }); i += 1u64 }
+    while i < found.len() && i < first + 20u64 { let e = found[i]; entries.push(BookEntry { recipe: e.recipe, item: e.item, craftable: e.craftable, many: e.many, group: e.group.clone() }); i += 1u64 }
     st.recipes.entries = entries
+}
+
+/// The recipes of the page that had not been seen before, which now are: where one of a group is new, all that are new in it.
+/// @derived net/minecraft/client/gui/screens/recipebook/RecipeButton.init & net/minecraft/client/player/LocalPlayer.removeRecipeHighlight
+pub fn RecipeShelf.seen(mut shelf: RecipeShelf, st: ContainerScreenState) -> Vec<str> {
+    let out: Vec<str> = []
+    if !st.recipes.open || shelf.unseen.len() == 0u64 { return out }
+    for e in 0u64..st.recipes.entries.len() {
+        for g in 0u64..st.recipes.entries[e].group.len() {
+            let id = shelf.all[st.recipes.entries[e].group[g]].id.clone()
+            let kept: Vec<str> = []
+            for k in 0u64..shelf.unseen.len() { if shelf.unseen[k] != id { kept.push(shelf.unseen[k].clone()) } }
+            if kept.len() < shelf.unseen.len() { out.push(id); shelf.unseen = kept }
+        }
+    }
+    out
+}
+
+pub fn McClientConn.say_seen(mut conn: McClientConn) -> bool needs { std.sys.Net } {
+    let new = conn.shelf.seen(conn.container)
+    for i in 0u64..new.len() { if !conn.send_recipe_book_seen_recipe(new[i]) { return false } }
+    true
 }
 
 pub fn item_registry_name(item_id: i32) -> str {

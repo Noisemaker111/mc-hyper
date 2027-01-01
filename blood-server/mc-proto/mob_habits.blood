@@ -149,10 +149,26 @@ priv fn trader_llama_wait(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: 
     else { set_mob_tag(mut host, mi, "DespawnDelay", anvil.NbtTag.Int { v: delay - 1 }) }
 }
 
+/// A monster in the light grows idle three times as fast.
+///
+/// @derived net/minecraft/world/entity/monster/Monster.updateNoActionTime
+priv fn bides_time(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.idle[mi] > 600u16 || !peace_drives_out(mv.kind[mi]) { return }
+    let eyes: f64 = mv.y[mi] + mob_eyes(host, mi)
+    let (bx, by, bz): (i32, i32, i32) = (floor_f64_i32(mv.x[mi]), floor_f64_i32(eyes), floor_f64_i32(mv.z[mi]))
+    let sky: i32 = local_sky_light(host, bx, by, bz)
+    let block: i32 = compute_block_light_at(host, mc_world.BlockPos { x: bx, y: by, z: bz }).to_i32()
+    if std.num.max(block, sky - 15 + overworld_sky_light_for_time(host.day_time).to_i32()) < 12 { return }
+    let idles = host.mobs.mobs.view_of_mut()
+    idles.idle[mi] += 2u16
+}
+
 /// @derived net/minecraft/world/entity/animal/AbstractFish.aiStep
 /// @derived net/minecraft/world/entity/monster/Blaze.aiStep
 fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     swishes(mut host, mi)
+    bides_time(mut host, mi)
     let name0: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
     mob_sunburns(mut slots, mut host, mi)
     if name0 == "wither" {
@@ -181,10 +197,8 @@ fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             flop(mut host, mi, 0.4f32, 0.5, true)
         }
         if mi < host.mech.minds.len() && host.mech.minds[mi].id == eid_g {
-            let head: Option<f32> = for g in host.mech.minds[mi].goals.view_of() {
-                if g.sort == GUARDIAN_BEAM && g.running && g.seen != 0 { break .Some(host.mech.minds[mi].head) }
-            } else { .None }
-            if head is .Some(h) {
+            if host.mech.minds[mi].guardian_target != 0 {
+                let h: f32 = host.mech.minds[mi].head
                 let turn = host.mobs.mobs.view_of_mut()
                 turn.yaw[mi] = h
             }
@@ -229,25 +243,7 @@ fn species_controls(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: 
     let mv = host.mobs.mobs.view_of()
     let kind: u8 = mv.kind[mi]
     let name: str = mc_tick.mob_kind_name(kind)
-    // @derived net/minecraft/world/entity/ai/control/SmoothSwimmingMoveControl.tick
-    let wet_now: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
-    if name == "frog" || name == "tadpole" || name == "dolphin" {
-        m.walk.speed_factor = if wet_now { 0.020000000298023224 } else { 0.10000000149011612 }
-    } else if name == "axolotl" {
-        m.walk.speed_factor = if wet_now { 0.10000000149011612 } else { 0.5 }
-    }
-    let swims = name == "frog" || name == "tadpole" || name == "dolphin"
-    let eyes = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].eyes_wet
-    if swims && wet_now || !swims && is_fish(name) && eyes {
-        let up = host.mobs.mobs.view_of_mut()
-        up.vy[mi] += 0.005
-        return
-    }
-    if name == "drowned" && mv.on_ground[mi] == 0u8 && walk_done(m.walk) {
-        let dn = host.mobs.mobs.view_of_mut()
-        dn.vy[mi] -= 0.008
-        return
-    }
+    if name == "elder_guardian" { elder_minds(mut host, mut m, mi); return }
     if name == "strider" {
         m.walk.speed_factor = if m.cold { 1.0 - 0.3400000035762787 } else { 1.0 }
     }
@@ -317,18 +313,6 @@ fn species_controls(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: 
             let b = host.mobs.mobs.view_of_mut()
             if s.y + s.eyes > b.y[mi] + m.eyes + m.allowed_height { b.vy[mi] += (0.30000001192092896 - b.vy[mi]) * 0.30000001192092896 }
         }
-    }
-    if name == "ravager" {
-        let target: f64 = if m.target == 0 { 0.3 } else { 0.35 }
-        let tags = mob_tags(host, mi)
-        let changes: Vec<AttributeChange> = []
-        let base: f64 = own_attribute(tags, ATTR_MOVEMENT_SPEED, mut changes) ?? 0.3
-        if base == target { return }
-        let speed: f64 = base + (target - base) * 0.1
-        set_own_base(mut tags, mc_tick.mob_kind_entity_type(kind), ATTR_MOVEMENT_SPEED, speed)
-        host.preserved_entity_nbt.insert(m.id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
-        let v = host.mobs.mobs.view_of_mut()
-        v.own_speed[mi] = speed.to_f32()
     }
 }
 
@@ -434,34 +418,43 @@ priv fn shulker_face_step(pos: mc_world.BlockPos, face: i8) -> mc_world.BlockPos
     }
 }
 
+/// Whether a shulker can sit in the place `pos`, its foot on the block that `face` points to: `here` when that is where it is now,
+/// for a piston that is pushing it does not count.
+///
 /// @derived net/minecraft/world/entity/monster/Shulker.canStayAt
-priv fn shulker_can_stay_at(host: WorldHost, pos: mc_world.BlockPos, face: i8) -> bool {
-    if !mc_world.is_air_state(get_block_or_air(host, pos)) { return false }
-    let nb = shulker_face_step(pos, face)
-    walk_solid(get_block_or_air(host, nb))
+/// @derived net/minecraft/world/entity/monster/Shulker.isPositionBlocked
+priv fn shulker_can_stay_at(host: WorldHost, pos: mc_world.BlockPos, face: i8, here: bool) -> bool {
+    let inside: u32 = get_block_or_air(host, pos)
+    if !mc_world.is_air_state(inside) && !(here && is_block(inside, "moving_piston")) { return false }
+    walk_solid(get_block_or_air(host, shulker_face_step(pos, face)))
 }
 
 /// @derived net/minecraft/world/entity/monster/Shulker.findAttachableSurface
-priv fn shulker_find_attach_face(host: WorldHost, pos: mc_world.BlockPos) -> Option<i8> {
-    for f in 0i8..6i8 {
-        if shulker_can_stay_at(host, pos, f) { return .Some(f) }
-    }
+priv fn shulker_find_attach_face(host: WorldHost, pos: mc_world.BlockPos, here: bool) -> Option<i8> {
+    for f in 0i8..6i8 { if shulker_can_stay_at(host, pos, f, here) { return .Some(f) } }
     .None
 }
 
+/// A shulker whose foot has lost its hold takes another, or, with its wits about it, goes somewhere else.
+///
 /// @derived net/minecraft/world/entity/monster/Shulker.tick
+/// @derived net/minecraft/world/entity/monster/Shulker.findNewAttachment
 /// @derived net/minecraft/world/entity/monster/Shulker.teleportSomewhere
 priv fn shulker_attach_check(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let mv = host.mobs.mobs.view_of()
     let (eid, kind, x, y, z): (i32, u8, f64, f64, f64) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    let silent: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
+    let thinks: bool = mv.alive[mi] == mc_tick.MOB_LIVING && mv.no_ai[mi] & mc_tick.STILL_TOLD == 0u8
     for r in host.mech.riders.view_of() { if r.0 == eid { return } }
     let pos = feet_of(host, mi)
     let face: i8 = (pd_int(mob_tags(host, mi), "AttachFace") ?? 0i64).to_i8()
-    if shulker_can_stay_at(host, pos, face) { return }
-    if shulker_find_attach_face(host, pos) is .Some(nf) {
+    if shulker_can_stay_at(host, pos, face, true) { return }
+    if shulker_find_attach_face(host, pos, true) is .Some(nf) {
         set_mob_tag(mut host, mi, "AttachFace", anvil.NbtTag.Byte { v: nf })
+        retell(mut slots, mut host, mi)
         return
     }
+    if !thinks { return }
     let dice = mob_dice(host, mi)
     for _ in 0i32..5i32 {
         let dx: i32 = java_next_int(mut dice, 17) - 8
@@ -469,23 +462,23 @@ priv fn shulker_attach_check(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
         let dz: i32 = java_next_int(mut dice, 17) - 8
         let p2 = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
         if p2.y <= mc_world.CHUNK_MIN_Y || !mc_world.is_air_state(get_block_or_air(host, p2)) { continue }
-        if shulker_find_attach_face(host, p2) is .Some(nf) {
-            keep_dice(mut host, mi, dice)
-            set_mob_tag(mut host, mi, "AttachFace", anvil.NbtTag.Byte { v: nf })
-            set_mob_tag(mut host, mi, "Peek", anvil.NbtTag.Byte { v: 0i8 })
-            play_named(mut slots, DIM_OVERWORLD, "entity.shulker.teleport", mob_sound_source(kind), x, y, z, 1.0f32, 1.0f32, 0)
-            let smv = host.mobs.mobs.view_of_mut()
-            smv.x[mi] = p2.x.to_f64() + 0.5
-            smv.y[mi] = p2.y.to_f64()
-            smv.z[mi] = p2.z.to_f64() + 0.5
-            smv.on_ground[mi] = 0u8
-            if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid {
-                host.mech.mob_exposure[mi].fallen = 0.0f32
-                host.mech.mob_exposure[mi].last_y = p2.y.to_f64()
-            }
-            if mi < host.mech.minds.len() && host.mech.minds[mi].id == eid { host.mech.minds[mi].target = 0 }
-            return
+        let .Some(nf) = shulker_find_attach_face(host, p2, false) else { continue }
+        keep_dice(mut host, mi, dice)
+        set_mob_tag(mut host, mi, "AttachFace", anvil.NbtTag.Byte { v: nf })
+        set_mob_tag(mut host, mi, "Peek", anvil.NbtTag.Byte { v: 0i8 })
+        if !silent { play_named(mut slots, DIM_OVERWORLD, "entity.shulker.teleport", mob_sound_source(kind), x, y, z, 1.0f32, 1.0f32, 0) }
+        let smv = host.mobs.mobs.view_of_mut()
+        smv.x[mi] = p2.x.to_f64() + 0.5
+        smv.y[mi] = p2.y.to_f64()
+        smv.z[mi] = p2.z.to_f64() + 0.5
+        smv.on_ground[mi] = 0u8
+        if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid {
+            host.mech.mob_exposure[mi].fallen = 0.0f32
+            host.mech.mob_exposure[mi].last_y = p2.y.to_f64()
         }
+        if mi < host.mech.minds.len() && host.mech.minds[mi].id == eid { host.mech.minds[mi].target = 0 }
+        retell(mut slots, mut host, mi)
+        return
     }
     keep_dice(mut host, mi, dice)
 }

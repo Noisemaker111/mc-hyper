@@ -1,0 +1,191 @@
+/// How a cart runs on rails: pulled down a slope, sped up or held by a powered rail, pushed by whoever sits in it, and
+/// kept on the line from one end of a rail to the other.
+///
+/// @derived net/minecraft/world/entity/vehicle/AbstractMinecart
+namespace mc_proto
+
+/// The two ends of a rail from its middle: x, y and z of each.
+/// @derived net/minecraft/world/entity/vehicle/AbstractMinecart.EXITS
+priv fn rail_exits(shape: str) -> ([i32; 3], [i32; 3]) {
+    match shape {
+        "east_west" => ([-1, 0, 0], [1, 0, 0]),
+        "ascending_east" => ([-1, -1, 0], [1, 0, 0]),
+        "ascending_west" => ([-1, 0, 0], [1, -1, 0]),
+        "ascending_north" => ([0, 0, -1], [0, -1, 1]),
+        "ascending_south" => ([0, -1, -1], [0, 0, 1]),
+        "south_east" => ([0, 0, 1], [1, 0, 0]),
+        "south_west" => ([0, 0, 1], [-1, 0, 0]),
+        "north_west" => ([0, 0, -1], [-1, 0, 0]),
+        "north_east" => ([0, 0, -1], [1, 0, 0]),
+        _ => ([0, 0, -1], [0, 0, 1]),
+    }
+}
+
+/// The rail a cart at `(x, y, z)` is on, in its own block or the one under it.
+priv fn rail_under(host: WorldHost, x: f64, y: f64, z: f64) -> Option<(mc_world.BlockPos, u32)> {
+    let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
+    let below = mc_world.BlockPos { x: at.x, y: at.y - 1, z: at.z }
+    let under: u32 = get_block_or_air(host, below)
+    if is_any_rail(under) { return .Some((below, under)) }
+    let here: u32 = get_block_or_air(host, at)
+    if is_any_rail(here) { .Some((at, here)) } else { .None }
+}
+
+/// How far along the line from one end to the other `(x, z)` is.
+priv fn along_rail(at: mc_world.BlockPos, a: [i32; 3], b: [i32; 3], x: f64, z: f64) -> (f64, f64, f64) {
+    let (ax, az) = (at.x.to_f64() + 0.5 + a[0u64].to_f64() * 0.5, at.z.to_f64() + 0.5 + a[2u64].to_f64() * 0.5)
+    let (bx, bz) = (at.x.to_f64() + 0.5 + b[0u64].to_f64() * 0.5, at.z.to_f64() + 0.5 + b[2u64].to_f64() * 0.5)
+    let (dx, dz) = (bx - ax, bz - az)
+    let part: f64 = if dx == 0.0 { z - at.z.to_f64() } else if dz == 0.0 { x - at.x.to_f64() } else { ((x - ax) * dx + (z - az) * dz) * 2.0 }
+    (part, ax + dx * part, az + dz * part)
+}
+
+/// How high the line of the rail is where a cart stands on it.
+/// @derived net/minecraft/world/entity/vehicle/AbstractMinecart.getPos
+priv fn rail_height(host: WorldHost, x: f64, y: f64, z: f64) -> Option<f64> {
+    let .Some((at, state)) = rail_under(host, x, y, z) else { return .None }
+    let (a, b) = rail_exits(shape_prop(state, "shape"))
+    let (part, _, _) = along_rail(at, a, b, x, z)
+    let low: f64 = at.y.to_f64() + 0.0625 + a[1u64].to_f64() * 0.5
+    let climb: f64 = (b[1u64] - a[1u64]).to_f64()
+    .Some(low + climb * part + (if climb < 0.0 { 1.0 } else if climb > 0.0 { 0.5 } else { 0.0 }))
+}
+
+priv fn flat_length(x: f64, z: f64) -> f64 { std.f64.sqrt(x * x + z * z) }
+
+/// What the keys of whoever sits in a cart give it: what is left of their own push after a tick in the seat.
+/// @derived net/minecraft/world/entity/LivingEntity.travel
+priv fn leaning(conn: ConnState) -> (f64, f64) {
+    let (side, ahead): (f64, f64) = ((conn.riding_input.0 * 0.98f32).to_f64(), (conn.riding_input.1 * 0.98f32).to_f64())
+    let long: f64 = side * side + ahead * ahead
+    if long < 0.0000001 { return (0.0, 0.0) }
+    let much: f64 = (if conn.sprinting { 0.025999999f32 } else { 0.02f32 }).to_f64() * (0.91f32).to_f64() / (if long > 1.0 { std.f64.sqrt(long) } else { 1.0 })
+    let turn: f64 = conn.yaw.to_f64() * 0.017453292519943295
+    let (sin, cos) = (std.f64.sin(turn), std.f64.cos(turn))
+    ((side * cos - ahead * sin) * much, (ahead * cos + side * sin) * much)
+}
+
+/// One tick of a cart that stands on a rail; false when it stands on none.
+///
+/// @derived net/minecraft/world/entity/vehicle/AbstractMinecart.moveAlongTrack
+/// @derived net/minecraft/world/entity/vehicle/AbstractMinecart.applyNaturalSlowdown
+fn run_on_rails(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, wet: bool) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let (vx, vy, vz): (f64, f64, f64) = (mv.vx[mi], mv.vy[mi] - (if wet { 0.005 } else { 0.04 }), mv.vz[mi])
+    let (id, kind) = (mv.id[mi], mv.kind[mi])
+    let .Some((at, state)) = rail_under(host, x, y, z) else { return false }
+    let shape: str = shape_prop(state, "shape")
+    let powered_rail: bool = is_block(state, "powered_rail")
+    let driven: bool = powered_rail && shape_prop(state, "powered") == "true"
+    let held: bool = powered_rail && !driven
+    let was_high: Option<f64> = rail_height(host, x, y, z)
+    let height: f64 = at.y.to_f64()
+    let pull: f64 = if wet { 0.0078125 * 0.2 } else { 0.0078125 }
+    match shape {
+        "ascending_east" => { vx -= pull; height += 1.0 },
+        "ascending_west" => { vx += pull; height += 1.0 },
+        "ascending_north" => { vz += pull; height += 1.0 },
+        "ascending_south" => { vz -= pull; height += 1.0 },
+        _ => {},
+    }
+    let (a, b) = rail_exits(shape)
+    let (dx, dz): (f64, f64) = ((b[0u64] - a[0u64]).to_f64(), (b[2u64] - a[2u64]).to_f64())
+    let long: f64 = flat_length(dx, dz)
+    if vx * dx + vz * dz < 0.0 { dx = -dx; dz = -dz }
+    let speed: f64 = std.f64.min(2.0, flat_length(vx, vz))
+    vx = speed * dx / long
+    vz = speed * dz / long
+    let riders = passengers(slots, host, id)
+    if !riders.is_empty() {
+        for i in 0u64..slots.len() {
+            if !slots[i].active || slots[i].conn.entity_id != riders[0u64] || slots[i].conn.seated_on != id { continue }
+            let (px, pz) = leaning(slots[i].conn)
+            if px * px + pz * pz > 0.0001 && vx * vx + vz * vz < 0.01 { vx += px * 0.1; vz += pz * 0.1; held = false }
+        }
+    }
+    if held {
+        if flat_length(vx, vz) < 0.03 { vx = 0.0; vy = 0.0; vz = 0.0 } else { vx *= 0.5; vy = 0.0; vz *= 0.5 }
+    }
+    let (_, on_x, on_z) = along_rail(at, a, b, x, z)
+    let (nx, ny, nz): (f64, f64, f64) = (on_x, height, on_z)
+    let most: f64 = if wet { 0.2 } else { 0.4 }
+    let laden: f64 = if riders.is_empty() { 1.0 } else { 0.75 }
+    let asked: [f64; 3] = [std.num.clamp(laden * vx, -most, most), 0.0, std.num.clamp(laden * vz, -most, most)]
+    let grounded: bool = mv.on_ground[mi] != 0u8
+    let got: [f64; 3] = moved_among(host, DIM_OVERWORLD, box_at(nx, ny, nz, mob_width(kind) / 2.0, mob_height(kind)), asked, grounded)
+    if got[0u64] * got[0u64] + got[1u64] * got[1u64] + got[2u64] * got[2u64] > 0.0000001 { nx += got[0u64]; ny += got[1u64]; nz += got[2u64] }
+    if std.f64.abs(got[0u64] - asked[0u64]) > 0.00001 { vx = 0.0 }
+    if std.f64.abs(got[2u64] - asked[2u64]) > 0.00001 { vz = 0.0 }
+    let (off_x, off_z): (i32, i32) = (floor_f64_i32(nx) - at.x, floor_f64_i32(nz) - at.z)
+    if a[1u64] != 0 && off_x == a[0u64] && off_z == a[2u64] { ny += a[1u64].to_f64() }
+    else if b[1u64] != 0 && off_x == b[0u64] && off_z == b[2u64] { ny += b[1u64].to_f64() }
+    let keeps: f64 = (if riders.is_empty() { 0.96 } else { 0.997 }) * (if wet { (0.95f32).to_f64() } else { 1.0 })
+    vx *= keeps
+    vy = 0.0
+    vz *= keeps
+    if was_high is .Some(before) && rail_height(host, nx, ny, nz) is .Some(after) {
+        let fell: f64 = (before - after) * 0.05
+        let fast: f64 = flat_length(vx, vz)
+        if fast > 0.0 { vx *= (fast + fell) / fast; vz *= (fast + fell) / fast }
+        ny = after
+    }
+    if off_x != 0 || off_z != 0 {
+        let fast: f64 = flat_length(vx, vz)
+        vx = fast * off_x.to_f64()
+        vz = fast * off_z.to_f64()
+    }
+    if driven {
+        let fast: f64 = flat_length(vx, vz)
+        if fast > 0.01 {
+            vx += vx / fast * 0.06
+            vz += vz / fast * 0.06
+        } else if shape == "east_west" {
+            if conducts(host, get_block_or_air(host, step(at, WEST))) { vx = 0.02 } else if conducts(host, get_block_or_air(host, step(at, EAST))) { vx = -0.02 }
+        } else if shape == "north_south" {
+            if conducts(host, get_block_or_air(host, step(at, NORTH))) { vz = 0.02 } else if conducts(host, get_block_or_air(host, step(at, SOUTH))) { vz = -0.02 }
+        }
+    }
+    let set = host.mobs.mobs.view_of_mut()
+    set.x[mi] = nx
+    set.y[mi] = ny
+    set.z[mi] = nz
+    set.vx[mi] = vx
+    set.vy[mi] = vy
+    set.vz[mi] = vz
+    set.on_ground[mi] = 0u8
+    host.mech.mob_exposure[mi].fallen = 0.0f32
+    face_along(mut host, mi, x, z)
+    true
+}
+
+/// A cart points the way it went since it was at `(x, z)`, and never turns right round: then it runs backwards.
+/// @derived net/minecraft/world/entity/vehicle/AbstractMinecart.tick
+fn face_along(mut host: WorldHost, mi: u64, x: f64, z: f64) {
+    let set = host.mobs.mobs.view_of_mut()
+    let (dx, dz): (f64, f64) = (x - set.x[mi], z - set.z[mi])
+    let id: i32 = set.id[mi]
+    let was: f32 = set.yaw[mi]
+    let yaw: f32 = was
+    let flipped: bool = host.mech.carts_backwards.contains(id)
+    if dx * dx + dz * dz > 0.001 {
+        yaw = (std.f64.atan2(dz, dx) * 180.0 / 3.141592653589793).to_f32()
+        if flipped { yaw += 180.0f32 }
+    }
+    let turned: f32 = wrap_degrees(yaw - was)
+    if turned < -170.0f32 || turned >= 170.0f32 {
+        yaw += 180.0f32
+        if flipped { let _ = host.mech.carts_backwards.remove(id) } else { let _ = host.mech.carts_backwards.insert(id) }
+    }
+    set.pitch[mi] = 0.0f32
+    set.yaw[mi] = wrap_degrees(yaw)
+}
+
+/// Stands a cart from a player's hand on the rail at `at`.
+/// @derived net/minecraft/world/item/MinecartItem.useOn
+fn put_cart(mut host: WorldHost, at: mc_world.BlockPos, rail: u32) {
+    let .Some(kind) = mc_tick.parse_mob_kind("minecart") else { return }
+    let up: f64 = if shape_prop(rail, "shape").starts_with("ascending") { 0.5 } else { 0.0 }
+    let _ = host.put_mob(kind, at.x.to_f64() + 0.5, at.y.to_f64() + 0.0625 + up, at.z.to_f64() + 0.5, 1)
+    host.entities_dirty = true
+}

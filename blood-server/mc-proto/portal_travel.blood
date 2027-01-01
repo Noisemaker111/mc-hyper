@@ -120,18 +120,27 @@ priv fn step_portal_cooldowns(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             slots[si].conn.portal_wait_ticks = if time > 4u16 { time - 4u16 } else { 0u16 }
             continue
         }
-        if slots[si].conn.is_dead || slots[si].conn.dimension != entry.dim || slots[si].conn.seated_on != 0 || slots[si].conn.rides { continue }
+        if slots[si].conn.is_dead || slots[si].conn.journeys.won || slots[si].conn.dimension != entry.dim || slots[si].conn.seated_on != 0 || slots[si].conn.rides { continue }
         if !touches_gateway(player_box(slots[si].conn), entry.pos, entry.state) || get_block_dim_or(host, entry.dim, entry.pos, mc_world.AIR_STATE) != entry.state { continue }
         if mc_world.is_nether_portal_state(entry.state) && slots[si].conn.portal_wait_ticks < portal_delay(host.rules, slots[si].conn) {
             slots[si].conn.portal_wait_ticks += 1u16
             continue
         }
         slots[si].conn.portal_wait_ticks = 0u16
+        // @derived net/minecraft/server/level/ServerPlayer.showEndCredits
+        if entry.dim == DIM_END && mc_world.is_end_portal_state(entry.state) && !slots[si].conn.journeys.seen_credits {
+            slots[si].conn.journeys.seen_credits = true
+            slots[si].conn.journeys.won = true
+            send_packet(mut slots[si].conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_WIN_GAME, 0.0f32).view_of())
+            continue
+        }
         let .Some((dim, x, y, z)) = portal_target(mut host, entry, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z) else { continue }
         if dim == entry.dim {
             teleport_player_slot(mut slots, si, x, y, z, mut host)
             slots[si].conn.portal_cooldown_ticks = PORTAL_COOLDOWN_AFTER_SWITCH
         } else {
+            // Everybody steps out onto the platform looking west.
+            if dim == DIM_END { slots[si].conn.yaw = 90.0f32 }
             transition_player_dimension(mut slots, si, dim, x, y, z, mut host)
         }
     }

@@ -1,19 +1,27 @@
 /// The speed the server keeps for a player. Clients move themselves; the server lets the same speed
 /// fall, slide and fade beside them, and tells it only when something hurt or shoved them.
-/// Not built: the pull of flowing water.
+/// Not built: the pull of flowing water, Depth Strider, Dolphin's Grace and the lift of one who swims.
 namespace mc_proto
 
 /// @derived net/minecraft/world/entity/player/Player.DEFAULT_BASE_GRAVITY
 priv const PLAYER_GRAVITY: f64 = 0.08
 
-/// Knocks a player away: `dx`, `dz` point from whoever struck to the player.
+/// How little of a knock a player takes, by what they wear.
 ///
-/// @derived net/minecraft/world/entity/LivingEntity.knockback
-pub fn shove(mut conn: ConnState, strength: f64, dx: f64, dz: f64) {
+/// @derived net/minecraft/world/entity/LivingEntity.getAttributeValue
+fn steadiness(conn: ConnState) -> f64 {
     let steady: f64 = 0.0
     for piece in conn.armor.view_of() {
         if !piece.is_empty() && item_name_1211(piece.item_id).starts_with("netherite_") { steady += 0.1 }
     }
+    steady
+}
+
+/// Knocks a player away: `dx`, `dz` point from whoever struck to the player.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.knockback
+pub fn shove(mut conn: ConnState, strength: f64, dx: f64, dz: f64) {
+    let steady: f64 = steadiness(conn)
     let hard: f64 = strength * (1.0 - steady)
     let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
     if hard <= 0.0 || flat < 0.0001 { return }
@@ -116,15 +124,37 @@ pub fn step_player_speeds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
         if slots[si].conn.camera_eid != 0 && follow_camera(mut slots, si, host) { continue }
         if slots[si].conn.seated_on != 0 { follow_mount(mut slots, si, host); continue }
-        let went: [f64; 3] = travel(mut slots[si].conn, host)
+        // One asleep or dead pushes no way; the keys of a seat they left fade as they do on the ground.
+        // @derived net/minecraft/world/entity/LivingEntity.aiStep
+        let (side, ahead, leaps, slips) = slots[si].conn.riding_input
+        if slots[si].conn.sleeping || slots[si].conn.is_dead { side = 0.0f32; ahead = 0.0f32 }
+        side *= 0.98f32
+        ahead *= 0.98f32
+        slots[si].conn.riding_input = (side, ahead, leaps, slips)
+        let went: [f64; 3] = travel(mut slots[si].conn, host, [side.to_f64(), 0.0, ahead.to_f64()])
+        cools_off(mut slots[si].conn, host)
         player_shoves(mut slots, mut host, si, went)
     }
 }
 
-/// Changes the player's speed and says how far it took them.
+/// What a push `way`, at most one long and `grip` strong, adds to the speed of who looks along `yaw`.
+///
+/// @derived net/minecraft/world/entity/Entity.getInputVector
+priv fn pushed_along(way: [f64; 3], grip: f32, yaw: f32) -> [f64; 3] {
+    let long: f64 = way[0u64] * way[0u64] + way[1u64] * way[1u64] + way[2u64] * way[2u64]
+    if long < 1.0e-7 { return [0.0; 3] }
+    let part: f64 = (if long > 1.0 { 1.0 / std.f64.sqrt(long) } else { 1.0 }) * grip.to_f64()
+    let (x, z): (f64, f64) = (way[0u64] * part, way[2u64] * part)
+    let (s, c): (f64, f64) = (game_sin(yaw * 0.017453292f32).to_f64(), game_cos(yaw * 0.017453292f32).to_f64())
+    [x * c - z * s, way[1u64] * part, z * c + x * s]
+}
+
+/// Changes the player's speed and says how far it took them. `want` is the way their keys push.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.travel
-priv fn travel(mut conn: ConnState, host: WorldHost) -> [f64; 3] {
+/// @derived net/minecraft/world/entity/player/Player.travel
+/// @derived net/minecraft/world/entity/player/Player.getFlyingSpeed
+pub fn travel(mut conn: ConnState, host: WorldHost, want: [f64; 3]) -> [f64; 3] {
     let went: [f64; 3] = conn.speed
     let v: [f64; 3] = conn.speed
     for axis in 0u64..3u64 { if std.f64.abs(v[axis]) < 0.003 { v[axis] = 0.0 } }
@@ -132,19 +162,27 @@ priv fn travel(mut conn: ConnState, host: WorldHost) -> [f64; 3] {
     let inside: u32 = peek(host, conn.dimension, feet)
     let under: u32 = peek(host, conn.dimension, falling_place(conn.x, conn.y - 0.500001, conn.z))
     let flies: bool = conn.flying || conn.game_mode == 3
-    let depth: f64 = if fluid_of(inside).kind == 0u8 || flies { 0.0 } else { fluid_top(host, conn.dimension, feet, inside) - (conn.y - feet.y.to_f64()) }
-    let wet: bool = depth > 0.0 && fluid_of(inside).kind == FLUID_WATER
-    let burns: bool = depth > 0.0 && !wet
+    let wet: bool = !flies && conn.water_deep > 0.0
+    let burns: bool = !flies && !wet && conn.lava_deep > 0.0
+    let depth: f64 = if wet { conn.water_deep } else if burns { conn.lava_deep } else { 0.0 }
     let floats: bool = effect_level(conn, EFFECT_SLOW_FALLING) > 0
     let gravity: f64 = if v[1u64] <= 0.0 && floats { 0.01 } else { PLAYER_GRAVITY }
     let before: f64 = v[1u64]
     if conn.gliding && !wet && !burns { v = glide(conn, v, gravity) }
+    let grounded: bool = conn.on_ground
+    if !conn.gliding || wet || burns {
+        let slick: f32 = ground_friction(host, under).to_f32()
+        let grip: f32 = if wet || burns { 0.02f32 } else if grounded {
+            player_value(conn, ATTR_MOVEMENT_SPEED, 0.1).to_f32() * (0.21600002f32 / (slick * slick * slick))
+        } else if flies { conn.fly_speed * (if conn.sprinting { 2.0f32 } else { 1.0f32 }) } else if conn.sprinting { 0.025999999f32 } else { 0.02f32 }
+        let more: [f64; 3] = pushed_along(want, grip, conn.yaw)
+        for axis in 0u64..3u64 { v[axis] += more[axis] }
+    }
     let climbs: bool = state_around(host.books.pack.facts, inside) & FACT_CLIMBABLE != 0u16 && !flies
     if climbs && !wet && !burns {
         v = on_ladder(v, conn.sneaking)
     }
     let slides: f64 = if conn.on_ground { ground_friction(host, under) * 0.91 } else { 0.91 }
-    let grounded: bool = conn.on_ground
     // The move itself, and what the blocks leave of the speed.
     if conn.game_mode != 3 {
         let way: [f64; 3] = v

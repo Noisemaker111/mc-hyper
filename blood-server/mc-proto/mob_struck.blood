@@ -48,11 +48,15 @@ pub fn own_way(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: 
                     && hit.dmg < prev
                     && (mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || mob_in_water(host, mi))
                     && (hit.cause_eid != 0 || hit.direct_eid != 0)
-                if play_dead && !memories(host, mi).contains("minecraft:play_dead_ticks") {
+                if play_dead && !plays_dead(host, mi) {
+                    // One that has begun to think remembers it there as well.
+                    if mi < host.mech.minds.len() && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] { brain_remember_int(mut host, mi, "play_dead_ticks", 200i64) }
                     brain_remember(mut host, mi, "minecraft:play_dead_ticks", anvil.NbtTag.Int { v: 200 }, 0i64)
                 }
             }
         },
+        // @derived net/minecraft/world/entity/monster/Guardian.hurt
+        "guardian" | "elder_guardian" => guardian_pricks(mut slots, mut host, mi, hit),
         "armor_stand" => return .Over { struck: strike_stand(mut slots, mut host, mi, hit, killer) },
         "ender_dragon" => {
             // Whatever hits the body: only its head takes the whole of it.
@@ -81,6 +85,27 @@ pub fn own_way(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: 
     .Goes { damage: hit.dmg }
 }
 
+/// A guardian at rest has its thorns out, and any blow sets it off somewhere else.
+///
+/// @derived net/minecraft/world/entity/monster/Guardian.hurt
+/// @derived net/minecraft/world/damagesource/DamageSources.thorns
+priv fn guardian_pricks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit) {
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    let known: bool = mi < host.mech.minds.len() && host.mech.minds[mi].id == eid
+    let moves: bool = known && host.mech.minds[mi].guardian_moving
+    if known { for at in 0u64..host.mech.minds[mi].goals.len() { if host.mech.minds[mi].goals[at].sort == STROLL { host.mech.minds[mi].goals[at].forced = true } } }
+    if moves || hit.direct_eid == 0 || hit.source == DAMAGE_TYPE_THORNS || mc_world.harm_is(hit.source, mc_world.HARM_AVOIDS_GUARDIAN_THORNS_1211) { return }
+    if slot_of(slots, hit.direct_eid) is .Some(si) {
+        let _ = apply_damage_to_player(mut slots, si, scaled_damage(host.rules.difficulty, 2.0f32), DAMAGE_TYPE_THORNS, eid, "was killed trying to hurt")
+        return
+    }
+    let .Some(by) = host.mobs.find_index_by_id(hit.direct_eid) else { return }
+    let mv = host.mobs.mobs.view_of()
+    if mv.no_ai[by] & mc_tick.STILL_LIFELESS != 0u8 { return }
+    let (kx, kz): (f64, f64) = knock_from(mut host.chance, mv.x[mi] - mv.x[by], mv.z[mi] - mv.z[by])
+    let _ = strike_mob(mut slots, mut host, by, MobHit { target_eid: hit.direct_eid, dmg: 2.0f32, kb_x: kx, kb_y: HIT_LIFT, kb_z: kz, source: DAMAGE_TYPE_THORNS, cause_eid: eid, direct_eid: eid }, .None, true)
+}
+
 /// What the kind of the mob in slot `mi` does once it has been hurt, that had `before` health.
 ///
 /// @derived net/minecraft/world/entity/animal/IronGolem.hurt
@@ -96,7 +121,18 @@ pub fn after_blow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, nam
                 play_named(mut slots, DIM_OVERWORLD, "entity.iron_golem.damage", mob_sound_source(kind), x, y, z, 1.0f32, 1.0f32, 0)
             }
         },
-        "squid" | "glow_squid" => if host.mobs.mobs.view_of().hurt_by[mi] != 0 { spray_ink(mut slots, mut host, mi, name) },
+        "squid" | "glow_squid" => {
+            // One hurt by no one knows nothing to hide from.
+            if host.mobs.mobs.view_of().hurt_by[mi] == 0 { return }
+            spray_ink(mut slots, mut host, mi, name)
+            // @derived net/minecraft/world/entity/GlowSquid.hurt
+            if name == "glow_squid" {
+                let (eid, kind): (i32, u8) = { let mv = host.mobs.mobs.view_of(); (mv.id[mi], mv.kind[mi]) }
+                set_mob_tag(mut host, mi, "DarkTicksRemaining", anvil.NbtTag.Int { v: 100 })
+                host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
+                tell_number(mut slots, host, mi, 16u8, 100)
+            }
+        },
         "enderman" => if hit.cause_eid == 0 {
             let dice = mob_dice(host, mi)
             let jumps: bool = java_next_int(mut dice, 10) != 0
@@ -141,24 +177,32 @@ priv fn golem_cracks(share: f32) -> i32 {
 priv fn spray_ink(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: str) {
     mob_says(mut slots, mut host, mi, "entity.$name.squirt")
     let mv = host.mobs.mobs.view_of()
-    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi] - 1.0, mv.z[mi])
-    let turn: f64 = 0.0 - mv.yaw[mi].to_f64() * std.f64.PI / 180.0
+    let sea: Sea = sea_of(host, mi)
+    let from: [f64; 3] = ink_turned(sea, [0.0, -1.0, 0.0])
+    let (x, y, z): (f64, f64, f64) = (from[0u64] + mv.x[mi], from[1u64] + mv.y[mi], from[2u64] + mv.z[mi])
     let dice = mob_dice(host, mi)
     for _ in 0i32..30i32 {
         let across: f64 = next_float(mut dice).to_f64() * 0.6 - 0.3
         let along: f64 = next_float(mut dice).to_f64() * 0.6 - 0.3
         let fast: f64 = 0.3 + (next_float(mut dice) * 2.0f32).to_f64()
-        let vx: f64 = across * std.f64.cos(turn) + along * std.f64.sin(turn)
-        let vz: f64 = along * std.f64.cos(turn) - across * std.f64.sin(turn)
-        send_drift(mut slots, DIM_OVERWORLD, if name == "squid" { PARTICLE_SQUID_INK } else { PARTICLE_GLOW_SQUID_INK }, [x, y + 0.5, z], [vx * fast, 0.0 - fast, vz * fast], 0.1f32)
+        let way: [f64; 3] = ink_turned(sea, [across, -1.0, along])
+        send_drift(mut slots, DIM_OVERWORLD, if name == "squid" { PARTICLE_SQUID_INK } else { PARTICLE_GLOW_SQUID_INK }, [x, y + 0.5, z], [way[0u64] * fast, way[1u64] * fast, way[2u64] * fast], 0.1f32)
     }
     keep_dice(mut host, mi, dice)
-    if name == "glow_squid" {
-        let eid = host.mobs.mobs.view_of().id[mi]
-        let kind = host.mobs.mobs.view_of().kind[mi]
-        set_mob_tag(mut host, mi, "DarkTicksRemaining", anvil.NbtTag.Int { v: 100 })
-        host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
-    }
+}
+
+/// A way out of a squid's mouth, as the squid lay the tick before.
+///
+/// @derived net/minecraft/world/entity/animal/Squid.rotateVector
+/// @derived net/minecraft/world/phys/Vec3.xRot
+/// @derived net/minecraft/world/phys/Vec3.yRot
+priv fn ink_turned(sea: Sea, way: [f64; 3]) -> [f64; 3] {
+    let tilt: f32 = sea.lean_was * 0.017453292f32
+    let (c, s): (f64, f64) = (game_cos(tilt).to_f64(), game_sin(tilt).to_f64())
+    let (up, along): (f64, f64) = (way[1u64] * c + way[2u64] * s, way[2u64] * c - way[1u64] * s)
+    let turn: f32 = (0.0f32 - sea.body_was) * 0.017453292f32
+    let (c2, s2): (f64, f64) = (game_cos(turn).to_f64(), game_sin(turn).to_f64())
+    [way[0u64] * c2 + along * s2, up, along * c2 - way[0u64] * s2]
 }
 
 /// One particle that flies the way it is told.
@@ -177,20 +221,30 @@ priv fn send_drift(mut slots: Vec<SessionSlot>, dim: u8, kind: i32, at: [f64; 3]
     }
 }
 
-/// An enderman tries for a spot up to 32 blocks off: onto the first ground below it, if there is room and it is dry. Whether it went.
+/// An enderman tries for a spot up to 32 blocks off. Whether it went.
 ///
 /// @derived net/minecraft/world/entity/monster/EnderMan.teleport
-/// @derived net/minecraft/world/entity/LivingEntity.randomTeleport
 pub fn enderman_jumps(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) -> bool {
     let mv = host.mobs.mobs.view_of()
     if mv.alive[mi] != mc_tick.MOB_LIVING { return false }
-    let (eid, kind, was_x, was_y, was_z): (i32, u8, f64, f64, f64) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
-    let silent: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
     let dice = mob_dice(host, mi)
-    let x: f64 = was_x + (next_double(mut dice) - 0.5) * 64.0
-    let y: f64 = was_y + (java_next_int(mut dice, 64) - 32).to_f64()
-    let z: f64 = was_z + (next_double(mut dice) - 0.5) * 64.0
+    let x: f64 = mv.x[mi] + (next_double(mut dice) - 0.5) * 64.0
+    let y: f64 = mv.y[mi] + (java_next_int(mut dice, 64) - 32).to_f64()
+    let z: f64 = mv.z[mi] + (next_double(mut dice) - 0.5) * 64.0
     keep_dice(mut host, mi, dice)
+    enderman_goes(mut slots, mut host, mi, x, y, z)
+}
+
+/// An enderman puts itself on the first ground under there, if there is room and it is dry. Whether it went. It is heard twice where
+/// it comes out: the game plays the first sound at where it was a tick ago, which the jump itself has just set to where it is.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.teleport
+/// @derived net/minecraft/world/entity/LivingEntity.randomTeleport
+/// @derived net/minecraft/world/entity/Entity.teleportTo
+pub fn enderman_goes(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, x: f64, y: f64, z: f64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, kind, was_y): (i32, u8, f64) = (mv.id[mi], mv.kind[mi], mv.y[mi])
+    let silent: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
     let (bx, bz): (i32, i32) = (floor_f64_i32(x), floor_f64_i32(z))
     if host.chunk_index.lookup(mc_world.ChunkPos { x: mc_world.floor_div_16(bx), z: mc_world.floor_div_16(bz) }).is_none() { return false }
     let under: i32 = floor_f64_i32(y)
@@ -203,10 +257,12 @@ pub fn enderman_jumps(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
         to -= 1.0
         at -= 1
     }
-    if at <= WORLD_FLOOR { return false }
     let half: f64 = mob_width(kind) / 2.0
     let body = Box { lo: [x - half, to, z - half], hi: [x + half, to + mob_height(kind), z + half] }
-    if !solids_in(host, DIM_OVERWORLD, body).is_empty() || is_wet_box(host, body) { return false }
+    let goes: bool = at > WORLD_FLOOR && solids_in(host, DIM_OVERWORLD, body).is_empty() && !is_wet_box(host, body)
+    // One that finds no room is put back where it was, which is a jump too.
+    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid { host.mech.mob_exposure[mi].last_y = if goes { to } else { was_y } }
+    if !goes { return false }
     let mv_to = host.mobs.mobs.view_of_mut()
     mv_to.x[mi] = x
     mv_to.y[mi] = to
@@ -216,22 +272,41 @@ pub fn enderman_jumps(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
     mv_to.last_sent_z[mi] = z
     mv_to.moved[mi] = 0u8
     let (yaw, pitch): (f32, f32) = (mv_to.yaw[mi], mv_to.pitch[mi])
-    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid {
-        host.mech.mob_exposure[mi].last_y = to
-        host.mech.mob_exposure[mi].fallen = 0.0f32
-    }
     let ev = host.mobs.entities.view_of_mut()
     ev.x[mi] = x
     ev.y[mi] = to
     ev.z[mi] = z
+    if mi < host.mech.minds.len() && host.mech.minds[mi].id == eid { walk_stop(mut host.mech.minds[mi].walk) }
     broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, encode_entity_event(eid, EVENT_TELEPORTS).view_of())
     broadcast_to_all_play(mut slots, S2C_TELEPORT_ENTITY, encode_teleport_entity(eid, x, to, z, yaw, pitch, true).view_of())
-    let lived_now: u32 = host.mobs.mobs.view_of().lived[mi]
-    if !silent {
-        let (ox, oy, oz): (f64, f64, f64) = if lived_now <= 1u32 { (0.0, 0.0, 0.0) } else { (was_x, was_y, was_z) }
-        for (sx, sy, sz) in [(ox, oy, oz), (x, to, z)] { play_named(mut slots, DIM_OVERWORLD, "entity.enderman.teleport", mob_sound_source(kind), sx, sy, sz, 1.0f32, 1.0f32, 0) }
-    }
+    if !silent { for _ in 0i32..2i32 { play_named(mut slots, DIM_OVERWORLD, "entity.enderman.teleport", mob_sound_source(kind), x, to, z, 1.0f32, 1.0f32, 0) } }
     true
+}
+
+/// By day one that has been after nobody for thirty seconds loses heart under the open sky, and is somewhere else.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.customServerAiStep
+/// @derived net/minecraft/world/entity/monster/EnderMan.setTarget
+priv fn enderman_by_day(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let target: i32 = mob_target(host, mi)
+    let lived: u32 = host.mobs.mobs.view_of().lived[mi]
+    if target != host.mech.minds[mi].ender_prey {
+        host.mech.minds[mi].ender_prey = target
+        host.mech.minds[mi].ender_since = if target == 0 { 0u32 } else { lived }
+    }
+    let dark: i32 = sky_dimmed(host)
+    if dark >= 4 || lived < host.mech.minds[mi].ender_since + 600u32 { return }
+    let feet = feet_of(host, mi)
+    if feet.y < host.surface_y_at(feet.x, feet.z) { return }
+    let light: f32 = (15 - dark).to_f32() / 15.0f32
+    let bright: f32 = light / (4.0f32 - 3.0f32 * light)
+    if bright <= 0.5f32 { return }
+    let dice = mob_dice(host, mi)
+    let roll: f32 = next_float(mut dice)
+    keep_dice(mut host, mi, dice)
+    if roll * 30.0f32 >= (bright - 0.4f32) * 2.0f32 { return }
+    set_mob_target(mut host, mi, 0)
+    let _ = enderman_jumps(mut slots, mut host, mi)
 }
 
 /// @derived net/minecraft/world/entity/LivingEntity.randomTeleport

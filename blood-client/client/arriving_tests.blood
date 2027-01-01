@@ -1,0 +1,67 @@
+/// What the server tells of a stack, of a new body and of a new world, and what is said back.
+namespace voxel_client
+
+/// The entity `id`'s data: a stack of one rocket at 8, then whom it is attached to at 9.
+priv fn rocket_data(id: i32, to: i32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    mc_write_varint(mut b, id)
+    b.push_byte(8u8)
+    mc_write_varint(mut b, 7)
+    mc_write_varint(mut b, 1)
+    mc_write_varint(mut b, ITEM_ID_FIREWORK_ROCKET)
+    mc_write_varint(mut b, 0)
+    mc_write_varint(mut b, 0)
+    b.push_byte(9u8)
+    mc_write_varint(mut b, 20)
+    mc_write_varint(mut b, to + 1)
+    b.push_byte(255u8)
+    b
+}
+
+test "what a rocket is attached to is read past the stack it shows" {
+    provide { std.sys.Host } {
+        let conn = McClientConn.offline()
+        let world = VoxelWorld.new()
+        conn.entity_id = 7
+        world.upsert_entity(RemoteEntity { entity_id: 31, entity_type: ENTITY_TYPE_FIREWORK_ROCKET, x: 0.0, y: 64.0, z: 0.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+        conn.apply_play_packet(mut world, S2C_SET_ENTITY_DATA, rocket_data(31, 7).view_of())
+        assert world.entities.lookup(31) is .Some(e) && e.attached
+        assert world.own_rockets.contains(31)
+        conn.close()
+    }
+}
+
+test "a world come into is waited for until its chunks are on their way and the one stood in is there" {
+    provide { std.sys.Host } {
+        let conn = McClientConn.offline()
+        let world = VoxelWorld.new()
+        let at: [f64; 3] = [20.5, 70.0, -3.5]
+        conn.arriving = Arrival.Server
+        assert !conn.has_arrived(world, at)
+        // `LEVEL_CHUNKS_LOAD_START`.
+        let start: Vec<u8> = [13u8, 0u8, 0u8, 0u8, 0u8]
+        conn.apply_play_packet(mut world, S2C_GAME_EVENT, start.view_of())
+        assert conn.arriving == Arrival.Chunk
+        assert !conn.has_arrived(world, at)
+        world.loaded_chunks.insert(ChunkColKey { cx: 1, cz: -1 })
+        assert conn.has_arrived(world, at)
+        assert conn.has_arrived(world, [500.5, 400.0, 0.5])
+        conn.close()
+    }
+}
+
+test "a slot picked and put back before the tick is never said" {
+    provide { std.sys.Host } {
+        let conn = McClientConn.offline()
+        conn.phase = ClientPhase.Play
+        conn.picked = 4u32
+        conn.picked = 0u32
+        conn.ensure_carried()
+        assert conn.packets_out == 0u64
+        conn.picked = 3u32
+        conn.ensure_carried()
+        conn.ensure_carried()
+        assert conn.packets_out == 1u64 && conn.carried == 3u32
+        conn.close()
+    }
+}

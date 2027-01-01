@@ -242,7 +242,7 @@ priv fn return_trident(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: 
     a.vx *= 0.99
     a.vy *= 0.99
     a.vz *= 0.99
-    take_arrow(mut slots, mut host, a)
+    false
 }
 
 /// Using a crossbow looses what it holds at once, or else starts winding it; true when one is in
@@ -380,10 +380,10 @@ priv fn send_in_dim(mut slots: Vec<SessionSlot>, dim: u8, packet_id: i32, payloa
 priv fn arrow_data(a: ArrowEntity) -> Option<Vec<u8>> {
     let loyalty: i32 = if a.trident { enchant_level(a.held, enchantment_name_to_id("loyalty") ?? -1i32) } else { 0 }
     let glints: bool = a.trident && a.held.enchants != (ItemData {}).enchants
-    if !a.crit && loyalty == 0 && !glints && a.burning <= 0 && a.pierces <= 0 { return .None }
+    if !a.crit && loyalty == 0 && !glints && !a.flames && a.pierces <= 0 { return .None }
     let out = std.bytes.Bytes.with_capacity(20u64)
     write_varint(mut out, a.entity_id)
-    if a.burning > 0 {
+    if a.flames {
         out.push_byte(0u8)
         write_varint(mut out, 0)
         out.push_byte(1u8)
@@ -774,20 +774,20 @@ priv fn arrow_hits_body(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a:
     let ti: u64 = struck_player ?? 0u64
     if shield_stops(mut slots, ti, at.x - a.vx, at.z - a.vz, points, false, source, a.owner, host.books) { return .ThrownBack }
     let death: str = if slot_of(slots, a.owner) is .Some(oi) { "was shot by ${slots[oi].conn.username}" } else { "was shot" }
-    let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
+    let unhurt: bool = !sore(slots[ti].conn)
     let had: f32 = slots[ti].conn.health + slots[ti].conn.absorption
     let lit: i32 = slots[ti].conn.fire_ticks
     if a.burning > 0 { set_burning(mut slots, mut host, target, 100) }
     slots[ti].conn.pierced = armor_pierced(slots, mut host, shot_weapon(a), b)
     strike_and_shove(mut slots, ti, points, source, a.owner, death, a.vx, a.vz)
     slots[ti].conn.pierced = UNPIERCED
-    let hurt: bool = slots[ti].conn.damage_heard || slots[ti].conn.is_dead || slots[ti].conn.health + slots[ti].conn.absorption < had || unhurt && slots[ti].conn.hurt_cooldown > 0u8
+    let hurt: bool = slots[ti].conn.damage_heard || slots[ti].conn.is_dead || slots[ti].conn.health + slots[ti].conn.absorption < had || unhurt && sore(slots[ti].conn)
     if hurt { shot_follows(mut slots, mut host, a, b) } else {
         if a.burning > 0 { slots[ti].conn.fire_ticks = lit }
         if !a.trident { return .ThrownBack }
     }
     arrow_knocks(mut slots, mut host, from, true)
-    if !a.trident && a.pierces <= 0 && unhurt && slots[ti].conn.hurt_cooldown > 0u8 {
+    if !a.trident && a.pierces <= 0 && unhurt && sore(slots[ti].conn) {
         slots[ti].conn.arrows += 1
         if slots[ti].conn.arrow_ticks <= 0 { slots[ti].conn.arrow_ticks = arrow_falls_after(slots[ti].conn.arrows) }
     }
@@ -925,6 +925,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     if a.guidance is .Hook { line } {
         let before = line
         if a.age_ticks < 1200u16 { a.age_ticks += 1u16 }
+        shot_base_tick(mut slots, host, mut a)
         if step_hook(mut slots, mut host, mut a, mut line) { return true }
         if before.hooked != line.hooked || (before.bite > 0) != (line.bite > 0) {
             send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_DATA, hook_data(a.entity_id, line).view_of())
@@ -933,16 +934,11 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
         return false
     }
     a.age_ticks += 1u16
+    shot_base_tick(mut slots, host, mut a)
     if a.shake > 0u8 { a.shake -= 1u8 }
     // A trident someone may collect waits for them.
     if a.trident && a.pickup == ARROW_PICKUP_ALLOWED && a.age_ticks >= ARROW_LIFE_TICKS { a.age_ticks = ARROW_SHAKE_TICKS }
     if a.age_ticks >= ARROW_LIFE_TICKS || a.y < -128.0 { return true }
-    if a.burning > 0 {
-        a.burning -= 1
-        let here = mc_world.BlockPos { x: floor_f64_i32(a.x), y: floor_f64_i32(a.y), z: floor_f64_i32(a.z) }
-        if (facts_at(host, a.dim, a.x, a.y, a.z) & FACT_WATER) != 0u16 || a.dim == DIM_OVERWORLD && rained_on(host, here) { a.burning = 0 }
-        if a.burning == 0 { shot_flames(mut slots, a, false) }
-    }
     if a.trident && (a.dealt || (a.stuck && a.age_ticks > 4u16)) && enchanted_with(host.loot, shot_weapon(a), "trident_return_acceleration") {
         if slot_of(slots, a.owner) is .Some(si) && !slots[si].conn.is_dead && slots[si].conn.dimension == a.dim {
             return return_trident(mut slots, mut host, mut a, si)
@@ -961,7 +957,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     if a.stuck {
         // It falls again when what held it is gone.
         if !open_air(host, a.in_x.to_f64() + 0.5, a.in_y.to_f64() + 0.5, a.in_z.to_f64() + 0.5) {
-            return take_arrow(mut slots, mut host, a)
+            return false
         }
         a.stuck = false
         a.age_ticks = 0u16
@@ -1117,6 +1113,40 @@ pub fn step_arrows(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     }
 }
 
+/// What every shot does first in its tick: one that burns burns on, water or rain puts it out, and lava, but in its first tick, sets it
+/// alight for fifteen seconds.
+///
+/// @derived net/minecraft/world/entity/Entity.baseTick
+priv fn shot_base_tick(mut slots: Vec<SessionSlot>, host: WorldHost, mut a: ArrowEntity) {
+    let here = mc_world.BlockPos { x: floor_f64_i32(a.x), y: floor_f64_i32(a.y), z: floor_f64_i32(a.z) }
+    let wet: bool = (facts_at(host, a.dim, a.x, a.y, a.z) & FACT_WATER) != 0u16 || a.dim == DIM_OVERWORLD && rained_on(host, here)
+    if wet { a.burning = 0 }
+    let id: i32 = shot_type(a)
+    let proof: bool = mc_world.kind_is(id, mc_world.KIND_FIREPROOF)
+    if a.burning > 0 { a.burning = if proof { std.num.max(a.burning - 4, 0) } else { a.burning - 1 } }
+    if !proof && a.age_ticks > 1u16 && fluid_height_in(host, a.dim, [a.x, a.y, a.z], mc_world.kind_width(id), mc_world.kind_height(id), FLUID_LAVA_KIND) > 0.0 { a.burning = std.num.max(a.burning, 300) }
+    let lit: bool = a.burning > 0
+    if lit != a.flames {
+        a.flames = lit
+        shot_flames(mut slots, a, lit)
+    }
+}
+
+/// Players take the arrows and tridents they touch. That is the player's own doing, after they have looked at their gear: a trident
+/// that comes straight back has been out of the hand for everybody.
+///
+/// @derived net/minecraft/world/entity/player/Player.touch
+pub fn touch_shots(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let ai: u64 = host.mech.arrows.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        let a: ArrowEntity = host.mech.arrows[ai]
+        if !a.stuck && !a.returning { continue }
+        host.swap_dim(a.dim)
+        if take_arrow(mut slots, mut host, a) { remove_shot(mut slots, mut host, ai) }
+        host.swap_dim(a.dim)
+    }
+}
 
 /// @derived net/minecraft/world/entity/Entity.setSharedFlagOnFire
 fn shot_flames(mut slots: Vec<SessionSlot>, a: ArrowEntity, lit: bool) {

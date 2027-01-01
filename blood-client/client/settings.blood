@@ -58,9 +58,19 @@ pub fn setting_step(lines: [str], name: str) -> Option<SettingStep> {
     let rows = table.split("\n")
     let at = usual
     if setting_value(lines, name) is .Some(value) {
+        let found = false
         for i in 0u64..rows.len() {
             let parts = rows[i].split("\t")
-            if parts[1u64] == value { at = i; break }
+            if parts[1u64] == value { at = i; found = true; break }
+        }
+        // A share between two labels is kept as it is, and shows the label it has reached.
+        if !found && slider && is_share(name) && options_number_of(value) is .Some(v) {
+            let share = (if is_squared(name) { std.f64.sqrt(v) } else { v }).to_f32()
+            for i in 0u64..rows.len() {
+                let parts = rows[i].split("\t")
+                if parsed_share(parts[3u64]) <= share { at = i }
+            }
+            return .Some(SettingStep { label: step_of(name, rows[at], true).label.clone(), line: "${name}:${value}", at: share, slider })
         }
     }
     .Some(step_of(name, rows[at], slider))
@@ -88,6 +98,55 @@ pub fn setting_slid(name: str, share: f32) -> str {
         if parsed_share(parts[3u64]) <= share { chosen = i }
     }
     step_of(name, rows[chosen], true).line.clone()
+}
+
+/// The settings whose slider's place is itself what is kept, or its square, as far as the mouse took it.
+/// @derived net/minecraft/client/OptionInstance$UnitDouble
+priv const SHARES: str = " fovEffectScale darknessEffectScale glintSpeed glintStrength screenEffectScale mouseSensitivity damageTiltStrength chatOpacity chatLineSpacing textBackgroundOpacity chatHeightFocused chatHeightUnfocused chatScale chatWidth panoramaScrollSpeed gamma "
+priv fn is_share(name: str) -> bool { SHARES.contains(" ${name} ") || name.starts_with("soundCategory_") }
+priv fn is_squared(name: str) -> bool { name == "fovEffectScale" || name == "darknessEffectScale" }
+
+/// The line a slider of `name` writes when it is let go of at `share`, 0 to 1. One that goes in steps has as many as
+/// its table, each as wide as the next.
+/// @derived net/minecraft/client/OptionInstance$UnitDouble.fromSliderValue & net/minecraft/client/OptionInstance$IntRangeBase.fromSliderValue
+pub fn setting_slid_to(name: str, share: f64) -> str {
+    if is_share(name) { return "${name}:${options_double_text(if is_squared(name) { share * share } else { share })}" }
+    let .Some((table, _, _)) = option_table(name) else { return "" }
+    let rows = table.split("\n")
+    let along = if share >= 1.0 { 0.99999f32.to_f64() } else { share }
+    step_of(name, rows[std.f64.floor(along * rows.len().to_f64()).to_i64().to_u64()], true).line.clone()
+}
+
+/// A setting whose slider only counts once it has been left alone for a while, or its screen is: it makes the world
+/// anew. `line` is what it then says, from `due` on; empty for none.
+/// @derived net/minecraft/client/OptionInstance$OptionInstanceSliderButton.applyValue
+pub struct LateSetting {
+    pub line: str = ""
+    pub due: u64 = 0u64
+}
+pub const LATE_BY_NS: u64 = 600_000_000u64
+pub fn is_late_setting(name: str) -> bool { name == "renderDistance" || name == "simulationDistance" }
+
+/// The settings as the screens show them, with the late one already in place.
+pub fn LateSetting.shown(late: LateSetting, settings: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..settings.len() { out.push(settings[i].clone()) }
+    if !late.line.is_empty() { setting_put(mut out, late.line) }
+    out
+}
+
+/// What a press of an option's button asks for: one that keeps a line of its own names the whole line.
+pub fn setting_pressed(lines: [str], opens: str) -> str { if opens.contains(":") { opens.clone() } else { setting_next(lines, opens) } }
+
+/// How often the server is told of the settings when `line` is pressed: a setting it is told of by itself, and every
+/// time the settings are saved. A part of the skin is saved only with its screen.
+/// @derived net/minecraft/client/Options.broadcastOptions & net/minecraft/client/Options.toggleModelPart & net/minecraft/client/OptionInstance$CycleableValueSet.createButton
+pub fn times_told(line: str) -> u32 { if line.starts_with("mainHand:") || line.starts_with("allowServerListing:") { 2u32 } else { 1u32 } }
+
+/// The screens that save the settings as they are left.
+/// @derived net/minecraft/client/gui/screens/options/OptionsSubScreen.removed & net/minecraft/client/gui/screens/options/OptionsScreen.removed
+pub fn saves_settings(screen: str) -> bool {
+    screen == "OptionsScreen" || screen == "LanguageSelectScreen" || screen == "KeyBindsScreen" || !options_title_key(screen).is_empty()
 }
 
 /// `lines` with `line` in place of any other for the same setting.
@@ -148,3 +207,35 @@ pub fn settings_keep_in(folder: str, changed: [str]) -> bool needs { std.sys.Fs 
         true
     } catch { _ => false }
 }
+
+/// The sneak and sprint keys when a press is to keep them down until the next: what they are held at, and whether the
+/// key itself was down last time. A screen that is open takes the press for itself.
+/// @derived net/minecraft/client/ToggleKeyMapping
+pub struct ToggleKeys {
+    pub sneak: bool = false
+    pub sprint: bool = false
+    pub sneak_key: bool = false
+    pub sprint_key: bool = false
+}
+
+priv fn stepped(kept: bool, key: bool, was: bool, screened: bool) -> bool { if key && !was && !screened { !kept } else { kept } }
+
+/// The keys as the player walks by them.
+pub fn ToggleKeys.held(mut t: ToggleKeys, st: WindowPollState, lines: [str], screened: bool) -> WindowPollState {
+    let out = st
+    if (setting_value(lines, "toggleCrouch") ?? "false") == "true" {
+        t.sneak = stepped(t.sneak, st.down, t.sneak_key, screened)
+        out.down = t.sneak
+    } else { t.sneak = false; if screened { out.down = false } }
+    if (setting_value(lines, "toggleSprint") ?? "false") == "true" {
+        t.sprint = stepped(t.sprint, st.sprint, t.sprint_key, screened)
+        out.sprint = t.sprint
+    } else { t.sprint = false; if screened { out.sprint = false } }
+    t.sneak_key = st.down
+    t.sprint_key = st.sprint
+    out
+}
+
+/// Coming back to life lets both go.
+/// @derived net/minecraft/client/KeyMapping.resetToggleKeys
+pub fn ToggleKeys.let_go(mut t: ToggleKeys) { t.sneak = false; t.sprint = false }

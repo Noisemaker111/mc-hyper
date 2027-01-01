@@ -804,18 +804,10 @@ pub fn dispatch_client_actions(
                         continue
                     }
                 }
-                if held_id0 == ITEM_MINECART && existing_res is .Ok(ex_st) && mc_world.is_rail_state(ex_st) {
+                if held_id0 == ITEM_MINECART && existing_res is .Ok(ex_st) && is_any_rail(ex_st) {
                     let ack = encode_ack_block_change(sequence)
                     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                    let _ = spawn_minecart_at(
-                        mut slots,
-                        mut host,
-                        clicked.x.to_f64() + 0.5,
-                        clicked.y.to_f64() + 0.0625,
-                        clicked.z.to_f64() + 0.5,
-                        0.0,
-                        0.0,
-                    )
+                    put_cart(mut host, clicked, ex_st)
                     let cart: ItemStack = held_stack(slots[actor_idx].conn)
                     used(mut slots[actor_idx].conn, cart)
                     click_counts(mut slots[actor_idx].conn, mut host, "item_used_on_block", clicked, cart)
@@ -1116,7 +1108,6 @@ priv fn think_and_move(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             true,
         )
         let _ = step_raids(mut slots, mut host)
-        for mi in 0u64..host.mobs.len() { step_brain(mut slots, mut host, mi) }
         strike_from_mobs(mut slots, mut host)
         start_strolls(mut host)
         step_minds(slots.view_of(), mut host)
@@ -1130,6 +1121,26 @@ priv fn think_and_move(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     }
     host.metrics.last_mob_tick_ns = std.perf.now_ns() - tm0
     host.mobs.commit_sent_positions()
+}
+
+/// Takes out of every player's sight the kinds that no client is ever told of, and says how many sights that were.
+///
+/// @derived net/minecraft/server/level/ChunkMap.addEntity
+priv fn keep_from_clients(mut host: WorldHost, viewers: u64, words: u64) -> u64 {
+    let kept: u64 = 0u64
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == mc_tick.MOB_GONE || mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8 || mc_world.kind_seen_from(mc_tick.mob_kind_entity_type(mv.kind[mi])) != 0 { continue }
+        let bit: u64 = 1u64 << (mi & 63u64)
+        for vi in 0u64..viewers {
+            let at: u64 = vi * words + (mi >> 6u64)
+            if host.mob_visibility_bits[at] & bit != 0u64 {
+                host.mob_visibility_bits[at] = host.mob_visibility_bits[at] & (bit ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+                kept += 1u64
+            }
+        }
+    }
+    kept
 }
 
 /// Steps all `@derive(std.SoA)` mobs via `@budget(max_heap_allocs: 0)` `MobPool.tick_zero_alloc`,
@@ -1192,6 +1203,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
         mut host.mob_visibility_bits.slice_mut(0u64, need_words),
         mut host.mob_track_scratch,
     )
+    vis_pairs -= keep_from_clients(mut host, n_play, words)
     host.metrics.last_mob_visible_pairs = vis_pairs
 
     // 2. Compute union mask of all mobs visible to at least one player
@@ -1344,6 +1356,8 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
 /// @derived net/minecraft/server/level/ServerLevel.tick
 priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     step_functions(mut slots, mut host, false)
+    let _weather_changed: bool = step_weather_cycle(mut slots, mut host)
+    dim_the_sky(mut host)
     host.advance_day_time()
     if !host.functions.pending.is_empty() { step_functions(mut slots, mut host, true) }
     let _mod_ticks: u64 = host.mods.fire_world_tick(host.world_age)
@@ -1358,7 +1372,6 @@ priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) nee
     run_block_events(mut host)
     swing_lids(mut slots, mut host)
     host.updates.in_tick = false
-    let _weather_changed: bool = step_weather_cycle(mut slots, mut host)
     let _active_furnaces: u64 = step_furnace_ticks(mut slots, mut host)
     for dim in 0u8..3u8 {
         host.swap_dim(dim)
@@ -1430,6 +1443,7 @@ pub fn step_server_tick(
         step_running_world(mut slots, mut host)
     } else {
         // `/tick freeze` stops the world, not the players, and what is made meanwhile still shows.
+        dim_the_sky(mut host)
         step_portal_cooldowns(mut slots, mut host)
         step_hurt_cooldowns(mut slots)
         let _seen: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)
@@ -1444,6 +1458,7 @@ pub fn step_server_tick(
     step_advancements(mut slots, mut host)
     step_xp(mut slots)
     step_player_looks(mut slots, host.books, host.begun_in)
+    touch_shots(mut slots, mut host)
     step_owed_windows(mut slots, host)
     step_sight(mut slots, mut host)
     step_item_drops(mut slots, mut host)

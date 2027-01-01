@@ -1,6 +1,6 @@
 /// The window a step runner holds: with `--puppet` the game's own loop takes each tick's keys from a line on stdin
 /// instead of from a window, runs exactly one tick on it, and answers with what the client then holds. The words are
-/// vanilla's own key names (`down:key.forward up:key.forward click:key.attack turn:10,0 cursor:4,5 chat:hello`).
+/// vanilla's own key names (`down:key.forward up:key.forward click:key.attack turn:10,0 cursor:4,5 type:hello`).
 namespace voxel_client
 
 pub struct Puppet {
@@ -11,6 +11,9 @@ pub struct Puppet {
     pub chat: Vec<u8>
     pub read: std.bytes.Bytes
     pub taken: u64 = 0u64
+    /// A key pressed and let go of at once is down for the one tick that sees it.
+    pub sneak_tap: bool = false
+    pub sprint_tap: bool = false
 }
 
 pub fn Puppet.off() -> Puppet { Puppet { on: false, held: Puppet.idle(), chat: [], read: std.bytes.Bytes.new() } }
@@ -50,6 +53,8 @@ priv fn Puppet.line(mut p: Puppet) -> Option<str> needs { std.sys.Stdio } {
 pub fn Puppet.next(mut p: Puppet) -> WindowPollState needs { std.sys.Stdio } {
     p.ticks += 1u64
     // What was pressed last tick is not pressed again.
+    if p.sneak_tap { p.sneak_tap = false; p.held.down = false }
+    if p.sprint_tap { p.sprint_tap = false; p.held.sprint = false }
     p.held.lmb_clicked = false
     p.held.rmb_clicked = false
     p.held.toggle_inv = false
@@ -75,7 +80,11 @@ priv fn Puppet.word(mut p: Puppet, word: str) {
     let arg = parts[1u64]
     if what == "down" { p.key(arg, true, true) } else if what == "up" { p.key(arg, false, false) }
     else if what == "click" { p.key(arg, false, true) }
-    else if what == "chat" {
+    else if what == "type" {
+        // A space is written `_`, since spaces part the words of a line.
+        let text = std.bytes.of_str(arg)
+        for i in 0u64..text.len() { p.chat.push(if text[i] == 95u8 { 32u8 } else { text[i] }) }
+    } else if what == "chat" {
         p.chat.push(2u8)
         let text = std.bytes.of_str(arg)
         for i in 0u64..text.len() { p.chat.push(if text[i] == 95u8 { 32u8 } else { text[i] }) }
@@ -102,21 +111,26 @@ priv fn Puppet.key(mut p: Puppet, name: str, held: bool, pressed: bool) {
     else if name == "key.left" { p.held.left = held || pressed }
     else if name == "key.right" { p.held.right = held || pressed }
     else if name == "key.jump" { p.held.up = held || pressed }
-    else if name == "key.sneak" { p.held.down = held || pressed }
-    else if name == "key.sprint" { p.held.sprint = held || pressed }
+    else if name == "key.sneak" { p.held.down = held || pressed; p.sneak_tap = pressed && !held }
+    else if name == "key.sprint" { p.held.sprint = held || pressed; p.sprint_tap = pressed && !held }
     else if name == "key.attack" { if stays { p.held.lmb_held = held }; if pressed { p.held.lmb_clicked = true } }
     else if name == "key.use" { if stays { p.held.rmb_held = held }; if pressed { p.held.rmb_clicked = true } }
     else if name == "key.inventory" { if pressed { p.held.toggle_inv = true } }
     else if name == "key.drop" { if pressed { p.held.drop_pressed = true } }
     else if name == "key.swapOffhand" { if pressed { p.held.swap_offhand = true } }
+    else if name == "key.chat" { if pressed { p.chat.push(2u8) } }
+    else if name == "key.enter" { if pressed { p.chat.push(13u8) } }
     else if name == "key.escape" { if pressed { p.held.escape_pressed = true } }
     else if pressed && name.starts_with("key.hotbar.") {
         p.held.hotbar_key = (name.byte(11u64) - 48u8).to_u32()
     }
 }
 
-/// The chat keys typed since the last tick.
-pub fn Puppet.typed(mut p: Puppet) -> Vec<u8> { std.mem.take(mut p.chat) }
+/// The chat keys typed since the last tick. While the chat is open the window hands it Escape as well.
+pub fn Puppet.typed(mut p: Puppet, chatting: bool, mut st: WindowPollState) -> Vec<u8> {
+    if chatting && st.escape_pressed { st.escape_pressed = false; p.chat.push(27u8) }
+    std.mem.take(mut p.chat)
+}
 
 /// Text as it stands inside a line of JSON.
 priv fn quoted(text: str) -> str {

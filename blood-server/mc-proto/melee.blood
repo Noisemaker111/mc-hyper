@@ -155,6 +155,16 @@ priv fn in_reach(conn: ConnState, x: f64, y: f64, z: f64) -> bool {
     dx * dx + dy * dy + dz * dz <= (if conn.game_mode == 1 { CREATIVE_ATTACK_REACH_SQ } else { SURVIVAL_ATTACK_REACH_SQ })
 }
 
+/// What striking somebody is to a body that has no blow of its own, as a player's is their client's: it is kept whom they
+/// struck last, for the pets that see to it. Whether that hurt: never.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.doHurtTarget
+/// @derived net/minecraft/world/entity/LivingEntity.setLastHurtMob
+pub fn living_strikes(mut conn: ConnState, target: i32) -> bool {
+    conn.hurt_mob = target
+    false
+}
+
 /// @derived net/minecraft/world/entity/player/Player.attack
 priv fn strike_a_mob(mut slots: Vec<SessionSlot>, actor_idx: u64, mi: u64, target_eid: i32, blow: Blow, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let mv = host.mobs.mobs.view_of()
@@ -173,6 +183,7 @@ priv fn strike_a_mob(mut slots: Vec<SessionSlot>, actor_idx: u64, mi: u64, targe
     if lands && blow.sweeping { sweep(mut slots, actor_idx, blow, target_eid, x, y, z, mut host) }
     show_blow(mut slots, actor_idx, blow, lands, target_eid)
     if !lands { return }
+    let _ = living_strikes(mut slots[actor_idx].conn, target_eid)
     count(mut slots[actor_idx].conn, "damage_dealt", tenths(lost))
     let half: f64 = mob_height(host.mobs.mobs.view_of().kind[mi]) * 0.5
     show_damage(mut slots, slots[actor_idx].conn.dimension, x, y + half, z, lost)
@@ -195,7 +206,7 @@ priv fn strike_a_player(mut slots: Vec<SessionSlot>, actor_idx: u64, ti: u64, bl
         return
     }
     let before: f32 = slots[ti].conn.health
-    let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
+    let unhurt: bool = !sore(slots[ti].conn)
     let name: str = slots[actor_idx].conn.username.clone()
     let own: i32 = slots[actor_idx].conn.entity_id
     struck_along(mut slots[ti].conn, slots[ti].conn.x - ax, slots[ti].conn.z - az)
@@ -207,9 +218,10 @@ priv fn strike_a_player(mut slots: Vec<SessionSlot>, actor_idx: u64, ti: u64, bl
     slots[ti].conn.struck_way = 0.0f32
     let lands: bool = slots[ti].conn.health < before || !slots[ti].conn.held_damage.is_empty()
     // A held hit pushes back only once its event has let it through.
-    if unhurt && slots[ti].conn.hurt_cooldown > 0u8 && !slots[ti].conn.damage_heard { knock_back(mut slots, ti, actor_idx, blow.shove) }
+    if unhurt && sore(slots[ti].conn) && !slots[ti].conn.damage_heard { knock_back(mut slots, ti, actor_idx, blow.shove) }
     show_blow(mut slots, actor_idx, blow, lands, target_eid)
     if !lands { return }
+    let _ = living_strikes(mut slots[actor_idx].conn, target_eid)
     count(mut slots[actor_idx].conn, "damage_dealt", tenths(before - slots[ti].conn.health))
     show_damage(mut slots, slots[ti].conn.dimension, slots[ti].conn.x, slots[ti].conn.y + 0.9, slots[ti].conn.z, before - slots[ti].conn.health)
     let _ = weapon_hit(mut slots, mut host, actor_idx, target_eid)

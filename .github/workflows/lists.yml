@@ -1,7 +1,7 @@
 name: lists
 # Marks the whole list of what the game does against the newest trunk: the score, which HQ reads from a branch of its own.
 on:
-  workflow_dispatch: # queue.yml starts it when a merge touched what the list is made from, at most every ten minutes
+  workflow_dispatch: # queue.yml starts it when a merge touched what the list is made from, at most every two minutes
 permissions:
   contents: read
 concurrency:
@@ -15,6 +15,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      actions: write # to delete old builds
     steps:
       - uses: actions/checkout@v5
         with:
@@ -22,25 +23,17 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - name: Date each file by its content
-        run: git ls-files -sz | perl -0ne 'chomp; utime hex $1, hex $1, $2 if /^\d+ (\w{7})\w* 0\t(.*)/s'
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache@v4
+        # Blood, and the answering server as it was last compiled and what it last answered, each under the hash of all it came
+        # from (score.ts): only what trunk changed since is compiled. The queue's own scoring reads it too.
         with:
           path: |
             ~/.blood
-            ~/.cache/blood
-            .blood
-          key: blood-for-${{ github.sha }}
-          restore-keys: blood-for-
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cache/mc-hyper/truth/files
-            ~/.cache/mc-hyper/truth/folders
+            ~/.cache/blood/pkgs
+            ~/.cache/mc-hyper/server-numbers
             ~/.cache/mc-hyper/truth/stock-1.21.1
-            ~/.mmt
-          key: score-files-${{ hashFiles('truth-pack/server/**') }}
-          restore-keys: score-files-
+          key: server-numbers-${{ github.run_id }}
+          restore-keys: server-numbers-
       - name: Blood
         run: |
           command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
@@ -51,6 +44,8 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: |
           set -o pipefail
+          # A compiler's store only grows. Past this it costs more to fetch than to make again.
+          [ "$(du -sm ~/.cache/mc-hyper/server-numbers 2>/dev/null | cut -f1)" -lt 2000 ] || rm -rf ~/.cache/mc-hyper/server-numbers
           bun truth-pack/server-numbers/whole-list.ts "$RUNNER_TEMP/list" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Publish
         run: |
@@ -63,6 +58,10 @@ jobs:
           git fetch -q origin server-list && parent=$(git rev-parse FETCH_HEAD) || parent=
           new=$(git -c user.name=server-list -c user.email=server-list@users.noreply.github.com commit-tree "$tree" ${parent:+-p "$parent"} -m "Server, whole list: $said at ${commit:0:9}")
           git push -q origin "$new:refs/heads/server-list"
+      - name: Make room
+        run: gh cache list --key server-numbers- --sort created_at --json id --jq '.[1:][].id' | xargs -rn1 gh cache delete
+        env:
+          GH_TOKEN: ${{ github.token }}
   # The client's: everything Mojang's own client does, and for each thing whether ours is proven to do it (truth-pack/client-numbers).
   client:
     runs-on: ubuntu-latest

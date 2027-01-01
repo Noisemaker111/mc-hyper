@@ -345,7 +345,7 @@ test "Phase 7 blood-worldgen Nether DIM-1 engine, lossless entity NBT patch, and
     }
     assert found_vil_hp && found_cow
 
-    // 3. Zero-alloc random-tick sampling on a real Region chunk
+    // 3. Random ticks drawn from a real Region chunk
     let cp = ChunkPos { x: 0i32, z: 0i32 }
     let chunk = Chunk.new_empty(cp)
     for x in 0u8..16u8 {
@@ -355,18 +355,13 @@ test "Phase 7 blood-worldgen Nether DIM-1 engine, lossless entity NBT patch, and
     }
     let reg = Region.new(cp.region_pos())
     let _ = reg.insert_chunk(move chunk)
-    let buf: Vec<RandomTickSample> = Vec.filled<RandomTickSample>(64u64, RandomTickSample {
-        pos: BlockPos { x: 0, y: 0, z: 0 },
-        state_id: AIR_STATE,
-    })
-    let (_rng, drawn, hits) = reg.sample_chunk_random_ticks_zero_alloc(
-        cp,
-        64u32,
-        12345u64,
-        mut buf.slice_mut(0u64, 64u64),
-        0u64,
-    )
-    assert drawn == 64u64 && hits >= 1u64
+    let walk = RandomTickWalk { row: 12345u64 }
+    let hits: u64 = 0u64
+    while reg.next_random_tick(cp, 64u32, mut walk) is .Some(hit) {
+        assert hit.pos.y == 64i32 && hit.state_id == WHEAT_MIN_STATE
+        hits += 1u64
+    }
+    assert walk.drawn == 64u64 && hits >= 1u64
 }
 
 test "Phase 8 blood-worldgen End DIM1 engine and enchanted chest item NBT round-trip" {

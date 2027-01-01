@@ -32,11 +32,16 @@ priv fn warn_nearby(mut slots: Vec<SessionSlot>, host: WorldHost, pos: mc_world.
     level
 }
 
+/// Whether a shrieker may call a warden: one the world grew, where wardens come and there is no peace.
+///
+/// @derived net/minecraft/world/level/block/entity/SculkShriekerBlockEntity.canRespond
+priv fn shrieker_answers(host: WorldHost, state: u32) -> bool { is_on(state, "can_summon") && host.rules.difficulty != DIFFICULTY_PEACEFUL && host.rules.is_on("doWardenSpawning") }
+
 /// @derived net/minecraft/world/level/block/entity/SculkShriekerBlockEntity.tryShriek
 priv fn shriek(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, pos: mc_world.BlockPos, state: u32) {
     if is_on(state, "shrieking") { return }
     let at = host.block_entities.ensure_at(pos, .Shrieker)
-    let respond = is_on(state, "can_summon") && host.rules.difficulty != DIFFICULTY_PEACEFUL && host.rules.is_on("doWardenSpawning")
+    let respond = shrieker_answers(host, state)
     let level = if respond { warn_nearby(mut slots, host, pos, si) } else { 0 }
     host.block_entities.entries[at].named.set("warning_level", .Int { v: level })
     host.block_entities.entries[at].dirty_save = true
@@ -47,54 +52,126 @@ priv fn shriek(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, pos: m
     note_level_event(mut host, 3007, pos, 0)
 }
 
-/// Complete shriek + 90-tick response (`SculkShriekerBlockEntity.tryShriek` + `tryRespond`).
+/// What answers a shriek once it is over, or cut short: on the fourth warning a warden digs itself out nearby, else one is heard; and it
+/// grows dark round whoever is near.
 ///
 /// @derived net/minecraft/world/level/block/entity/SculkShriekerBlockEntity.tryRespond
-/// @derived net/minecraft/util/SpawnUtil.trySpawnMob
-pub fn shrieker_respond(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, pos: mc_world.BlockPos) {
-    let state: u32 = get_block_or_air(host, pos)
-    let respond: bool = is_on(state, "can_summon") && host.rules.difficulty != DIFFICULTY_PEACEFUL && host.rules.is_on("doWardenSpawning")
-    if !respond { return }
-    let level: i32 = warn_nearby(mut slots, host, pos, si)
-    let at: u64 = host.block_entities.ensure_at(pos, .Shrieker)
-    host.block_entities.entries[at].named.set("warning_level", .Int { v: level })
-    host.block_entities.entries[at].dirty_save = true
-    host.mark_chunk_dirty_save(pos.chunk_pos())
-    if level < 4 { return }
-    let sx: f64 = pos.x.to_f64() + 0.5
-    let sy: f64 = pos.y.to_f64() + 0.5
-    let sz: f64 = pos.z.to_f64() + 0.5
-    for i in 0u64..slots.len() {
-        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.game_mode == 3 || slots[i].conn.is_dead || slots[i].conn.dimension != host.tick_sched.dim { continue }
-        let dx: f64 = slots[i].conn.x - sx
-        let dy: f64 = slots[i].conn.y - sy
-        let dz: f64 = slots[i].conn.z - sz
-        if dx * dx + dy * dy + dz * dz < 1600.0 {
-            apply_effect(mut slots, i, ActiveEffect { id: 32, amplifier: 0, ticks: 260, ambient: false, visible: false, icon: false })
-        }
+/// @derived net/minecraft/world/level/block/entity/SculkShriekerBlockEntity.trySummonWarden
+pub fn answer_shriek(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let warned: i32 = if host.block_entities.get_index(pos) is .Some(i) { (pd_int(host.block_entities.entries[i].named, "warning_level") ?? 0i64).to_i32() } else { 0 }
+    if !shrieker_answers(host, state) || warned <= 0 { return }
+    if warned < 4 || !call_up(mut host, "warden", pos, 20, 5, 6) { warden_replies(mut host, pos, warned) }
+    host.updates.darkened.push((host.tick_sched.dim, (pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5), 40.0))
+}
+
+/// @derived net/minecraft/world/level/block/entity/SculkShriekerBlockEntity.playWardenReplySound
+priv fn warden_replies(mut host: WorldHost, pos: mc_world.BlockPos, warned: i32) {
+    let name: str = match warned {
+        1 => "entity.warden.nearby_close",
+        2 => "entity.warden.nearby_closer",
+        3 => "entity.warden.nearby_closest",
+        4 => "entity.warden.listening_angry",
+        _ => return,
     }
-    let wkind_opt: Option<u8> = for k in 0u8..200u8 { if mc_tick.mob_kind_name(k) == "warden" { break .Some(k) } } else { .None }
-    if wkind_opt is .Some(wkind) {
-        for _ in 0i32..20i32 {
-            let tx: i32 = pos.x + java_next_int(mut host.dice, 11) - 5
-            let tz: i32 = pos.z + java_next_int(mut host.dice, 11) - 5
-            let found_y: Option<i32> = .None
-            let y: i32 = pos.y + 6
-            while y >= pos.y - 6 {
-                let here = get_block_or_air(host, mc_world.BlockPos { x: tx, y, z: tz })
-                let above = get_block_or_air(host, mc_world.BlockPos { x: tx, y: y + 1, z: tz })
-                let below = get_block_or_air(host, mc_world.BlockPos { x: tx, y: y - 1, z: tz })
-                if mc_world.is_air_state(here) && mc_world.is_air_state(above) && mc_world.blocks_motion(below) {
-                    found_y = .Some(y)
-                    break
-                }
-                y -= 1
-            }
-            if found_y is .Some(wy) {
-                let _ = host.spawn_mob(wkind, tx.to_f64() + 0.5, wy.to_f64(), tz.to_f64() + 0.5, 0)
-                play_named(mut slots, host.tick_sched.dim, "entity.warden.agitated", 5, tx.to_f64() + 0.5, wy.to_f64(), tz.to_f64() + 0.5, 5.0f32, 1.0f32, 0)
+    let x: i32 = pos.x + java_next_int(mut host.dice, 21) - 10
+    let y: i32 = pos.y + java_next_int(mut host.dice, 21) - 10
+    let z: i32 = pos.z + java_next_int(mut host.dice, 21) - 10
+    let dim: u8 = host.tick_sched.dim
+    note_sound(mut host, dim, (x.to_f64(), y.to_f64(), z.to_f64()), sound_id(name), SOURCE_HOSTILE, (5.0f32, 1.0f32), 0)
+}
+
+/// Has a mob come up somewhere within `wide` blocks of a place and `tall` up or down, on the highest block there that a body can stand
+/// on and has room over it: as many tries as it is given, and whether one came. Only the Overworld has mobs yet.
+///
+/// @derived net/minecraft/util/SpawnUtil.trySpawnMob
+/// @derived net/minecraft/util/SpawnUtil.moveToPossibleSpawnPosition
+priv fn call_up(mut host: WorldHost, name: str, round: mc_world.BlockPos, tries: i32, wide: i32, tall: i32) -> bool {
+    if host.tick_sched.dim != DIM_OVERWORLD { return false }
+    for _ in 0i32..tries {
+        let dx: i32 = java_next_int(mut host.dice, 2 * wide + 1) - wide
+        let dz: i32 = java_next_int(mut host.dice, 2 * wide + 1) - wide
+        let at: mc_world.BlockPos = off(round, dx, tall, dz)
+        if !host.border.holds_block(at.x, at.z) { continue }
+        let over: u32 = get_block_or_air(host, at)
+        let found: bool = false
+        for _ in 0i32..2i32 * tall + 1i32 {
+            let below: u32 = get_block_or_air(host, step(at, DOWN))
+            if stands_on_top(host, step(at, DOWN), below, over) {
+                found = true
                 break
             }
+            at = step(at, DOWN)
+            over = below
+        }
+        if !found { continue }
+        let .Some(kind) = mc_tick.parse_mob_kind(name) else { return false }
+        let (x, y, z): (f64, f64, f64) = (at.x.to_f64() + 0.5, at.y.to_f64(), at.z.to_f64() + 0.5)
+        let room: bool = has_room(host, kind, x, y, z)
+        // It is made before it is known to have room: a place without still costs its rolls, and its cry is heard.
+        let yaw: f32 = wrap_degrees(next_float(mut host.dice) * 360.0f32)
+        let none: Option<Litter> = .None
+        let eid: i32 = visitor(mut host, name, x, y, z, .Triggered, mut none)
+        let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
+        if name == "warden" { note_sound(mut host, DIM_OVERWORLD, (x, y, z), sound_id("entity.warden.agitated"), SOURCE_HOSTILE, (5.0f32, 1.0f32), 0) }
+        if !room {
+            host.mobs.discard(mi)
+            continue
+        }
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.yaw[mi] = yaw
+        host.entities_dirty = true
+        return true
+    }
+    false
+}
+
+/// Whether the block over one stops nobody and its own top is whole.
+///
+/// @derived net/minecraft/util/SpawnUtil$Strategy.ON_TOP_OF_COLLIDER
+priv fn stands_on_top(host: WorldHost, pos: mc_world.BlockPos, state: u32, over: u32) -> bool {
+    let above: Vec<Box> = []
+    push_boxes(mut above, host.books.pack.facts, over, step(pos, UP), false)
+    if !above.is_empty() { return false }
+    let own: Vec<Box> = []
+    push_boxes(mut own, host.books.pack.facts, state, pos, false)
+    let covered: f64 = 0.0
+    for b in own.view_of() { if b.hi[1u64] - pos.y.to_f64() >= 1.0 { covered += (b.hi[0u64] - b.lo[0u64]) * (b.hi[2u64] - b.lo[2u64]) } }
+    covered >= 0.999999
+}
+
+/// Whether nothing is where a mob of a kind would be: no water or lava, nobody, no solid block. A warden that is still to dig itself out
+/// takes up a block's height, but its full height has to be free of blocks.
+///
+/// @derived net/minecraft/world/entity/Mob.checkSpawnObstruction
+/// @derived net/minecraft/world/entity/monster/warden/Warden.checkSpawnObstruction
+/// @derived net/minecraft/world/entity/monster/warden/Warden.getDefaultDimensions
+priv fn has_room(host: WorldHost, kind: u8, x: f64, y: f64, z: f64) -> bool {
+    let warden: bool = mc_tick.mob_kind_name(kind) == "warden"
+    let body: Box = box_at(x, y, z, mob_width(kind) / 2.0, if warden { 1.0 } else { mob_height(kind) })
+    if is_wet_box(host, body) { return false }
+    for b in host.mech.people.view_of() { if b.dim == DIM_OVERWORLD && overlaps(body, room_of(b)) { return false } }
+    let mv = host.mobs.mobs.view_of()
+    for mi in 0u64..host.mobs.len() {
+        if mv.alive[mi] == mc_tick.MOB_GONE || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { continue }
+        if overlaps(body, box_at(mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]) / 2.0, mob_height(mv.kind[mi]))) { return false }
+    }
+    !warden || solids_in(host, DIM_OVERWORLD, box_at(x, y, z, mob_width(kind) / 2.0, mob_height(kind))).is_empty()
+}
+
+/// Darkens what every player in survival or adventure sees who is within `reach` of a place, unless it is dark for them for ten seconds
+/// more already.
+///
+/// @derived net/minecraft/world/entity/monster/warden/Warden.applyDarknessAround
+/// @derived net/minecraft/world/effect/MobEffectUtil.addEffectToPlayersAround
+fn darken_people(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for (dim, (x, y, z), reach) in std.mem.replace(mut host.updates.darkened, []).view_of() {
+        for i in 0u64..slots.len() {
+            if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim || slots[i].conn.game_mode % 2 == 1 { continue }
+            let (dx, dy, dz): (f64, f64, f64) = (slots[i].conn.x - x, slots[i].conn.y - y, slots[i].conn.z - z)
+            if dx * dx + dy * dy + dz * dz >= reach * reach { continue }
+            let dark: bool = false
+            for e in slots[i].conn.effects.view_of() { if e.id == EFFECT_DARKNESS && (e.ticks < 0 || e.ticks > 199) { dark = true } }
+            if !dark { apply_effect(mut slots, i, ActiveEffect { id: EFFECT_DARKNESS, amplifier: 0, ticks: 260, visible: false, icon: false }) }
         }
     }
 }

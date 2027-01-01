@@ -79,7 +79,8 @@ pub fn nz_silverfish_merge_can_use(mut host: WorldHost, mut m: Mind, mut goal: G
         }
     }
     goal.level = false
-    sets_out(mut host, mut m, Goal { sort: STROLL, priority: goal.priority, reach: 1.0, left: 5, chance: -1.0f32 }, mut dice, mi)
+    let wander = Goal { sort: STROLL, priority: goal.priority, reach: 1.0, left: 5, chance: -1.0f32 }
+    sets_out(mut host, mut m, mut wander, mut dice, mi)
 }
 
 /// @derived net/minecraft/world/entity/monster/Silverfish$SilverfishMergeWithStoneGoal.start
@@ -92,8 +93,7 @@ pub fn nz_silverfish_merge_start(mut host: WorldHost, mut m: Mind, goal: Goal, m
     let bname: str = short_name(get_block_or_air(host, goal.point))
     if nz_infested_host_replacement(bname) is .Some(infested) {
         let _ = try host.set_block(goal.point, block_named(infested))
-        let mv = host.mobs.mobs.view_of_mut()
-        mv.alive[mi] = mc_tick.MOB_GONE
+        m.goes_in = true
     }
 }
 
@@ -154,46 +154,6 @@ pub fn nz_strider_lava_tick(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Go
     }
 }
 
-/// @derived net/minecraft/world/entity/animal/Pufferfish$PufferfishPuffGoal
-pub fn nz_puffer_puff_approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) -> bool {
-    let mv = host.mobs.mobs.view_of()
-    let (px, py, pz): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
-    let cur_puff: i64 = pd_int(mob_tags(host, mi), "PuffState") ?? 0i64
-    let puff_scale: f64 = if cur_puff == 0i64 { 0.5 } else if cur_puff == 1i64 { 0.7 } else { 1.0 }
-    let half_w: f64 = mob_width(mv.kind[mi]) * puff_scale * 0.5
-    let h: f64 = mob_height(mv.kind[mi]) * puff_scale
-    let found = false
-    for si in 0u64..slots.len() {
-        let .Some(s) = sighted_player(slots, si) else { continue }
-        if slots[si].conn.game_mode == 1 { continue }
-        if std.f64.abs(s.x - px) < half_w + 2.0 + 0.3 && std.f64.abs(s.z - pz) < half_w + 2.0 + 0.3 && s.y < py + h + 2.0 && s.y + 1.8 > py - 2.0 {
-            found = true
-            break
-        }
-    }
-    if !found {
-        for oi in 0u64..host.mobs.len() {
-            if oi == mi || mv.alive[oi] != mc_tick.MOB_LIVING { continue }
-            let oname = mc_tick.mob_kind_name(mv.kind[oi])
-            if oname == "pufferfish" || oname == "cod" || oname == "salmon" || oname == "tropical_fish" || oname == "tadpole" || oname == "squid" || oname == "glow_squid" || oname == "dolphin" || oname == "turtle" || oname == "guardian" || oname == "elder_guardian" || oname == "axolotl" { continue }
-            let ow: f64 = mob_width(mv.kind[oi]) * 0.5
-            let oh: f64 = mob_height(mv.kind[oi])
-            if std.f64.abs(mv.x[oi] - px) < half_w + 2.0 + ow && std.f64.abs(mv.z[oi] - pz) < half_w + 2.0 + ow && mv.y[oi] < py + h + 2.0 && mv.y[oi] + oh > py - 2.0 {
-                found = true
-                break
-            }
-        }
-    }
-    if found {
-        if cur_puff == 0i64 {
-            set_mob_tag(mut host, mi, "PuffState", anvil.NbtTag.Int { v: 1 })
-            host.mech.looks.insert(mv.id[mi], look_from_tags(mv.kind[mi], mob_tags(host, mi), mut host.books))
-            m.puff_sound = true
-        }
-    }
-    found
-}
-
 /// Extra synched metadata for N-Z mob goals and behaviors (warden anger, camel pose tick, axolotl play dead).
 ///
 /// @derived net/minecraft/world/entity/monster/warden/Warden.defineSynchedData
@@ -224,20 +184,11 @@ pub fn nz_write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) 
             write_varlong(mut out, pose_tick)
         }
     } else if kname == "axolotl" {
-        if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.now > 0i64 && host.mech.minds[mi].brain.known.contains("play_dead_ticks") {
+        if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].playing_dead {
             say_yes(mut out, 18u8)
         }
     }
-    if (kname == "guardian" || kname == "elder_guardian") && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
-        for g in host.mech.minds[mi].goals.view_of() {
-            if g.sort == GUARDIAN_BEAM && g.running && g.seen != 0 {
-                out.push_byte(17u8)
-                write_varint(mut out, 1)
-                write_varint(mut out, g.seen)
-                break
-            }
-        }
-    }
+    say_sea_looks(mut out, host, mi, kname)
     if kname == "polar_bear" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
         for g in host.mech.minds[mi].goals.view_of() {
             if g.sort == MELEE && g.running && g.chance > 0.5f32 {
@@ -260,7 +211,7 @@ pub fn nz_write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) 
     }
     if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
         for g in host.mech.minds[mi].goals.view_of() {
-            if g.sort == USE_ITEM && g.running {
+            if (g.sort == USE_ITEM || g.sort == TRIDENT) && g.running {
                 out.push_byte(8u8)
                 write_varint(mut out, 0)
                 out.push_byte(1u8)
@@ -275,11 +226,13 @@ pub fn nz_shulker_peek_approaches(mut host: WorldHost, mi: u64, mut m: Mind, mut
     if m.target != 0 { return false }
     if g.running { return g.left > 0 }
     if java_next_int(mut dice, 20) != 0 { return false }
+    if !shulker_can_stay_at(host, feet_of(host, mi), (pd_int(mob_tags(host, mi), "AttachFace") ?? 0i64).to_i8(), true) { return false }
     g.left = (20 * (1 + java_next_int(mut dice, 3)) + 1) / 2
     set_mob_tag(mut host, mi, "Peek", anvil.NbtTag.Byte { v: 30i8 })
     let mv = host.mobs.mobs.view_of()
     host.mech.looks.insert(mv.id[mi], look_from_tags(mv.kind[mi], mob_tags(host, mi), mut host.books))
     m.spell_cast = 10u8
+    m.relook = true
     true
 }
 
@@ -353,6 +306,7 @@ pub fn nz_shulker_attack_approaches(slots: [SessionSlot], mut host: WorldHost, m
     let mv = host.mobs.mobs.view_of()
     host.mech.looks.insert(mv.id[mi], look_from_tags(mv.kind[mi], mob_tags(host, mi), mut host.books))
     m.spell_cast = 10u8
+    m.relook = true
     true
 }
 
@@ -727,24 +681,6 @@ pub fn nz_tick_extras(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
         nz_warden_touch_check(mut slots, mut host, mi, mut mind)
         host.mech.minds[mi] = mind
     }
-    if kname == "glow_squid" {
-        let dark: i32 = (pd_int(mob_tags(host, mi), "DarkTicksRemaining") ?? 0i64).to_i32()
-        if dark > 0 {
-            set_mob_tag(mut host, mi, "DarkTicksRemaining", anvil.NbtTag.Int { v: dark - 1 })
-            host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
-        }
-    }
-    if kname == "rabbit" && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid && host.mech.minds[mi].spell_cast == 19u8 {
-        host.mech.minds[mi].spell_cast = 0u8
-        let (silent, rx, ry, rz): (bool, f64, f64, f64) = {
-            let mv = host.mobs.mobs.view_of()
-            (mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8, mv.x[mi], mv.y[mi], mv.z[mi])
-        }
-        if !silent {
-            let (vol, pitch) = mob_pitch(mut host, mi)
-            play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.rabbit.jump", mob_sound_source(kind), rx, ry, rz, vol, pitch * 0.8f32, 0)
-        }
-    }
     if kname == "polar_bear" && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid {
         for gi in 0u64..host.mech.minds[mi].goals.len() {
             if host.mech.minds[mi].goals[gi].sort == MELEE && host.mech.minds[mi].goals[gi].interval_min > 0 {
@@ -760,21 +696,6 @@ pub fn nz_tick_extras(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
             if !silent {
                 let (vol, pitch) = mob_pitch(mut host, mi)
                 play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.polar_bear.warning", mob_sound_source(kind), px, py, pz, vol, pitch, 0)
-            }
-        }
-    }
-    if (kname == "guardian" || kname == "elder_guardian") && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid {
-        for gi in 0u64..host.mech.minds[mi].goals.len() {
-            if host.mech.minds[mi].goals[gi].sort == GUARDIAN_BEAM && host.mech.minds[mi].goals[gi].running && host.mech.minds[mi].goals[gi].left == 0 && host.mech.minds[mi].goals[gi].seen != 0 {
-                let tid: i32 = host.mech.minds[mi].goals[gi].seen
-                let out = std.bytes.Bytes.with_capacity(12u64)
-                write_varint(mut out, eid)
-                out.push_byte(17u8)
-                write_varint(mut out, 1)
-                write_varint(mut out, tid)
-                out.push_byte(0xffu8)
-                send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
-                break
             }
         }
     }
@@ -850,42 +771,4 @@ pub fn nz_cat_relax_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
     } else {
         m.cat_lying = false
     }
-}
-
-/// @derived net/minecraft/world/entity/animal/Rabbit.customServerAiStep
-/// @derived net/minecraft/world/entity/animal/Rabbit.jumpFromGround
-pub fn nz_rabbit_step(mut host: WorldHost, mi: u64, mut m: Mind) {
-    if m.rabbit_jump_delay > 0 { m.rabbit_jump_delay -= 1 }
-    let mv = host.mobs.mobs.view_of()
-    let grounded: bool = mv.on_ground[mi] != 0u8
-    let (x, z, vx, vy, vz): (f64, f64, f64, f64, f64) = (mv.x[mi], mv.z[mi], mv.vx[mi], mv.vy[mi], mv.vz[mi])
-    if grounded {
-        if !m.rabbit_was_grounded {
-            m.rabbit_jump_delay = if m.walk.pace < 2.2 { 10 } else { 1 }
-        }
-        let has_move: bool = !walk_done(m.walk) || m.walk.op == MOVE_TO
-        if has_move && m.rabbit_jump_delay == 0 {
-            let (tx, tz): (f64, f64) = if !walk_done(m.walk) {
-                let p = m.walk.path[m.walk.next]
-                (p.x.to_f64() + 0.5, p.z.to_f64() + 0.5)
-            } else {
-                (m.walk.wanted[0u64], m.walk.wanted[2u64])
-            }
-            let yaw: f32 = (game_atan2(tz - z, tx - x) * 57.2957763671875).to_f32() - 90.0f32
-            let mv_w = host.mobs.mobs.view_of_mut()
-            mv_w.yaw[mi] = yaw
-            m.swim_jump = true
-            m.walk.speed_factor = 1.0
-            if m.walk.pace > 0.0 && vx * vx + vz * vz < 0.01 {
-                let rad: f32 = (yaw.to_f64() * 0.01745329238474369).to_f32()
-                mv_w.vx[mi] += (0.0f32 - game_sin(rad)).to_f64() * 0.1
-                mv_w.vz[mi] += game_cos(rad).to_f64() * 0.1
-            }
-        } else if vy <= 0.0 {
-            m.walk.speed_factor = 0.0
-        }
-    } else {
-        m.walk.speed_factor = 1.0
-    }
-    m.rabbit_was_grounded = grounded
 }
