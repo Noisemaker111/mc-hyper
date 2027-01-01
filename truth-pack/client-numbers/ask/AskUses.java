@@ -39,6 +39,47 @@ public class AskUses {
     static final TreeMap<String, Integer> failed = new TreeMap<>();
     static final Set<String> broken = new HashSet<>();
     static final List<Object[]> clicks = new ArrayList<>();
+    /** Every packet the client gave its connection since this was last emptied. */
+    static final List<net.minecraft.network.protocol.Packet<?>> sent = new ArrayList<>();
+
+    /** One press of the use key as the game itself takes it, at what the crosshair is on, or at nothing. */
+    static void use(HitResult on) throws Exception {
+        sent.clear();
+        Vanilla.minecraft.hitResult = on;
+        Vanilla.call(net.minecraft.client.Minecraft.class, Vanilla.minecraft, "startUseItem");
+    }
+
+    /** What the press said to the server and began, a byte each: the act times two, and one more for the other hand. */
+    static byte[] did(Item item) throws Exception {
+        var out = new ByteArrayOutputStream();
+        for (var packet : sent) {
+            int act, hand = 0;
+            if (packet instanceof net.minecraft.network.protocol.game.ServerboundUseItemOnPacket p) { act = 1; hand = p.getHand().ordinal(); }
+            else if (packet instanceof net.minecraft.network.protocol.game.ServerboundUseItemPacket p) { act = 2; hand = p.getHand().ordinal(); }
+            else if (packet instanceof net.minecraft.network.protocol.game.ServerboundSwingPacket p) { act = 3; hand = p.getHand().ordinal(); }
+            else if (packet instanceof net.minecraft.network.protocol.game.ServerboundInteractPacket) act = 4;
+            else if (packet instanceof net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket) continue;
+            else throw new IllegalStateException("a use sent " + packet.getClass().getSimpleName());
+            out.write(act * 2 + hand);
+        }
+        if (me.isUsingItem()) out.write(10 + me.getUsedItemHand().ordinal());
+        if (me.getCooldowns().isOnCooldown(item)) out.write(12);
+        return out.toByteArray();
+    }
+
+    /** All a press left behind, to be held against the same press of something that does nothing. */
+    record Left(List<String> cells, List<String> slots, String did) {
+        static Left of(List<Map.Entry<BlockPos, Integer>> changed, int[] before, int[] after, byte[] did) {
+            var cells = new ArrayList<String>(); var slots = new ArrayList<String>();
+            for (var e : changed) cells.add(e.toString());
+            // By how many, as the two hold different things.
+            for (int i = 0; i < after.length; i++) if (after[i] != before[i]) slots.add(i + ":" + ((after[i] & 255) - (before[i] & 255)));
+            return new Left(cells, slots, Arrays.toString(did));
+        }
+    }
+    static Left left;
+    /** While the press that does nothing is made: it is no question of its own. */
+    static boolean plain;
 
     public static void main(String[] args) throws Exception {
         Vanilla.start();
@@ -49,7 +90,9 @@ public class AskUses {
         Stage.torch = 0;
         stage.broken = new ArrayList<>();
         var mc = Vanilla.minecraft;
-        Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "connection", new Connection(PacketFlow.CLIENTBOUND));
+        Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "connection", new Connection(PacketFlow.CLIENTBOUND) {
+            @Override public void send(net.minecraft.network.protocol.Packet<?> packet) { sent.add(packet); }
+        });
         Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "localGameProfile", new com.mojang.authlib.GameProfile(new UUID(0, 0), "Steve"));
         Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "recipeManager", new net.minecraft.world.item.crafting.RecipeManager((net.minecraft.core.HolderLookup.Provider) Vanilla.get(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "registryAccess")));
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "mouseHandler", Vanilla.blank(net.minecraft.client.MouseHandler.class));
@@ -64,6 +107,11 @@ public class AskUses {
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "player", me);
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "level", stage);
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameMode", mode);
+        recipes();
+        // The arm that dips after a use, which has nothing to draw here.
+        var eyes = Vanilla.blank(net.minecraft.client.renderer.GameRenderer.class);
+        Vanilla.set(eyes, net.minecraft.client.renderer.GameRenderer.class, "itemInHandRenderer", Vanilla.blank(net.minecraft.client.renderer.ItemInHandRenderer.class));
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameRenderer", eyes);
         hands();
         breaks();
         swings();
@@ -79,7 +127,7 @@ public class AskUses {
             if (!(item instanceof BlockItem b)) continue;
             looks = BuiltInRegistries.ITEM.getId(item);
             try { block(b); }
-            catch (Throwable e) { failed.merge(e.toString(), 1, Integer::sum); }
+            catch (Throwable e) { failed.merge(root(e).toString(), 1, Integer::sum); }
         }
         failed.forEach((why, n) -> System.out.println(n + " times: " + why));
         // A thing vanilla could not be asked in one of its places is not asked at all.
@@ -99,9 +147,21 @@ public class AskUses {
         Runtime.getRuntime().halt(0);
     }
 
+    /** The recipes a server sends on joining, from the same files it reads: a campfire takes only what it can cook. */
+    static void recipes() throws Exception {
+        var pack = net.minecraft.server.packs.repository.ServerPacksSource.createVanillaPackSource();
+        var data = new net.minecraft.server.packs.resources.MultiPackResourceManager(net.minecraft.server.packs.PackType.SERVER_DATA, List.of(pack));
+        var files = new HashMap<net.minecraft.resources.ResourceLocation, com.google.gson.JsonElement>();
+        net.minecraft.server.packs.resources.SimpleJsonResourceReloadListener.scanDirectory(data, "recipe", new com.google.gson.Gson(), files);
+        Vanilla.call(net.minecraft.world.item.crafting.RecipeManager.class, Stage.connection.getRecipeManager(), "apply", files, data, net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
+        if (Stage.connection.getRecipeManager().getRecipes().size() < 1000) throw new IllegalStateException("the recipes did not load");
+    }
+
     static void write(String to, ByteArrayOutputStream body) throws IOException {
         try (var file = new DataOutputStream(new GZIPOutputStream(Files.newOutputStream(Path.of(to))))) { file.writeInt(cases); body.writeTo(file); }
     }
+
+    static Throwable root(Throwable e) { while (e.getCause() != null) e = e.getCause(); return e; }
 
     static BlockState of(Block b) { return b.defaultBlockState(); }
 
@@ -186,17 +246,13 @@ public class AskUses {
         int[] held = holds();
         stage.random.setSeed(0);
         BlockPos p = at == null ? null : MID.offset(at);
-        // As `Minecraft.startUseItem`: hand after hand, the block and the item on it first, then the item by itself.
-        for (InteractionHand hand : InteractionHand.values()) {
-            if (p != null) {
-                var result = mode.useItemOn(me, hand, new BlockHitResult(new Vec3(p.getX() + (float) x, p.getY() + (float) y, p.getZ() + (float) z), face, p, false));
-                if (result.consumesAction() || result == net.minecraft.world.InteractionResult.FAIL) break;
-            }
-            if (!me.getItemInHand(hand).isEmpty() && mode.useItem(me, hand).consumesAction()) break;
-        }
+        use(p == null ? BlockHitResult.miss(me.getEyePosition(), face, me.blockPosition()) : new BlockHitResult(new Vec3(p.getX() + (float) x, p.getY() + (float) y, p.getZ() + (float) z), face, p, false));
+        byte[] did = did(item);
         var changed = new ArrayList<Map.Entry<BlockPos, Integer>>();
         for (var e : look().entrySet()) if (!e.getValue().equals(before.get(e.getKey()))) changed.add(e);
         int[] after = holds();
+        left = Left.of(changed, held, after, did);
+        if (plain) return;
 
         var things = new LinkedHashSet<String>();
         if (thing != null) things.add(thing);
@@ -229,7 +285,26 @@ public class AskUses {
         for (int i = 0; i < after.length; i++) if (after[i] != held[i]) moved.add(i);
         say.writeByte(moved.size());
         for (int i : moved) { say.writeByte(i); say.writeShort(after[i] >> 8); say.writeByte(after[i] & 255); }
+        // The same press again of a stick, or for a block's own answer on a stone: what comes out the same tells nothing.
+        Left mine = left;
+        plain = true;
+        looks = n;
+        try {
+            if (thing != null && thing.startsWith("block ")) {
+                Scene stone = new Scene();
+                stone.stands.putAll(scene.stands);
+                stone.stands.put(at, of(Blocks.STONE));
+                press(thing, stone, item, at, face, sneaks);
+            } else press(thing, scene, Items.STICK, at, face, sneaks);
+        } finally { plain = false; }
+        told(say, !mine.equals(left), did);
         clicks.add(new Object[] { things, q.toByteArray(), a.toByteArray() });
+    }
+
+    static void told(DataOutputStream say, boolean tells, byte[] did) throws IOException {
+        say.writeByte(tells ? 1 : 0);
+        say.writeByte(did.length);
+        say.write(did);
     }
 
     /** What is pressed on the blocks that answer an item in the hand. */
@@ -299,7 +374,7 @@ public class AskUses {
                     scene.put(to.getX(), 0, to.getZ(), s.setValue(BedBlock.PART, foot ? net.minecraft.world.level.block.state.properties.BedPart.HEAD : net.minecraft.world.level.block.state.properties.BedPart.FOOT));
                 }
                 try { broken(thing, scene); }
-                catch (Throwable e) { AskUses.broken.add(thing); failed.merge(thing + ": " + e, 1, Integer::sum); }
+                catch (Throwable e) { AskUses.broken.add(thing); failed.merge(thing + ": " + root(e), 1, Integer::sum); }
             }
         }
     }
@@ -340,6 +415,7 @@ public class AskUses {
             say.writeByte(0);
             // Told as a slot past the last: the ticks in its item and count.
             say.writeByte(1); say.writeByte(255); say.writeShort(ticks >> 8); say.writeByte(ticks & 255);
+            told(say, true, new byte[0]);
             clicks.add(new Object[] { new LinkedHashSet<>(List.of("item " + BuiltInRegistries.ITEM.getKey(item).getPath() + " getUseDuration")), q.toByteArray(), a.toByteArray() });
         }
     }
@@ -380,8 +456,12 @@ public class AskUses {
             // What is lent for the doing is there before it, and so is not a change.
             if (how == 6) me.getInventory().setItem(9, new ItemStack(Items.ARROW, 5));
             int[] before = holds();
+            sent.clear();
             doing.now();
             int[] after = holds();
+            byte[] did = how > 6 ? did(item) : new byte[0];
+            left = Left.of(List.of(), before, after, did);
+            if (plain) return;
             var q = new ByteArrayOutputStream(); var a = new ByteArrayOutputStream();
             var ask = new DataOutputStream(q); var say = new DataOutputStream(a);
             ask.writeShort(BuiltInRegistries.ITEM.getId(item));
@@ -399,8 +479,13 @@ public class AskUses {
             for (int i = 0; i < after.length; i++) if (after[i] != before[i]) moved.add(i);
             say.writeByte(moved.size());
             for (int i : moved) { say.writeByte(i); say.writeShort(after[i] >> 8); say.writeByte(after[i] & 255); }
+            Left mine = left;
+            plain = true;
+            try { if (how > 6) held(thing, where, "stick", Items.STICK, count, how, doing); }
+            finally { plain = false; }
+            told(say, how > 6 ? !mine.equals(left) : !moved.isEmpty(), did);
             clicks.add(new Object[] { new LinkedHashSet<>(List.of(thing)), q.toByteArray(), a.toByteArray() });
-        } catch (Throwable e) { broken.add(thing); failed.merge(thing + ": " + e, 1, Integer::sum); }
+        } catch (Throwable e) { broken.add(thing); failed.merge(thing + ": " + root(e), 1, Integer::sum); }
     }
 
     /** Every item with something to say to a living thing, offered to a sheep and to a pig. */
@@ -412,7 +497,7 @@ public class AskUses {
             for (var kind : kinds) held("item " + name + " interactLivingEntity", "offered to a " + BuiltInRegistries.ENTITY_TYPE.getKey(kind).getPath(), name, item, Math.min(3, item.getDefaultMaxStackSize()), kind == net.minecraft.world.entity.EntityType.SHEEP ? 7 : 8, () -> {
                 var mob = (net.minecraft.world.entity.LivingEntity) kind.create(stage);
                 mob.setPos(MID.getX() + 1.5, MID.getY(), MID.getZ() + 0.5);
-                if (!mode.interact(me, mob, InteractionHand.MAIN_HAND).consumesAction()) mode.useItem(me, InteractionHand.MAIN_HAND);
+                use(new EntityHitResult(mob));
             });
         }
     }
@@ -424,7 +509,7 @@ public class AskUses {
             String thing = "block " + BuiltInRegistries.BLOCK.getKey(b).getPath() + " attack";
             for (BlockState s : b.getStateDefinition().getPossibleStates()) {
                 try { broken(thing, new Scene().floor(of(Blocks.STONE)).put(0, 0, 0, s), Items.AIR, 9); }
-                catch (Throwable e) { broken.add(thing); failed.merge(thing + ": " + e, 1, Integer::sum); }
+                catch (Throwable e) { broken.add(thing); failed.merge(thing + ": " + root(e), 1, Integer::sum); }
             }
         }
     }
@@ -471,12 +556,14 @@ public class AskUses {
         say.writeByte(changed.size());
         for (var e : changed) { cell(say, e.getKey()); say.writeShort(e.getValue()); say.writeUTF(Block.stateById(e.getValue()).toString().replace("Block{minecraft:", "").replace("}", "")); }
         say.writeByte(0);
+        // A block is broken in creative whatever is held, but by what will not let it.
+        told(say, how == 3 ? changed.isEmpty() : !changed.isEmpty(), new byte[0]);
         clicks.add(new Object[] { new LinkedHashSet<>(List.of(thing)), q.toByteArray(), a.toByteArray() });
     }
 
     static void attempt(String thing, Scene scene, Item item, BlockPos at, Direction face) {
         try { press(thing, scene, item, at, face, false); }
-        catch (Throwable e) { broken.add(thing); failed.merge(thing + ": " + e, 1, Integer::sum); }
+        catch (Throwable e) { broken.add(thing); failed.merge(thing + ": " + root(e), 1, Integer::sum); }
     }
 
     /** Every slot the client holds: the item and how many. */
