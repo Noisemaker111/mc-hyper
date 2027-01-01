@@ -49,6 +49,8 @@ pub fn mob_attribute(mut host: WorldHost, mi: u64, attribute: i32) -> f64 {
         if !held.is_empty() && !held[0u64].is_empty() { stack_changes(mut changes, held[0u64], "mainhand"); spells_change(mut changes, host.loot, held[0u64], "mainhand") }
         if held.len() > 1u64 { spells_change(mut changes, host.loot, held[1u64], "offhand") }
         if own_attribute(tags, attribute, mut changes) is .Some(own) { base = own }
+        // @derived net/minecraft/world/entity/monster/Phantom.updatePhantomSizeInfo
+        else if attribute == ATTR_ATTACK_DAMAGE && mc_tick.mob_kind_name(mv.kind[mi]) == "phantom" { base = 6.0 + std.num.clamp(pd_int(tags, "Size") ?? 0i64, 0i64, 64i64).to_f64() }
         young_changes(mut changes, mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]), tags)
     }
     attribute_value(changes, attribute, base)
@@ -118,12 +120,12 @@ pub fn mob_reduced(mut host: WorldHost, mi: u64, damage: f32, source: i32, pierc
 /// @derived net/minecraft/world/entity/LivingEntity.actuallyHurt
 pub fn mob_loses(mut host: WorldHost, mi: u64, damage: f32, source: i32) -> f32 { mob_loses_to(mut host, mi, damage, source, UNPIERCED) }
 
-/// The same for a blow whose weapon may get through armour.
+/// The same for a blow whose weapon may get through armour; nothing is proof against its own fire `returned`.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.actuallyHurt
-pub fn mob_loses_to(mut host: WorldHost, mi: u64, damage: f32, source: i32, pierced: (f32, f32)) -> f32 {
+pub fn mob_loses_to(mut host: WorldHost, mi: u64, damage: f32, source: i32, pierced: (f32, f32), returned: bool = false) -> f32 {
     let eid: i32 = host.mobs.mobs.view_of().id[mi]
-    if mc_world.kind_is_proof(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[mi]), source) { return 0.0f32 }
+    if !returned && mc_world.kind_is_proof(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[mi]), source) { return 0.0f32 }
     let left: f32 = mob_reduced(mut host, mi, damage, source, pierced)
     if !host.preserved_entity_nbt.contains(eid) { return left }
     let tags = mob_tags(host, mi)

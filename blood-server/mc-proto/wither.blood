@@ -16,6 +16,10 @@ pub struct WitherMind {
     pub pitch: [f32; 2] = [0.0f32; 2]
     /// What clients were last told of: the three heads and the shield.
     pub told: [i32; 4] = [0; 4]
+    /// How full its bar is, and what was last told of that and of its name.
+    pub bar: f32 = 1.0f32
+    pub bar_told: f32 = 1.0f32
+    pub name_told: str = ""
 }
 
 /// @derived net/minecraft/world/entity/boss/wither/WitherBoss$WitherDoNothingGoal.canUse
@@ -73,6 +77,7 @@ fn wither_commands(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     let here = brain_feet(host, mi)
     let shield: i32 = tag_said(host, mi, "Invul").to_i32()
     if shield > 0 {
+        m.wings.wither.bar = 1.0f32 - (shield - 1).to_f32() / 220.0f32
         if shield == 1 {
             host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x: here[0u64], y: here[1u64] + m.eyes, z: here[2u64], power: 7.0f32, source: eid })
             if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_SILENT == 0u8 { note_level_event_everywhere(mut host, DIM_OVERWORLD, 1023, feet_of(host, mi), 0) }
@@ -118,6 +123,8 @@ fn wither_commands(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         if m.wings.wither.digs == 0 && host.rules.is_on("mobGriefing") { wither_digs(mut host, mi) }
     }
     if lived % 20 == 0 { mob_heals(mut host, mi, 1.0f32) }
+    let most: f64 = mob_attribute(mut host, mi, ATTR_MAX_HEALTH)
+    m.wings.wither.bar = std.num.clamp(host.mobs.mobs.view_of().health[mi] / most.to_f32(), 0.0f32, 1.0f32)
 }
 
 /// Whom a side head may pick: anyone alive within twenty blocks and in sight but the undead, in the order they came into the world.
@@ -250,4 +257,76 @@ fn tell_wither(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     out.push_byte(255u8)
     send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
     host.mech.minds[mi].wings.wither.told = now
+}
+
+// ---- Its bar ----
+
+/// @derived net/minecraft/world/BossEvent.getId
+priv fn wither_bar_id(eid: i32) -> Vec<u8> { offline_player_uuid("bossbar/wither/$eid") }
+
+/// @derived net/minecraft/world/entity/Entity.getDisplayName
+priv fn wither_title(host: WorldHost, mi: u64) -> str {
+    let own: str = pd_str(mob_tags(host, mi), "CustomName")
+    if own.is_empty() { "{\"translate\":\"entity.minecraft.wither\"}" } else { own }
+}
+
+/// Everyone who sees a wither has its bar on screen, purple and under a dark sky, until they see it no more.
+///
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.startSeenByPlayer
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.stopSeenByPlayer
+/// @derived net/minecraft/server/level/ServerBossEvent.addPlayer
+/// @derived net/minecraft/server/level/ServerBossEvent.removePlayer
+/// @derived net/minecraft/server/level/ServerBossEvent.setProgress
+/// @derived net/minecraft/server/level/ServerBossEvent.setName
+pub fn wither_bars(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let withers: Vec<u64> = []
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == mc_tick.MOB_GONE || mc_tick.mob_kind_name(mv.kind[mi]) != "wither" { continue }
+        withers.push(mi)
+        mind_made(mut host, mi)
+        let title: str = wither_title(host, mi)
+        let w: WitherMind = host.mech.minds[mi].wings.wither.clone()
+        let id: Vec<u8> = wither_bar_id(host.mobs.mobs.view_of().id[mi])
+        let renamed = std.bytes.Bytes.with_capacity(48u64)
+        if title != w.name_told {
+            renamed.push_bytes(id.view_of())
+            write_varint(mut renamed, 3)
+            renamed.push_bytes(board_component(title).view_of())
+        }
+        for si in 0u64..slots.len() {
+            if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
+            let sees: bool = slots[si].conn.known_mobs.len() > mi >> 6u64 && (slots[si].conn.known_mobs[mi >> 6u64] >> (mi & 63u64)) & 1u64 == 1u64
+            let eid: i32 = host.mobs.mobs.view_of().id[mi]
+            if !sees { continue }
+            if !slots[si].conn.wither_bars.contains(eid) {
+                slots[si].conn.wither_bars.push(eid)
+                let out = std.bytes.Bytes.with_capacity(64u64)
+                out.push_bytes(id.view_of())
+                write_varint(mut out, 0)
+                out.push_bytes(board_component(title).view_of())
+                write_f32_be(mut out, w.bar)
+                write_varint(mut out, BOSS_COLOR_PURPLE)
+                write_varint(mut out, BOSS_DIVISION_NONE)
+                out.push_byte(1u8)
+                send_packet(mut slots[si].conn, S2C_BOSS_EVENT, out.view_of())
+                continue
+            }
+            if w.bar != w.bar_told { send_packet(mut slots[si].conn, S2C_BOSS_EVENT, encode_boss_event_update_health(id.view_of(), w.bar).view_of()) }
+            if title != w.name_told { send_packet(mut slots[si].conn, S2C_BOSS_EVENT, renamed.view_of()) }
+        }
+        host.mech.minds[mi].wings.wither.bar_told = w.bar
+        host.mech.minds[mi].wings.wither.name_told = title
+    }
+    for si in 0u64..slots.len() {
+        if slots[si].conn.wither_bars.is_empty() { continue }
+        let stays: Vec<i32> = []
+        for eid in slots[si].conn.wither_bars.clone().view_of() {
+            let seen: bool = for mi in withers.view_of() {
+                if host.mobs.mobs.view_of().id[mi] == eid { break slots[si].conn.known_mobs.len() > mi >> 6u64 && (slots[si].conn.known_mobs[mi >> 6u64] >> (mi & 63u64)) & 1u64 == 1u64 }
+            } else { false }
+            if seen { stays.push(eid) } else if slots[si].active && slots[si].conn.phase == ConnPhase.Play { send_packet(mut slots[si].conn, S2C_BOSS_EVENT, encode_boss_event_remove(wither_bar_id(eid).view_of()).view_of()) }
+        }
+        slots[si].conn.wither_bars = move stays
+    }
 }

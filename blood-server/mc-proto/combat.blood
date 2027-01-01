@@ -401,8 +401,9 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         return .None
     }
     let mob_kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    let returned: bool = mc_tick.mob_kind_name(mob_kind) == "ghast" && sent_back(host, hit, killer)
     // What a dragon is proof against does nothing to it, yet counts as a blow.
-    if mc_tick.mob_kind_name(mob_kind) != "ender_dragon" && mc_world.kind_is_proof(mc_tick.mob_kind_entity_type(mob_kind), hit.source) { return .None }
+    if mc_tick.mob_kind_name(mob_kind) != "ender_dragon" && !returned && mc_world.kind_is_proof(mc_tick.mob_kind_entity_type(mob_kind), hit.source) { return .None }
     if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { return strike_thing(mut slots, mut host, mi, hit, killer) }
     let name: str = mc_tick.mob_kind_name(mob_kind)
     let mx: f64 = host.mobs.mobs.view_of().x[mi]
@@ -415,6 +416,8 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         .Over { struck } => return struck,
         .Goes { damage } => damage,
     }
+    // @derived net/minecraft/world/entity/monster/Ghast.hurt
+    if returned { dealt = 1000.0f32 }
     // Any blow at all, even one that takes nothing, is something happening to it.
     let mv_stirred = host.mobs.mobs.view_of_mut()
     mv_stirred.idle[mi] = 0u16
@@ -431,7 +434,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         [now.vx, now.vy, now.vz] } else { speed_after(mut host, mi, hit) }
     let weapon: ItemStack = weapon_behind(slots, mut host, hit.cause_eid, hit.direct_eid)
     let pierced: (f32, f32) = armor_pierced(slots, mut host, weapon, Landed { victim: target_eid, by: hit.cause_eid, direct: hit.direct_eid, source: hit.source, dim: DIM_OVERWORLD })
-    let taken: f32 = mob_loses_to(mut host, mi, if glancing { dealt - before } else { dealt }, hit.source, pierced)
+    let taken: f32 = mob_loses_to(mut host, mi, if glancing { dealt - before } else { dealt }, hit.source, pierced, returned)
     let .Some(killed) = host.mobs.damage_mob(mi, dealt, taken, after[0u64], after[1u64], after[2u64]) else { return .None }
     if !killed { after_health_loss(mut slots, mut host, mi, hit) }
     if hit.cause_eid != 0 {
