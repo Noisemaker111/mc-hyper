@@ -1,0 +1,112 @@
+/// How mobs jump, and how what they were set going by wears off when nothing steers them.
+namespace mc_proto
+
+/// Whether what it is at lets a mob steer: a fox asleep, sitting or with its head in the snow does not, nor a panda that sits, rolls
+/// or eats.
+///
+/// @derived net/minecraft/world/entity/animal/Fox$FoxMoveControl.tick
+/// @derived net/minecraft/world/entity/animal/Panda$PandaMoveControl.tick
+priv fn may_steer(host: WorldHost, mi: u64, m: Mind) -> bool {
+    match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
+        "fox" => fox_moves(m),
+        "panda" => panda_is_free(host, mi, m),
+        _ => true,
+    }
+}
+
+/// The legs keep what they were last given, a little less of it every tick.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.aiStep
+priv fn legs_run_out(mut w: Walk) {
+    if !w.strafes { w.ahead = w.forward }
+    w.strafes = true
+    w.ahead *= 0.98f32
+    w.sideways *= 0.98f32
+}
+
+/// The legs are given nothing.
+priv fn legs_stop(mut w: Walk) {
+    w.forward = 0.0f32
+    w.ahead = 0.0f32
+    w.sideways = 0.0f32
+}
+
+/// How far up the head is as a tick of the look control begins: level, but for a fox that stalks, flies or is stuck.
+///
+/// @derived net/minecraft/world/entity/ai/control/LookControl.resetXRotOnTick
+/// @derived net/minecraft/world/entity/animal/Fox$FoxLookControl.resetXRotOnTick
+priv fn tilt_kept(host: WorldHost, mi: u64, m: Mind) -> f32 {
+    let mv = host.mobs.mobs.view_of()
+    if mc_tick.mob_kind_name(mv.kind[mi]) == "fox" && fox_is(m, FOX_POUNCES | FOX_CROUCHES | FOX_CURIOUS | FOX_STUCK) { mv.pitch[mi] } else { 0.0f32 }
+}
+
+/// A mob that was asked to jumps, once the head has turned: up through what it swims in, or off the ground with a wait between.
+///
+/// @derived net/minecraft/world/entity/ai/control/JumpControl.tick
+/// @derived net/minecraft/world/entity/animal/Rabbit$RabbitJumpControl.tick
+/// @derived net/minecraft/world/entity/LivingEntity.aiStep
+priv fn jumps_if_asked(mut host: WorldHost, mut m: Mind, mi: u64) {
+    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "rabbit" {
+        if m.swim_jump { rabbit_springs(mut host, mi, mut m) }
+    } else { m.jumps = m.swim_jump }
+    m.swim_jump = false
+    if mi >= host.mech.mob_exposure.len() || host.mech.mob_exposure[mi].mob_id != m.id { return }
+    host.mech.mob_exposure[mi].climbs_snow = m.jumps
+    if !m.jumps {
+        m.jump_wait = 0
+        return
+    }
+    let (water, lava): (f64, f64) = (host.mech.mob_exposure[mi].fluid_depth, host.mech.mob_exposure[mi].lava_depth)
+    let depth: f64 = if lava > 0.0 { lava } else { water }
+    let swims: bool = in_water_now(host, mi) && depth > 0.0
+    let grounded: bool = host.mobs.mobs.view_of().on_ground[mi] != 0u8
+    let shallow: bool = depth <= jump_depth(host, mi)
+    if swims && !(grounded && shallow) { strokes_up(mut host, mi, false) }
+    else if lava > 0.0 && !(grounded && shallow) { strokes_up(mut host, mi, true) }
+    else if (grounded || swims && shallow) && m.jump_wait == 0 {
+        leaves_ground(mut host, mi, mut m)
+        m.jump_wait = 10
+    }
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.jumpInLiquid
+/// @derived net/minecraft/world/entity/animal/Bee.jumpInLiquid
+/// @derived net/minecraft/world/entity/monster/MagmaCube.jumpInLiquid
+priv fn strokes_up(mut host: WorldHost, mi: u64, lava: bool) {
+    let kind: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    let size: i32 = if kind == "magma_cube" { cube_size(host, host.mobs.mobs.view_of().id[mi]) } else { 0 }
+    let mv = host.mobs.mobs.view_of_mut()
+    if lava && kind == "magma_cube" { mv.vy[mi] = (0.22f32 + size.to_f32() * 0.05f32).to_f64() } else { mv.vy[mi] += if kind == "bee" { 0.01 } else { 0.04f32.to_f64() } }
+}
+
+/// Off the ground, by its strength, what it stands on and what it has drunk; faster forward when it runs.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.jumpFromGround
+/// @derived net/minecraft/world/entity/LivingEntity.getJumpPower
+/// @derived net/minecraft/world/entity/monster/MagmaCube.jumpFromGround
+priv fn leaves_ground(mut host: WorldHost, mi: u64, mut m: Mind) {
+    let kind: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    let part: f32 = if kind == "rabbit" { rabbit_push(host, mi, m) } else { 1.0f32 }
+    let strength: f32 = mob_attribute(mut host, mi, ATTR_JUMP_STRENGTH).to_f32()
+    let boost: f32 = 0.1f32 * mob_effect_level(host.mech.mob_effects.view_of(), m.id, EFFECT_JUMP_BOOST).to_f32()
+    let power: f32 = strength * part * jump_held(host, mi) + boost
+    let size: i32 = if kind == "magma_cube" { cube_size(host, m.id) } else { 0 }
+    if kind == "magma_cube" { power += size.to_f32() * 0.1f32 }
+    if power > 1.0e-5f32 {
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.vy[mi] = power.to_f64()
+        if m.temper.sprints {
+            let turn: f32 = mv.yaw[mi] * (std.f64.PI.to_f32() / 180.0f32)
+            mv.vx[mi] -= game_sin(turn).to_f64() * 0.2
+            mv.vz[mi] += game_cos(turn).to_f64() * 0.2
+        }
+    }
+    if kind == "rabbit" { rabbit_leaves_ground(mut host, mi, mut m) }
+}
+
+/// Honey holds the feet: half as high.
+///
+/// @derived net/minecraft/world/entity/Entity.getBlockJumpFactor
+priv fn jump_held(host: WorldHost, mi: u64) -> f32 {
+    if is_block(get_block_or_air(host, feet_of(host, mi)), "honey_block") || is_block(get_block_or_air(host, block_stood_on(host, mi, 0.500001f32)), "honey_block") { 0.5f32 } else { 1.0f32 }
+}

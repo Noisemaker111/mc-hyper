@@ -1,0 +1,173 @@
+/// What a tame cat does by whom it belongs to: it lies down by them when they sleep, and brings them something in the morning.
+namespace mc_proto
+
+/// Whether the cat's owner sleeps in a bed near by with no other cat on it, and where at the bed it goes.
+///
+/// @derived net/minecraft/world/entity/animal/Cat$CatRelaxOnOwnerGoal.canUse
+priv fn joins_sleeper(slots: [SessionSlot], host: WorldHost, mi: u64, mut g: Goal) -> bool {
+    if !is_tame(host, mi) || has_tag(host, mi, "Sitting") { return false }
+    for s in slots {
+        let c = s.conn
+        if !s.active || c.is_dead || c.dimension != DIM_OVERWORLD || c.uuid.len() != 16u64 || !owns(host, mi, c.uuid.view_of()) { continue }
+        if !c.sleeping || far_apart(brain_feet(host, mi), [c.x, c.y, c.z]) > 100.0 { return false }
+        let at = mc_world.BlockPos { x: floor_f64_i32(c.x), y: floor_f64_i32(c.y), z: floor_f64_i32(c.z) }
+        let bed: u32 = get_block_or_air(host, at)
+        if !short_name(bed).ends_with("_bed") { return false }
+        g.seen = c.entity_id
+        g.point = match shape_prop(bed, "facing") {
+            "north" => mc_world.BlockPos { x: at.x, y: at.y, z: at.z + 1 },
+            "south" => mc_world.BlockPos { x: at.x, y: at.y, z: at.z - 1 },
+            "west" => mc_world.BlockPos { x: at.x + 1, y: at.y, z: at.z },
+            _ => mc_world.BlockPos { x: at.x - 1, y: at.y, z: at.z },
+        }
+        return !bed_taken(host, mi, g.point)
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/animal/Cat$CatRelaxOnOwnerGoal.spaceIsOccupied
+priv fn bed_taken(host: WorldHost, mi: u64, at: mc_world.BlockPos) -> bool {
+    let (x, y, z): (f64, f64, f64) = (at.x.to_f64(), at.y.to_f64(), at.z.to_f64())
+    let about = Box { lo: [x - 2.0, y - 2.0, z - 2.0], hi: [x + 3.0, y + 3.0, z + 3.0] }
+    let mv = host.mobs.mobs.view_of()
+    for other in 0u64..host.mobs.len() {
+        if other == mi || mv.alive[other] != mc_tick.MOB_LIVING || mv.kind[other] != mv.kind[mi] || other >= host.mech.minds.len() || host.mech.minds[other].id != mv.id[other] { continue }
+        if (host.mech.minds[other].cat_lying || host.mech.minds[other].cat_relax) && overlaps(about, own_box(host, other)) { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/animal/Cat$CatRelaxOnOwnerGoal.canContinueToUse
+priv fn stays_by_sleeper(slots: [SessionSlot], host: WorldHost, mi: u64, g: Goal) -> bool {
+    if !is_tame(host, mi) || has_tag(host, mi, "Sitting") { return false }
+    for s in slots { if s.conn.entity_id == g.seen { return s.conn.sleeping && !bed_taken(host, mi, g.point) } }
+    false
+}
+
+/// @derived net/minecraft/world/entity/animal/Cat$CatRelaxOnOwnerGoal.start
+priv fn goes_to_bed(mut host: WorldHost, mi: u64, mut m: Mind, g: Goal) {
+    gets_up(mut m)
+    let _ = walk_to(mut host, mut m.walk, mi, [g.point.x.to_f64(), g.point.y.to_f64(), g.point.z.to_f64()], 1.1f32.to_f64())
+}
+
+/// @derived net/minecraft/world/entity/TamableAnimal.setInSittingPose
+priv fn gets_up(mut m: Mind) {
+    if !m.sitting { return }
+    m.sitting = false
+    m.relook = true
+}
+
+/// @derived net/minecraft/world/entity/animal/Cat$CatRelaxOnOwnerGoal.tick
+priv fn curls_up(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    goes_to_bed(mut host, mi, mut m, g)
+    let .Some(at) = sighted_again(slots, host, g.seen) else { return }
+    if far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) >= 2.5 {
+        m.cat_lying = false
+        return
+    }
+    g.spent += 1
+    m.cat_lying = g.spent > 8
+    m.cat_relax = !m.cat_lying
+    if m.cat_relax { faces(mut host, mi, m, at, 45.0f32, 45.0f32) }
+}
+
+/// It gets up, and when they have slept the night through may have something for them.
+///
+/// @derived net/minecraft/world/entity/animal/Cat$CatRelaxOnOwnerGoal.stop
+priv fn leaves_sleeper(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut g: Goal) {
+    m.cat_lying = false
+    let part: f32 = day_turned(host).to_f32()
+    for s in slots {
+        if s.conn.entity_id != g.seen || s.conn.sleep_ticks < 100 || part.to_f64() <= 0.77 || part.to_f64() >= 0.8 { continue }
+        if next_float(mut host.dice).to_f64() < 0.7 { m.temper.deeds.push(.Gives) }
+    }
+    g.spent = 0
+    m.cat_relax = false
+    walk_stop(mut m.walk)
+}
+
+/// Where the other end of the mob's lead is.
+///
+/// @derived net/minecraft/world/entity/Leashable.getLeashHolder
+priv fn lead_end(slots: [SessionSlot], host: WorldHost, mi: u64) -> Option<mc_world.BlockPos> {
+    if tied_post(mob_tags(host, mi)) is .Some((x, y, z)) { return .Some(mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }) }
+    let .Some(holder) = tied_to(mob_tags(host, mi)) else { return .None }
+    if holding(slots, holder.view_of()) is .Some(si) { return .Some(mc_world.BlockPos { x: floor_f64_i32(slots[si].conn.x), y: floor_f64_i32(slots[si].conn.y), z: floor_f64_i32(slots[si].conn.z) }) }
+    let mv = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() { if i != mi && mv.alive[i] == mc_tick.MOB_LIVING && mob_uuid_words(host, mv.id[i]) == holder { return .Some(feet_of(host, i)) } }
+    .None
+}
+
+/// The cat is somewhere else near by all at once, with a gift before it.
+///
+/// @derived net/minecraft/world/entity/animal/Cat$CatRelaxOnOwnerGoal.giveMorningGift
+priv fn brings_gift(slots: [SessionSlot], mut host: WorldHost, mi: u64) {
+    let from = feet_of(host, mi)
+    if lead_end(slots, host, mi) is .Some(at) { from = at }
+    let dice = mob_dice(host, mi)
+    let x: i32 = from.x + java_next_int(mut dice, 11) - 5
+    let y: i32 = from.y + java_next_int(mut dice, 5) - 2
+    let z: i32 = from.z + java_next_int(mut dice, 11) - 5
+    keep_dice(mut host, mi, dice)
+    if hops_to(mut host, mi, [x.to_f64(), y.to_f64(), z.to_f64()]) && mi < host.mech.minds.len() { walk_stop(mut host.mech.minds[mi].walk) }
+    let here = feet_of(host, mi)
+    let turned: f32 = host.mech.minds[mi].body * (std.f64.PI.to_f32() / 180.0f32)
+    let ctx = LootContext { rng: host.dice }
+    for item in host.loot.roll_with(mut host.books.extras, "minecraft:gameplay/cat_morning_gift", 0i64, mut ctx).view_of() {
+        note_drop(mut host, item, here.x.to_f64() - game_sin(turned).to_f64(), here.y.to_f64(), here.z.to_f64() + game_cos(turned).to_f64())
+    }
+}
+
+/// How a cat is heard and shown after each tick: it begs of whoever tempts it, purrs as it lies, and clients are told when it lies
+/// down or gets up.
+///
+/// @derived net/minecraft/world/entity/animal/Cat.tick
+/// @derived net/minecraft/world/entity/animal/Cat.handleLieDown
+priv fn cat_after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let (id, lived): (i32, u32) = (mv.id[mi], mv.lived[mi])
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != id { return }
+    let (lies, rests): (bool, bool) = (host.mech.minds[mi].cat_lying, host.mech.minds[mi].cat_relax)
+    if lived % 100u32 == 0u32 && !is_tame(host, mi) {
+        let begs: bool = for g in host.mech.minds[mi].goals.view_of() { if g.sort == TEMPT && g.running { break true } } else { false }
+        if begs { blow_sound(mut slots, host, mi, "entity.cat.beg_for_food", 1.0f32, 1.0f32) }
+    }
+    if (lies || rests) && lived % 5u32 == 0u32 {
+        let dice = mob_dice(host, mi)
+        let loud: f32 = 0.6f32 + 0.4f32 * (next_float(mut dice) - next_float(mut dice))
+        keep_dice(mut host, mi, dice)
+        blow_sound(mut slots, host, mi, "entity.cat.purr", loud, 1.0f32)
+    }
+    if lies != host.mech.minds[mi].cat_lying_sent {
+        host.mech.minds[mi].cat_lying_sent = lies
+        show_animal(mut slots, host, mi, 20u8, 8, if lies { 1u8 } else { 0u8 })
+    }
+    if rests != host.mech.minds[mi].cat_relax_sent {
+        host.mech.minds[mi].cat_relax_sent = rests
+        show_animal(mut slots, host, mi, 21u8, 8, if rests { 1u8 } else { 0u8 })
+    }
+}
+
+/// Whether a sudden move of this one scares a mob off its food: not a cat that has made up its mind about them, nor an ocelot that
+/// trusts people.
+///
+/// @derived net/minecraft/world/entity/animal/Cat$CatTemptGoal.canScare
+/// @derived net/minecraft/world/entity/animal/Ocelot$OcelotTemptGoal.canScare
+fn shies_from_food(host: WorldHost, mi: u64, g: Goal) -> bool {
+    if !g.level { return false }
+    match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
+        "cat" => g.age == 0 || g.age != g.seen,
+        "ocelot" => !has_tag(host, mi, "Trusting"),
+        _ => true,
+    }
+}
+
+/// A cat makes up its mind about whoever tempts it, and changes it again.
+///
+/// @derived net/minecraft/world/entity/animal/Cat$CatTemptGoal.tick
+fn minds_tempter(mut host: WorldHost, mi: u64, mut g: Goal) {
+    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) != "cat" { return }
+    let dice = mob_dice(host, mi)
+    if g.age == 0 && java_next_int(mut dice, 300) == 0 { g.age = g.seen } else if java_next_int(mut dice, 250) == 0 { g.age = 0 }
+    keep_dice(mut host, mi, dice)
+}
