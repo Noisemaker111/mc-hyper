@@ -6,7 +6,7 @@ From the repository root (for the client, from `blood-client/`):
 
 ```sh
 blood check                    # types and ownership; run this first
-blood test mc_proto            # one package's tests; add -k <text> for some of them
+blood test                     # all of them, which is quicker than one package's; -k <text> for some
 blood lint <file.blood>
 ```
 

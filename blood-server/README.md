@@ -152,7 +152,7 @@ Run everything from the repository root, so all packages share one `.blood` stor
 ```sh
 blood pkg fetch
 blood check
-blood test mc_proto          # or mc_world, mc_tick
+blood test                   # all of them: naming a package takes longer
 blood build mchyper_blood.main --release -o ./mchyper-blood
 ```
 

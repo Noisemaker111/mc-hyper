@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
-import { analyzeFamilyFiles, familyCacheKey, publishOnce } from "./score";
+import { analyzeFamilyFiles, apart, byCause, familyCacheKey, publishOnce } from "./score";
 
 test("touches invalidates when the player setup called by the dynamic body route changes", () => {
   const familyFiles = analyzeFamilyFiles(join(import.meta.dir, "answer/families"));
@@ -112,3 +112,11 @@ test("a goal that vanilla never ran proves nothing, however right the answer", a
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30000);
+test("wrong things are told together when they are wrong in the same words", () => {
+  expect(apart("Health=17 Motion.1=-0.07 heard=a", "Health=16 Motion.1=-0.07 heard=a")).toEqual({ what: "Health", vanilla: "Health=17", ours: "Health=16" });
+  expect(apart("answer=false x=?", "answer=true heard=b x=3")).toEqual({ what: "answer and heard", vanilla: "answer=false", ours: "answer=true heard=b" });
+  const wrong = (vanilla: string, ours: string) => ({ right: 0, wrong: 1, first: [{ scene: "", asked: "q", vanilla, ours }] });
+  const said = byCause([["a/1", wrong("x=1", "x=2")], ["a/2", wrong("Health=3", "Health=4")], ["b/3", wrong("Health=5", "")]]);
+  expect(said.indexOf("2 things differ in Health: a/2, b/3")).toBeGreaterThan(-1);
+  expect(said.indexOf("1 thing differs in x: a/1")).toBeGreaterThan(said.indexOf("2 things differ"));
+});

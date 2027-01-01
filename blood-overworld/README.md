@@ -50,7 +50,7 @@ This package has no tests of its own. From the repository root:
 ```sh
 bun truth-pack/server-numbers/score.ts --family worldgen          # answers from the game's own classes: biomes, noise, features, structures, terrain
 bun truth-pack/server/score.ts --family terrain                   # a new world's chunks, as a stock server sent them
-blood test mc_world                                               # the server's use of this package
+blood test                                                        # the server's use of this package with it
 ```
 
 `GroundCheck.java`, `FeatureCheck.java` and `OtherWorldsCheck.java` in `oracle/` have the game itself make chunks without a server and write them to a file. They do not compare anything, and the repository holds no program that reads those files.

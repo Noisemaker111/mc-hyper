@@ -13,7 +13,9 @@ The goal is a Minecraft 1.21.1 server and client, rewritten in Blood from the re
 
 ## Working in this repo
 
-- Run `blood check`, `blood test <pkg>` and `blood build <entry>` from the repository root so commands share the single root `.blood` store. Keep `package.lock` at the root. `blood-client/` is a workspace of its own: run its commands from there. Use the Blood version that `.github/workflows/checks.yml` installs.
+- The loop, for server and client alike: edit, compare with Minecraft, fix what most of the differences share, again. `bun run compare:server` and `bun run compare:client` build what the edit changed, ask our code everything Minecraft's own was asked, and say what the edit made right or wrong since the last run, by its cause. A word after it looks at one thing (`bun run compare:server goal/zombie`, `bun run compare:client --family ui`). Run `blood test` once before the pull request, not after each edit.
+- Name no package to `blood test`: it keeps what it proved for exactly the packages it was asked about, so `blood test mc_proto` proves everything again and takes longer than all tests together. `-k <text>` runs a few.
+- Run `blood check`, `blood test` and `blood build <entry>` from the repository root so commands share the single root `.blood` store. Keep `package.lock` at the root. `blood-client/` is a workspace of its own: run its commands from there. Use the Blood version that `.github/workflows/checks.yml` installs.
 - Verify real changes against unmodified real inputs and compare outputs with stock HotSpot Java. Reserve `blood check --all-errors`, `blood lint`, and `BLOOD_RT_SCRUB=1 blood test --release` for memory, FFI, or unsafe changes and releases.
 - Put large scratch files in `/var/tmp`. Leave live game servers untouched.
 - In docs, link a published score and never copy its number, give no speed or frame-rate figures until the rewrite is finished, and say how to check a claim instead of asserting it.
@@ -28,6 +30,6 @@ The goal is a Minecraft 1.21.1 server and client, rewritten in Blood from the re
 | Repository | `Noisemaker111/mc-hyper` |
 | Default trunk | `hyper-v1` |
 | Visibility (`door.json`) | `public` |
-| Scripts (`package.json`) | `bun run bench`, `bun run check`, `bun run constructor-loop`, `bun run edit-check`, `bun run edit-watch`, `bun run inspect-code`, `bun run job`, `bun run pack-blockers`, `bun run status`, `bun run test`, `bun run test:fast` |
+| Scripts (`package.json`) | `bun run bench`, `bun run check`, `bun run compare:client`, `bun run compare:server`, `bun run constructor-loop`, `bun run edit-check`, `bun run edit-watch`, `bun run inspect-code`, `bun run job`, `bun run pack-blockers`, `bun run status`, `bun run test`, `bun run test:fast` |
 | Workflows | [`atm10.yml`](.github/workflows/atm10.yml), [`checks.yml`](.github/workflows/checks.yml), [`door-two.yml`](.github/workflows/door-two.yml), [`dropin.yml`](.github/workflows/dropin.yml), [`lists.yml`](.github/workflows/lists.yml), [`queue.yml`](.github/workflows/queue.yml), [`warm.yml`](.github/workflows/warm.yml) |
 <!-- generated:end repo-meta -->

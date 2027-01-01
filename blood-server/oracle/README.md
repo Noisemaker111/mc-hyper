@@ -48,7 +48,7 @@ javac -proc:none -d "$work" -cp "$classes" truth-pack/server-numbers/ask/*.java 
   java -Djava.io.tmpdir="$work" -cp "$classes" Brains "$out/brains_1211.blood"
   java -Djava.io.tmpdir="$work" --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes" EntityLifecycle "$out/entity_lifecycle_1211.blood"
 )
-blood test mc_proto
+blood test
 ```
 
 `goals_1211.blood` has one row for each goal a mob registers, `kind selector priority class numbers`, in the order the mob registers them. The numbers are the ones its constructor was given. The file also holds each kind's head-turning limits, whether its anger lasts, its navigation class and its path costs.
