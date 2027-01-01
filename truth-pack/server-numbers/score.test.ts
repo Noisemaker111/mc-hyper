@@ -96,6 +96,22 @@ test("the compiled comparison keeps question order, uncertain fields and scene d
   }
 }, 30000);
 
+test("a goal that vanilla never ran proves nothing, however right the answer", async () => {
+  const { buildJudge, compared, showsSomething } = await import("./score");
+  const dir = mkdtempSync(join(tmpdir(), "numbers-never-"));
+  try {
+    const q = Buffer.from("Q goal/idle a\nQ goal/idle b\nQ goal/woken a\nQ goal/woken b\nQ goal/silent a\n");
+    const v = Buffer.from("looks=0,0 ran=never\nran=never\nlooks=0,0 ran=never x=1\nlooks=0,0 ran=1-4\n\n");
+    const files = ["q", "v", "a", "report"].map(f => join(dir, f));
+    [q, v, v].forEach((data, i) => writeFileSync(files[i]!, data));
+    expect(Bun.spawnSync([await buildJudge(), ...files]).exitCode).toBe(0);
+    const stirred = Object.fromEntries(compared(readFileSync(files[3]!, "utf8"), q, v, v).map(([t, r]) => [t, r.stirred === true]));
+    expect(stirred).toEqual({ "goal/idle": false, "goal/woken": true, "goal/silent": false });
+    expect(v.toString().split("\n").slice(0, 5).map(showsSomething)).toEqual([false, false, false, true, false]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);
 test("wrong things are told together when they are wrong in the same words", () => {
   expect(apart("Health=17 Motion.1=-0.07 heard=a", "Health=16 Motion.1=-0.07 heard=a")).toEqual({ what: "Health", vanilla: "Health=17", ours: "Health=16" });
   expect(apart("answer=false x=?", "answer=true heard=b x=3")).toEqual({ what: "answer and heard", vanilla: "answer=false", ours: "answer=true heard=b" });

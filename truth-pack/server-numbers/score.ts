@@ -346,6 +346,9 @@ function normalizeOutput(line: string): string {
   });
 }
 
+/** Whether vanilla's answer shows that it did something. None at all does not, nor that a goal or a behaviour `ran=never`: one that is empty answers so too. As compare.blood has it. */
+export const showsSomething = (answer: string | undefined) => !!answer && !/(?:^| )ran=never(?= |$)/.test(answer);
+
 /** Whether ours is vanilla's answer. What vanilla itself said otherwise each time it was asked is written `name=?`, and is not compared. */
 function same(ours: string | undefined, vanilla: string): boolean {
   if (ours === vanilla) return true;
@@ -499,7 +502,7 @@ function partial(askedText: string, reference: Buffer, said: string) {
     for (const thing of qAsked.split(/\+(?=[\w-]+\/)/)) {
       let t = local.get(thing);
       if (!t) local.set(thing, (t = { right: 0, wrong: 0, first: [] }));
-      if (vanilla[n]) t.stirred = true;
+      if (showsSomething(vanilla[n]!)) t.stirred = true;
       if (same(ours[n], vanilla[n]!)) t.right++;
       else if (++t.wrong <= 200) t.first.push({ scene, asked: end < 0 ? "" : line.slice(end + 1), vanilla: vanilla[n]!, ours: ours[n] ?? "no answer" });
     }
@@ -576,17 +579,17 @@ async function main() {
   };
   if (filtered || process.env.NUMBERS_NO_CACHE) await compare();
   else await withReservation(join(WORK, "full-score.sqlite"), compare);
-  // What vanilla never did anything about proves nothing, however right we are.
-  for (const [t, r] of out) if (!r.stirred) out.delete(t);
+  // What vanilla never did anything about proves nothing, however right we are: it stays among what was asked, and counts as not right.
+  const proves = (r: Result) => r.wrong === 0 && r.stirred === true;
   const list = things(), names = new Set(list.map((t) => `${t.kind}/${t.name}`));
   for (const t of out.keys()) if (!names.has(t)) throw new Error(`${t} was asked about and is not on the list`);
-  const features = Object.fromEntries([...out].map(([t, r]) => [t, r.wrong === 0]));
+  const features = Object.fromEntries([...out].map(([t, r]) => [t, proves(r)]));
   const matched = Object.values(features).filter(Boolean).length;
   if (json) {
     // As the queue reads a score: how much of each kind, the whole list counted, and each thing asked about.
     const families: Record<string, { matched: number; total: number }> = {};
     for (const t of list) { const f = (families[t.kind] ??= { matched: 0, total: 0 }); f.total++; f.matched += Number(features[`${t.kind}/${t.name}`] === true); }
-    return console.log(JSON.stringify({ product: PRODUCT, matched, total: list.length, asked: out.size, families, features: Object.entries(features).map(([id, pass]) => ({ id, pass })) }));
+    return console.log(JSON.stringify({ product: PRODUCT, matched, total: list.length, asked: out.size, families, features: Object.entries(features).map(([id, pass]) => ({ id, pass, ...(out.get(id)!.stirred ? {} : { idle: true }) })) }));
   }
 
   const shown = [...out].filter(([t, r]) => r.wrong && (wanted.length ? wanted.some((w) => t.includes(w)) : diff && onlyList.length > 0 && onlyList.some((o) => t.startsWith(`${o}/`) || t.startsWith(`${o}-`) || t.includes(o))));
@@ -600,7 +603,7 @@ async function main() {
       const k = kinds.get(t.kind) ?? { all: 0, asked: 0, right: 0 }, r = out.get(`${t.kind}/${t.name}`);
       kinds.set(t.kind, k);
       k.all++;
-      if (r) { k.asked++; if (!r.wrong) k.right++; }
+      if (r) { k.asked++; if (proves(r)) k.right++; }
     }
     const whole = [...kinds].filter(([, k]) => k.asked && k.right === k.all);
     console.log(`${whole.length} kinds are right from end to end, ${whole.reduce((n, [, k]) => n + k.all, 0)} things; the others:`);

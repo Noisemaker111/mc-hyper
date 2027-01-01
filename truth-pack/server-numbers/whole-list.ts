@@ -13,9 +13,9 @@ import { claims, things } from "./list.ts";
 const out = process.argv[2];
 if (!out) throw new Error("say which folder to write to");
 const r = spawnSync("bun", [join(import.meta.dir, "score.ts"), "--json"], { encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "inherit"] });
-const score = JSON.parse(r.stdout.trimEnd().split("\n").at(-1) || "{}") as { total: number; matched: number; error?: string; features?: { id: string; pass: boolean }[] };
+const score = JSON.parse(r.stdout.trimEnd().split("\n").at(-1) || "{}") as { total: number; matched: number; error?: string; features?: { id: string; pass: boolean; idle?: boolean }[] };
 if (r.status !== 0 || !score.features) throw new Error(`no score: ${score.error ?? `score.ts ended with ${r.status}`}`);
-const answered = new Map(score.features.map((f) => [f.id, f.pass]));
+const answered = new Map(score.features.filter((f) => !f.idle).map((f) => [f.id, f.pass]));
 
 /** What has been put to vanilla at all, the things it never did anything about included. */
 const asked = new Set<string>(), recorded = join(import.meta.dir, "recorded");
