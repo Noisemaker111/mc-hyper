@@ -1,13 +1,15 @@
-# Golden traces (read-only)
+# Golden traces
 
-Golden traces are the committed expected-behaviour fixtures used by
-`bun tools/parity-diff.ts` for fast, offline (<1s, no JVM) parity checks.
-They are **read-only expected outputs**: parity-diff only reads them, and a
-trace is never regenerated as a side effect of a normal diff run.
+A golden trace is an expected result that `tools/parity-diff.ts` compares another trace with. The only one here, `sample-tick-v1.json`, is a small made-up example for that tool. It was not recorded from Minecraft, and nothing in the repository records such traces today, so it says nothing about how well our server matches the game. What the server is scored by is the [truth pack](../../truth-pack/README.md).
 
-## Schema: `mchyper-trace-v1`
+```sh
+bun tools/parity-diff.ts fixtures/golden/<name>.json <actual.json> [--eps <n>] [--json]
+bun tools/parity-diff.ts --negative-control fixtures/golden/<name>.json <broken.json>   # passes only if they differ
+```
 
-Each trace is one JSON object:
+It prints the first tick and field that differ and never writes a trace.
+
+## Format: `mchyper-trace-v1`
 
 ```json
 {
@@ -27,44 +29,12 @@ Each trace is one JSON object:
 }
 ```
 
-- `ticks` is compared in ascending `tick` order; only the first diverging
-  tick and field are reported.
-- `blocks` maps a block position key (`"x,y,z"`) to its block state.
-- `entities` have a stable `id`; `pos` uses `posEps`, `vel` uses `velEps`.
-- `packets` are compared in order (reordering is a divergence).
-- `rngDraws` are compared exactly.
-- `NaN` never equals anything (including `NaN`); `NaN` vs a finite value
-  always diverges. `Infinity` only equals the same-signed `Infinity`.
-- See `sample-tick-v1.json` for a minimal deterministic fixture.
+- Ticks are compared in rising order of `tick`.
+- `blocks` maps a place (`"x,y,z"`) to its block state. Extra and missing places both count as differences.
+- Entities are matched by `id`. `pos` may be off by `posEps` and `vel` by `velEps`.
+- `packets` are compared in order, and `rngDraws` exactly.
+- `NaN` equals nothing, itself included. `Infinity` equals only `Infinity` of the same sign.
 
-## Read-only rule (anti-Goodharting)
+## Changing a trace
 
-Workers and contributors must **never modify anything under
-`fixtures/golden/` in the same commit as implementation code** (Rust crates
-under `crates/**` or `native/**`, or the checker itself,
-`tools/parity-diff.ts`). Changing the expected trace in the same commit that
-changes behaviour would let a buggy implementation bless its own output as
-"correct" — the fixture would stop measuring anything.
-
-`bun tools/parity-diff.ts --check-guard [git-ref-range]` enforces this
-before merge: it exits 1 when one commit/range touches both
-`fixtures/golden/**` (or `tools/parity-diff.ts`) and implementation files.
-Land golden-trace changes in their own commit, with a diff a reviewer can
-inspect on its own merits, after the behaviour change is already proven.
-
-## Populating a trace: `--save-stock-baseline`
-
-A new baseline is captured from **stock** behaviour, not from accelerated
-code:
-
-1. Run the stock server course/scenario (no speed-up add-on loaded) with
-   the runner's baseline-capture mode (the `--save-stock-baseline` flag on
-   the capturing run). It records each tick's blocks, entities, packets and
-   RNG draws into a `mchyper-trace-v1` JSON file.
-2. Review the captured file (deterministic ids, no wall-clock or random
-   timestamps in the trace body) and copy it to
-   `fixtures/golden/<name>.json`.
-3. Commit **only** that fixture change first, on its own.
-4. Verify with `bun tools/parity-diff.ts fixtures/golden/<name>.json <actual.json>`:
-   the stock-captured trace compared against itself must report `SAME`,
-   and a planted-bug trace checked with `--negative-control` must diverge.
+Never change an expected trace in the same pull request as the code it judges, or broken code could approve its own output. `bun tools/parity-diff.ts --check-guard` is meant to catch this and runs in `.github/workflows/checks.yml`. It only looks for code under `crates/` and `native/`, folders of the former Rust server that no longer exist, so it cannot catch a change to the Blood code. Until that is mended, the rule is yours to keep.

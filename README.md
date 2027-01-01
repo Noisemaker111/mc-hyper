@@ -1,23 +1,55 @@
 # MC Hyper
 
-MC Hyper is a 1:1 playable Minecraft server and client rewrite in [Blood](https://github.com/anomalyco/blood), built directly from the real game's bytecode, data, and assets.
+A Minecraft 1.21.1 server and client being rewritten in [Blood](https://github.com/anomalyco/blood), derived from the real game's bytecode, data and assets.
+
+**It is not finished.** The server runs and can be joined, but parts of the game are still missing or different. The client is at an earlier stage. Keep a copy of any world you try it on.
 
 ## Goals
 
-- **Playable Blood server:** faithful Minecraft behavior, world generation, and `.mca`/NBT compatibility with no Java runtime required.
-- **Playable Blood client:** looks and plays like real Minecraft on the same Blood engine.
-- **Honest verification:** every check runs against real unmodified Mojang assets, bytecode, and world data and compares directly against HotSpot Java.
+- **Server:** Minecraft's own behavior and world generation, and worlds that the real game can open again, with no Java needed for vanilla play.
+- **Client:** looks and plays like the real one, on the same rules as the server.
+- **Honest checks:** every score comes from comparing with unmodified Minecraft.
 
-Shared mod-loader and version tooling lives in [minecraft-modding-tools](https://github.com/Noisemaker111/minecraft-modding-tools).
+## What works
+
+These are written by the workflows, not by hand:
+
+- **[The server's whole list](https://github.com/Noisemaker111/mc-hyper/tree/server-list)** is the main score. It holds everything 1.21.1's server has. An entry counts only when Minecraft's own code was asked and every answer of ours was the same. `score.json` has the totals, and `marks.tsv` the reason for each entry that is missing. [How it asks](truth-pack/server-numbers/README.md).
+- **[Recorded play sessions](https://github.com/Noisemaker111/mc-hyper/tree/score)** are an alarm that a merge broke something, not a measure of how much is done. [How they are played](truth-pack/README.md).
+- **The client** has no published score yet. [`tools/playable`](tools/playable/README.md) compares it with the real client by hand.
+
+No speed or frame-rate figures are given until the rewrite is finished.
+
+## Blood, C and Java
+
+New code is Blood. The server also links the C bridges and zlib of [`blood-jvm`](blood-jvm/README.md#blood-and-c). The client links two small C files and loads the prebuilt `wgpu-native` graphics library. Vanilla play on the server starts no Java. Plugins, and converting a world from an older release, need the class library of an installed JDK, which `blood-jvm` runs.
+
+## Where things are
+
+| Folder | What it is |
+| --- | --- |
+| [`blood-server/`](blood-server/README.md) | The server, and how to run it on a server folder |
+| [`blood-client/`](blood-client/README.md) | The client |
+| [`blood-rules/`](blood-rules/README.md) | Block and inventory rules that both use |
+| [`blood-overworld/`](blood-overworld/README.md), [`blood-worldgen/`](blood-worldgen/README.md) | World generation |
+| [`blood-anvil/`](blood-anvil/README.md) | World files and NBT |
+| [`blood-refract/`](blood-refract/README.md) | Lets clients of other releases join |
+| [`blood-jvm/`](blood-jvm/README.md), `blood-jvm-cli/` | Runs Java bytecode, for plugins and mods |
+| `blood-engine/` | Kernels shared by the server and the drop-in |
+| [`truth-pack/`](truth-pack/README.md) | The scorers and recordings. Locked |
+| [`tools/`](docs/edit-check.md), [`docs/`](docs/README.md) | Scripts, and pages about more than one package |
+
+**Paused:** mods, modpacks and the Java drop-in. Their code is kept in [`agent/`](agent/README.md), [`blood-dropin/`](blood-dropin/README.md), [`blood-mixin/`](blood-mixin/README.md), [`blood-mod-aot/`](blood-mod-aot/README.md), [`door-two/`](door-two/README.md) and `truth-pack/atm10/`, and their workflows are started by hand only. Nothing here promises that a mod or modpack works. Shared mod-loader and version tooling lives in [minecraft-modding-tools](https://github.com/Noisemaker111/minecraft-modding-tools).
 
 ## Building and testing
 
-Run Blood commands from the repository root so builds and tests share one `.blood` store:
+Run Blood commands from the repository root so builds and tests share one `.blood` store. `blood-client` is a workspace of its own.
 
 ```sh
-blood check --all-errors
+blood pkg fetch
+blood check
 blood test <pkg>
-blood build <entry>
+blood build mchyper_blood.main --release -o ./mchyper-blood
 ```
 
 Use disposable world copies for live testing and never commit Mojang or mod JARs. Generated doc blocks are updated with `door-blood docs --write`.

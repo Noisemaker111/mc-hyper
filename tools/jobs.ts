@@ -10,7 +10,7 @@ const DENSITY = ["tools/density/run.ts", "--size", "32", "--repeats", "5", "--wa
 export const RECIPES: Record<string, Recipe> = {
   // ---- timed jobs (compute --need quiet,cpu:16g -- tools/job.sh <name>) ----
   "chunk-ab": {
-    about: "terrain generation, vanilla 1.21.1 vs ATM10 8.7: 1,024 new chunks, 3 interleaved rounds (PERF.md Terrain generation)",
+    about: "terrain generation, vanilla 1.21.1 vs ATM10 8.7: 1,024 new chunks, 3 interleaved rounds",
     steps: [["tools/chunks.ts", "--server", "vanilla:1.21.1", "--server", "pack:atm10-8.7", "--chunks", "32", "--rounds", "3"]],
     quiet: true,
   },
@@ -38,7 +38,7 @@ export const RECIPES: Record<string, Recipe> = {
     quiet: true,
   },
   "census-limits": {
-    about: "where ATM10 8.7 spends CPU past the limits in docs/limits.md: chunk generation with every thread profiled (why ~3 of 16 cores are busy), Load (20 bots) profiled, then Load stock vs generational ZGC interleaved",
+    about: "where ATM10 8.7 spends CPU: chunk generation with every thread profiled (why ~3 of 16 cores are busy), Load (20 bots) profiled, then Load stock vs generational ZGC interleaved",
     steps: [
       ["tools/chunks.ts", "--server", "pack:atm10-8.7", "--chunks", "32", "--rounds", "1", "--profile"],
       ["tools/bench.ts", "run", "--target", "pack:atm10-8.7", "--scenario", "load", "--profile", "--tag", "census"],

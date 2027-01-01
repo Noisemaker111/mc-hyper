@@ -1,87 +1,91 @@
-# MC Hyper Pure-Blood 3D Minecraft Client
+# blood-client
 
-Standalone pure-Blood (`v0.0.19`) 3D Minecraft 1.21.1 client paired with thin C11 `wgpu-native` (`v29.0.1.1`) and native Win32 window FFI bridges, connecting live to both our pure-Blood MC 1.21.1 server (`mc-hyper/blood-server`, `mchyper-blood`) and real stock Vanilla 1.21.1 servers.
+A Minecraft 1.21.1 (protocol 767) desktop client: it reads the game's own `client.jar` for models, textures, fonts and shaders, joins a server over TCP, and draws and plays the world. It is an active, unfinished rewrite, and nothing on this page is a claim that a feature matches the real game. What checks exist here is listed under [Checks](#checks).
 
-## Real-Assets-Only 1:1 Vanilla 1.21.1 Visual Parity
+The game logic, file parsing, sound mixing and shaders are Blood. Two C files sit under it, and it loads one prebuilt library at run time:
 
-Zero procedural placeholder textures, zero synthetic toy worlds, zero custom debug watermarks, and zero homemade 5×7 fonts. Every text glyph (`font/ascii.png`), slim/wide player skin (`entity/player/slim/alex.png`, `wide/steve.png`), blockstate, block model, block texture, `.png.mcmeta` animation strip, `destroy_stage_0..9.png` crack overlay, 3D Mojang chest (`entity/chest/normal.png`), Trial Chamber & Woodland Mansion block, lit/unlit furnace, watertight `ItemModelGenerator`-extruded handheld tool & item sprite, container GUI screen, boss bar sprite, entity & villager profession skin sheet, hostile night mob skin, Ender Dragon (`dragon.png` + emissive `dragon_eyes.png`), End Crystal (`end_crystal.png` + `end_crystal_beam.png`), weather curtain, particle sprite, sun & 8-phase moon textures, colormap, survival HUD sprite, 6-face 16× tiled End void sky (`end_sky.png * (40/255)`), 3D cloud bitmap, and `.ogg` Vorbis sound asset is loaded directly from real local Mojang `1.21.1/client.jar` & Minecraft asset indexes at runtime, gated mechanically in `door` by `tools/check_blood_client_parity.py` (`reference.json`):
+- `client/c/wgpu_shim.c` loads `wgpu-native` and wraps its buffers, pipelines and passes.
+- `client/c/win32_window.c` opens the Windows window, reads the keyboard and mouse, and plays sound. On other systems its functions are empty.
+- `wgpu-native` is a third-party graphics library that is not in this repository.
 
-- **Pure Blood (`client/*.blood`)** — owns 100% of game/engine logic, Mojang JSON parsing, dynamic `1024×2048` atlas packing, `.png.mcmeta` animation timing, 24,000-tick dynamic day/night sky cycle & multi-dimension atmospheres, GPU-instanced world particle emission (`flame`/`smoke`/`portal`, including mob spawners and Enderman portal sparkles), held torch/lantern dynamic point lighting, container UI state & live server click/button sync (Inventory, Crafting, Chest, Furnace, Enchanting Table), GPU-instanced weather curtains, articulated hostile night mobs (Creeper, Zombie, Skeleton w/ 3D bow, tall Enderman w/ emissive glowing purple eyes), Ender Dragon + End Crystal + healing beams, `BossEvent` boss bar rendering, floating translucent multiplayer nameplates (`PlayerInfoUpdate 0x3E` / `PlayerInfoRemove 0x3D`), live `T`-key / `/`-key chat input (`ChatMessage 0x06` / `ChatCommand 0x04`), silent Ogg Vorbis asset-index resolution, biome blending, networking, cross-chunk lighting, articulated mob/villager/golem/dropped-item rendering, first-person viewmodels, timed survival breaking, physics, raycasting, survival HUD + live chat, world state, 3-pass greedy meshing, texel-snapped directional sun shadow frustums, and GPU bookkeeping:
-  - The inventory predictor uses the server’s `mc_rules.transact` for pickup, quick move, hotbar swap, clone, throw, quick craft and collect. Window slots mirror into the HUD after prediction and server corrections. Click packets carry changed slots and cursor with their original component bytes. Number keys swap with the hotbar and Q drops from the hovered slot.
-  - `place_prediction.blood` uses the server’s `mc_rules` for placement, support and immediate block clicks. Dropped items use the same collision boxes as the server. Check placement with the `uses` family.
-  - `pistons.blood` uses the [shared Blood rules](https://github.com/Noisemaker111/mc-hyper/tree/3bffe3623f4651a45865d009b7394bb2d79a5bc4/blood-rules) for pushing and for a moving block’s shape and water at its destination. The client advances the animation and notifies neighbours as each piece settles. Run `blood pkg fetch` in this workspace after updating the pinned dependency. Check with `bun truth-pack/score.ts --family pistons` from the repository root.
-  - `dimensions.blood`: Full multi-dimension atmosphere & 24,000-tick Overworld day/night sky cycle (`compute_sky_cycle`) driven live by Protocol 767 `SetTime (0x64)` (plus `--time-of-day <ticks>` override) — smoothly transitioning zenith/horizon sky colors, golden-orange twilight horizon bloom, 2D cubemap-projected crisp square starfield, 8-phase `moon_phases.png` lunar elevation (`33.4°` at midnight `18000`), sun-shadow elevation/strength, and skylight attenuation so torches/lanterns/campfires glow dramatically at dusk and night, alongside `minecraft:the_nether` (`DIM-1`) and `minecraft:the_end` (`DIM1`).
-  - `particles.blood`: Scans loaded chunks within 28 blocks of the camera for torches, wall torches, campfires, lanterns, lit furnaces/smokers/blast furnaces, fire, mob spawners, Trial Spawners, Trial Vaults, Nether/End portals, and enchanting tables, plus live Enderman entities, emitting 32-byte GPU-instanced particle quads sampled from real Mojang `particle/flame.png` and `particle/generic_0..7.png`.
-  - `weather.blood`: Authentic Vanilla 1.21.1 biome precipitation rules (`RAIN`, `SNOW`, `NONE` across biomes & dimensions) + per-column world roof heightmap scanning producing 32-byte GPU-instanced weather curtains (`rain.png` & `snow.png`) driven live by Protocol 767 `GameEvent (0x22)` (`EndRaining`, `BeginRaining`, `RainLevelChange`, `ThunderLevelChange`).
-  - `containers.blood`: Authentic Mojang 1.21.1 container GUI overlays (Player Inventory, 3×3 Crafting Table, 27-slot & 54-slot Chests/Barrels, Shulker Box, Furnace/Blast Furnace/Smoker with animated `lit_progress.png` flame & `burn_progress.png` progress arrow, Anvil, Enchanting Table with open `enchanting_table_book.png` & 3 clickable bookshelf-boosted rows, Brewing Stand, Villager Trade screen, and Creative mode tabs/search/scroll) driven by live Protocol 767 `OpenScreen (0x33)`, `ContainerSetContent (0x13)`, `ContainerSetData (0x14)`, `ContainerSetSlot (0x15)`, `ContainerClose (0x12)` S2C packets and interactive `ContainerClick (0x0E)` (left/right click, shift-click quick-move, `ContainerDragState` LMB even-split & RMB 1-per-slot drag-split mode `5`, hotbar `1`–`9` swap, `Q` drop) + `ContainerButtonClick (0x0D)` + `ContainerClose (0x0F)` C2S round-trips, with official Mojang `16×16` item sprites (including purple enchanted glint), 3-face isometric block icons, stack counts, Steve inventory preview, hover & drag-slot highlight, `E` inventory toggle, and right-click container opening.
-  - `sound_engine.blood`: up to 247 sounds at once, picked from Mojang's `sounds.json` by the server's packets, blocks, rain, thunder, footsteps, mob ambient cues, and explosions, faded and panned as OpenAL does it with per-category `SoundVolumes` (`soundCategory_*` sliders from `options.txt`), mixed in Blood and handed to the speakers 23 ms at a time. `sound_tables.blood` (from `tools/dump-sounds`) names the protocol's sounds and each block's.
-  - `integrated_server.blood`: Pure-Blood Integrated Singleplayer launcher (`--singleplayer <world>` and `SelectWorldScreen` / `CreateWorldScreen` `ACTION_LAUNCH_SINGLEPLAYER`) that spawns `mchyper-blood` on loopback `127.0.0.1:<port>` with a persistent `--world` save directory and `--seed`, connects over Protocol 767 with zero Java, and shuts the integrated server down cleanly on disconnect/exit.
-  - `msa_auth.blood`: Pure-Blood Microsoft / Mojang OAuth2 Device-Code Sign-In chain (`MSA device code -> MSA token poll -> Xbox Live RPS -> XSTS w/ Xbox XErr diagnostics -> Minecraft Services login_with_xbox -> Profile UUID/username/skin fetch`) feeding `Account` directly into `login.blood` (`sessionserver` join + SHA-1 server hash + RSA/AES-128-CFB8 encrypted login handshake), wired into `AccountSignInScreen` (`ACTION_SIGN_IN`) with zero secrets exposed in UI or logs.
-  - `gpu_benchmark.blood`: Reproducible headless/offscreen GPU benchmark (`--gpu-bench [frames] [--rd N]`) rendering a fixed 1.21.1 world scene (`seed=123456789`, configurable render distance from `--rd 3` / `49` chunks to `--rd 12` / `625` chunks, per-column merged meshes + frustum culling, fixed noon camera, warm GPU cache, synchronous per-frame readback) and reporting real measured FPS, mean, min, p50, p95, and p99 frame times.
-  - `audio.blood` + `vorbis.blood`: Pure-Blood Ogg Vorbis I 16-bit PCM decoder (Floor 1, Residue 0/1/2, channel coupling, radix-2 FFT IMDCT, overlap-add) + pure-Blood `std.json.Cursor` Minecraft asset-index resolver (`~/.mmt/client/assets` / `~/.minecraft/assets`) decoding real Mojang `.ogg` sounds (`step/grass1`, `step/stone1`, `dig/grass1`, `dig/stone1`, `block/chest/open`, `random/chestopen`, `ambient/nether/basalt_deltas/active1`) into verified PCM waveform stats with zero C dependencies and zero unattended audio playback.
-  - `vanilla_blocks.blood`: Complete Vanilla 1.21.1 (protocol `767`) global block-state registry (`0..26,683`) covering all 1,060 Vanilla blocks plus exact state-ID ranges for stairs, slabs, fences, walls, glass panes, doors, wall torches, double-height plants, snow layers, horizontal logs, water/lava levels, leaves, fire, and nether portals.
-  - `models.blood`: Pure-Blood `std.json.Cursor` parser for real Mojang `assets/minecraft/blockstates/*.json` (full `"variants"` AND `"multipart"` `when`/`OR`/`apply` schemas with `x`/`y` rotations) and `assets/minecraft/models/block/*.json` with recursive `parent` chains, `#texture` variable resolution, element-level `rotation` (`origin`/`axis`/`angle`, e.g. `-22.5°` angled wall torches), 2-layer `grass_block` overlay compositing, lit/oxidized/waxed Copper Bulb states (`light=10..15`), zero-opacity cutout Copper Grates, active Trial Spawner & glowing Vault inner-face cages, lit/unlit Furnace/Smoker/Blast Furnace facings (`light=13`), 3D Mojang Chests (`entity/chest/normal.png`), flowing fluid models, and cross vegetation baked into an O(1) `BakedRegistry` (`55` multipart models + `15,329` rotated/connected variant states).
-  - `atlas.blood`: Dynamic `1024×2048` RGBA8 GPU atlas packer via pure-Blood `pkg/zip` + `pkg/image`. Packs every referenced real `16×16` Mojang block PNG (`943` total JAR tiles) with alpha preservation, crops 5 real `entity/chest/normal.png` tiles for 3D chests, loads `block/destroy_stage_0..9.png` mining cracks, handheld tool & enchanting/smelting item sprites (`bow`, `lapis_lazuli`, `raw_iron`, `book`, `enchanted_book`, tools/swords), parses real `.png.mcmeta` (`frametime`, `interpolate`, `frames`) for all `35` vertical-strip animated textures with live GPU sub-rect updates, packs all `22` authentic Vanilla entity & boss skin sheets (including `enderman.png` + `enderman_eyes.png`), packs `environment/sun.png` + `environment/moon_phases.png`, `particle/flame.png` + `particle/generic_0..7.png`, `entity/enchanting_table_book.png`, `gui/container/{inventory,crafting_table,generic_54,furnace,enchanting_table}.png` + furnace/enchanting sprites, `end_crystal_beam.png`, `rain.png`, `snow.png`, `boss_bar/{purple,pink}_{background,progress}.png`, survival HUD sprites, `clouds.png`, `end_sky.png`, and `grass.png` / `foliage.png` colormaps. Fails cleanly if no real `1.21.1/client.jar` is found.
-  - `viewmodel.blood`: Authentic first-person bottom-right held block, upright luminous Torch/Lantern (casting real dynamic warm point light onto nearby terrain & water reflections in the fragment shader), and 3D extruded handheld tool viewmodel (`no_shadow`) with gentle walk bob & mining/placing swing animation (`sin(sqrt(p) * pi)`), timed survival block-breaking state machine (`StartDig -> destroy_stage_0..9 -> FinishDig` / `AbortDig`), and slightly inflated `destroy_stage_0..9.png` crack overlay mesh builder.
-  - `biomes.blood` & `mca_reader.blood`: Real Vanilla 1.21.1 Overworld biome climate & water tint table sampled straight from `grass.png` / `foliage.png` (plus Mojang special overrides) with smooth 3×3 horizontal cross-chunk quart-biome blending (`4×6×6` neighbor grid) and pure-Blood `.mca` region biome & entity reader (`--world-dir`, including `VillagerData.profession` NBT parsing and live wire-type deduplication so `.mca` entities never duplicate wire-streamed mob types).
-  - `entities.blood`: Pixel-accurate Mojang UV-unwrapped cuboid mob, boss, crystal, villager, iron golem, and player renderer (`ender_dragon`, `end_crystal` + healing beams, `enderman` w/ 3-block tall limbs & emissive glowing purple `enderman_eyes.png`, `creeper`, `zombie`, `skeleton` w/ raised aiming arms & 3D `item/bow.png`, `cow`, `pig`, `sheep`, `villager` with profession overlays, `iron_golem`, `chicken`, `horse`, `player`, and 3D rotating dropped items) with world-sampled SkyLight/BlockLight.
-  - `chunk.blood` & `net_mc.blood`: Vanilla-style paletted `16×16×16` chunk section storage and persistent non-blocking MC 1.21.1 (protocol `767`) TCP client decoding `RegistryData (0x07)`, `ChunkData (0x27)`, `SetTime (0x64)`, `Respawn (0x47)`, `BossEvent (0x0A)`, `GameEvent (0x22)`, `OpenScreen (0x33)`, `ContainerSetContent (0x13)`, `ContainerSetData (0x14)`, `ContainerSetSlot (0x15)`, `PlayerInfoUpdate (0x3E)`, `PlayerInfoRemove (0x3D)`, `SetHealth (0x5D)`, `SetExperience (0x5C)`, `UpdateAttributes (0x75)`, `SetEntityData (0x58)`, chat packets, `BlockDestruction (0x06)`, entity movement, and block updates, and encoding `ContainerClick (0x0E)`, `ContainerButtonClick (0x0D)`, `ContainerClose (0x0F)`, `ChatCommand (0x04)`, `ChatMessage (0x06)`, `PlayerAction`, `UseItemOn`, and movement packets.
-  - `mesher.blood` & `world.blood`: 3-pass (`Opaque` + `Cutout` + `Translucent`) parallel `std.tasks.PoolTasks` mesher with 2D greedy face merging, compact 24-byte GPU vertices, cross-chunk horizontal SkyLight + BlockLight BFS, light after a block change from vanilla's own engine (`light_engine.blood`, with each state's light from `tools/dump-light`), conduits that find out for themselves whether they are awake (`conduits.blood`), pistons that work out what they push and carry it there (`pistons.blood`, with what each state does when pushed from `tools/dump-pistons`), full 3D element/blockstate rotations, multipart evaluation, 3D extruded Vanilla Fancy clouds at `Y = 192`, translucent crystal healing beam slot (`4089`), and zero-allocation 3-pass view-frustum + directional shadow-caster culling.
-  - `own_player.blood`: your own player in the live game: a `movement.blood` tick twenty times a second from what the server says of you, the view eased between ticks, and what each tick gave off played, drawn and sent.
-  - `movement.blood`, `movement_blocks.blood`: a player's own moving, tick by tick, as vanilla's client works it out for every block state (`movement_facts.blood`, read from vanilla's own classes). `bash tools/dump-movement/run.sh compare` runs vanilla's real `LocalPlayer` and ours through the same made-up places and keys and tells the first tick, number, sound, particle or packet that differs, and for each movement rule on the client's list in how many places vanilla ran it and how many of those differ; about a minute for every block state and 12,000 mixed places.
-  - `riding.blood`: what a player rides (boats, rafts, horses of every kind, donkeys, mules, camels, pigs, striders, carts), the seat, the leap bar, and being shoved or stopped by whoever stands about. `bash tools/dump-movement/run.sh rides` compares it the same way.
-  - `world_overlays.blood`: the lines about the block looked at (`outline_edges`), the cracks on a block's own model (`crack_corners`), and the walls of the world's border (`border_walls`). Check with `bun truth-pack/score.ts --family overlays`.
-  - `neighbour_shapes.blood`: what a changed block makes of those about it in the client's own world (`put_and_tell`), in vanilla's order, by the block rules of `mc_rules`. Pistons use it for every block they move.
-  - `piston_push.blood`: the shape of a block on its way, and how it shoves, throws (slime) or carries (honey) the player and its mount. The same `rides` comparison fires blocks beside them; `own_player.blood` moves every such block on in the player's own tick.
-  - `own_mount.blood`: the mount of a player in the running game: moved by `riding.blood` from what the server says of it (saddle, attributes, effects, dashes, boosts), drawn smoothly between ticks, and who stands near enough to block or shove.
-  - `physics.blood`, `hud.blood`, `camera.blood`, `frame_bookkeeping.blood`, `gpu_ffi.blood`: Amanatides-Woo DDA raycast, 70° Vanilla FOV camera (`z_far = 640`) + `336`-byte uniform block (`sky_cycle`, `sun_tint`, `held_light`, texel-snapped directional sun shadow matrix), authentic Mojang HUD + floating translucent multiplayer nameplates + interactive `T`/`/` live chat input bar + interactive container/furnace/enchanting GUIs (F3 debug OFF by default), `pkg/gpu` `LeaseTracker` + `FrameRing` + `RowLayout`, and narrow `extern service` FFI (zero `std.Unsafe`).
-  - `client_tests.blood`: 37 deterministic native unit tests covering all Phase 1–13 subsystems including real `1.21.1/client.jar` Trial Chamber & Woodland Mansion blocks (`tuff_bricks`, `chiseled_tuff_bricks`, lit/oxidized/waxed `copper_bulb`, cutout `copper_grate`, `chiseled_copper`, active `trial_spawner`, glowing `vault`, 3D `chest` from `entity/chest/normal.png`, `brewing_stand`, `red_carpet`, `bookshelf`, lit/unlit `furnace`), Trial Spawner/Vault/Lit Furnace GPU particles, `enderman.png` + `enderman_eyes.png` / `moon_phases.png` / `flame.png` / `generic_0..7.png` / `furnace.png` / `enchanting_table.png` atlas packing, Enderman emissive eye + Skeleton 3D bow geometry, `PlayerInfoUpdate (0x3E)` nameplate tracking & `ChatMessage (0x06)` encoding, 24k-tick day/night sky cycle + `SetTime (0x64)` + held torch dynamic point light, and live Furnace + Enchanting Table round-trips.
-- **Thin C11 GPU & Win32 FFI (`client/c/`)**:
-  - `wgpu_shim.c` (`410` lines, shrunk from `2,060`): Thin dumb `wgpu-native` dynamic loader + buffer/pipeline/pass wrapper. All 6 WGSL shaders, weather/particle unit meshes, and `u16` index compaction live in pure Blood (`client/shaders.blood`, `client/gpu_ffi.blood`).
-  - `win32_window.c` (`112` lines): Native Win32 interactive window & input loop (`WASD`, `Space`, `Shift`, `Ctrl`, `T`/`/` live chat typing with Backspace/Enter/Esc, `E`, `F`, `F3`, `1`–`9` + scroll hotbar, LMB/RMB/Shift+click live container & enchanting row clicks or block break/place, `ESC`, `WM_SIZE`; clean stubs on POSIX).
+`blood-client` is a Blood workspace of its own, not a member of the one at the repository root. Run its commands from this folder.
 
-## Build, Test, and Live Server Proofs
+## Build and run
+
+You need:
+
+- Blood, in the version `.github/workflows/checks.yml` installs.
+- A 1.21.1 `client.jar` of your own. It is looked for in `--assets`, `MC_ASSETS_JAR`, `~/.mmt/game/1.21.1/client.jar`, then the Minecraft launcher's folder. The client stops with an error without one.
+- `wgpu-native`, the version that matches the headers in `client/c/include/webgpu`. It is looked for in `WGPU_NATIVE_LIB`, then `~/.cache/wgpu-native/lib/libwgpu_native.so` and the working directory on Linux, or `wgpu_native.dll` on the library path and `%USERPROFILE%\.cache\wgpu-native-win\lib\` on Windows. `--puppet` and `--headless` need it too.
+- For sound, Minecraft's assets folder: `MC_ASSETS_DIR`, `~/.mmt/client/assets` or the launcher's.
 
 ```sh
 cd blood-client
-blood test
+blood pkg fetch
 blood build voxel_client.main -o build/voxel_client
 
-# [LIVE-STOCK] Real Mojang 1.21.1 server.jar (offline-mode localhost)
-./build/voxel_client --headless --connect 127.0.0.1:25671 --assets /path/to/1.21.1/client.jar --chunks 81 --demo-edit --out live-stock-1211-1080p.png --width 1920 --height 1080 --bench 30
+# A window (Windows only); with no --connect it opens the server list
+./build/voxel_client --window --connect 127.0.0.1:25565 --assets <client.jar>
 
-# [LIVE-BLOOD] Pure-Blood mchyper-blood 1.21.1 server
-./build/voxel_client --headless --connect 127.0.0.1:25673 --assets /path/to/1.21.1/client.jar --chunks 25 --demo-edit --out live-blood-1211-1080p.png --width 1920 --height 1080 --bench 30
+# No window: join, wait for 25 chunks, write one picture
+./build/voxel_client --headless --connect 127.0.0.1:25565 --assets <client.jar> --chunks 25 --width 1280 --height 720 --out shot.png
 
-# Reproducible headless 1080p RTX 3070 GPU benchmark (fixed seed=123456789, 10 warmup + 120 measured frames)
-./build/voxel_client --gpu-bench 120 --width 1920 --height 1080 --rd 12
-./build/voxel_client --gpu-bench 120 --width 1920 --height 1080 --rd 3
-
-# Pure-Blood Integrated Singleplayer (launches local mchyper-blood on loopback with zero Java)
-./build/voxel_client --window --singleplayer "My World" --seed 123456789
-
-# Interactive native Win32 desktop window (WASD, mouse look, raycast break/place, E inventory, T chat)
-./build/voxel_client --window --connect 127.0.0.1:25565 --assets /path/to/1.21.1/client.jar
+# Start our own server on this machine and join it
+./build/voxel_client --window --singleplayer "My World" --seed 42 --server-bin <mchyper-blood>
 ```
 
-## Measured Results (RTX 3070, 1920×1080, Thin C FFI + Pure-Blood WGSL)
+`--user <name>` sets the name used on an offline server. For an online one, pass `--accessToken` and `--uuid`, or set `MC_ACCESS_TOKEN` and `MC_PROFILE_ID`. The Microsoft sign-in screen works only with an application id in `MC_MSA_CLIENT_ID`. The other options are in `main` in `client/main.blood`; an option it does not know is ignored without a word.
 
-- **Reproducible 1080p RTX 3070 headless GPU benchmark (`seed=123456789`, per-column merged meshes + frustum culling, 4x anisotropic mipmaps, 10 warmup + 120 synchronized readback frames)**:
-  - **Full Render Distance `RD=12` (`--gpu-bench 120 --width 1920 --height 1080 --rd 12`, `25×25 = 625` chunks, `198` frustum-visible columns, `979,288` tris: `785,042` opaque / `185,162` cutout / `9,084` translucent)**: **`731.6 FPS`** (`mean = 1.367 ms`, `min = 1.232 ms`, `p50 = 1.337 ms`, `p95 = 1.575 ms`, `p99 = 1.622 ms`; `assets = 778.6 ms`, `mesh_upload = 1,785.1 ms`).
-  - **Close Render Distance `RD=3` (`--gpu-bench 120 --width 1920 --height 1080 --rd 3`, `7×7 = 49` chunks, `21` frustum-visible columns, `80,082` tris)**: **`811.8 FPS`** (`mean = 1.232 ms`, `min = 1.078 ms`, `p50 = 1.227 ms`, `p95 = 1.344 ms`, `p99 = 1.386 ms`; `assets = 602.4 ms`, `mesh_upload = 122.5 ms`).
-- **Quality gates**: `blood test` **170/170 passed** (including full 1.21.1 container/crafting/drag-split/Creative UI + live E2E `mchyper-blood` Survival & inventory round-trips, RTX 3070 offscreen GPU pixel verification for first-person tool/shield/bow viewmodels, 3D engine particles, complete 1.21.1 HUD [Boss Bar, Scoreboard sidebar, Action Bar, Title/Subtitle, Tab Player List, Chat scrollback, full F3 Debug Overlay], skies/weather/articulated mobs/cracks, Microsoft/Mojang OAuth2 device-code -> XBL/XSTS/MC profile + encrypted online-mode handshake, 3D spatial audio & real Mojang `.ogg` decode, and WGSL-vs-GLSL terrain shader parity).
-- **Interactive combat & respawn (`client/combat.blood`)**: Protocol 767 `Interact (0x16)` melee attack & entity interaction + `SwingArm (0x36)`, `ClientCommand (0x09)` survival respawn, and slab ray-vs-entity AABB raycasting (`raycast_entities`) wired into the native Win32 interactive loop.
-- **`[LIVE-STOCK]` Real Mojang `1.21.1/server.jar` (offline-mode, `seed=123456789`, survival `gm=0`, `--demo-edit` live raycast break/place acknowledged `acks=1`) on NVIDIA GeForce RTX 3070 (1920×1080)**:
-  - **Native startup**: `assets=100.5 ms`, `gpu_init=709.8 ms` (**`0.81 s`** client boot), `connect=1.8 ms`, `light_mesh_upload=218.6 ms` (Stock server streamed 95 chunks in `4.41 s`).
-  - **World & parity**: `95` chunks (`2,280` sections, `595` meshed, `3,015,756` solid blocks), `11` registries, `wire_biomes=true`, `108` live wire entities (`3,056` mob quads), `338,100` tris (`183,014` opaque, `129,570` cutout, `25,516` translucent), `ContainerSetContent` synced (`has_server_inventory=true`, true 1:1 empty survival hotbar & hand), `3,741` packets in / `39` out.
-  - **Frame time**: `3.09 ms/frame` (`323.9 FPS`, 81 chunks) / `12.88 ms/frame` (`77.6 FPS`, 95 chunks, 108 entities) avg over 30 frames at 1920×1080 (`[HEADLESS]` offscreen GPU render + readback).
-- **`[LIVE-BLOOD]` Pure-Blood `mchyper-blood` (`seed=123456789`, `--demo-edit` live break/place `acks=3`) on NVIDIA GeForce RTX 3070 (1920×1080)**:
-  - **Native startup**: `assets=94.8 ms`, `connect=2.0 ms`, `join=377.5 ms`, `light_mesh_upload=39.8 ms`.
-  - **World & frame time**: `25` chunks (`600` sections, `224` meshed, `834,012` solid blocks, `45,094` tris, `-72.0%` greedy reduction), **`0.548 ms/frame` (`1,823.4 FPS`)** avg over 30 frames at 1920×1080 (`[HEADLESS]` offscreen GPU render).
-- **Real Mojang `1.21.1/client.jar` assets loaded**: `1,054/1,060` blockstates, `1,459` block models, `7,619` JSON cuboid elements, `55` multipart models, `15,329` variant states, `35` `.png.mcmeta` animated flipbook tiles, `22` entity & boss sheets, `945` JAR tiles packed into `1024×2048` RGBA8, and `7/7` real Mojang `.ogg` sounds decoded (`380,088` PCM frames).
+Settings (`options.txt`), picked resource packs (`resourcepacks/`) and single-player worlds (`saves/`) are kept in `.hyper-mc` under `%APPDATA%` or the home folder.
 
-## Vanilla 1.21.1 Visual Parity Coverage
+`--singleplayer` runs the server binary as a child process. Without `--server-bin` it is looked for in `MCHYPER_SERVER_BIN`, then as `mchyper-blood` in `build/` here, in the repository root and in `blood-server/`. Build it from the root with `blood build mchyper_blood.main -o build/mchyper-blood`.
 
-- **Blockstates & fluids**: Full multipart redstone wire (`1,296` states with Vanilla `RedStoneWireBlock.COLORS[power]` tinting) and all `64` repeater (`delay`/`facing`/`locked`/`powered`) states baked from `1.21.1/client.jar`; sloped flowing water/lava corner-height interpolation, flow-angle UV rotation, and greedy still-surface merging (`fluid_mesher.blood`).
-- **Block-entity renderers**: Double-chest wide lid animation & combined lighting (`ChestBlock.combine` / `BrightnessCombiner`), combined-light beds, 3D front/back sign & hanging-sign text rendering with dye colors & glowing outlines (`SignRenderer` / `HangingSignRenderer`), swaying banners with multi-layer patterns, shulker boxes, decorated pots, bells, conduits, and enchanting table books (`block_entity_renderers.blood`, `entities.blood`).
-- **Underwater effects & mipmaps**: Biome-blended underwater fog with 600-tick vision adaptation, `underwater.png` screen overlay, subtle underwater refraction shimmer, 4-level gamma-correct atlas mipmaps (`mipmaps.blood`), and pure-Blood WGSL 4x anisotropic filtering (`shaders.blood`).
+`--puppet` is how a test drives the client. It opens no window, reads one line of key names from stdin for each tick (`down:key.forward`, `click:key.attack`, `turn:10,0`), runs exactly that tick, and prints what the client then holds as a line starting with `@`. `client/puppet.blood` has the words it knows.
+
+## Where things are
+
+All in `client/`. Most files begin with a comment that says what they do, and `@derived` notes name the Minecraft class a piece of code follows.
+
+| Area | Files |
+| --- | --- |
+| Start, options, main loop | `main.blood`, `puppet.blood`, `integrated_server.blood` |
+| Network and login | `net_mc.blood`, `net_protocol_ext.blood`, `login.blood`, `login_cipher.blood`, `msa_auth.blood`, `registries.blood`, `server_status.blood` |
+| Reading the jar | `atlas.blood`, `models.blood`, `block_variants.blood`, `item_models.blood`, `font.blood`, `resource_packs.blood` |
+| World and drawing | `world.blood`, `mesher.blood`, `fluid_mesher.blood`, `light_engine.blood`, `frame_sky.blood`, `shaders.blood`, `terrain_shaders.blood`, `effect_chains.blood`, `gpu_ffi.blood` |
+| Mobs and block entities | `entities.blood`, `entity_models.blood` and the other `*_models.blood` and `*_entities.blood`, `block_entity_renderers.blood` |
+| Your own player | `own_player.blood`, `movement.blood`, `movement_blocks.blood`, `riding.blood`, `own_mount.blood`, `piston_push.blood`, `use_key.blood`, `combat.blood` |
+| What the client guesses before the server answers | `place_prediction.blood`, `click_prediction.blood`, `pistons.blood`, `neighbour_shapes.blood` |
+| Windows and screens | `containers.blood`, `play_screens.blood`, `hud.blood`, `ui_*.blood` |
+| Sound and particles | `sound_engine.blood`, `vorbis.blood`, `ambience.blood`, `particles.blood`, `particle_*.blood` |
+
+Two things to know when changing them:
+
+- The game and any drawn check should share one path. `frame_sky.blood` and `hand.blood` are written so that both ask the same functions.
+- Atlas positions are fixed numbers in `atlas.blood`. Each block tile's smaller copies lie 224 tile rows below it, and `mipmaps.blood` and `shaders.blood` must agree on that.
+
+## Shared rules come from a pinned revision
+
+Placement, block shapes, pistons and inventory clicks use the same package as the server, [`blood-rules`](../blood-rules/README.md). The client takes it from Git at the revision in `client/package.blood`, not from the folder beside it. A change to `blood-rules` does nothing here until that revision is moved and `blood pkg fetch` has updated `package.lock`.
+
+## Checks
+
+```sh
+cd blood-client
+blood pkg fetch && blood check && blood test
+```
+
+`.github/workflows/checks.yml` runs this when `blood-client` or `blood-rules` changes, but leaves out two tests that need a graphics driver ("the client starts and draws one frame" and the one about a resource pack's own effect). To run those, install `wgpu-native` and a Vulkan driver yourself. Many other tests return without checking anything when they find no `client.jar` or no built server, so a green run on a machine without them proves less than it seems.
+
+[`tools/playable`](../tools/playable/README.md) plays steps of a survival evening with the real client and with this one against the same server, and compares what each sends and holds. It does not compare pictures.
+
+## Generated tables
+
+Some files are data read out of Minecraft's own classes and say so at the top, such as `movement_facts.blood`, `light_facts.blood`, `sound_tables.blood`, `block_facts_table.blood` and `entity_model_data.blood`. Do not edit them by hand. The generators they name (`tools/dump-*`, `tools/GenBlockFacts.java`, `tools/JavaBlockStateFacts.java`) are not in this repository, so for now these tables cannot be regenerated from here. The client was moved from [mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper), now archived, and they may still be there.
+
+## Known gaps
+
+- There is a window, keyboard and sound only on Windows.
+- Keys are fixed in `client/c/win32_window.c`, whatever the Key Binds screen shows. Swapping hands is on `G`.
+- A single-player world started from the menu always uses the seed 123456789. Only `--seed` on the command line changes it.
+- Leaving a single-player world kills the server process instead of asking it to stop.
+- Realms screens exist, but the client never signs in to Realms.

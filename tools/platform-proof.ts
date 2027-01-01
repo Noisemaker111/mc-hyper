@@ -29,8 +29,7 @@ assert.equal(base, join(home, "jmods", "java.base.jmod"));
 if (process.env.MCHYPER_JDK) assert.equal(resolve(process.env.MCHYPER_JDK), home, "Selected JDK differs from pack");
 const mapped = process.env.MCHYPER_MAPPED_SERVER_JAR ?? join(homedir(), ".mmt/game/1.21.1/minecraft-1.21.1-named.jar");
 assert(await Bun.file(mapped).exists(), "Missing 1.21.1 mapped server jar");
-// Vanilla membership gates absent vs unresolved holder lookups. The source
-// and generation procedure are recorded in docs/api-parity.md.
+// Vanilla membership gates absent vs unresolved holder lookups.
 const entries = (await Bun.file(join(root, "crates/mchyper-jvmrt/src/builtin_entries_1_21_1.tsv")).text()).replaceAll("\r\n", "\n");
 assert.equal(new Bun.CryptoHasher("sha256").update(entries).digest("hex"),
   "91ba2673f6d64a3fe4f94f6f582cd5c18819974513a35ee6da509e37640b42cf", "Changed 1.21.1 registry report");
