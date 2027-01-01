@@ -47,6 +47,12 @@ pub struct Walk {
     /// The block the path was asked to.
     /// Whether it was ever asked to one.
     pub sought: bool = false
+    /// Whether that path gets all the way there, and whether it gave the last one up for having got nowhere.
+    ///
+    /// @derived net/minecraft/world/level/pathfinder/Path.canReach
+    /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.isStuck
+    pub reaches: bool = false
+    pub stuck: bool = false
     pub target: [i32; 3] = [0; 3]
     /// Cooldown ticks for `GhastMoveControl`.
     pub float_wait: i32 = 0
@@ -94,6 +100,7 @@ priv fn walk_takes(mut w: Walk, move found: Walk) {
     w.next = found.next
     w.target = found.target
     w.sought = w.sought || found.sought
+    w.reaches = found.reaches
     w.swims = found.swims
     w.waded = w.waded || found.waded
     w.pace = found.pace
@@ -515,6 +522,7 @@ pub fn walk_within(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace
     let found = mc_rules.find_path(host, DIM_OVERWORLD, who, mc_rules.BlockPos { x, y, z }, short, range)
     let same: bool = found.nodes.len() == w.path.len() && for i in 0u64..w.path.len() { if found.nodes[i] != w.path[i] { break false } } else { true }
     if who.amphibious { w.waded = true }
+    w.reaches = found.reached
     if !found.nodes.is_empty() { w.sought = true; walk_waits_anew(mut w) }
     if !same {
         w.path = found.nodes.clone()
@@ -574,7 +582,8 @@ pub fn walk_tick(host: WorldHost, mut w: Walk, mi: u64) {
         if w.ticks - w.checked_at > 100 {
             let speed: f32 = if w.forward >= 1.0f32 { w.forward } else { w.forward * w.forward }
             let least: f64 = (speed * 100.0f32 * 0.25f32).to_f64()
-            if far_apart(feet, w.checked) < least * least { walk_stop(mut w) }
+            w.stuck = far_apart(feet, w.checked) < least * least
+            if w.stuck { walk_stop(mut w) }
             w.checked_at = w.ticks
             w.checked = feet
         }
@@ -608,6 +617,7 @@ priv fn walk_waits_anew(mut w: Walk) {
     w.stall_at = [0; 3]
     w.stall_for = 0i64
     w.stall_most = 0.0
+    w.stuck = false
 }
 
 /// Gives a path up when its next place takes three times as long to get to as it should.
