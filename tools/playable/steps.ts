@@ -169,7 +169,7 @@ export const STEPS: Record<string, Step> = {
   boat: {
     reach: ['holds ride "boat"', 'paddle_boat', 'move_vehicle'],
     setup: ["tp {u} 0.5 -60 0.5 0 45", "item replace entity {u} hotbar.0 with minecraft:oak_boat"],
-    press: [[1, "click:key.hotbar.1"], [5, "click:key.use"], [20, "click:key.use"], ...hold(30, 50, "key.forward"), ...hold(55, 57, "key.sneak")], ticks: 75,
+    press: [[1, "click:key.hotbar.1"], [5, "click:key.use"], [20, "click:key.use"], ...hold(30, 50, "key.forward"), ...hold(55, 65, "key.sneak")], ticks: 75,
   },
   chat: {
     reach: ['holds screen "ChatScreen"', 'sent play chat ', 'holds said "<Steve> hello there"', 'sent play chat_command', 'holds said "told"', 'holds title "big"'],
@@ -179,11 +179,11 @@ export const STEPS: Record<string, Step> = {
   },
   ride: {
     reach: ['holds ride "horse"', 'holds ride "pig"', 'holds ride "strider"', 'player_command', 'move_vehicle', 'sped up true'], settles: ["said", "items"],
-    loose: [[5, 19, 0], [81, 84, 0], [115, 161, 18], [139, 157, "sped up"], [185, 215, 18]],
+    loose: [[5, 19, 0], [81, 92, 0], [115, 161, 18], [139, 157, "sped up"], [185, 215, 18]],
     setup: ["gamerule doMobLoot false", "tp {u} 0.5 -60 0.5 0 20",
       "summon minecraft:horse 0.5 -60 2.5 {NoAI:1b,Tame:1b,SaddleItem:{id:\"minecraft:saddle\",count:1},attributes:[{id:\"minecraft:generic.movement_speed\",base:0.2d},{id:\"minecraft:generic.jump_strength\",base:0.7d},{id:\"minecraft:generic.max_health\",base:20.0d}]}",
       "item replace entity {u} hotbar.1 with minecraft:carrot_on_a_stick", "item replace entity {u} hotbar.2 with minecraft:warped_fungus_on_a_stick"],
-    press: [[1, "click:key.hotbar.1"], [5, "click:key.use"], ...hold(20, 40, "key.forward"), ...hold(45, 55, "key.jump"), ...hold(80, 82, "key.sneak"),
+    press: [[1, "click:key.hotbar.1"], [5, "click:key.use"], ...hold(20, 40, "key.forward"), ...hold(45, 55, "key.jump"), ...hold(80, 90, "key.sneak"),
       [95, "click:key.hotbar.2"], [115, "click:key.use"], [140, "click:key.use"],
       [165, "click:key.hotbar.3"], [185, "click:key.use"]],
     during: [[100, "kill @e[type=!player]"], [101, "tp {u} 0.5 -60 0.5 0 20"], [103, "summon minecraft:pig 0.5 -60 2.5 {NoAI:1b,Saddle:1b}"],
@@ -205,7 +205,7 @@ export const STEPS: Record<string, Step> = {
     // The first rail is powered against a block, which pushes the cart off; a block at the far end stops it.
     setup: ["fill 0 -60 2 0 -60 14 minecraft:rail[shape=north_south]", "setblock 0 -60 1 minecraft:stone", "setblock 0 -60 15 minecraft:stone",
       "tp {u} 2.5 -60 2.5 90 38", "item replace entity {u} hotbar.0 with minecraft:minecart"],
-    press: [[1, "click:key.hotbar.1"], [5, "click:key.use"], [20, "click:key.use"], ...hold(200, 202, "key.sneak")],
+    press: [[1, "click:key.hotbar.1"], [5, "click:key.use"], [20, "click:key.use"], ...hold(200, 210, "key.sneak")],
     during: [[40, "setblock 0 -61 2 minecraft:redstone_block"], [41, "setblock 0 -60 2 minecraft:powered_rail[shape=north_south,powered=true]"]], ticks: 220,
   },
   elytra: {
