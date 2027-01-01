@@ -242,7 +242,7 @@ priv fn return_trident(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: 
     a.vx *= 0.99
     a.vy *= 0.99
     a.vz *= 0.99
-    take_arrow(mut slots, mut host, a)
+    false
 }
 
 /// Using a crossbow looses what it holds at once, or else starts winding it; true when one is in
@@ -961,7 +961,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     if a.stuck {
         // It falls again when what held it is gone.
         if !open_air(host, a.in_x.to_f64() + 0.5, a.in_y.to_f64() + 0.5, a.in_z.to_f64() + 0.5) {
-            return take_arrow(mut slots, mut host, a)
+            return false
         }
         a.stuck = false
         a.age_ticks = 0u16
@@ -1117,6 +1117,21 @@ pub fn step_arrows(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     }
 }
 
+/// Players take the arrows and tridents they touch. That is the player's own doing, after they have looked at their gear: a trident
+/// that comes straight back has been out of the hand for everybody.
+///
+/// @derived net/minecraft/world/entity/player/Player.touch
+pub fn touch_shots(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let ai: u64 = host.mech.arrows.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        let a: ArrowEntity = host.mech.arrows[ai]
+        if !a.stuck && !a.returning { continue }
+        host.swap_dim(a.dim)
+        if take_arrow(mut slots, mut host, a) { remove_shot(mut slots, mut host, ai) }
+        host.swap_dim(a.dim)
+    }
+}
 
 /// @derived net/minecraft/world/entity/Entity.setSharedFlagOnFire
 fn shot_flames(mut slots: Vec<SessionSlot>, a: ArrowEntity, lit: bool) {
