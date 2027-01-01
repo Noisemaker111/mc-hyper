@@ -84,15 +84,18 @@ fn Asking.answer_terrain(mut a: Asking, mut out: std.bytes.Bytes, name: str) {
         return
     }
     let climate = overworld.Climate.of_kind(seed, kind)
+    // The asker's chunk is as low and as high as the settings say; ours always has room for 384 blocks from y -64.
+    let low: u64 = (kind.lowest() + 64).to_i64().to_u64()
+    let high: u64 = low + kind.height().to_i64().to_u64()
     if asked == "biomes" {
         let cells = climate.chunk_biomes(cx, cz)
-        for x in 0u64..4u64 { for z in 0u64..4u64 { for y in 0u64..96u64 { biomes.push(overworld.BIOME_NAMES[cells[y * 16u64 + z * 4u64 + x].to_u64()].replace("minecraft:", "")) } } }
+        for x in 0u64..4u64 { for z in 0u64..4u64 { for y in low / 4u64..high / 4u64 { biomes.push(overworld.BIOME_NAMES[cells[y * 16u64 + z * 4u64 + x].to_u64()].replace("minecraft:", "")) } } }
         return made_row(biomes, mut out)
     }
     let g = overworld.Ground.of_kind(seed, kind)
     g.fill(mut climate, cx, cz)
     if asked == "surface" { g.build_surface(climate.field(cx, cz)) }
-    land_whole(g.blocks, mut out)
+    land_whole(g.blocks[low * 256u64..high * 256u64].to_vec(), mut out)
 }
 
 fn Asking.answer_carver(mut a: Asking, mut out: std.bytes.Bytes, name: str) {
