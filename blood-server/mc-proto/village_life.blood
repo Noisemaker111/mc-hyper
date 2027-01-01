@@ -119,31 +119,27 @@ pub fn villager_hurt_by(mut host: WorldHost, mi: u64, by_eid: i32, about: [i32; 
 }
 
 /// @derived net/minecraft/world/entity/npc/Villager.wantsToSpawnGolem
-priv fn villager_wants_golem(host: WorldHost, mi: u64, now: i64) -> bool {
-    let mems = memories(host, mi)
-    if mems.contains("minecraft:golem_detected_recently") { return false }
-    let slept = tag_compound(mems, "minecraft:last_slept")
-    if pd_int(slept, "value") is .Some(t) { now - t < 24000i64 } else { false }
+/// @derived net/minecraft/world/entity/npc/Villager.golemSpawnConditionsMet
+priv fn villager_wants_golem(mut host: WorldHost, mi: u64, now: i64) -> bool {
+    !has_in_mind(mut host, mi, "golem_detected_recently") && has_in_mind(mut host, mi, "last_slept") && now - recall(host.mech.minds[mi].brain, "last_slept").value < 24000i64
 }
 
 /// @derived net/minecraft/world/entity/npc/Villager.spawnGolemIfNeeded
 /// @derived net/minecraft/util/SpawnUtil.trySpawnMob
 pub fn villager_spawn_golem_if_needed(mut host: WorldHost, mi: u64, now: i64, want: i32) {
-    if mi >= host.mobs.len() || !villager_wants_golem(host, mi, now) { return }
+    if mi >= host.mobs.len() || !villager_wants_golem(mut host, mi, now) { return }
     let (vx, vy, vz): (f64, f64, f64) = {
         let mv = host.mobs.mobs.view_of()
         (mv.x[mi], mv.y[mi], mv.z[mi])
     }
     let nearby: Vec<u64> = []
     let willing: i32 = 0
-    {
+    for oi in 0u64..host.mobs.len() {
         let mv = host.mobs.mobs.view_of()
-        for oi in 0u64..host.mobs.len() {
-            if mv.alive[oi] != mc_tick.MOB_LIVING || mv.kind[oi] != mc_tick.MOB_KIND_VILLAGER { continue }
-            if std.f64.abs(mv.x[oi] - vx) > 10.6 || std.f64.abs(mv.y[oi] - vy) > 11.95 || std.f64.abs(mv.z[oi] - vz) > 10.6 { continue }
-            nearby.push(oi)
-            if villager_wants_golem(host, oi, now) { willing += 1 }
-        }
+        if mv.alive[oi] != mc_tick.MOB_LIVING || mv.kind[oi] != mc_tick.MOB_KIND_VILLAGER { continue }
+        if std.f64.abs(mv.x[oi] - vx) > 10.6 || std.f64.abs(mv.y[oi] - vy) > 11.95 || std.f64.abs(mv.z[oi] - vz) > 10.6 { continue }
+        nearby.push(oi)
+        if villager_wants_golem(mut host, oi, now) { willing += 1 }
     }
     if willing < want { return }
     let ox: i32 = floor_f64_i32(vx)
@@ -173,9 +169,8 @@ pub fn villager_spawn_golem_if_needed(mut host: WorldHost, mi: u64, now: i64, wa
     let .Some(at) = spot else { return }
     let gid: i32 = host.spawn_mob(mc_tick.MOB_KIND_IRON_GOLEM, at.x.to_f64() + 0.5, at.y.to_f64(), at.z.to_f64() + 0.5, 0)
     if host.mob_spawns_heard { host.born_mobs.push((gid, 0)) }
-    for ni in nearby.view_of() {
-        brain_remember(mut host, ni, "minecraft:golem_detected_recently", anvil.NbtTag.Byte { v: 1i8 }, 599i64)
-    }
+    // @derived net/minecraft/world/entity/ai/sensing/GolemSensor.golemDetected
+    for ni in nearby.view_of() { brain_keeps(mut host, ni, "golem_detected_recently", Recollection { value: 1i64 }, 599i64) }
 }
 
 priv fn villager_ready(mut host: WorldHost, mi: u64) -> bool {
@@ -187,14 +182,13 @@ priv fn villager_ready(mut host: WorldHost, mi: u64) -> bool {
     villager_can_breed(v, inventory.view_of(), mv.age[mi], tags.contains("SleepingX"))
 }
 
+/// Whom it courts, by entity id, while both may have a child and it sees them.
+///
 /// @derived net/minecraft/world/entity/ai/behavior/VillagerMakeLove.isBreedingPossible
-priv fn village_partner(mut host: WorldHost, mi: u64, m: Mind) -> Option<u64> {
-    let mate = recall(m.brain, "breed_target").entity
-    let .Some(pi) = host.mobs.find_index_by_id(mate) else { return .None }
-    if pi == mi || !villager_ready(mut host, mi) || !villager_ready(mut host, pi) { return .None }
-    let .Some(s) = sighted_mob(host, pi) else { return .None }
-    if !aim_sees(host, mi, m.eyes, s) { return .None }
-    .Some(pi)
+priv fn village_partner(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) -> i32 {
+    let whom: i32 = villager_in_sight(slots, host, mi, mut m, "breed_target")
+    let .Some(pi) = host.mobs.find_index_by_id(whom) else { return 0 }
+    if pi == mi || !villager_ready(mut host, mi) || !villager_ready(mut host, pi) { 0 } else { whom }
 }
 
 priv fn village_event(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, event: u8) {
@@ -227,24 +221,10 @@ priv fn village_birth(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
         mv.age[ci] = -24000
         mv.yaw[ci] = 0.0f32
         let child = mv.id[ci]
-        let home = brain_of("villager")
-        remember_place(mut host, ci, mut home, "home", bed.x, bed.y, bed.z)
         if host.mob_spawns_heard { host.born_mobs.push((child, 0)) }
         village_event(mut slots, host, ci, 12u8)
+        brain_keeps(mut host, ci, "home", place_kept(bed))
         return
     }
-    for parent in [mi, pi] { village_event(mut slots, host, parent, 13u8) }
-}
-
-/// @derived net/minecraft/world/entity/ai/behavior/BehaviorUtils.lockGazeAndWalkToEachOther
-priv fn court_villager(mut host: WorldHost, mi: u64, pi: u64, mut b: MobBrain) {
-    let mv = host.mobs.mobs.view_of()
-    let mate = Recollection { entity: mv.id[pi] }
-    b.known.insert("look_target", mate)
-    remember_walk(mut b, mate, 0.5, 2)
-    if pi < host.mech.minds.len() && host.mech.minds[pi].id == mv.id[pi] {
-        let me = Recollection { entity: mv.id[mi] }
-        host.mech.minds[pi].brain.known.insert("look_target", me)
-        remember_walk(mut host.mech.minds[pi].brain, me, 0.5, 2)
-    }
+    for parent in [pi, mi] { village_event(mut slots, host, parent, 13u8) }
 }

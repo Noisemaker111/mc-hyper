@@ -1,0 +1,216 @@
+/// The sniffer: it scents, sniffs out a place, goes there, digs, and comes up with a seed.
+namespace mc_proto
+
+/// What it is at, in the order clients know them by.
+///
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer$State
+priv const SNIFFER_IDLES: i32 = 0
+priv const SNIFFER_HAPPY: i32 = 1
+priv const SNIFFER_SCENTS: i32 = 2
+priv const SNIFFER_SNIFFS: i32 = 3
+priv const SNIFFER_SEARCHES: i32 = 4
+priv const SNIFFER_DIGS: i32 = 5
+priv const SNIFFER_RISES: i32 = 6
+
+/// How many places it remembers having dug at besides the last.
+///
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer.storeExploredPosition
+priv const SNIFFER_REMEMBERS: u64 = 20u64
+
+/// It goes over to something else, and is heard and seen to.
+///
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer.transitionTo
+priv fn sniffer_turns_to(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, what: i32) {
+    if what == SNIFFER_HAPPY { brain_sound(mut slots, host, mi, "entity.sniffer.happy", 1.0f32, 1.0f32) }
+    if what == SNIFFER_SNIFFS { brain_sound(mut slots, host, mi, "entity.sniffer.sniffing", 1.0f32, 1.0f32) }
+    if what == SNIFFER_RISES { brain_sound(mut slots, host, mi, "entity.sniffer.digging_stop", 1.0f32, 1.0f32) }
+    if m.sniffs != what {
+        m.sniffs = what
+        show_animal(mut slots, host, mi, 17u8, 27, what.to_u8())
+    }
+    if what == SNIFFER_SCENTS { brain_sound(mut slots, host, mi, "entity.sniffer.scenting", 1.0f32, if host.mobs.mobs.view_of().age[mi] < 0 { 1.3f32 } else { 1.0f32 }) }
+    if what == SNIFFER_DIGS {
+        // @derived net/minecraft/world/entity/animal/sniffer/Sniffer.onDiggingStart
+        let at: i32 = host.mobs.mobs.view_of().lived[mi].to_i32() + 120
+        if m.seed_at != at {
+            m.seed_at = at
+            show_number(mut slots, host, mi, 18u8, at)
+        }
+        mob_event(mut slots, host, mi, 63u8)
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi.resetSniffing
+priv fn sniffer_starts_over(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
+    forgets(mut m.brain, "sniffer_digging")
+    forgets(mut m.brain, "sniffer_sniffing_target")
+    sniffer_turns_to(mut slots, mut host, mi, mut m, SNIFFER_IDLES)
+}
+
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer.isTempted
+priv fn is_tempted(b: MobBrain) -> bool { recall(b, "is_tempted").value != 0i64 }
+
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer.canSniff
+priv fn sniffer_can_sniff(host: WorldHost, mi: u64, m: Mind) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    !is_tempted(m.brain) && !m.brain.known.contains("is_panicking") && mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER == 0u8 && mv.in_love[mi] == 0u16
+        && mv.on_ground[mi] != 0u8 && mob_vehicle(host, m.id) == 0 && !mob_tags(host, mi).contains("leash")
+}
+
+/// Where its nose is, and the block that is in.
+///
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer.getHeadPosition
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer.getHeadBlock
+priv fn sniffer_nose(host: WorldHost, mi: u64) -> ([f64; 3], mc_world.BlockPos) {
+    let mv = host.mobs.mobs.view_of()
+    let way = seen_way(mv.pitch[mi], mv.yaw[mi])
+    let at: [f64; 3] = [mv.x[mi] + way[0u64] * 2.25, mv.y[mi] + way[1u64] * 2.25, mv.z[mi] + way[2u64] * 2.25]
+    (at, falling_place(at[0u64], mv.y[mi] + 0.20000000298023224, at[2u64]))
+}
+
+/// Whether it could dig where its nose is.
+///
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer.canDig
+priv fn sniffer_can_dig(mut host: WorldHost, mi: u64, m: Mind) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    if m.brain.known.contains("is_panicking") || is_tempted(m.brain) || mv.age[mi] < 0 || mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || mv.on_ground[mi] == 0u8 || mob_vehicle(host, m.id) != 0 { return false }
+    sniffer_may_dig(mut host, mi, m, step(sniffer_nose(host, mi).1, DOWN))
+}
+
+/// Soft ground, where it has not dug, and that it can get next to.
+///
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer.canDig
+/// @derived net/minecraft/tags/BlockTags.SNIFFER_DIGGABLE_BLOCK
+priv fn sniffer_may_dig(mut host: WorldHost, mi: u64, m: Mind, at: mc_world.BlockPos) -> bool {
+    if !listed("dirt grass_block podzol coarse_dirt rooted_dirt moss_block mud muddy_mangrove_roots", short_name(get_block_or_air(host, at))) || m.brain.explored.contains(at) { return false }
+    let way: Walk = m.walk.clone()
+    walk_within(mut host, mut way, mi, [at.x.to_f64(), at.y.to_f64(), at.z.to_f64()], 1.0, 1) && way.reaches
+}
+
+/// A place to dig at, looked for farther and farther off.
+///
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer.calculateDigPosition
+priv fn sniffer_picks_spot(mut host: WorldHost, mi: u64, m: Mind) -> Option<mc_world.BlockPos> {
+    let .Some(who) = walker_of(mut host, mi) else { return .None }
+    for i in 0i32..5i32 {
+        let dice = mob_dice(host, mi)
+        let found = random_place(mut host, mut dice, mi, who, 10 + 2 * i, 3, true)
+        keep_dice(mut host, mi, dice)
+        let .Some(to) = found else { continue }
+        let at = falling_place(to[0u64], to[1u64], to[2u64])
+        if host.border.distance(at.x.to_f64() + 0.5, at.z.to_f64() + 0.5) < 0.0 { continue }
+        if sniffer_may_dig(mut host, mi, m, step(at, DOWN)) { return .Some(step(at, DOWN)) }
+    }
+    .None
+}
+
+/// Whether it may begin what only it does.
+///
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$Digging.checkExtraStartConditions
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$Searching.checkExtraStartConditions
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$Scenting.checkExtraStartConditions
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$Sniffing.checkExtraStartConditions
+priv fn sniffer_may_start(host: WorldHost, mi: u64, m: Mind, n: Behavior) -> bool {
+    match n.action {
+        "Digging" | "Searching" => sniffer_can_sniff(host, mi, m),
+        "Sniffing" => host.mobs.mobs.view_of().age[mi] >= 0 && sniffer_can_sniff(host, mi, m),
+        "Scenting" => !is_tempted(m.brain),
+        _ => true,
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi
+priv fn sniffer_starts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) {
+    sniffer_turns_to(mut slots, mut host, mi, mut m, match n.action {
+        "Digging" => SNIFFER_DIGS,
+        "FeelingHappy" => SNIFFER_HAPPY,
+        "FinishedDigging" => SNIFFER_RISES,
+        "Scenting" => SNIFFER_SCENTS,
+        "Searching" => SNIFFER_SEARCHES,
+        _ => SNIFFER_SNIFFS,
+    })
+}
+
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$Digging.canStillUse
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$FinishedDigging.canStillUse
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$Searching.canStillUse
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$Sniffing.canStillUse
+priv fn sniffer_goes_on(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) -> bool {
+    match n.action {
+        "Digging" => m.brain.known.contains("sniffer_digging") && sniffer_can_dig(mut host, mi, m) && host.mobs.mobs.view_of().in_love[mi] == 0u16,
+        "FinishedDigging" => m.brain.known.contains("sniffer_digging"),
+        "Searching" => {
+            if !sniffer_can_sniff(host, mi, m) {
+                sniffer_turns_to(mut slots, mut host, mi, mut m, SNIFFER_IDLES)
+                return false
+            }
+            m.brain.known.contains("walk_target") && m.brain.known.contains("sniffer_sniffing_target")
+                && block_of_kept(slots.view_of(), host, recall(m.brain, "walk_target")) == block_of_kept(slots.view_of(), host, recall(m.brain, "sniffer_sniffing_target"))
+        },
+        "Sniffing" => sniffer_can_sniff(host, mi, m),
+        _ => true,
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$Digging.stop
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$FeelingHappy.stop
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$FinishedDigging.stop
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$Searching.stop
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$Scenting.stop
+/// @derived net/minecraft/world/entity/animal/sniffer/SnifferAi$Sniffing.stop
+priv fn sniffer_stops(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) {
+    // Whether it did it for as long as it meant to.
+    let whole: bool = m.brain.now > n.until
+    match n.action {
+        "Digging" => if whole { keep_in_mind(mut m.brain, "sniff_cooldown", Recollection { value: 1i64 }, 9600i64) } else { sniffer_starts_over(mut slots, mut host, mi, mut m) },
+        "FeelingHappy" => {
+            sniffer_turns_to(mut slots, mut host, mi, mut m, SNIFFER_IDLES)
+            forgets(mut m.brain, "sniffer_happy")
+        },
+        "FinishedDigging" => {
+            sniffer_turns_to(mut slots, mut host, mi, mut m, SNIFFER_IDLES)
+            if whole {
+                let me = brain_feet(host, mi)
+                while m.brain.explored.len() > SNIFFER_REMEMBERS { let _ = try m.brain.explored.pop() }
+                let _ = try m.brain.explored.insert(0u64, falling_place(me[0u64], me[1u64] - 1.0e-5, me[2u64]))
+                keep_in_mind(mut m.brain, "sniffer_explored_positions", Recollection { value: 1i64 })
+            }
+            forgets(mut m.brain, "sniffer_digging")
+            keep_in_mind(mut m.brain, "sniffer_happy", Recollection { value: 1i64 })
+        },
+        "Searching" => {
+            if sniffer_can_dig(mut host, mi, m) && sniffer_can_sniff(host, mi, m) { keep_in_mind(mut m.brain, "sniffer_digging", Recollection { value: 1i64 }) }
+            forgets(mut m.brain, "walk_target")
+            forgets(mut m.brain, "sniffer_sniffing_target")
+        },
+        "Scenting" => sniffer_turns_to(mut slots, mut host, mi, mut m, SNIFFER_IDLES),
+        "Sniffing" => {
+            sniffer_turns_to(mut slots, mut host, mi, mut m, SNIFFER_IDLES)
+            if whole && sniffer_picks_spot(mut host, mi, m) is .Some(to) {
+                keep_in_mind(mut m.brain, "sniffer_sniffing_target", place_kept(to))
+                remember_walk(mut m.brain, place_kept(to), 1.25, 0)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// A sniffer that has dug for six seconds throws up what it found.
+///
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer.tick
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer.dropSeed
+pub fn sniffers_dig(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64, stop: u64) {
+    for mi in first..stop {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == mc_tick.MOB_GONE || mi >= host.mech.minds.len() || host.mech.minds[mi].id != mv.id[mi] || host.mech.minds[mi].sniffs != SNIFFER_DIGS || host.mech.minds[mi].seed_at != mv.lived[mi].to_i32() { continue }
+        let at = sniffer_nose(host, mi).1
+        let ctx = LootContext { rng: host.chance }
+        let found = host.loot.roll_with(mut host.books.extras, "minecraft:gameplay/sniffer_digging", 0i64, mut ctx)
+        host.chance = ctx.rng
+        for st in found.view_of() {
+            let _ = host.drops.spawn(mut host.dice, mut host.mobs.next_entity_id, st.item_id, st.count, at.x.to_f64(), at.y.to_f64(), at.z.to_f64())
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
+        }
+        brain_sound(mut slots, host, mi, "entity.sniffer.drop_seed", 1.0f32, 1.0f32)
+    }
+}

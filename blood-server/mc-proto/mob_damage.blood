@@ -447,47 +447,14 @@ pub fn mob_custom_server_ai_step(mut slots: Vec<SessionSlot>, mut host: WorldHos
     }
 }
 
-/// Runs one riding tick (`Entity.rideTick` + `LivingEntity.rideTick`) for the mob in slot `mi`
-/// seated in a boat at `vehicle_y` (boat passenger attachment Y = `0.1875`).
+/// One tick of a mob on a mount: its own turn where it was, and then it is where the mount has it.
 ///
+/// @derived net/minecraft/world/entity/Entity.rideTick
 /// @derived net/minecraft/world/entity/LivingEntity.rideTick
-/// @derived net/minecraft/world/entity/vehicle/Boat.getPassengerAttachmentPoint
-pub fn mob_ride_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, vehicle_y: f64) {
+pub fn mob_ride_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     if mi >= host.mobs.len() || host.mobs.mobs.view_of().alive[mi] != mc_tick.MOB_LIVING { return }
-    let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
-    {
-        let mv = host.mobs.mobs.view_of_mut()
-        mv.vx[mi] = 0.0
-        mv.vy[mi] = 0.0
-        mv.vz[mi] = 0.0
-    }
-    let start = brain_feet(host, mi)
-    let bounces = name == "slime" || name == "magma_cube"
-    while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
-    let mv_r = host.mobs.mobs.view_of()
-    if host.mech.minds[mi].id != mv_r.id[mi] { host.mech.minds[mi] = fresh_mind(host, mi) }
-    host.mech.minds[mi].riding = true
-    if bounces { host.mech.minds[mi].slime.riding = true }
-    // The passenger ticks at its old position. Moving it to the seat is a teleport and
-    // cannot add the difference between the two attachment points to its fall.
     step_entity_tick(mut slots, mut host, mi)
-    host.mech.minds[mi].riding = false
-    if name == "warden" {
-        // @derived net/minecraft/world/entity/monster/warden/Warden.doPush
-        // @derived net/minecraft/world/entity/monster/warden/WardenAi.setDisturbanceLocation
-        brain_remember(mut host, mi, "minecraft:sniff_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 100i64)
-        brain_remember(mut host, mi, "minecraft:touch_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 20i64)
-    }
-    if bounces { host.mech.minds[mi].slime.riding = false }
-    let attach: f64 = if name == "spider" { 0.3125 } else { vehicle_attachment_y(name) }
-    let seat = vehicle_y + 0.1875 - attach
-    set_rider_at(mut host, mi, (start[0], seat, start[2]), true)
-    let mv = host.mobs.mobs.view_of_mut()
-    // @derived net/minecraft/world/entity/vehicle/Boat.clampRotation
-    let relative = wrap_degrees(mv.yaw[mi])
-    mv.yaw[mi] += std.num.clamp(relative, -105.0f32, 105.0f32) - relative
-    if name != "phantom" && name != "ender_dragon" && name != "vex" { mv.on_ground[mi] = 0u8 }
-    if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].last_y = seat }
+    move_passengers(mut host, mob_vehicle(host, host.mobs.mobs.view_of().id[mi]))
 }
 
 test "mob handleEntityEvent death and tnt_minecart prime" {
@@ -503,7 +470,9 @@ test "mob handleEntityEvent death and tnt_minecart prime" {
     } else { assert(false) }
     let eid2: i32 = host.put_mob(mc_tick.MOB_KIND_SKELETON, 0.5, 64.0, 0.5, 0)
     if host.mobs.find_index_by_id(eid2) is .Some(mi2) {
-        mob_ride_tick(mut slots, mut host, mi2, 64.0)
+        let boat: i32 = host.put_mob(mc_tick.parse_mob_kind("boat") ?? 0u8, 0.5, 64.0, 0.5, 0)
+        host.mech.riders.push((eid2, boat))
+        mob_ride_tick(mut slots, mut host, mi2)
         // The registry stores the skeleton attachment as a float before widening it.
         assert(host.mobs.mobs.view_of().y[mi2] == 64.1875 - 0.7f32.to_f64())
     } else { assert(false) }

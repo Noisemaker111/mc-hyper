@@ -184,7 +184,6 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
     for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
         if host.mech.minds[mi].id != mv.id[mi] { continue }
-        tell_brain(mut slots, mut host, mi)
         let mv = host.mobs.mobs.view_of()
         let (eid, x, y, z, kind): (i32, f64, f64, f64, u8) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
         if mc_tick.mob_kind_name(kind) == "enderman" { enderman_by_day(mut slots, mut host, mi) }
@@ -203,6 +202,10 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
         if host.mech.minds[mi].arms_changed {
             host.mech.minds[mi].arms_changed = false
             show_aggressive(mut slots, host, mi, eid, host.mobs.mobs.view_of().aggressive[mi] != 0u8)
+        }
+        if host.mech.minds[mi].leaves {
+            remove_mob_at(mut slots, mut host, mi)
+            continue
         }
         do_sea_deeds(mut slots, mut host, mi)
         if mi >= host.mobs.len() || host.mobs.mobs.view_of().id[mi] != eid { continue }
@@ -227,21 +230,6 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             } else if slot_of(slots, victim) is .Some(si) && kind != mc_tick.MOB_KIND_CREEPER {
                 strike_player_in_reach(mut slots, mut host, mi, si)
             }
-        }
-        if host.mech.minds[mi].fight_voice {
-            host.mech.minds[mi].fight_voice = false
-            host.mech.minds[mi].piglin_voice = false
-            let species = mc_tick.mob_kind_name(kind)
-            if species == "piglin_brute" { hush(mut host, mi) }
-            mob_says(mut slots, mut host, mi, if species == "hoglin" { hoglin_says(host, mi) } else { "entity.${species}.angry" })
-        } else if host.mech.minds[mi].piglin_voice {
-            host.mech.minds[mi].piglin_voice = false
-            hush(mut host, mi)
-            let psnd: str = if host.mech.minds[mi].brain.active.contains("fight") { "entity.piglin.angry" }
-                else if host.mech.minds[mi].brain.active.contains("celebrate") { "entity.piglin.celebrate" }
-                else if host.mech.minds[mi].brain.active.contains("avoid") || host.mech.minds[mi].brain.active.contains("admire_item") || host.mech.minds[mi].brain.active.contains("ride") || !has_tag(host, mi, "IsImmuneToZombification") { "entity.piglin.retreat" }
-                else { "entity.piglin.ambient" }
-            mob_says(mut slots, mut host, mi, psnd)
         }
         let sc: u8 = host.mech.minds[mi].spell_cast
         if sc != 0u8 && sc != 18u8 && sc != 19u8 {

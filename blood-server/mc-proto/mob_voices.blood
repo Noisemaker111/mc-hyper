@@ -125,11 +125,11 @@ pub fn mob_idle_voice(mut host: WorldHost, mi: u64) -> str {
             keep_dice(mut host, mi, dice)
             if purrs { "entity.cat.purreow" } else { "entity.cat.ambient" }
         },
-        "piglin" => if mob_target(host, mi) != 0 { "" } else if (mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED)) == 0u8 && !has_tag(host, mi, "NoAI") && !tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") { "entity.piglin.retreat" } else { plain },
-        "piglin_brute" => if mob_target(host, mi) != 0 { "" } else { plain },
+        "piglin" => piglin_cry([], host, mi, brain_in(host, mi), brain_activity(host, mi)),
+        "warden" => warden_mutters(host, mi),
         "zoglin" => if mob_target(host, mi) != 0 { "entity.zoglin.angry" } else { plain },
         "zombified_piglin" => if mob_target(host, mi) != 0 || (pd_int(mob_tags(host, mi), "AngerTime") ?? 0i64) > 0i64 { "entity.zombified_piglin.angry" } else { plain },
-        "hoglin" => if (mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED)) != 0u8 || tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") { "entity.hoglin.ambient" } else { "entity.hoglin.retreat" },
+        "hoglin" => hoglin_cry(host, mi, brain_in(host, mi), brain_activity(host, mi)),
         "villager" => if mob_tags(host, mi).contains("SleepingX") { "" } else { plain },
         "strider" => {
             if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
@@ -208,7 +208,9 @@ priv fn idle_voices(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
             // Shulker.playAmbientSound checks the shell, getAmbientSound always names the sound.
             // Breeze.playAmbientSound uses Level.playLocalSound, which sends no server packet.
             let kind = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
-            if kind != "breeze" && (kind != "shulker" || has_tag(host, mi, "Peek")) {
+            // A piglin says nothing of itself unless it is idle.
+            // @derived net/minecraft/world/entity/monster/piglin/AbstractPiglin.playAmbientSound
+            if kind != "breeze" && (kind != "shulker" || has_tag(host, mi, "Peek")) && (kind != "piglin" && kind != "piglin_brute" || brain_activity(host, mi) == "idle") {
                 let name: str = mob_idle_voice(mut host, mi)
                 if kind == "fox" {
                     // A scream is twice as loud; for anything else it thinks again what to say.

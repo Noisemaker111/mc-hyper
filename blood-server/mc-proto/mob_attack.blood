@@ -72,7 +72,7 @@ priv fn blow_sound(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, name: 
 /// What is heard and seen of a kind that winds up to strike, whether or not the blow lands.
 ///
 /// @derived net/minecraft/world/entity/animal/IronGolem.doHurtTarget
-pub fn mob_winds_up(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+pub fn mob_winds_up(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, victim: i32 = 0) {
     match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
         "iron_golem" => send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(host.mobs.mobs.view_of().id[mi], 4u8).view_of()),
         "ravager" => {
@@ -80,13 +80,14 @@ pub fn mob_winds_up(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(host.mobs.mobs.view_of().id[mi], 4u8).view_of())
             blow_sound(mut slots, host, mi, "entity.ravager.attack", 1.0f32, 1.0f32)
         },
-        "hoglin" => blow_sound(mut slots, host, mi, "entity.hoglin.attack", 1.0f32, blow_pitch(mut host, mi)),
+        "hoglin" => {
+            blow_sound(mut slots, host, mi, "entity.hoglin.attack", 1.0f32, blow_pitch(mut host, mi))
+            if victim != 0 { hoglin_has_hit(slots.view_of(), mut host, mi, victim) }
+        },
         "zoglin" => blow_sound(mut slots, host, mi, "entity.zoglin.attack", 1.0f32, blow_pitch(mut host, mi)),
         "warden" => {
             // Striking puts its sonic boom off for two seconds.
-            if mi >= host.mech.minds.len() || !host.mech.minds[mi].brain.known.contains("sonic_boom_cooldown") {
-                brain_remember(mut host, mi, "minecraft:sonic_boom_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 40i64)
-            }
+            brain_keeps(mut host, mi, "sonic_boom_cooldown", Recollection { value: 1i64 }, 40i64)
             blow_sound(mut slots, host, mi, "entity.warden.attack_impact", 10.0f32, blow_pitch(mut host, mi))
         },
         _ => {},
@@ -167,7 +168,7 @@ pub fn mob_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, ti: 
     let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
     // A creeper's blow is its blast, which is not this.
     if name == "creeper" { return true }
-    mob_winds_up(mut slots, mut host, mi)
+    mob_winds_up(mut slots, mut host, mi, host.mobs.mobs.view_of().id[ti])
     let stings: bool = name == "bee"
     let damage: f32 = if stings { sting_harm(mut host, mi) } else { mob_rolled_blow(mut host, mi, [see_mob(mut host, ti)]) }
     let lift: f64 = if name == "iron_golem" { HIT_LIFT + 0.4 } else { HIT_LIFT }
@@ -197,9 +198,6 @@ pub fn mob_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, ti: 
             bare_hand_lands(mut slots, mut host, now, hit.target_eid)
             // @derived net/minecraft/world/entity/LivingEntity.setLastHurtMob
             if now < host.mech.mob_exposure.len() && host.mech.mob_exposure[now].mob_id == hit.cause_eid { host.mech.mob_exposure[now].struck = hit.target_eid }
-            if name == "warden" {
-                warden_hear_damage(mut host, now, ti)
-            }
         }
     }
     if name == "iron_golem" && mob_with_id(host, hit.cause_eid) is .Some(now) { golem_clangs(mut slots, host, now) }
@@ -210,37 +208,3 @@ pub fn mob_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, ti: 
 ///
 /// @derived net/minecraft/world/entity/animal/IronGolem.doHurtTarget
 fn golem_clangs(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) { blow_sound(mut slots, host, mi, "entity.iron_golem.attack", 1.0f32, 1.0f32) }
-
-/// Records `minecraft:entity_damage` on a warden's vibration listener selector.
-///
-/// @derived net/minecraft/world/level/gameevent/vibrations/VibrationSelector.addCandidate
-priv fn warden_hear_damage(mut host: WorldHost, wi: u64, ti: u64) {
-    let (alive, wx, wy, wz, tx, ty, tz): (u8, f64, f64, f64, f64, f64, f64) = {
-        let mv = host.mobs.mobs.view_of()
-        (mv.alive[ti], mv.x[wi], mv.y[wi] + mob_eyes(host, wi), mv.z[wi], mv.x[ti], mv.y[ti], mv.z[ti])
-    }
-    if alive != mc_tick.MOB_LIVING { return }
-    let dx: f64 = tx - wx
-    let dy: f64 = ty - wy
-    let dz: f64 = tz - wz
-    let dist: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
-    if dist > 16.0 { return }
-    let ev = anvil.NbtCompound.new()
-    ev.set("distance", anvil.NbtTag.Float { v: dist.to_f32() })
-    ev.set("game_event", anvil.NbtTag.String { v: "minecraft:entity_damage" })
-    ev.set("pos", anvil.NbtTag.List {
-        list: anvil.NbtList {
-            element_type: 6u8,
-            items: [anvil.NbtTag.Double { v: tx }, anvil.NbtTag.Double { v: ty }, anvil.NbtTag.Double { v: tz }],
-        },
-    })
-    if mob_tags(host, ti).get_view("UUID") is .Some(.IntArray { items }) {
-        ev.set("source", anvil.NbtTag.IntArray { items: items.clone() })
-    }
-    let sel = anvil.NbtCompound.new()
-    sel.set("event", anvil.NbtTag.Compound { compound: move ev })
-    sel.set("tick", anvil.NbtTag.Long { v: host.world_age })
-    let listener = tag_compound(mob_tags(host, wi), "listener")
-    listener.set("selector", anvil.NbtTag.Compound { compound: move sel })
-    set_mob_tag(mut host, wi, "listener", anvil.NbtTag.Compound { compound: move listener })
-}

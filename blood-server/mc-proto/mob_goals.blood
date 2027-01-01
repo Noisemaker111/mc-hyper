@@ -89,8 +89,6 @@ pub struct Mind {
     pub drinking_for: i32 = 0
     pub visited: Vec<mc_world.BlockPos> = []
     pub celebrate_voice: bool = false
-    pub fight_voice: bool = false
-    pub piglin_voice: bool = false
     pub took_banner: i32 = 0
     pub swim_jump: bool = false
     pub cat_lying: bool = false
@@ -100,11 +98,9 @@ pub struct Mind {
     pub guardian_moving: bool = false
     pub guardian_target: i32 = 0
     pub tongue_target: i32 = 0
+    /// Where its head was turned as the tick began.
+    pub head_was: f32 = 0.0f32
     pub playing_dead: bool = false
-    /// Nothing slows it in the air, as after a long leap.
-    ///
-    /// @derived net/minecraft/world/entity/LivingEntity.setDiscardFriction
-    pub glides: bool = false
     pub wolf_begging: bool = false
     pub breeze_sound_in: i32 = 0
     pub spell_cast: u8 = 0u8
@@ -129,7 +125,6 @@ pub struct Mind {
     pub height_wait: i32 = 0
     pub allowed_height: f64 = 0.5
     pub cold: bool = false
-    pub riding: bool = false
     pub creepy: bool = false
     pub crouching: bool = false
     pub changed_crouch: bool = false
@@ -176,6 +171,21 @@ pub struct Mind {
     pub leg_pace: f64 = 0.0
     pub hop_pace: f64 = 0.0
     pub walk: Walk = Walk {}
+    /// How it holds its body (`STANCE_LONG_JUMPING` and the like), and whether nothing slows it in the air.
+    ///
+    /// @derived net/minecraft/world/entity/Pose
+    /// @derived net/minecraft/world/entity/LivingEntity.setDiscardFriction
+    pub stance: i32 = 0
+    pub glides: bool = false
+    /// A piglin dances, and for how many ticks and one it has been winding its crossbow.
+    pub dances: bool = false
+    pub winds: i32 = 0
+    /// How angry a warden is said to be, and whether it goes for good once its turn is over.
+    pub shown_anger: i32 = 0
+    pub leaves: bool = false
+    /// What a sniffer is at (`SNIFFER_DIGS` and the like), and in which tick of its life it comes up with something.
+    pub sniffs: i32 = 0
+    pub seed_at: i32 = 0
     /// What one that lives in water keeps besides, and the way a drowned has laid aside (see `drowned_changes_way`).
     pub sea: Sea = Sea {}
     pub other_way: Walk = Walk {}
@@ -1165,12 +1175,12 @@ priv fn hunt_as_aimed(slots: [SessionSlot], mut host: WorldHost, m: Mind, mi: u6
 /// One tick of every thinking mob's goals and head.
 ///
 /// @derived net/minecraft/world/entity/Mob.serverAiStep
-pub fn step_minds(slots: [SessionSlot], mut host: WorldHost) {
+pub fn step_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let stop = host.mobs.len()
-    think_mobs(slots, mut host, 0u64, stop)
+    think_mobs(mut slots, mut host, 0u64, stop)
 }
 
-priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: u64) {
+priv fn think_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64, stop: u64) {
     while host.mech.minds.len() < host.mobs.len() { host.mech.minds.push(Mind {}) }
     for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
@@ -1189,16 +1199,17 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         let winged: bool = on_wings(kind_now)
         if m.id != id { m = fresh_mind(host, mi) }
         m.eyes = mob_eyes(host, mi)
-        m.mounted = rider_id(slots, host, id) != 0
+        m.head_was = m.head
+        m.mounted = rider_id(slots.view_of(), host, id) != 0
         let fleeing = false
         for goal in m.goals.view_of() { if goal.sort == PANIC && goal.running { fleeing = true } }
-        let hunts: bool = engaged && !m.alone && !fleeing && !winged
+        let hunts: bool = engaged && !m.alone && !fleeing && !winged && !has_brain(host, mi)
         if hunts {
             // What hunts looks at whom it hunts, ahead of any glance.
             // @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.tick
             let near: f64 = -1.0
             for si in 0u64..slots.len() {
-                let .Some(s) = sighted_player(slots, si) else { continue }
+                let .Some(s) = sighted_player(slots.view_of(), si) else { continue }
                 let away: f64 = far_apart([x, y, z], [s.x, s.y, s.z])
                 if away > 1600.0 || near >= 0.0 && away >= near { continue }
                 near = away
@@ -1214,38 +1225,38 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         if m.jump_wait > 0 { m.jump_wait -= 1 }
         m.eyes = mob_eyes(host, mi)
         let early_anger: bool = m.neutral && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "enderman"
-        if early_anger { update_anger(slots, mut host, mut m, mi) }
+        if early_anger { update_anger(slots.view_of(), mut host, mut m, mi) }
         m.walk.told = .None
-        if !grazes { run_goals(slots, mut host, mut m, mi, walks || !walk_done(m.walk), hunts) }
+        if !grazes { run_goals(slots.view_of(), mut host, mut m, mi, walks || !walk_done(m.walk), hunts) }
         // @derived net/minecraft/world/entity/Mob.serverAiStep
         if hunts { walk_stop(mut m.walk) }
         // A bee at a flower goes nowhere else.
         // @derived net/minecraft/world/entity/animal/Bee.createNavigation
         if !grazes && !m.wings.bee.pollinating { walk_tick(host, mut m.walk, mi) }
-        if !one_behavior(m) && has_brain(host, mi) { run_brain(slots, mut host, mi, mut m) }
+        if has_brain(host, mi) { run_brain(mut slots, mut host, mi, mut m) }
         if grazes {
             legs_stop(mut m.walk)
             m.swim_jump = false
         } else {
-            species_controls(slots, mut host, mut m, mi)
-            land_server_step(slots, mut host, mi, mut m)
-            if winged { wing_commands(slots, mut host, mi, mut m, kind_now) }
+            species_controls(slots.view_of(), mut host, mut m, mi)
+            land_server_step(slots.view_of(), mut host, mi, mut m)
+            if winged { wing_commands(slots.view_of(), mut host, mi, mut m, kind_now) }
             // What is asked of the mob while its mind is out is asked of this.
             host.mech.minds[mi] = Mind { id, target: m.target, temper: Temper { sprints: m.temper.sprints } }
             let name = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
             if name == "slime" || name == "magma_cube" { slime_control(mut host, mi, mut m, name == "magma_cube") }
             else if name == "rabbit" { rabbit_steers(mut host, mi, mut m) }
-            else if name == "vex" { vex_steer(slots, mut host, mi, mut m) }
+            else if name == "vex" { vex_steer(slots.view_of(), mut host, mi, mut m) }
             else if name == "ghast" { ghast_steer(mut host, mi, mut m.walk) }
             else if name == "phantom" { phantom_steer(mut host, mi, mut m) }
-            else if is_seafaring(name) { if sea_steer(slots, mut host, mut m, mi, name) { m.swim_jump = true } }
+            else if is_seafaring(name) { if sea_steer(slots.view_of(), mut host, mut m, mi, name) { m.swim_jump = true } }
             else if !may_steer(host, mi, m) { legs_run_out(mut m.walk) }
             else if walk_steer(mut host, mut m.walk, mi) { m.swim_jump = true }
         }
         // The others see to their anger once they have moved (`after_shoves`).
         // @derived net/minecraft/world/entity/monster/ZombifiedPiglin.customServerAiStep
         // @derived net/minecraft/world/entity/animal/Bee.customServerAiStep
-        if m.neutral && (mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "zombified_piglin" || mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "bee") { update_anger(slots, mut host, mut m, mi) }
+        if m.neutral && (mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "zombified_piglin" || mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "bee") { update_anger(slots.view_of(), mut host, mut m, mi) }
         // EnderMan.setTarget updates DATA_CREEPY immediately.
         if early_anger && m.creepy != (m.target != 0) {
             m.creepy = m.target != 0
@@ -1261,7 +1272,7 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
             let mv_own = host.mobs.mobs.view_of_mut()
             mv_own.aimed[mi] = 1u8
             mv_own.engaged[mi] = 0u8
-        } else if hunts_by_goals(m) { hunt_as_aimed(slots, mut host, m, mi) }
+        } else if hunts_by_goals(m) { hunt_as_aimed(slots.view_of(), mut host, m, mi) }
         for goal in m.goals.view_of() {
             if goal.sort != FLOAT { continue }
             let mv_floats = host.mobs.mobs.view_of_mut()
@@ -1280,6 +1291,7 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         if mname_h == "armadillo" && pd_str(mob_tags(host, mi), "state") != "idle" { m.head = prev_head }
         jumps_if_asked(mut host, mut m, mi)
         host.mech.minds[mi] = m
+        write_mind(mut host, mi)
         let mv_set = host.mobs.mobs.view_of_mut()
         mv_set.pitch[mi] = pitch
     }

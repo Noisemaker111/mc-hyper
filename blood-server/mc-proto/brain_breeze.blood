@@ -1,0 +1,306 @@
+/// The breeze: how it slides about, leaps behind whom it fights, and blows at them.
+namespace mc_proto
+
+/// Who hurt it, nobody by nought.
+///
+/// @derived net/minecraft/world/entity/monster/breeze/Breeze.getHurtBy
+priv fn breeze_hurt_by(slots: [SessionSlot], host: WorldHost, mi: u64, b: MobBrain) -> i32 {
+    let mv = host.mobs.mobs.view_of()
+    if !b.known.contains("hurt_by") || mv.hurt_by[mi] == 0 || mv.hurt_at[mi] != mv.harmed_at[mi] { return 0 }
+    mv.hurt_by[mi]
+}
+
+/// The whirl of a breeze is heard by clients alone, yet it throws its dice for it here too, and for the dust it raises.
+///
+/// @derived net/minecraft/world/entity/monster/breeze/Breeze.tick
+/// @derived net/minecraft/world/entity/monster/breeze/Breeze.playWhirlSound
+pub fn breezes_whirl(mut host: WorldHost, first: u64, stop: u64) {
+    for mi in first..stop {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == mc_tick.MOB_GONE || mc_tick.mob_kind_name(mv.kind[mi]) != "breeze" { continue }
+        wake_mind(mut host, mi)
+        let dice = mob_dice(host, mi)
+        let stance: i32 = host.mech.minds[mi].stance
+        if stance != STANCE_SLIDING && stance != STANCE_LONG_JUMPING { let _ = java_next_int(mut dice, 1) }
+        let left: i32 = host.mech.minds[mi].breeze_sound_in
+        left = if left == 0 { 1 + java_next_int(mut dice, 80) } else { left - 1 }
+        if left == 0 {
+            let _ = next_float(mut dice)
+            let _ = next_float(mut dice)
+        }
+        host.mech.minds[mi].breeze_sound_in = left
+        keep_dice(mut host, mi, dice)
+    }
+}
+
+/// A spot behind somebody, four to eight blocks from them.
+///
+/// @derived net/minecraft/world/entity/monster/breeze/BreezeUtil.randomPointBehindTarget
+priv fn behind_them(slots: [SessionSlot], host: WorldHost, mut m: Mind, mut dice: JavaRandom, whom: i32) -> Option<[f64; 3]> {
+    let .Some(at) = somebody_at(slots, host, whom) else { return .None }
+    let head: f32 = if slot_at(slots, whom) is .Some(si) { slots[si].conn.yaw } else if host.mobs.find_index_by_id(whom) is .Some(oi) && oi < host.mech.minds.len() && host.mech.minds[oi].id == whom { host.mech.minds[oi].head } else if host.mobs.find_index_by_id(whom) is .Some(oi) { host.mobs.mobs.view_of().yaw[oi] } else { 0.0f32 }
+    let turn: f32 = head + 180.0f32 + mob_normal(mut m, mut dice).to_f32() * 90.0f32 / 2.0f32
+    let far: f64 = (4.0f32 + next_float(mut dice) * 4.0f32).to_f64()
+    let angle: f32 = (0.0f32 - turn) * 0.017453292f32 - 3.1415927f32
+    .Some([at[0u64] + (0.0f32 - game_sin(angle)).to_f64() * far, at[1u64], at[2u64] + (0.0f32 - game_cos(angle)).to_f64() * far])
+}
+
+/// Whether nothing is between its feet and a spot no more than fifty blocks off.
+///
+/// @derived net/minecraft/world/entity/monster/breeze/BreezeUtil.hasLineOfSight
+priv fn breeze_sees(host: WorldHost, mi: u64, to: [f64; 3]) -> bool {
+    let from = brain_feet(host, mi)
+    far_apart(from, to) <= 2500.0 && first_block_met(host, DIM_OVERWORLD, from, [to[0u64] - from[0u64], to[1u64] - from[1u64], to[2u64] - from[2u64]], false).is_none()
+}
+
+/// The block over the ground under a spot, or over what is above it.
+///
+/// @derived net/minecraft/world/entity/monster/breeze/LongJump.snapToSurface
+priv fn over_ground(host: WorldHost, at: [f64; 3]) -> Option<mc_world.BlockPos> {
+    for way in [-10.0f64, 10.0f64] {
+        if first_block_met(host, DIM_OVERWORLD, at, [0.0, way, 0.0], false) is .Some(hit) { return .Some(step(falling_place(hit.at[0u64], hit.at[1u64], hit.at[2u64]), UP)) }
+    }
+    .None
+}
+
+/// Whether it leaps now; where to it then has in mind.
+///
+/// @derived net/minecraft/world/entity/monster/breeze/LongJump.canRun
+/// @derived net/minecraft/world/entity/monster/breeze/LongJump.canJumpFromCurrentPosition
+priv fn breeze_may_leap(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    if mv.on_ground[mi] == 0u8 && mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER == 0u8 || should_swim(host, mi) { return false }
+    if m.brain.known.contains("breeze_jump_target") { return true }
+    let whom: i32 = recall(m.brain, "attack_target").entity
+    let .Some(at) = somebody_at(slots, host, whom) else { return false }
+    let away: f64 = far_apart(brain_feet(host, mi), [at[0u64], at[1u64], at[2u64]])
+    if away >= 576.0 {
+        forgets(mut m.brain, "attack_target")
+        return false
+    }
+    if std.f64.sqrt(away).to_f32() - 4.0f32 <= 0.0f32 { return false }
+    let over = feet_of(host, mi)
+    for _ in 0i32..4i32 {
+        over = step(over, UP)
+        let state: u32 = get_block_or_air(host, over)
+        if !mc_world.is_air_state(state) && fluid_of(state).kind != FLUID_WATER { return false }
+    }
+    let dice = mob_dice(host, mi)
+    let spot = behind_them(slots, host, mut m, mut dice, whom)
+    keep_dice(mut host, mi, dice)
+    let .Some(behind) = spot else { return false }
+    let .Some(to) = over_ground(host, behind) else { return false }
+    if hurts_to_touch(get_block_or_air(host, step(to, DOWN))) { return false }
+    let middle: [f64; 3] = [to.x.to_f64() + 0.5, to.y.to_f64() + 0.5, to.z.to_f64() + 0.5]
+    if !breeze_sees(host, mi, middle) && !breeze_sees(host, mi, [middle[0u64], middle[1u64] + 4.0, middle[2u64]]) { return false }
+    keep_in_mind(mut m.brain, "breeze_jump_target", place_kept(to))
+    true
+}
+
+/// It turns to a spot at once, head, body and all.
+///
+/// @derived net/minecraft/world/entity/Entity.lookAt
+priv fn faces_at_once(mut host: WorldHost, mi: u64, mut m: Mind, to: [f64; 3]) {
+    let from = brain_feet(host, mi)
+    let (dx, dy, dz): (f64, f64, f64) = (to[0u64] - from[0u64], to[1u64] - from[1u64] - mob_eyes(host, mi), to[2u64] - from[2u64])
+    let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.pitch[mi] = wrap_degrees((0.0 - game_atan2(dy, flat) * 57.2957763671875).to_f32())
+    mv.yaw[mi] = wrap_degrees((game_atan2(dz, dx) * 57.2957763671875).to_f32() - 90.0f32)
+    m.head = mv.yaw[mi]
+}
+
+/// Whether a breeze may begin what only it does.
+///
+/// @derived net/minecraft/world/entity/monster/breeze/Shoot.checkExtraStartConditions
+/// @derived net/minecraft/world/entity/monster/breeze/ShootWhenStuck.checkExtraStartConditions
+/// @derived net/minecraft/world/entity/monster/breeze/Slide.checkExtraStartConditions
+priv fn breeze_may_start(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let wet: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
+    match n.action {
+        "Shoot" => {
+            if m.stance != STANCE_STANDING { return false }
+            let .Some(at) = somebody_at(slots, host, recall(m.brain, "attack_target").entity) else { return false }
+            let away: f64 = far_apart(brain_feet(host, mi), [at[0u64], at[1u64], at[2u64]])
+            if away > 4.0 && away < 256.0 { return true }
+            forgets(mut m.brain, "breeze_shoot")
+            false
+        },
+        "LongJump" => breeze_may_leap(slots, mut host, mi, mut m),
+        "ShootWhenStuck" => mob_vehicle(host, m.id) != 0 || wet || mob_effect_level(host.mech.mob_effects.view_of(), m.id, EFFECT_LEVITATION) > 0,
+        "Slide" => mv.on_ground[mi] != 0u8 && !wet && m.stance == STANCE_STANDING,
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/breeze/Shoot.start
+/// @derived net/minecraft/world/entity/monster/breeze/LongJump.start
+/// @derived net/minecraft/world/entity/monster/breeze/ShootWhenStuck.start
+/// @derived net/minecraft/world/entity/monster/breeze/Slide.start
+priv fn breeze_starts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) {
+    match n.action {
+        "Shoot" => {
+            mob_stance(mut slots, mut host, mi, mut m, STANCE_SHOOTING)
+            keep_in_mind(mut m.brain, "breeze_shoot_charging", Recollection { value: 1i64 }, 15i64)
+            brain_sound(mut slots, host, mi, "entity.breeze.inhale", 1.0f32, 1.0f32)
+        },
+        "LongJump" => {
+            if !m.brain.known.contains("breeze_jump_inhaling") { keep_in_mind(mut m.brain, "breeze_jump_inhaling", Recollection { value: 1i64 }, 10i64) }
+            mob_stance(mut slots, mut host, mi, mut m, STANCE_INHALING)
+            brain_sound_on(mut slots, host, mi, "entity.breeze.charge", SOURCE_HOSTILE, 1.0f32, 1.0f32)
+            faces_at_once(mut host, mi, mut m, recall(m.brain, "breeze_jump_target").at)
+        },
+        "ShootWhenStuck" => keep_in_mind(mut m.brain, "breeze_shoot", Recollection { value: 1i64 }, 60i64),
+        "Slide" => if breeze_slides_to(slots.view_of(), mut host, mi, mut m) is .Some(to) { remember_walk(mut m.brain, place_kept(falling_place(to[0u64], to[1u64], to[2u64])), 0.6000000238418579, 1) },
+        _ => {},
+    }
+}
+
+/// Away from who is too near, or else behind them or half way to them.
+///
+/// @derived net/minecraft/world/entity/monster/breeze/Slide.start
+/// @derived net/minecraft/world/entity/monster/breeze/Slide.randomPointInMiddleCircle
+/// @derived net/minecraft/world/entity/monster/breeze/Breeze.withinInnerCircleRange
+priv fn breeze_slides_to(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) -> Option<[f64; 3]> {
+    let whom: i32 = recall(m.brain, "attack_target").entity
+    let .Some(at) = somebody_at(slots, host, whom) else { return .None }
+    let them: [f64; 3] = [at[0u64], at[1u64], at[2u64]]
+    let me = brain_feet(host, mi)
+    let block = feet_of(host, mi)
+    let (dx, dy, dz): (f64, f64, f64) = (them[0u64] - block.x.to_f64() - 0.5, them[1u64] - block.y.to_f64() - 0.5, them[2u64] - block.z.to_f64() - 0.5)
+    let dice = mob_dice(host, mi)
+    let found: Option<[f64; 3]> = .None
+    if dx * dx + dz * dz < 16.0 && abs_f64(dy) < 10.0 && walker_of(mut host, mi) is .Some(who) {
+        let away = place_towards(mut host, mut dice, mi, who, 5, 5, false, .Some((me[0u64] - them[0u64], me[2u64] - them[2u64])))
+        if away is .Some(to) && breeze_sees(host, mi, to) && far_apart(them, to) > far_apart(them, me) { found = away }
+    }
+    if found.is_none() {
+        if next_bool(mut dice) { found = behind_them(slots, host, mut m, mut dice, whom) }
+        else {
+            let way: [f64; 3] = [them[0u64] - me[0u64], them[1u64] - me[1u64], them[2u64] - me[2u64]]
+            let long: f64 = std.f64.sqrt(way[0u64] * way[0u64] + way[1u64] * way[1u64] + way[2u64] * way[2u64])
+            let goes: f64 = long - (8.0 + next_double(mut dice) * -4.0)
+            found = .Some(if long < 1.0e-4 { me } else { [me[0u64] + way[0u64] / long * goes, me[1u64] + way[1u64] / long * goes, me[2u64] + way[2u64] / long * goes] })
+        }
+    }
+    keep_dice(mut host, mi, dice)
+    found
+}
+
+/// @derived net/minecraft/world/entity/monster/breeze/Shoot.canStillUse
+/// @derived net/minecraft/world/entity/monster/breeze/LongJump.canStillUse
+/// @derived net/minecraft/world/entity/monster/breeze/ShootWhenStuck.canStillUse
+priv fn breeze_goes_on(m: Mind, n: Behavior) -> bool {
+    match n.action {
+        "Shoot" => m.brain.known.contains("attack_target") && m.brain.known.contains("breeze_shoot"),
+        "LongJump" => m.stance != STANCE_STANDING && !m.brain.known.contains("breeze_jump_cooldown"),
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/breeze/Shoot.tick
+/// @derived net/minecraft/world/entity/monster/breeze/LongJump.tick
+priv fn breeze_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) {
+    let mv = host.mobs.mobs.view_of()
+    let wet: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
+    if n.action == "Shoot" {
+        let whom: i32 = recall(m.brain, "attack_target").entity
+        let .Some(at) = somebody_at(slots.view_of(), host, whom) else { return }
+        faces_at_once(mut host, mi, mut m, [at[0u64], at[1u64], at[2u64]])
+        if m.brain.known.contains("breeze_shoot_charging") || m.brain.known.contains("breeze_shoot_recover") { return }
+        keep_in_mind(mut m.brain, "breeze_shoot_recover", Recollection { value: 1i64 }, 4i64)
+        breeze_blows(mut slots, mut host, mi, m, whom)
+        return
+    }
+    if n.action != "LongJump" { return }
+    if !wet { forgets(mut m.brain, "breeze_leaving_water") }
+    if !m.brain.known.contains("breeze_jump_inhaling") && m.stance == STANCE_INHALING {
+        let .Some(leap) = breeze_leap(mut host, mi, m) else {
+            mob_stance(mut slots, mut host, mi, mut m, STANCE_STANDING)
+            return
+        }
+        if wet { keep_in_mind(mut m.brain, "breeze_leaving_water", Recollection { value: 1i64 }) }
+        brain_sound(mut slots, host, mi, "entity.breeze.jump", 1.0f32, 1.0f32)
+        mob_stance(mut slots, mut host, mi, mut m, STANCE_LONG_JUMPING)
+        m.glides = true
+        let goes = host.mobs.mobs.view_of_mut()
+        goes.yaw[mi] = m.body
+        goes.vx[mi] = leap[0u64]
+        goes.vy[mi] = leap[1u64]
+        goes.vz[mi] = leap[2u64]
+    } else if m.stance == STANCE_LONG_JUMPING && (mv.on_ground[mi] != 0u8 || wet && !m.brain.known.contains("breeze_leaving_water")) {
+        brain_sound(mut slots, host, mi, "entity.breeze.land", 1.0f32, 1.0f32)
+        mob_stance(mut slots, mut host, mi, mut m, STANCE_STANDING)
+        m.glides = false
+        keep_in_mind(mut m.brain, "breeze_jump_cooldown", Recollection { value: 1i64 }, if m.brain.known.contains("hurt_by") { 2i64 } else { 10i64 })
+        keep_in_mind(mut m.brain, "breeze_shoot", Recollection { value: 1i64 }, 100i64)
+    }
+}
+
+/// The first of its slopes, tried in any order, that takes it there.
+///
+/// @derived net/minecraft/world/entity/monster/breeze/LongJump.calculateOptimalJumpVector
+/// @derived net/minecraft/Util.shuffledCopy
+priv fn breeze_leap(mut host: WorldHost, mi: u64, m: Mind) -> Option<[f64; 3]> {
+    if !m.brain.known.contains("breeze_jump_target") { return .None }
+    let to = recall(m.brain, "breeze_jump_target").at
+    let slopes: [i32; 5] = [40, 55, 60, 75, 80]
+    let dice = mob_dice(host, mi)
+    for left in [5i32, 4, 3, 2] {
+        let other: u64 = java_next_int(mut dice, left).to_u64()
+        let last: i32 = slopes[(left - 1).to_u64()]
+        slopes[(left - 1).to_u64()] = slopes[other]
+        slopes[other] = last
+    }
+    keep_dice(mut host, mi, dice)
+    for slope in slopes { if jump_at_slope(mut host, mi, [to[0u64], to[1u64] - 0.5, to[2u64]], 1.4f32, slope, false) is .Some(jump) { return .Some(jump) } }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/monster/breeze/Shoot.tick
+/// @derived net/minecraft/world/entity/monster/breeze/Shoot.isFacingTarget
+/// @derived net/minecraft/world/entity/projectile/windcharge/BreezeWindCharge
+priv fn breeze_blows(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, m: Mind, whom: i32) {
+    let .Some(at) = somebody_at(slots.view_of(), host, whom) else { return }
+    let from = brain_feet(host, mi)
+    let way: [f64; 3] = [at[0u64] - from[0u64], at[1u64] - from[1u64], at[2u64] - from[2u64]]
+    let long: f64 = std.f64.sqrt(way[0u64] * way[0u64] + way[1u64] * way[1u64] + way[2u64] * way[2u64])
+    let looks: [f64; 3] = seen_way(host.mobs.mobs.view_of().pitch[mi], m.head)
+    if long < 1.0e-4 || (looks[0u64] * way[0u64] + looks[1u64] * way[1u64] + looks[2u64] * way[2u64]) / long <= 0.5 { return }
+    let (tall, rides): (f64, bool) = if slot_at(slots.view_of(), whom) is .Some(si) {
+        let body = player_box(slots[si].conn)
+        (body.hi[1u64] - body.lo[1u64], slots[si].conn.seated_on != 0)
+    } else if host.mobs.find_index_by_id(whom) is .Some(oi) { (mob_tall(host, oi), mob_vehicle(host, whom) != 0) } else { (0.0, false) }
+    let .Some(thrown) = mc_world.entity_number("breeze_wind_charge") else { return }
+    brain_sound(mut slots, host, mi, "entity.breeze.shoot", 1.5f32, 1.0f32)
+    let shot = ArrowEntity {
+        entity_id: 0, owner: m.id, x: from[0u64], y: from[1u64] + mob_eyes(host, mi) - 0.4, z: from[2u64],
+        vx: 0.0, vy: 0.0, vz: 0.0, age_ticks: 0u16, active: true, pickup: ARROW_PICKUP_NONE, thrown,
+    }
+    let aim: [f64; 3] = [way[0u64], at[1u64] + tall * (if rides { 0.8 } else { 0.3 }) - from[1u64] - mob_tall(host, mi) * 0.5, way[2u64]]
+    launch_motion(mut shot, mut host.dice, aim, 0.7f32, (5 - host.rules.difficulty.to_i32() * 4).to_f32())
+    shoot_arrow(mut slots, mut host, shot)
+}
+
+/// The way one looks whose head stands so.
+///
+/// @derived net/minecraft/world/entity/Entity.calculateViewVector
+priv fn seen_way(pitch: f32, yaw: f32) -> [f64; 3] {
+    let (up, turn): (f32, f32) = (pitch * 0.017453292f32, (0.0f32 - yaw) * 0.017453292f32)
+    let flat: f32 = game_cos(up)
+    [(game_sin(turn) * flat).to_f64(), (0.0f32 - game_sin(up)).to_f64(), (game_cos(turn) * flat).to_f64()]
+}
+
+/// @derived net/minecraft/world/entity/monster/breeze/Shoot.stop
+/// @derived net/minecraft/world/entity/monster/breeze/LongJump.stop
+priv fn breeze_stops(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) {
+    if n.action == "Shoot" {
+        if m.stance == STANCE_SHOOTING { mob_stance(mut slots, mut host, mi, mut m, STANCE_STANDING) }
+        keep_in_mind(mut m.brain, "breeze_shoot_cooldown", Recollection { value: 1i64 }, 10i64)
+        forgets(mut m.brain, "breeze_shoot")
+    } else if n.action == "LongJump" {
+        if m.stance == STANCE_LONG_JUMPING || m.stance == STANCE_INHALING { mob_stance(mut slots, mut host, mi, mut m, STANCE_STANDING) }
+        for key in ["breeze_jump_target", "breeze_jump_inhaling", "breeze_leaving_water"] { forgets(mut m.brain, key) }
+    }
+}

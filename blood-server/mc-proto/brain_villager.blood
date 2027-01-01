@@ -1,0 +1,1375 @@
+/// The villager: its days and nights, its work, its talk and trade with others, its children, and what frightens it.
+namespace mc_proto
+
+priv fn brain_pos(b: MobBrain, name: str) -> mc_world.BlockPos {
+    let at = recall(b, name).at
+    falling_place(at[0], at[1], at[2])
+}
+
+priv fn villager_threat(b: MobBrain) -> bool {
+    b.known.contains("hurt_by") || b.known.contains("nearest_hostile")
+}
+
+/// What a young villager does at play, which the grown have no such time for.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.getPlayPackage
+priv const VILLAGER_PLAY: str = "0|0:MoveToTargetSink:1:80:120:=cant_reach_walk_target_since,-path,+walk_target:\n5|10:RunOne:1:0:0::SHUFFLED,RUN_ONE,;0:SetEntityLookTarget:8:0:0:-look_target,+visible_mobs:cat,64.0;0:SetEntityLookTarget:2:0:0:-look_target,+visible_mobs:villager,64.0;0:SetEntityLookTarget:2:0:0:-look_target,+visible_mobs:player,64.0;0:SetEntityLookTarget:1:0:0:-look_target,+visible_mobs:64.0;0:SetEntityLookTarget:1:0:0:-look_target,+visible_mobs:64.0;0:SetEntityLookTarget:1:0:0:-look_target,+visible_mobs:64.0;0:SetEntityLookTarget:1:0:0:-look_target,+visible_mobs:64.0;0:SetEntityLookTarget:1:0:0:-look_target,+visible_mobs:64.0;0:SetEntityLookTarget:1:0:0:-look_target,+visible_mobs:64.0;0:DoNothing:2:30:60::\n5|0:PlayTagWithOtherKids:1:0:0:=interaction_target,=look_target,+visible_villager_babies,-walk_target:\n5|6:RunOne:1:0:0:-visible_villager_babies:SHUFFLED,RUN_ONE,;0:InteractWith:2:0:0:=interaction_target,=look_target,+visible_mobs,-walk_target:villager,64,0.5,2;0:InteractWith:1:0:0:=interaction_target,=look_target,+visible_mobs,-walk_target:cat,64,0.5,2;0:VillageBoundRandomStroll:1:0:0:-walk_target:10,7,0.5;0:SetWalkTargetFromLookTarget:1:0:0:+look_target,-walk_target:0.5,2;0:JumpOnBed:2:60:60:+nearest_bed,-walk_target:;0:DoNothing:2:20:40::\n99|0:UpdateActivityFromSchedule:1:0:0::"
+
+/// @derived net/minecraft/world/entity/schedule/Schedule.VILLAGER_BABY
+priv const VILLAGER_BABY_DAY: str = "0:rest,10:idle,3000:play,6000:idle,10000:play,12000:rest"
+
+/// A young one plays and a grown one works; a farmer does the field's work more seldom than others would.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.registerBrainGoals
+/// @derived net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.getWorkPackage
+priv fn villager_takes_up(mut host: WorldHost, mi: u64, mut b: MobBrain) {
+    if host.mobs.mobs.view_of().age[mi] < 0 {
+        b.schedule = VILLAGER_BABY_DAY.split(",")
+        b.activities.push("play::")
+        let all: Vec<str> = []
+        for row in b.activities.view_of() { if !row.starts_with("work:") { all.push(row.clone()) } }
+        b.activities = move all
+        for line in VILLAGER_PLAY.split("\n").view_of() {
+            let cells = line.split("|")
+            let root = b.nodes.len()
+            b.roots.push(root)
+            let _ = read_behavior(mut host.mech.sense_dice, mut b, cells[1u64].split(";").view_of(), 0u64, "play", "play ${cells[0u64]}")
+        }
+        in_their_turn(mut b)
+    } else if villager_job(mut host, mi) == "farmer" {
+        for i in 0u64..b.nodes.len() {
+            if b.nodes[i].place == "work 5/4" { b.nodes[i].weight = 2 }
+            if b.nodes[i].place == "work 5/5" { b.nodes[i].weight = 4 }
+        }
+    }
+    follow_schedule(mut host, mi, mut b)
+}
+
+/// The behaviours go in the order of their turns.
+///
+/// @derived net/minecraft/world/entity/ai/Brain.availableBehaviorsByPriority
+priv fn in_their_turn(mut b: MobBrain) {
+    for i in 1u64..b.roots.len() {
+        let at: u64 = b.roots[i]
+        let turn: f64 = turn_of(b, at)
+        let j: u64 = i
+        while j > 0u64 && turn_of(b, b.roots[j - 1u64]) > turn {
+            b.roots[j] = b.roots[j - 1u64]
+            j -= 1u64
+        }
+        b.roots[j] = at
+    }
+}
+
+priv fn turn_of(b: MobBrain, at: u64) -> f64 { row_number(b.nodes[at].place.split(" ")[1u64]) }
+
+/// It has grown up or changed its trade: it keeps what it has in mind and starts on all else anew.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.refreshBrain
+/// @derived net/minecraft/world/entity/ai/Brain.copyWithoutBehaviors
+priv fn villager_begins_anew(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
+    m.brain.anew = false
+    for at in m.brain.roots.clone() { breaks_off(mut slots, mut host, mi, mut m, at) }
+    let b = brain_of("villager")
+    give_senses(mut host.mech.sense_dice, mut b)
+    b.known = std.mem.replace(mut m.brain.known, Map.new())
+    b.now = m.brain.now
+    b.doors = m.brain.doors.clone()
+    b.beds = m.brain.beds.clone()
+    b.posts = m.brain.posts.clone()
+    b.near = m.brain.near.clone()
+    b.players = m.brain.players.clone()
+    b.babies = m.brain.babies.clone()
+    b.unsaved = m.brain.unsaved
+    b.ran = m.brain.ran
+    // The one behaviour taken out to be watched stays out.
+    b.apart = m.brain.apart.clone()
+    if !b.apart.is_empty() { b.nodes = std.mem.replace(mut m.brain.nodes, []) }
+    install_behaviors(mut host.mech.sense_dice, mut b, "")
+    villager_takes_up(mut host, mi, mut b)
+    m.brain = move b
+}
+
+/// @derived net/minecraft/world/entity/ai/Brain.stopAll
+/// @derived net/minecraft/world/entity/ai/behavior/GateBehavior.doStop
+priv fn breaks_off(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, at: u64) {
+    if !m.brain.nodes[at].running { return }
+    for child in m.brain.nodes[at].children.clone() { breaks_off(mut slots, mut host, mi, mut m, child) }
+    let n = std.mem.replace(mut m.brain.nodes[at], Behavior {})
+    n.running = false
+    if n.high > 0 { stops(mut slots, mut host, mi, mut m, mut n) }
+    m.brain.nodes[at] = n
+}
+
+/// The trade of the villager in slot `mi`, "none" for none.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.getVillagerData
+priv fn villager_job(mut host: WorldHost, mi: u64) -> str {
+    if host.mech.villagers.get_view(host.mobs.mobs.view_of().id[mi]) is .Some(v) { return villager_job_name(v.job) }
+    let told: str = pd_str(tag_compound(mob_tags(host, mi), "VillagerData"), "profession")
+    if told.is_empty() { "none" } else { told.replace("minecraft:", "") }
+}
+
+/// Takes what the host keeps of a villager out, to be put back with `keep_villager`.
+priv fn villager_kept(mut host: WorldHost, mi: u64) -> VillagerTradeState {
+    host.mech.villagers.remove(host.mobs.mobs.view_of().id[mi]) ?? villager_from_tags(mob_tags(host, mi), mut host.books)
+}
+
+priv fn keep_villager(mut host: WorldHost, mi: u64, move v: VillagerTradeState) {
+    host.mech.villagers.insert(host.mobs.mobs.view_of().id[mi], move v)
+    host.entities_dirty = true
+}
+
+// ---- what it carries ----
+
+/// @derived net/minecraft/world/entity/npc/AbstractVillager.getInventory
+priv fn villager_things(mut host: WorldHost, mi: u64) -> Vec<ItemStack> {
+    let out = read_stacks(mob_tags(host, mi), "Inventory", mut host.books)
+    while out.len() < 8u64 { out.push(ItemStack.empty()) }
+    out
+}
+
+/// @derived net/minecraft/world/Container.countItem
+priv fn items_named(all: [ItemStack], name: str) -> i32 {
+    let n: i32 = 0
+    for st in all { if !st.is_empty() && item_name_1211(st.item_id) == name { n += st.count } }
+    n
+}
+
+/// @derived net/minecraft/world/entity/npc/Villager.countFoodPointsInInventory
+priv fn food_carried(all: [ItemStack]) -> i32 {
+    let n: i32 = 0
+    for st in all { if !st.is_empty() { n += st.count * food_points(st) } }
+    n
+}
+
+/// @derived net/minecraft/tags/ItemTags.VILLAGER_PLANTABLE_SEEDS
+priv fn plants_as(st: ItemStack) -> str {
+    if st.is_empty() { return "" }
+    match item_name_1211(st.item_id) {
+        "wheat_seeds" => "wheat",
+        "potato" => "potatoes",
+        "carrot" => "carrots",
+        "beetroot_seeds" => "beetroots",
+        "torchflower_seeds" => "torchflower_crop",
+        "pitcher_pod" => "pitcher_crop",
+        _ => "",
+    }
+}
+
+/// How old a crop gets, nought for what is none.
+///
+/// @derived net/minecraft/world/level/block/CropBlock.getMaxAge
+priv fn crop_age(state: u32) -> i32 {
+    match short_name(state) {
+        "wheat" | "carrots" | "potatoes" => 7,
+        "beetroots" => 3,
+        "torchflower_crop" => 2,
+        _ => 0,
+    }
+}
+
+// ---- done in one go ----
+
+/// What only villagers do in one go; nothing for what others do too.
+priv fn villager_triggers(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) -> Option<bool> {
+    let at = feet_of(host, mi)
+    match n.action {
+        "AcquirePoi" => return .Some(acquire_site(mut slots, mut host, mi, mut m.brain, mut n)),
+        "YieldJobSite" | "PoiCompetitorScan" => return .Some(share_work(mut host, mi, mut m.brain, n)),
+        "LocateHidingPlace" => locate_shelter(mut host, mi, mut m.brain, behavior_arg(n, 0u64).to_i32(), behavior_arg(n, 1u64).to_i32(), behavior_arg(n, 2u64)),
+        "ResetProfession" | "AssignProfessionFromJobSite" => return .Some(village_job(mut slots, mut host, mi, mut m.brain, n.action)),
+        "UpdateActivityFromSchedule" => follow_schedule(mut host, mi, mut m.brain),
+        // @derived net/minecraft/world/entity/ai/behavior/WakeUp.create
+        "WakeUp" => {
+            if m.brain.active.contains("rest") || !villager_sleeps(host, mi) { return .Some(false) }
+            village_sleep(mut slots, mut host, mi, mut m, false)
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/ReactToBell.create
+        "ReactToBell" => if nearby_raid(host, at, 9216).is_none() { let _ = activate(mut host, mi, mut m.brain, "hide") },
+        // @derived net/minecraft/world/entity/ai/behavior/SetRaidStatus.create
+        "SetRaidStatus" => {
+            if java_next_int(mut host.dice, 20) != 0 { return .Some(false) }
+            if nearby_raid(host, at, 9216) is .Some(ri) {
+                let r = host.mech.raids[ri]
+                let now: str = if r.groups > 0 && !(r.before > 0 && r.members.is_empty()) { "raid" } else { "pre_raid" }
+                m.brain.fallback = now.clone()
+                let _ = activate(mut host, mi, mut m.brain, now)
+            }
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/ResetRaidStatus.create
+        "ResetRaidStatus" => {
+            if java_next_int(mut host.dice, 20) != 0 { return .Some(false) }
+            let over: bool = if nearby_raid(host, at, 9216) is .Some(ri) { host.mech.raids[ri].status == "stopped" || host.mech.raids[ri].status == "loss" } else { true }
+            if over {
+                m.brain.fallback = "idle"
+                follow_schedule(mut host, mi, mut m.brain)
+            }
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/RingBell.create
+        "RingBell" => {
+            if next_float(mut host.dice) <= 0.95f32 { return .Some(false) }
+            let pos = brain_pos(m.brain, "meeting_point")
+            let state = get_block_or_air(host, pos)
+            if far_squared(pos, at) < 9i64 && is_block(state, "bell") { ring_bell(mut host, pos, state, facing_of(state)) }
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/SetHiddenState.create
+        "SetHiddenState" => {
+            let near: i64 = behavior_arg(n, 2u64).to_i64()
+            if n.count <= behavior_arg(n, 1u64).to_i32() && recall(m.brain, "heard_bell_time").value + 300i64 > host.world_age {
+                if far_squared(at, brain_pos(m.brain, "hiding_place")) < near * near { n.count += 1 }
+            } else {
+                forgets(mut m.brain, "heard_bell_time")
+                forgets(mut m.brain, "hiding_place")
+                follow_schedule(mut host, mi, mut m.brain)
+                n.count = 0
+            }
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/VillagerCalmDown.create
+        "VillagerCalmDown" => {
+            let near: bool = m.brain.known.contains("hurt_by_entity") && away_from(slots.view_of(), host, mi, recall(m.brain, "hurt_by_entity").entity) is .Some(away) && away <= 36.0
+            if !villager_threat(m.brain) && !near {
+                forgets(mut m.brain, "hurt_by")
+                forgets(mut m.brain, "hurt_by_entity")
+                follow_schedule(mut host, mi, mut m.brain)
+            }
+        },
+        "ValidateNearbyPoi" => return .Some(minds_place(mut host, mi, mut m.brain, required_value(n))),
+        "SetWalkTargetFromBlockMemory" => goes_to_place(mut host, mi, mut m, required_value(n), behavior_arg(n, 0u64).to_i64(), behavior_arg(n, 1u64).to_i32(), behavior_arg(n, 2u64), behavior_arg(n, 3u64).to_i32()),
+        "StrollToPoi" | "StrollAroundPoi" => return .Some(strolls_by(mut host, mi, mut m, mut n.since, n.action == "StrollAroundPoi", required_value(n), behavior_arg(n, 0u64), behavior_arg(n, 2u64), if n.args.len() > 3u64 { behavior_arg(n, 3u64).to_i32() } else { 1 })),
+        // @derived net/minecraft/world/entity/ai/behavior/StrollToPoiList.create
+        "StrollToPoiList" => {
+            if m.brain.posts.is_empty() { return .Some(false) }
+            let to = m.brain.posts[java_next_int(mut host.dice, m.brain.posts.len().to_i64().to_i32()).to_u64()]
+            if !near_middle(brain_pos(m.brain, "job_site"), brain_feet(host, mi), behavior_arg(n, 0u64)) { return .Some(false) }
+            if m.brain.now > n.since {
+                remember_walk(mut m.brain, place_kept(to), behavior_arg(n, 2u64), behavior_arg(n, 3u64).to_i32())
+                n.since = m.brain.now + 100i64
+            }
+        },
+        "VillageBoundRandomStroll" => brain_strolls_in_village(mut host, mi, mut m, behavior_arg(n, 0u64).to_i32(), behavior_arg(n, 1u64).to_i32(), behavior_arg(n, 2u64)),
+        "InsideBrownianWalk" => return .Some(wanders_indoors(mut host, mi, mut m, behavior_arg(n, 0u64))),
+        "GoToClosestVillage" => return .Some(seeks_village(mut host, mi, mut m, behavior_arg(n, 0u64), behavior_arg(n, 1u64).to_i32())),
+        "SetClosestHomeAsWalkTarget" => return .Some(seeks_bed(mut host, mi, mut m, mut n)),
+        "PlayTagWithOtherKids" => return .Some(plays_tag(slots.view_of(), mut host, mi, mut m)),
+        "TriggerGate" => return .Some(does_one(mut slots, mut host, mi, mut m, mut n)),
+        // Of its two conditions on a raid the one is that it was won, the other that it goes on.
+        // @derived net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.raidExistsAndNotVictory
+        // @derived net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.raidExistsAndActive
+        "BehaviorBuilder" => {
+            let .Some(ri) = nearby_raid(host, at, 9216) else { return .Some(false) }
+            if n.place == "raid 0" {
+                if host.mech.raids[ri].status != "victory" { return .Some(false) }
+                return .Some(does_one(mut slots, mut host, mi, mut m, mut n))
+            }
+            if host.mech.raids[ri].status != "ongoing" || m.brain.known.contains("walk_target") { return .Some(false) }
+            locate_shelter(mut host, mi, mut m.brain, behavior_arg(n, 0u64).to_i32(), behavior_arg(n, 1u64).to_i32(), behavior_arg(n, 2u64))
+        },
+        _ => return .None,
+    }
+    .Some(true)
+}
+
+/// The first of a few things, in any order, that it can do.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/declarative/TriggerGate.triggerOneShuffled
+/// @derived net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.getMeetPackage
+/// @derived net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.getPreRaidPackage
+/// @derived net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.getRaidPackage
+priv fn does_one(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) -> bool {
+    if n.picks.is_empty() { n.picks = [0, 1] }
+    let weights: Vec<i32> = match n.place { "meet 2" => [2, 2], "pre_raid 0" => [6, 2], _ => [5, 2] }
+    shuffle_picks(mut n, weights.view_of())
+    for which in n.picks.clone() {
+        let did: bool = match "${n.place}/${which}" {
+            "meet 2/0" => m.brain.known.contains("meeting_point") && strolls_by(mut host, mi, mut m, mut n.since, true, "meeting_point", 40.0, 0.4000000059604645, 1),
+            "meet 2/1" => socializes(slots.view_of(), mut host, mi, mut m),
+            "pre_raid 0/0" => if m.brain.known.contains("walk_target") || !m.brain.known.contains("meeting_point") { false } else {
+                goes_to_place(mut host, mi, mut m, "meeting_point", 200i64, 150, 0.75, 2)
+                true
+            },
+            "raid 0/0" => seeks_sky(mut host, mi, mut m),
+            _ => if m.brain.known.contains("walk_target") { false } else {
+                brain_strolls_in_village(mut host, mi, mut m, 10, 7, if n.place == "raid 0" { 0.550000011920929 } else { 0.75 })
+                true
+            },
+        }
+        if did { return true }
+    }
+    false
+}
+
+/// At the bell it goes up to another, now and then.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/SocializeAtBell.create
+priv fn socializes(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) -> bool {
+    if !m.brain.known.contains("meeting_point") || !m.brain.known.contains("visible_mobs") || m.brain.known.contains("interaction_target") { return false }
+    if java_next_int(mut host.dice, 100) != 0 || !near_middle(brain_pos(m.brain, "meeting_point"), brain_feet(host, mi), 4.0) { return false }
+    if nearest_seen(slots, host, mi, mut m, .Kind { kind: "villager" }, -1.0) == 0 { return false }
+    let whom: i32 = nearest_seen(slots, host, mi, mut m, .Kind { kind: "villager" }, 32.0)
+    if whom != 0 {
+        keep_in_mind(mut m.brain, "interaction_target", Recollection { entity: whom })
+        keep_in_mind(mut m.brain, "look_target", one_kept(slots, host, whom, true))
+        remember_walk(mut m.brain, one_kept(slots, host, whom, false), 0.30000001192092896, 1)
+    }
+    true
+}
+
+/// Out from under a roof, to where nothing is over it.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/MoveToSkySeeingSpot.create
+/// @derived net/minecraft/world/entity/ai/behavior/MoveToSkySeeingSpot.getOutdoorPosition
+priv fn seeks_sky(mut host: WorldHost, mi: u64, mut m: Mind) -> bool {
+    let at = feet_of(host, mi)
+    if m.brain.known.contains("walk_target") || sees_sky(host, at) { return false }
+    let dice = mob_dice(host, mi)
+    for _ in 0i32..10i32 {
+        let dx: i32 = java_next_int(mut dice, 20) - 10
+        let dy: i32 = java_next_int(mut dice, 6) - 3
+        let to = mc_world.BlockPos { x: at.x + dx, y: at.y + dy, z: at.z + java_next_int(mut dice, 20) - 10 }
+        if !nothing_over(host, mi, to) { continue }
+        remember_walk(mut m.brain, place_kept(to), 0.5, 0)
+        break
+    }
+    keep_dice(mut host, mi, dice)
+    true
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/MoveToSkySeeingSpot.hasNoBlocksAbove
+priv fn nothing_over(host: WorldHost, mi: u64, at: mc_world.BlockPos) -> bool { sees_sky(host, at) && host.surface_y_at(at.x, at.z).to_f64() <= host.mobs.mobs.view_of().y[mi] }
+
+/// A walk to a place of its own or about it, once in so many ticks, while it is near.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/StrollToPoi.create
+/// @derived net/minecraft/world/entity/ai/behavior/StrollAroundPoi.create
+priv fn strolls_by(mut host: WorldHost, mi: u64, mut m: Mind, mut next: i64, about: bool, key: str, within: f64, pace: f64, close: i32) -> bool {
+    let place = brain_pos(m.brain, key)
+    if !near_middle(place, brain_feet(host, mi), within) { return false }
+    if m.brain.now <= next { return true }
+    if !about {
+        remember_walk(mut m.brain, place_kept(place), pace, close)
+        next = m.brain.now + 80i64
+        return true
+    }
+    next = m.brain.now + 180i64
+    let .Some(who) = walker_of(mut host, mi) else { return true }
+    let dice = mob_dice(host, mi)
+    let found = random_place(mut host, mut dice, mi, who, 8, 6, true)
+    keep_dice(mut host, mi, dice)
+    if found is .Some(to) { remember_walk(mut m.brain, place_kept(falling_place(to[0u64], to[1u64], to[2u64])), pace, 1) } else { forgets(mut m.brain, "walk_target") }
+    true
+}
+
+/// How many sections of sixteen it is to the nearest place some villager holds, seven for more than six.
+///
+/// @derived net/minecraft/world/entity/ai/village/poi/PoiManager.sectionsToVillage
+fn sections_to_village(host: WorldHost, at: mc_world.BlockPos) -> i32 {
+    let best: i32 = 7
+    for what in ["minecraft:job_site", "minecraft:potential_job_site", "minecraft:home", "minecraft:meeting_point"] {
+        for c in claims(host, what).view_of() {
+            let far: i32 = std.num.max(std.num.max(abs_i32((c.x >> 4) - (at.x >> 4)), abs_i32((c.y >> 4) - (at.y >> 4))), abs_i32((c.z >> 4) - (at.z >> 4)))
+            best = std.num.min(best, far)
+        }
+    }
+    best
+}
+
+/// A walk about the village, or nearer to one.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/VillageBoundRandomStroll.create
+/// @derived net/minecraft/world/entity/ai/behavior/BehaviorUtils.findSectionClosestToVillage
+priv fn brain_strolls_in_village(mut host: WorldHost, mi: u64, mut m: Mind, wide: i32, high: i32, pace: f64) {
+    let .Some(who) = walker_of(mut host, mi) else { return }
+    let at = feet_of(host, mi)
+    let least: i32 = sections_to_village(host, at)
+    let toward: Option<(f64, f64)> = .None
+    if least > 1 {
+        for dz in -2i32..=2i32 {
+            for dy in -2i32..=2i32 {
+                for dx in -2i32..=2i32 {
+                    let there = mc_world.BlockPos { x: at.x + dx * 16, y: at.y + dy * 16, z: at.z + dz * 16 }
+                    let far: i32 = sections_to_village(host, there)
+                    if far >= least { continue }
+                    least = far
+                    toward = .Some((((there.x >> 4) * 16 + 8).to_f64() + 0.5 - who.x, ((there.z >> 4) * 16 + 8).to_f64() + 0.5 - who.z))
+                }
+            }
+        }
+    }
+    let dice = mob_dice(host, mi)
+    let found = place_towards(mut host, mut dice, mi, who, wide, high, toward.is_none(), toward)
+    keep_dice(mut host, mi, dice)
+    if found is .Some(to) { remember_walk(mut m.brain, place_kept(falling_place(to[0u64], to[1u64], to[2u64])), pace, 0) } else { forgets(mut m.brain, "walk_target") }
+}
+
+/// Under a roof it goes to some spot next to it under the roof.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/InsideBrownianWalk.create
+priv fn wanders_indoors(mut host: WorldHost, mi: u64, mut m: Mind, pace: f64) -> bool {
+    let at = feet_of(host, mi)
+    if sees_sky(host, at) { return false }
+    let all: Vec<mc_world.BlockPos> = []
+    for dz in -1i32..=1i32 { for dy in -1i32..=1i32 { for dx in -1i32..=1i32 { all.push(mc_world.BlockPos { x: at.x + dx, y: at.y + dy, z: at.z + dz }) } } }
+    // @derived java/util/Collections.shuffle
+    shuffle_places(mut host.mech.sense_dice, mut all)
+    let mv = host.mobs.mobs.view_of()
+    if !solids_in(host, DIM_OVERWORLD, shrunk(box_at(mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]) * age_scale(host, mi) / 2.0, mob_tall(host, mi)))).is_empty() { return true }
+    for to in all.view_of() {
+        if sees_sky(host, to) || !sturdy(host, get_block_or_air(host, step(to, DOWN)), UP) { continue }
+        remember_walk(mut m.brain, place_kept(to), pace, 0)
+        break
+    }
+    true
+}
+
+/// @derived net/minecraft/Util.shuffle
+priv fn shuffle_places(mut dice: JavaRandom, mut all: Vec<mc_world.BlockPos>) {
+    let left: u64 = all.len()
+    while left > 1u64 {
+        let other: u64 = java_next_int(mut dice, left.to_i64().to_i32()).to_u64()
+        let last = all[left - 1u64]
+        all[left - 1u64] = all[other]
+        all[other] = last
+        left -= 1u64
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/GoToClosestVillage.create
+priv fn seeks_village(mut host: WorldHost, mi: u64, mut m: Mind, pace: f64, close: i32) -> bool {
+    let now: i32 = sections_to_village(host, feet_of(host, mi))
+    if now <= 1 { return false }
+    let .Some(who) = walker_of(mut host, mi) else { return true }
+    let best: Option<[f64; 3]> = .None
+    let dice = mob_dice(host, mi)
+    for _ in 0i32..5i32 {
+        let .Some(to) = place_towards(mut host, mut dice, mi, who, 15, 7, true, .None, QUARTER_TURN, true) else { continue }
+        let there: i32 = sections_to_village(host, falling_place(to[0u64], to[1u64], to[2u64]))
+        if there <= now { best = .Some(to) }
+        if there < now { break }
+    }
+    keep_dice(mut host, mi, dice)
+    if best is .Some(to) { remember_walk(mut m.brain, place_kept(falling_place(to[0u64], to[1u64], to[2u64])), pace, close) }
+    true
+}
+
+/// One without a bed goes to the nearest it can get to, whosever that is.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/SetClosestHomeAsWalkTarget.create
+priv fn seeks_bed(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) -> bool {
+    if host.world_age - n.since < 20i64 { return false }
+    let at = feet_of(host, mi)
+    let homes = beds_in_turn(at, home_points(host, at, 48))
+    if homes.is_empty() || far_squared(homes[0u64], at) <= 4i64 { return false }
+    n.since = host.world_age + java_next_int(mut host.dice, 20).to_i64()
+    // Those it has tried it does not try again for a while: `spots`, and until when in `picks`.
+    let tried: i32 = 0
+    for bed in homes.view_of() {
+        if n.spots.contains(bed) { continue }
+        tried += 1
+        if tried >= 5 { break }
+        n.spots.push(bed)
+        n.picks.push((n.since + 40i64).to_i32())
+        if !reaches_site(mut host, mi, bed, 1) { continue }
+        remember_walk(mut m.brain, place_kept(bed), behavior_arg(n, 1u64), 1)
+        return true
+    }
+    if tried < 5 {
+        let i: u64 = 0u64
+        while i < n.spots.len() {
+            if n.picks[i].to_i64() < n.since {
+                let _ = try n.spots.remove(i)
+                let _ = try n.picks.remove(i)
+            } else { i += 1u64 }
+        }
+    }
+    true
+}
+
+priv fn beds_in_turn(from: mc_world.BlockPos, move all: Vec<mc_world.BlockPos>) -> Vec<mc_world.BlockPos> {
+    for i in 1u64..all.len() {
+        let p = all[i]
+        let far: i64 = far_squared(from, p)
+        let j: u64 = i
+        while j > 0u64 && far_squared(from, all[j - 1u64]) > far {
+            all[j] = all[j - 1u64]
+            j -= 1u64
+        }
+        all[j] = p
+    }
+    all
+}
+
+/// It runs from a child that is after it, or goes after one.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/PlayTagWithOtherKids.create
+priv fn plays_tag(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) -> bool {
+    if java_next_int(mut host.dice, 10) != 0 { return false }
+    let chased: Vec<i32> = []
+    let runs: bool = false
+    for id in m.brain.babies.view_of() {
+        let whom: i32 = if host.mobs.find_index_by_id(id) is .Some(oi) && oi < host.mech.minds.len() && host.mech.minds[oi].id == id { recall(host.mech.minds[oi].brain, "interaction_target").entity } else { 0 }
+        if whom == 0 { continue }
+        if whom == m.id { runs = true }
+        chased.push(whom)
+    }
+    if runs {
+        let .Some(who) = walker_of(mut host, mi) else { return true }
+        for _ in 0i32..10i32 {
+            let dice = mob_dice(host, mi)
+            let found = random_place(mut host, mut dice, mi, who, 20, 8, true)
+            keep_dice(mut host, mi, dice)
+            let .Some(to) = found else { continue }
+            let there = falling_place(to[0u64], to[1u64], to[2u64])
+            if sections_to_village(host, there) > 1 { continue }
+            remember_walk(mut m.brain, place_kept(there), 0.6000000238418579, 0)
+            break
+        }
+        return true
+    }
+    // The one with the fewest after them, and no more than five.
+    let whom: i32 = 0
+    let least: i32 = 6
+    for id in chased.view_of() {
+        let after: i32 = 0
+        for other in chased.view_of() { if other == id { after += 1 } }
+        if after < least { least = after; whom = id }
+    }
+    if whom == 0 && !m.brain.babies.is_empty() { whom = m.brain.babies[0u64] }
+    if whom == 0 { return true }
+    keep_in_mind(mut m.brain, "interaction_target", Recollection { entity: whom })
+    keep_in_mind(mut m.brain, "look_target", one_kept(slots, host, whom, true))
+    remember_walk(mut m.brain, one_kept(slots, host, whom, false), 0.6000000238418579, 1)
+    true
+}
+
+/// A place of its own that is no more, or is no longer for it, it forgets once it is near.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/ValidateNearbyPoi.create
+priv fn minds_place(mut host: WorldHost, mi: u64, mut b: MobBrain, key: str) -> bool {
+    let pos = brain_pos(b, key)
+    if !near_middle(pos, brain_feet(host, mi), 16.0) { return false }
+    let state: u32 = get_block_or_air(host, pos)
+    let name: str = mc_world.state_name(state)
+    let there: bool = match key {
+        "home" => raid_home_block(state),
+        "meeting_point" => is_block(state, "bell"),
+        "potential_job_site" => job_of_block(name) != 0 && (villager_job(mut host, mi) == "none" || villager_job_name(job_of_block(name)) == villager_job(mut host, mi)),
+        _ => job_of_block(name) != 0 && villager_job_name(job_of_block(name)) == villager_job(mut host, mi),
+    }
+    if !there || kind_of(state) == KIND_BED && shape_prop(state, "occupied") == "true" && !villager_sleeps(host, mi) { leaves_place(mut host, mi, mut b, key) }
+    true
+}
+
+/// @derived net/minecraft/world/entity/npc/Villager.releasePoi
+priv fn leaves_place(mut host: WorldHost, mi: u64, mut b: MobBrain, key: str) { if key == "job_site" { release_work(mut host, mi, mut b) } else { forgets(mut b, key) } }
+
+/// On its way to a place of its own; one it cannot get to for too long it gives up.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/SetWalkTargetFromBlockMemory.create
+priv fn goes_to_place(mut host: WorldHost, mi: u64, mut m: Mind, key: str, patience: i64, far: i32, pace: f64, close: i32) {
+    let to = brain_pos(m.brain, key)
+    let at = feet_of(host, mi)
+    let away: i32 = steps_between(to, at)
+    let tired: bool = m.brain.known.contains("cant_reach_walk_target_since") && host.world_age - recall(m.brain, "cant_reach_walk_target_since").value > patience
+    if tired {
+        leaves_place(mut host, mi, mut m.brain, key)
+        keep_in_mind(mut m.brain, "cant_reach_walk_target_since", Recollection { value: host.world_age })
+        return
+    }
+    if away <= far {
+        if away > close { remember_walk(mut m.brain, place_kept(to), pace, close) }
+        return
+    }
+    let .Some(who) = walker_of(mut host, mi) else { return }
+    for _ in 0i32..999i32 {
+        let dice = mob_dice(host, mi)
+        let part = place_towards(mut host, mut dice, mi, who, 15, 7, false, .Some((to.x.to_f64() + 0.5 - who.x, to.z.to_f64() + 0.5 - who.z)))
+        keep_dice(mut host, mi, dice)
+        let .Some(p) = part else { continue }
+        let there = falling_place(p[0u64], p[1u64], p[2u64])
+        if steps_between(there, at) > far { continue }
+        remember_walk(mut m.brain, place_kept(there), pace, close)
+        return
+    }
+    leaves_place(mut host, mi, mut m.brain, key)
+    keep_in_mind(mut m.brain, "cant_reach_walk_target_since", Recollection { value: host.world_age })
+}
+
+/// @derived net/minecraft/core/Vec3i.distManhattan
+priv fn steps_between(a: mc_world.BlockPos, b: mc_world.BlockPos) -> i32 { abs_i32(a.x - b.x) + abs_i32(a.y - b.y) + abs_i32(a.z - b.z) }
+
+// ---- what takes its time ----
+
+/// Whether it may begin what only it does.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/Behavior.checkExtraStartConditions
+priv fn villager_may_start(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) -> bool {
+    match n.action {
+        // @derived net/minecraft/world/entity/ai/behavior/VillagerPanicTrigger.checkExtraStartConditions
+        "VillagerPanicTrigger" => true,
+        "GoToPotentialJobSite" => m.brain.active.contains("idle") || m.brain.active.contains("work") || m.brain.active.contains("play"),
+        "LookAndFollowTradingPlayerSink" => trade_partner(slots.view_of(), host, mi) != 0,
+        "ShowTradesToPlayer" => shows_to(slots.view_of(), host, mi, m.brain),
+        "GiveGiftToHero" => {
+            if visible_hero(slots.view_of(), m.brain).is_none() { return false }
+            if n.delay <= 0 { return true }
+            n.delay -= 1
+            false
+        },
+        "SleepInBed" => can_sleep_at_home(host, mi, m.brain),
+        "VillagerMakeLove" => village_partner(slots.view_of(), mut host, mi, mut m) != 0,
+        // @derived net/minecraft/world/entity/ai/behavior/CelebrateVillagersSurvivedRaid.checkExtraStartConditions
+        "CelebrateVillagersSurvivedRaid" => {
+            let at = feet_of(host, mi)
+            let .Some(ri) = nearby_raid(host, at, 9216) else { return false }
+            n.count = host.mech.raids[ri].id
+            host.mech.raids[ri].status == "victory" && nothing_over(host, mi, at)
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/WorkAtPoi.checkExtraStartConditions
+        "WorkAtPoi" => {
+            if host.world_age - n.since < 300i64 || java_next_int(mut host.dice, 2) != 0 { return false }
+            n.since = host.world_age
+            near_middle(brain_pos(m.brain, "job_site"), brain_feet(host, mi), 1.73)
+        },
+        "TradeWithVillager" => trades_with(slots.view_of(), host, mi, mut m) != 0,
+        "HarvestFarmland" => finds_field(mut host, mi, mut n),
+        "UseBonemeal" => {
+            let lived: i64 = host.mobs.mobs.view_of().lived[mi].to_i64()
+            if lived % 10i64 != 0i64 || n.since != 0i64 && n.since + 160i64 > lived || items_named(villager_things(mut host, mi).view_of(), "bone_meal") <= 0 { return false }
+            finds_crop(mut host, mi, mut n)
+            !n.spots.is_empty()
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/JumpOnBed.checkExtraStartConditions
+        "JumpOnBed" => host.mobs.mobs.view_of().age[mi] < 0,
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/Behavior.start
+priv fn villager_starts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    match n.action {
+        // @derived net/minecraft/world/entity/ai/behavior/VillagerPanicTrigger.start
+        "VillagerPanicTrigger" => if villager_threat(m.brain) {
+            if !m.brain.active.contains("panic") { for key in ["path", "walk_target", "look_target", "breed_target", "interaction_target"] { forgets(mut m.brain, key) } }
+            let _ = activate(mut host, mi, mut m.brain, "panic")
+        },
+        "LookAndFollowTradingPlayerSink" => follows_customer(slots.view_of(), host, mi, mut m),
+        // @derived net/minecraft/world/entity/ai/behavior/ShowTradesToPlayer.start
+        "ShowTradesToPlayer" => {
+            keep_in_mind(mut m.brain, "look_target", one_kept(slots.view_of(), host, recall(m.brain, "interaction_target").entity, true))
+            n.delay = 40
+            n.count = 0
+            n.picks = [0]
+            n.wares = []
+            n.flag = false
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/GiveGiftToHero.start
+        "GiveGiftToHero" => if visible_hero(slots.view_of(), m.brain) is .Some(hero) {
+            n.flag = false
+            n.since = m.brain.now
+            keep_in_mind(mut m.brain, "interaction_target", Recollection { entity: hero.id })
+            keep_in_mind(mut m.brain, "look_target", one_kept(slots.view_of(), host, hero.id, true))
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/SleepInBed.start
+        "SleepInBed" => if m.brain.now > n.since {
+            let nowhere = mc_world.BlockPos { x: 0, y: -2048, z: 0 }
+            shuts_doors(slots.view_of(), mut host, mi, mut m, nowhere, nowhere)
+            village_sleep(mut slots, mut host, mi, mut m, true)
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/VillagerMakeLove.start
+        "VillagerMakeLove" => {
+            let whom: i32 = recall(m.brain, "breed_target").entity
+            meet_each_other(slots.view_of(), mut host, mi, mut m, whom, 0.5, 2)
+            both_show(mut slots, host, mi, whom, 18u8)
+            let dice = mob_dice(host, mi)
+            n.since = m.brain.now + (275 + java_next_int(mut dice, 50)).to_i64()
+            keep_dice(mut host, mi, dice)
+        },
+        "WorkAtPoi" => villager_works(mut slots, mut host, mi, mut m),
+        // @derived net/minecraft/world/entity/ai/behavior/TradeWithVillager.start
+        // @derived net/minecraft/world/entity/ai/behavior/TradeWithVillager.figureOutWhatIAmWillingToTrade
+        "TradeWithVillager" => {
+            let whom: i32 = recall(m.brain, "interaction_target").entity
+            meet_each_other(slots.view_of(), mut host, mi, mut m, whom, 0.5, 2)
+            n.flag = host.mobs.find_index_by_id(whom) is .Some(oi) && villager_job(mut host, oi) == "farmer" && villager_job(mut host, mi) != "farmer"
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/HarvestFarmland.start
+        "HarvestFarmland" => if m.brain.now > n.since && !n.spare.is_empty() { goes_and_looks(mut m, n.spare[0u64]) },
+        // @derived net/minecraft/world/entity/ai/behavior/UseBonemeal.start
+        "UseBonemeal" => {
+            goes_and_looks(mut m, n.spots[0u64])
+            villager_holds(mut slots, mut host, mi, stack_named("bone_meal", 1), .None)
+                    n.pace = m.brain.now.to_f64()
+            n.count = 0
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/JumpOnBed.start
+        "JumpOnBed" => {
+            let bed = brain_pos(m.brain, "nearest_bed")
+            n.spots = [bed]
+            n.delay = 100
+            n.count = 3 + java_next_int(mut host.dice, 4)
+            n.picks = [0]
+            remember_walk(mut m.brain, place_kept(bed), 0.5, 0)
+        },
+        _ => {},
+    }
+}
+
+priv fn goes_and_looks(mut m: Mind, at: mc_world.BlockPos) {
+    keep_in_mind(mut m.brain, "look_target", place_kept(at))
+    remember_walk(mut m.brain, place_kept(at), 0.5, 1)
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/Behavior.canStillUse
+priv fn villager_goes_on(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) -> bool {
+    match n.action {
+        "VillagerPanicTrigger" => villager_threat(m.brain),
+        "GoToPotentialJobSite" => m.brain.known.contains("potential_job_site"),
+        "LookAndFollowTradingPlayerSink" => trade_partner(slots.view_of(), host, mi) != 0,
+        "ShowTradesToPlayer" => n.delay > 0 && shows_to(slots.view_of(), host, mi, m.brain),
+        "GiveGiftToHero" => visible_hero(slots.view_of(), m.brain).is_some() && !n.flag,
+        // @derived net/minecraft/world/entity/ai/behavior/SleepInBed.canStillUse
+        "SleepInBed" => {
+            let pos = brain_pos(m.brain, "home")
+            m.brain.known.contains("home") && m.brain.active.contains("rest") && brain_feet(host, mi)[1u64] > pos.y.to_f64() + 0.4 && near_middle(pos, brain_feet(host, mi), 1.14)
+        },
+        "VillagerMakeLove" => m.brain.now <= n.since && village_partner(slots.view_of(), mut host, mi, mut m) != 0,
+        "CelebrateVillagersSurvivedRaid" => for r in host.mech.raids.view_of() { if r.id == n.count { break r.status != "stopped" } } else { false },
+        "WorkAtPoi" => m.brain.known.contains("job_site") && near_middle(brain_pos(m.brain, "job_site"), brain_feet(host, mi), 1.73),
+        "TradeWithVillager" => trades_with(slots.view_of(), host, mi, mut m) != 0,
+        "HarvestFarmland" => n.count < 200,
+        "UseBonemeal" => n.count < 80 && !n.spots.is_empty(),
+        // @derived net/minecraft/world/entity/ai/behavior/JumpOnBed.canStillUse
+        "JumpOnBed" => {
+            let over: bool = over_bed(host, mi)
+            host.mobs.mobs.view_of().age[mi] < 0 && kind_of(get_block_or_air(host, n.spots[0u64])) == KIND_BED && (over || n.delay > 0) && (!over || n.count > 0)
+        },
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/JumpOnBed.onOrOverBed
+priv fn over_bed(host: WorldHost, mi: u64) -> bool {
+    let at = feet_of(host, mi)
+    kind_of(get_block_or_air(host, at)) == KIND_BED || kind_of(get_block_or_air(host, step(at, DOWN))) == KIND_BED
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/Behavior.tick
+priv fn villager_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    match n.action {
+        "VillagerPanicTrigger" => if m.brain.now % 100i64 == 0i64 {
+            lend_mind(mut host, mi, mut m)
+            villager_spawn_golem_if_needed(mut host, mi, host.world_age, 3)
+            take_mind(mut host, mi, mut m)
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/GoToPotentialJobSite.tick
+        "GoToPotentialJobSite" => goes_and_looks(mut m, brain_pos(m.brain, "potential_job_site")),
+        "LookAndFollowTradingPlayerSink" => follows_customer(slots.view_of(), host, mi, mut m),
+        "ShowTradesToPlayer" => shows_wares(mut slots, mut host, mi, mut m, mut n),
+        // @derived net/minecraft/world/entity/ai/behavior/GiveGiftToHero.tick
+        "GiveGiftToHero" => if visible_hero(slots.view_of(), m.brain) is .Some(hero) {
+            keep_in_mind(mut m.brain, "look_target", one_kept(slots.view_of(), host, hero.id, true))
+            if far_squared(feet_of(host, mi), falling_place(hero.x, hero.y, hero.z)) >= 25i64 { remember_walk(mut m.brain, one_kept(slots.view_of(), host, hero.id, false), 0.5, 5) }
+            else if m.brain.now - n.since > 20i64 {
+                give_gift(mut slots, mut host, mi, [hero.x, hero.y, hero.z])
+                n.flag = true
+            }
+        },
+        "VillagerMakeLove" => villagers_court(mut slots, mut host, mi, mut m, n),
+        "CelebrateVillagersSurvivedRaid" => villager_celebrates(mut slots, mut host, mi),
+        "TradeWithVillager" => villagers_trade(mut slots, mut host, mi, mut m, n),
+        "HarvestFarmland" => tends_field(mut host, mi, mut m, mut n),
+        "UseBonemeal" => spreads_meal(mut host, mi, mut m, mut n),
+        // @derived net/minecraft/world/entity/ai/behavior/JumpOnBed.tick
+        "JumpOnBed" => if !over_bed(host, mi) { n.delay -= 1 } else if n.picks[0u64] > 0 { n.picks[0u64] -= 1 } else if kind_of(get_block_or_air(host, feet_of(host, mi))) == KIND_BED {
+            m.swim_jump = true
+            n.count -= 1
+            n.picks[0u64] = 5
+        },
+        _ => {},
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/Behavior.stop
+priv fn villager_stops(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    match n.action {
+        "GoToPotentialJobSite" => forgets(mut m.brain, "potential_job_site"),
+        "LookAndFollowTradingPlayerSink" => {
+            forgets(mut m.brain, "walk_target")
+            forgets(mut m.brain, "look_target")
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/ShowTradesToPlayer.stop
+        "ShowTradesToPlayer" => {
+            forgets(mut m.brain, "interaction_target")
+            villager_holds(mut slots, mut host, mi, ItemStack.empty(), .Some(0.085f32))
+            n.wares = []
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/GiveGiftToHero.stop
+        "GiveGiftToHero" => {
+            n.delay = 600 + java_next_int(mut host.dice, 6001)
+            for key in ["interaction_target", "walk_target", "look_target"] { forgets(mut m.brain, key) }
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/SleepInBed.stop
+        "SleepInBed" => if villager_sleeps(host, mi) {
+            village_sleep(mut slots, mut host, mi, mut m, false)
+            n.since = m.brain.now + 40i64
+        },
+        "VillagerMakeLove" => forgets(mut m.brain, "breed_target"),
+        "TradeWithVillager" => forgets(mut m.brain, "interaction_target"),
+        "CelebrateVillagersSurvivedRaid" => follow_schedule(mut host, mi, mut m.brain),
+        // @derived net/minecraft/world/entity/ai/behavior/HarvestFarmland.stop
+        "HarvestFarmland" => {
+            forgets(mut m.brain, "look_target")
+            forgets(mut m.brain, "walk_target")
+            n.count = 0
+            n.since = m.brain.now + 40i64
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/UseBonemeal.stop
+        "UseBonemeal" => {
+            villager_holds(mut slots, mut host, mi, ItemStack.empty(), .None)
+            n.since = host.mobs.mobs.view_of().lived[mi].to_i64()
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/JumpOnBed.stop
+        "JumpOnBed" => {
+            n.spots = []
+            n.delay = 0
+            n.count = 0
+        },
+        _ => {},
+    }
+}
+
+/// What it has in its hand, and how likely it drops that.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.setItemSlot
+/// @derived net/minecraft/world/entity/Mob.setDropChance
+priv fn villager_holds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, st: ItemStack, drops: Option<f32>) {
+    let tags = mob_tags(host, mi)
+    let had = read_slot(mob_gear_in(tags, 0u64), mut host.books)
+    let same: bool = had == st || had.is_empty() && st.is_empty()
+    if !same {
+        set_gear(mut tags, 0u64, stack_tag(st, host.books))
+        if tags.find_index("HandItems") is .Some(at) { set_mob_tag(mut host, mi, "HandItems", tags.entries[at].tag.clone()) }
+    }
+    if drops is .Some(chance) && tags.contains("HandDropChances") || drops is .Some(other) && other != 0.085f32 {
+        set_gear_drops(mut tags, 0u64, drops ?? 0.085f32)
+        if tags.find_index("HandDropChances") is .Some(at) { set_mob_tag(mut host, mi, "HandDropChances", tags.entries[at].tag.clone()) }
+    }
+    if !same { retell(mut slots, mut host, mi) }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/LookAndFollowTradingPlayerSink.followPlayer
+priv fn follows_customer(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind) {
+    let whom: i32 = trade_partner(slots, host, mi)
+    if whom == 0 { return }
+    remember_walk(mut m.brain, one_kept(slots, host, whom, false), 0.5, 2)
+    keep_in_mind(mut m.brain, "look_target", one_kept(slots, host, whom, true))
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/ShowTradesToPlayer.checkExtraStartConditions
+priv fn shows_to(slots: [SessionSlot], host: WorldHost, mi: u64, b: MobBrain) -> bool {
+    let whom: i32 = recall(b, "interaction_target").entity
+    whom != 0 && slot_at(slots, whom).is_some() && host.mobs.mobs.view_of().age[mi] >= 0 && away_from(slots, host, mi, whom) is .Some(away) && away <= 17.0
+}
+
+/// It holds up what it would give for what the player holds, one thing after the other.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/ShowTradesToPlayer.tick
+/// @derived net/minecraft/world/entity/ai/behavior/ShowTradesToPlayer.findItemsToDisplay
+/// @derived net/minecraft/world/entity/ai/behavior/ShowTradesToPlayer.displayCyclingItems
+priv fn shows_wares(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    let whom: i32 = recall(m.brain, "interaction_target").entity
+    keep_in_mind(mut m.brain, "look_target", one_kept(slots.view_of(), host, whom, true))
+    let .Some(si) = slot_at(slots.view_of(), whom) else { return }
+    let held = held_stack(slots[si].conn)
+    let item: i32 = if held.is_empty() { 0 } else { held.item_id }
+    // `flag`: it has looked at their hand, and `last` what was in it.
+    if !n.flag || n.last[0u64] != item.to_f64() {
+        n.flag = true
+        n.last[0u64] = item.to_f64()
+        n.wares = []
+        if item != 0 {
+            let _ = ready_offers(mut host, m.id)
+            if host.mech.villagers.get_view(m.id) is .Some(v) {
+                for t in v.trades.view_of() {
+                    if t.uses < t.max_uses && (t.price().item_id == item || !t.cost_b.is_empty() && t.cost_b.item_id == item) { n.wares.push(t.output) }
+                }
+            }
+            if !n.wares.is_empty() {
+                n.delay = 900
+                villager_holds(mut slots, mut host, mi, n.wares[0u64], .Some(0.0f32))
+            }
+        }
+    }
+    if n.wares.is_empty() {
+        villager_holds(mut slots, mut host, mi, ItemStack.empty(), .Some(0.085f32))
+        n.delay = std.num.min(n.delay, 40)
+    } else if n.wares.len() >= 2u64 {
+        n.count += 1
+        if n.count >= 40 {
+            n.count = 0
+            n.picks[0u64] = (n.picks[0u64] + 1) % n.wares.len().to_i64().to_i32()
+            villager_holds(mut slots, mut host, mi, n.wares[n.picks[0u64].to_u64()], .Some(0.0f32))
+        }
+    }
+    n.delay -= 1
+}
+
+priv fn both_show(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, whom: i32, event: u8) {
+    if host.mobs.find_index_by_id(whom) is .Some(oi) { mob_event(mut slots, host, oi, event) }
+    mob_event(mut slots, host, mi, event)
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/VillagerMakeLove.tick
+priv fn villagers_court(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) {
+    let whom: i32 = recall(m.brain, "breed_target").entity
+    if !(away_from(slots.view_of(), host, mi, whom) is .Some(away) && away <= 5.0) { return }
+    meet_each_other(slots.view_of(), mut host, mi, mut m, whom, 0.5, 2)
+    if m.brain.now >= n.since {
+        if host.mobs.find_index_by_id(whom) is .Some(oi) { village_birth(mut slots, mut host, mi, oi, m.brain) }
+        return
+    }
+    let dice = mob_dice(host, mi)
+    let hearts: bool = java_next_int(mut dice, 35) == 0
+    keep_dice(mut host, mi, dice)
+    if hearts { both_show(mut slots, host, mi, whom, 12u8) }
+}
+
+/// It cheers, and sends up a rocket now and then.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/CelebrateVillagersSurvivedRaid.tick
+/// @derived net/minecraft/world/entity/ai/behavior/CelebrateVillagersSurvivedRaid.getFirework
+priv fn villager_celebrates(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let dice = mob_dice(host, mi)
+    let cheers: bool = java_next_int(mut dice, 100) == 0
+    keep_dice(mut host, mi, dice)
+    if cheers { mob_says(mut slots, mut host, mi, "entity.villager.celebrate") }
+    dice = mob_dice(host, mi)
+    let fires: bool = java_next_int(mut dice, 200) == 0 && nothing_over(host, mi, feet_of(host, mi))
+    if fires {
+        let dye: u64 = java_next_int(mut dice, 16).to_u64()
+        let rocket = stack_named("firework_rocket", 1)
+        let star = Explosion.of(4u64, false, false)
+        let _ = star.add(false, dye)
+        rocket.data.fire_meta = rocket_meta(java_next_int(mut dice, 3).to_u64(), 1u64)
+        set_star(mut rocket.data, 0u64, star)
+        let from = brain_feet(host, mi)
+        if as_projectile(rocket, DIM_OVERWORLD, [from[0u64], from[1u64] + mob_eyes(host, mi), from[2u64]], [0, 0, 0], mut host.dice) is .Some(shot) {
+            let a: ArrowEntity = shot
+            a.owner = host.mobs.mobs.view_of().id[mi]
+            shoot_arrow(mut slots, mut host, a)
+        }
+    }
+    keep_dice(mut host, mi, dice)
+}
+
+/// It works at its place: it is heard, a farmer feeds the composter and bakes, and it fills its shelves.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/WorkAtPoi.start
+priv fn villager_works(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
+    keep_in_mind(mut m.brain, "last_worked_at_poi", Recollection { value: host.world_age })
+    let site = brain_pos(m.brain, "job_site")
+    keep_in_mind(mut m.brain, "look_target", place_kept(site))
+    let job: str = villager_job(mut host, mi)
+    if job != "none" && job != "nitwit" { mob_says(mut slots, mut host, mi, "entity.villager.work_${job}") }
+    if job == "farmer" && is_block(get_block_or_air(host, site), "composter") { farmer_composts(mut slots, mut host, mi, site) }
+    let v = villager_kept(mut host, mi)
+    let fills: bool = v.should_restock(host.world_age, host.day_count * 24000i64 + host.day_time)
+    if fills { v.restock(host.world_age) }
+    keep_villager(mut host, mi, move v)
+    if fills { tell_traders(mut slots, host, m.id) }
+}
+
+/// Wheat becomes bread, and seeds to spare go into the composter.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/WorkAtComposter.useWorkstation
+/// @derived net/minecraft/world/entity/ai/behavior/WorkAtComposter.makeBread
+/// @derived net/minecraft/world/entity/ai/behavior/WorkAtComposter.compostItems
+/// @derived net/minecraft/world/level/block/ComposterBlock.insertItem
+priv fn farmer_composts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, at: mc_world.BlockPos) {
+    let all = villager_things(mut host, mi)
+    let loaves: i32 = std.num.min(3, items_named(all.view_of(), "wheat") / 3)
+    if items_named(all.view_of(), "bread") <= 36 && loaves > 0 {
+        let gone: i32 = loaves * 3
+        let i: u64 = 8u64
+        while i > 0u64 && gone > 0 {
+            i -= 1u64
+            if all[i].is_empty() || item_name_1211(all[i].item_id) != "wheat" { continue }
+            let part: i32 = std.num.min(gone, all[i].count)
+            all[i].count -= part
+            gone -= part
+            if all[i].count <= 0 { all[i] = ItemStack.empty() }
+        }
+        store_carried(mut host, mi, all.view_of())
+        let left = piglin_stows(mut host, mi, stack_named("bread", loaves))
+        if !left.is_empty() {
+            let me = brain_feet(host, mi)
+            let _ = host.drops.spawn(mut host.dice, mut host.mobs.next_entity_id, left.item_id, left.count, me[0u64], me[1u64] + 0.5, me[2u64])
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
+        }
+        all = villager_things(mut host, mi)
+    }
+    let first: u32 = get_block_or_air(host, at)
+    if composter_level(first) == 8 {
+        let out = [0.5f64, 1.01, 0.5]
+        for i in 0u64..3u64 { out[i] += ((next_float(mut host.dice) - 0.5f32) * 0.7f32).to_f64() }
+        note_drop(mut host, stack_named("bone_meal", 1), at.x.to_f64() + out[0u64], at.y.to_f64() + out[1u64], at.z.to_f64() + out[2u64])
+        first = mc_world.state_with_prop(first, "level", "0")
+        let _ = put_state(mut host, at, first, 3u32)
+        block_sound(mut host, at, sound_id("block.composter.empty"), 1.0f32, 1.0f32, 0)
+    }
+    let now: u32 = first
+    let most: i32 = 20
+    let counted: [i32; 2] = [0, 0]
+    let i: u64 = 8u64
+    while i > 0u64 && most > 0 && composter_level(now) < 7 {
+        i -= 1u64
+        if all[i].is_empty() { continue }
+        let sort: u64 = match item_name_1211(all[i].item_id) { "wheat_seeds" => 0u64, "beetroot_seeds" => 1u64, _ => continue }
+        counted[sort] += all[i].count
+        let goes: i32 = std.num.min(std.num.min(counted[sort] - 10, most), all[i].count)
+        if goes <= 0 { continue }
+        most -= goes
+        for _ in 0..goes {
+            let level: i32 = composter_level(now)
+            let odds: f32 = compost_odds(all[i]) ?? 0.0f32
+            if level == 0 && odds > 0.0f32 || next_double(mut host.dice) < odds.to_f64() {
+                now = shape_with(now, "level", "${level + 1}")
+                let _ = put_state(mut host, at, now, 3u32)
+                if level + 1 == 7 { tick_later(mut host, at, now, 20i64, 0i8) }
+            }
+            all[i].count -= 1
+            if composter_level(now) == 7 { break }
+        }
+        if all[i].count <= 0 { all[i] = ItemStack.empty() }
+    }
+    note_level_event(mut host, 1500, at, if now != first { 1 } else { 0 })
+    store_carried(mut host, mi, all.view_of())
+}
+
+/// Another villager in sight it has to do with, by entity id.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/BehaviorUtils.targetIsValid
+priv fn trades_with(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind) -> i32 { villager_in_sight(slots, host, mi, mut m, "interaction_target") }
+
+priv fn villager_in_sight(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind, key: str) -> i32 {
+    let whom: i32 = recall(m.brain, key).entity
+    if whom == 0 || brain_species(host, whom) != "villager" || sighted_again(slots, host, whom).is_none() || !in_view(slots, host, mi, mut m.brain, whom) { return 0 }
+    whom
+}
+
+/// They talk, and it throws them half of what it has to spare and they need.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/TradeWithVillager.tick
+priv fn villagers_trade(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) {
+    let whom: i32 = recall(m.brain, "interaction_target").entity
+    let .Some(oi) = host.mobs.find_index_by_id(whom) else { return }
+    if !(away_from(slots.view_of(), host, mi, whom) is .Some(away) && away <= 5.0) { return }
+    meet_each_other(slots.view_of(), mut host, mi, mut m, whom, 0.5, 2)
+    let (mine, theirs) = (villager_kept(mut host, mi), villager_kept(mut host, oi))
+    let dice = mob_dice(host, mi)
+    let talked: bool = mine.chat(mut theirs, mut dice, host.world_age)
+    keep_dice(mut host, mi, dice)
+    keep_villager(mut host, mi, move mine)
+    keep_villager(mut host, oi, move theirs)
+    if talked {
+        lend_mind(mut host, mi, mut m)
+        villager_spawn_golem_if_needed(mut host, mi, host.world_age, 5)
+        take_mind(mut host, mi, mut m)
+    }
+    let farmer: bool = villager_job(mut host, oi) == "farmer"
+    let all = villager_things(mut host, mi)
+    if food_carried(all.view_of()) >= 24 && (villager_job(mut host, mi) == "farmer" || food_carried(villager_things(mut host, oi).view_of()) < 12) { throws_half(mut slots, mut host, mi, "bread potato carrot beetroot", oi) }
+    if farmer && items_named(villager_things(mut host, mi).view_of(), "wheat") > 32 { throws_half(mut slots, mut host, mi, "wheat", oi) }
+    if n.flag { throws_half(mut slots, mut host, mi, "wheat wheat_seeds beetroot_seeds bone_meal", oi) }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/TradeWithVillager.throwHalfStack
+priv fn throws_half(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, what: str, oi: u64) {
+    let all = villager_things(mut host, mi)
+    for i in 0u64..all.len() {
+        if all[i].is_empty() || !listed(what, item_name_1211(all[i].item_id)) { continue }
+        let goes: i32 = if all[i].count > all[i].limit() / 2 { all[i].count / 2 } else if all[i].count > 24 { all[i].count - 24 } else { continue }
+        let part = ItemStack { item_id: all[i].item_id, count: goes }
+        all[i].count -= goes
+        store_carried(mut host, mi, all.view_of())
+        throw_to(mut slots, mut host, mi, part, brain_feet(host, oi), 0.3f32)
+        return
+    }
+}
+
+/// A farmer with ripe crops or bare farmland next to it takes one of them, drawn by the world's dice.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/HarvestFarmland.checkExtraStartConditions
+/// @derived net/minecraft/world/entity/ai/behavior/HarvestFarmland.validPos
+priv fn finds_field(mut host: WorldHost, mi: u64, mut n: Behavior) -> bool {
+    if !host.rules.is_on("mobGriefing") || villager_job(mut host, mi) != "farmer" { return false }
+    n.spots = []
+    let me = brain_feet(host, mi)
+    for dx in -1i32..=1i32 {
+        for dy in -1i32..=1i32 {
+            for dz in -1i32..=1i32 {
+                let at = falling_place(me[0u64] + dx.to_f64(), me[1u64] + dy.to_f64(), me[2u64] + dz.to_f64())
+                let state: u32 = get_block_or_air(host, at)
+                if crop_age(state) > 0 && number_prop(state, "age") >= crop_age(state) || mc_world.is_air_state(state) && mc_world.is_farmland_state(get_block_or_air(host, step(at, DOWN))) { n.spots.push(at) }
+            }
+        }
+    }
+    draws_field(mut host, mut n)
+    !n.spare.is_empty()
+}
+
+/// The field it is at stands in `spare`.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/HarvestFarmland.getValidFarmland
+priv fn draws_field(mut host: WorldHost, mut n: Behavior) {
+    n.spare = []
+    if !n.spots.is_empty() { n.spare = [n.spots[java_next_int(mut host.dice, n.spots.len().to_i64().to_i32()).to_u64()]] }
+}
+
+/// It reaps what is ripe, and sows where nothing grows.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/HarvestFarmland.tick
+priv fn tends_field(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    if !n.spare.is_empty() && !near_middle(n.spare[0u64], brain_feet(host, mi), 1.0) { return }
+    n.count += 1
+    if n.spare.is_empty() || m.brain.now <= n.since { return }
+    let at = n.spare[0u64]
+    let state: u32 = get_block_or_air(host, at)
+    let under: u32 = get_block_or_air(host, step(at, DOWN))
+    let grows: bool = crop_age(state) > 0
+    let ripe: bool = grows && number_prop(state, "age") >= crop_age(state)
+    if ripe { break_block(mut host, at, state, true, true) }
+    if mc_world.is_air_state(state) && mc_world.is_farmland_state(under) {
+        let all = villager_things(mut host, mi)
+        for i in 0u64..all.len() {
+            let what: str = plants_as(all[i])
+            if what.is_empty() { continue }
+            let _ = put_state(mut host, at, block_named(what), 3u32)
+            note_sound(mut host, host.tick_sched.dim, (at.x.to_f64(), at.y.to_f64(), at.z.to_f64()), sound_id("item.crop.plant"), SOURCE_BLOCKS, (1.0f32, 1.0f32), 0)
+            all[i].count -= 1
+            if all[i].count <= 0 { all[i] = ItemStack.empty() }
+            store_carried(mut host, mi, all.view_of())
+            break
+        }
+    }
+    if grows && !ripe {
+        let left: Vec<mc_world.BlockPos> = []
+        for p in n.spots.view_of() { if p != at { left.push(p) } }
+        n.spots = move left
+        draws_field(mut host, mut n)
+        if !n.spare.is_empty() {
+            n.since = m.brain.now + 20i64
+            goes_and_looks(mut m, n.spare[0u64])
+        }
+    }
+}
+
+/// A crop next to it that is not yet ripe, drawn as it goes.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/UseBonemeal.pickNextTarget
+priv fn finds_crop(mut host: WorldHost, mi: u64, mut n: Behavior) {
+    n.spots = []
+    let me = feet_of(host, mi)
+    let seen: i32 = 0
+    for dx in -1i32..=1i32 {
+        for dy in -1i32..=1i32 {
+            for dz in -1i32..=1i32 {
+                let at = mc_world.BlockPos { x: me.x + dx, y: me.y + dy, z: me.z + dz }
+                let state: u32 = get_block_or_air(host, at)
+                if crop_age(state) == 0 || number_prop(state, "age") >= crop_age(state) { continue }
+                seen += 1
+                if java_next_int(mut host.dice, seen) == 0 { n.spots = [at] }
+            }
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/UseBonemeal.tick
+/// @derived net/minecraft/world/item/BoneMealItem.growCrop
+/// @derived net/minecraft/world/level/block/CropBlock.growCrops
+priv fn spreads_meal(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    let at = n.spots[0u64]
+    if m.brain.now.to_f64() < n.pace || !near_middle(at, brain_feet(host, mi), 1.0) { return }
+    let all = villager_things(mut host, mi)
+    let state: u32 = get_block_or_air(host, at)
+    let most: i32 = crop_age(state)
+    let meal: Option<u64> = for i in 0u64..all.len() { if !all[i].is_empty() && item_name_1211(all[i].item_id) == "bone_meal" { break .Some(i) } } else { .None }
+    if meal is .Some(i) && most > 0 && number_prop(state, "age") < most {
+        let name: str = short_name(state)
+        let more: i32 = if name == "torchflower_crop" { 1 } else { 2 + java_next_int(mut host.dice, 4) }
+        if name == "beetroots" { more /= 3 }
+        let age: i32 = std.num.min(most, number_prop(state, "age") + more)
+        let _ = put_state(mut host, at, if name == "torchflower_crop" && age == 2 { block_named("torchflower") } else { aged(state, age) }, SET_CLIENTS)
+        all[i].count -= 1
+        if all[i].count <= 0 { all[i] = ItemStack.empty() }
+        store_carried(mut host, mi, all.view_of())
+        note_level_event(mut host, 1505, at, 15)
+        finds_crop(mut host, mi, mut n)
+        if !n.spots.is_empty() { goes_and_looks(mut m, n.spots[0u64]) }
+        n.pace = (m.brain.now + 40i64).to_f64()
+    }
+    n.count += 1
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.isSleeping
+priv fn villager_sleeps(host: WorldHost, mi: u64) -> bool { mob_tags(host, mi).contains("SleepingX") }
+
+/// What a villager does each tick once its brain has had its turn.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.customServerAiStep
+priv fn villager_settles(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
+    // In a raid it is seen to sweat now and then.
+    let dice = mob_dice(host, mi)
+    let sweats: bool = java_next_int(mut dice, 100) == 0
+    keep_dice(mut host, mi, dice)
+    if sweats && nearby_raid(host, feet_of(host, mi), 9216) is .Some(ri) && host.mech.raids[ri].status == "ongoing" { mob_event(mut slots, host, mi, 42u8) }
+}
+/// Takes the trade of the place it has come up to, or gives up one it has nowhere to work at.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/AssignProfessionFromJobSite.create
+/// @derived net/minecraft/world/entity/ai/behavior/ResetProfession.create
+/// @derived net/minecraft/world/entity/npc/Villager.setVillagerData
+priv fn village_job(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut b: MobBrain, action: str) -> bool {
+    let pos = brain_pos(b, "potential_job_site")
+    if action != "ResetProfession" && !near_middle(pos, brain_feet(host, mi), 2.0) { return false }
+    let v = villager_kept(mut host, mi)
+    let was: i32 = v.job
+    if action == "ResetProfession" {
+        if v.job != 0 && villager_job_name(v.job) != "nitwit" && v.xp == 0 && v.level <= 1 { v.job = 0 }
+    } else {
+        forgets(mut b, "potential_job_site")
+        keep_in_mind(mut b, "job_site", place_kept(pos))
+        v.site = .Some(pos)
+        mob_event(mut slots, host, mi, 14u8)
+        if v.job == 0 { v.job = job_of_block(mc_world.state_name(get_block_or_air(host, pos))) }
+    }
+    let other: bool = v.job != was
+    if other { v.trades.clear() }
+    keep_villager(mut host, mi, move v)
+    if other {
+        forget_tag(mut host, mi, "Offers")
+        b.anew = true
+        show_villager(mut slots, host, mi)
+    }
+    other || action != "ResetProfession"
+}
+
+/// It hides at a bed: one right here, or any about, or its own.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/LocateHidingPlace.create
+/// @derived net/minecraft/world/entity/ai/village/poi/PoiManager.getRandom
+priv fn locate_shelter(mut host: WorldHost, mi: u64, mut b: MobBrain, close: i32, radius: i32, speed: f64) {
+    let at = feet_of(host, mi)
+    let near = home_points(host, at, close + 1)
+    let place: Option<mc_world.BlockPos> = .None
+    if !near.is_empty() && near_middle(near[0u64], brain_feet(host, mi), close.to_f64()) { place = .Some(near[0u64]) }
+    if place.is_none() {
+        let homes = home_points(host, at, radius)
+        let dice = mob_dice(host, mi)
+        shuffle_places(mut dice, mut homes)
+        keep_dice(mut host, mi, dice)
+        if !homes.is_empty() { place = .Some(homes[0u64]) }
+    }
+    if place.is_none() && b.known.contains("home") { place = .Some(brain_pos(b, "home")) }
+    let .Some(pos) = place else { return }
+    for key in ["path", "look_target", "breed_target", "interaction_target"] { forgets(mut b, key) }
+    keep_in_mind(mut b, "hiding_place", place_kept(pos))
+    if !near_middle(pos, brain_feet(host, mi), close.to_f64()) { remember_walk(mut b, place_kept(pos), speed, close) }
+}
+
+/// It goes to bed, or gets up.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.startSleeping
+/// @derived net/minecraft/world/entity/npc/Villager.stopSleeping
+/// @derived net/minecraft/world/entity/LivingEntity.startSleeping
+/// @derived net/minecraft/world/entity/LivingEntity.stopSleeping
+priv fn village_sleep(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, sleeping: bool) {
+    let pos = brain_pos(m.brain, "home")
+    let eid = host.mobs.mobs.view_of().id[mi]
+    if sleeping {
+        set_mob_tag(mut host, mi, "SleepingX", .Int { v: pos.x })
+        set_mob_tag(mut host, mi, "SleepingY", .Int { v: pos.y })
+        set_mob_tag(mut host, mi, "SleepingZ", .Int { v: pos.z })
+        keep_in_mind(mut m.brain, "last_slept", Recollection { value: host.world_age })
+        for key in ["walk_target", "cant_reach_walk_target_since"] { forgets(mut m.brain, key) }
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.x[mi] = pos.x.to_f64() + 0.5
+        mv.y[mi] = pos.y.to_f64() + 0.6875
+        mv.z[mi] = pos.z.to_f64() + 0.5
+        mv.vx[mi] = 0.0
+        mv.vy[mi] = 0.0
+        mv.vz[mi] = 0.0
+    } else {
+        let tags = mob_tags(host, mi)
+        let .Some(x) = pd_int(tags, "SleepingX") else { return }
+        pos = mc_world.BlockPos { x: x.to_i32(), y: (pd_int(tags, "SleepingY") ?? 0i64).to_i32(), z: (pd_int(tags, "SleepingZ") ?? 0i64).to_i32() }
+        for key in ["SleepingX", "SleepingY", "SleepingZ"] { forget_tag(mut host, mi, key) }
+        keep_in_mind(mut m.brain, "last_woken", Recollection { value: host.world_age })
+        if kind_of(get_block_or_air(host, pos)) == KIND_BED {
+            let (wx, wy, wz) = find_bed_stand_up(host, DIM_OVERWORLD, pos, host.mobs.mobs.view_of().yaw[mi]) ?? (pos.x.to_f64() + 0.5, pos.y.to_f64() + 1.1, pos.z.to_f64() + 0.5)
+            let mv = host.mobs.mobs.view_of_mut()
+            mv.x[mi] = wx
+            mv.y[mi] = wy
+            mv.z[mi] = wz
+            mv.yaw[mi] = looks_at(pos, wx, wz)
+            mv.pitch[mi] = 0.0f32
+        }
+        let kind_v = host.mobs.mobs.view_of().kind[mi]
+        host.mech.looks.insert(eid, look_from_tags(kind_v, mob_tags(host, mi), mut host.books))
+    }
+    let after = host.mobs.mobs.view_of()
+    m.from_x = after.x[mi]
+    m.from_z = after.z[mi]
+    set_bed_occupied(mut slots, mut host, DIM_OVERWORLD, pos, sleeping)
+    let meta = encode_sleep_entity_data(eid, sleeping, pos)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, meta.view_of())
+}
+
+
+priv fn trade_partner(slots: [SessionSlot], host: WorldHost, mi: u64) -> i32 {
+    let mv = host.mobs.mobs.view_of()
+    if mv.on_ground[mi] == 0u8 || mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 { return 0 }
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.open_merchant_eid != mv.id[mi] || slots[si].conn.open_container_kind != CONTAINER_MERCHANT { continue }
+        if sighted_player(slots, si) is .Some(s) && far_apart(brain_feet(host, mi), [s.x,s.y,s.z]) <= 16.0 { return s.id }
+    }
+    0
+}
+
+priv fn bed_distance(host: WorldHost, mi: u64, pos: mc_world.BlockPos) -> f64 {
+    far_apart(brain_feet(host, mi), [pos.x.to_f64()+0.5, pos.y.to_f64()+0.5, pos.z.to_f64()+0.5])
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/SleepInBed.checkExtraStartConditions
+priv fn can_sleep_at_home(host: WorldHost, mi: u64, b: MobBrain) -> bool {
+    if mob_vehicle(host, host.mobs.mobs.view_of().id[mi]) != 0 { return false }
+    let since = host.world_age - recall(b, "last_woken").value
+    if b.known.contains("last_woken") && since > 0i64 && since < 100i64 { return false }
+    let pos = brain_pos(b, "home")
+    let state = get_block_or_air(host, pos)
+    bed_distance(host, mi, pos) < 4.0 && kind_of(state) == KIND_BED && shape_prop(state, "occupied") != "true"
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/GiveGiftToHero.getNearestTargetableHero
+priv fn visible_hero(slots: [SessionSlot], b: MobBrain) -> Option<Sighted> {
+    let target = recall(b, "nearest_visible_player").entity
+    for si in 0u64..slots.len() {
+        if slots[si].conn.entity_id == target && effect_level(slots[si].conn, EFFECT_HERO_OF_THE_VILLAGE) > 0 { return sighted_player(slots, si) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/GiveGiftToHero.getItemToThrow
+priv fn give_gift(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, to: [f64; 3]) {
+    let mv = host.mobs.mobs.view_of()
+    let job = if host.mech.villagers.get_view(mv.id[mi]) is .Some(v) { villager_job_name(v.job) } else { "none" }
+    let gifts: Vec<ItemStack> = []
+    if mv.age[mi] < 0 { gifts.push(stack_named("poppy", 1)) }
+    else if job == "none" || job == "nitwit" { gifts.push(stack_named("wheat_seeds", 1)) }
+    else {
+        let ctx = LootContext { rng: host.dice }
+        gifts = host.loot.roll_with(mut host.books.extras, "minecraft:gameplay/hero_of_the_village/${job}_gift", 0i64, mut ctx)
+    }
+    for item in gifts.view_of() { throw_to(mut slots, mut host, mi, item, to, 0.3f32) }
+}

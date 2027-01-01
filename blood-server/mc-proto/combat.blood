@@ -416,8 +416,20 @@ priv fn blow_fails(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, na
     .None
 }
 
-/// @derived net/minecraft/world/entity/LivingEntity.hurt
+/// A blow, and then what one that thinks with a brain makes of it: whether it lived through it or not, and a warden even when nothing came of it.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/Piglin.hurt
+/// @derived net/minecraft/world/entity/monster/warden/Warden.hurt
 pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit, killer: Option<u64>, own_loot: bool) -> Option<bool> {
+    let struck = mob_takes_blow(mut slots, mut host, mi, hit, killer, own_loot)
+    if hit.cause_eid != 0 && (struck is .Some(_) || mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "warden") {
+        brain_hurt(mut slots, mut host, mi, hit.cause_eid, hit.direct_eid == hit.cause_eid)
+    }
+    struck
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+priv fn mob_takes_blow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit, killer: Option<u64>, own_loot: bool) -> Option<bool> {
     let target_eid: i32 = hit.target_eid
     let kb_y: f64 = hit.kb_y
     if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_PROOF != 0u8 && hit.source != DAMAGE_TYPE_GENERIC_KILL && hit.source != DAMAGE_TYPE_OUT_OF_WORLD
@@ -465,7 +477,6 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         let mv_by = host.mobs.mobs.view_of_mut()
         mv_by.hurt_by[mi] = hit.cause_eid
         mv_by.hurt_at[mi] = mv_by.lived[mi]
-        brain_hurt(slots.view_of(), mut host, mi, hit.cause_eid)
     }
     host.entities_dirty = true
     // Stock remembers who hurt it: a death soon after is that player's, even by /kill or a fall.
@@ -492,6 +503,8 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     if host.begun_in < VERSIONED_SINCE && mob_kind == mc_tick.MOB_KIND_ENDERMAN && hit.source == DAMAGE_TYPE_OUT_OF_WORLD && next_float(mut host.dice) < 0.9f32 {
         play_sound(mut slots, DIM_OVERWORLD, sound_id("entity.enderman.teleport"), 5, mx, my, mz, 1.0f32, 1.0f32)
     }
+    // @derived net/minecraft/world/entity/LivingEntity.actuallyHurt
+    if taken > 0.0f32 { wardens_hear(slots.view_of(), mut host, "entity_damage", [mx, my, mz], target_eid) }
     let mv_hit = host.mobs.mobs.view_of_mut()
     if hit.cause_eid != 0 && mv_hit.engaged[mi] == 0u8 { mv_hit.engaged[mi] = mc_tick.MOB_TARGETING }
 
@@ -717,7 +730,7 @@ priv fn strike_player_in_reach(mut slots: Vec<SessionSlot>, mut host: WorldHost,
 /// @derived net/minecraft/world/entity/Mob.doHurtTarget
 fn strike_player(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, best_si: u64) -> bool {
     let meid = host.mobs.mobs.view_of().id[mi]
-    mob_winds_up(mut slots, mut host, mi)
+    mob_winds_up(mut slots, mut host, mi, slots[best_si].conn.entity_id)
     let golem: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "iron_golem"
     // @derived net/minecraft/world/entity/animal/Bee.doHurtTarget
     let stings: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "bee"

@@ -48,11 +48,7 @@ pub fn own_way(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: 
                     && hit.dmg < prev
                     && (mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || mob_in_water(host, mi))
                     && (hit.cause_eid != 0 || hit.direct_eid != 0)
-                if play_dead && !plays_dead(host, mi) {
-                    // One that has begun to think remembers it there as well.
-                    if mi < host.mech.minds.len() && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] { brain_remember_int(mut host, mi, "play_dead_ticks", 200i64) }
-                    brain_remember(mut host, mi, "minecraft:play_dead_ticks", anvil.NbtTag.Int { v: 200 }, 0i64)
-                }
+                if play_dead && !has_in_mind(mut host, mi, "play_dead_ticks") { brain_remember_int(mut host, mi, "play_dead_ticks", 200i64) }
             }
         },
         // @derived net/minecraft/world/entity/monster/Guardian.hurt
@@ -527,38 +523,20 @@ priv fn curled(host: WorldHost, mi: u64) -> bool {
 priv fn after_health_loss(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit) {
     let mv = host.mobs.mobs.view_of()
     let kind = mv.kind[mi]
-    if mc_tick.mob_kind_name(kind) == "camel" {
-        set_mob_tag(mut host, mi, "LastPoseTick", anvil.NbtTag.Long { v: std.num.max(0i64, host.world_age - 53i64) })
-        return
-    }
-    if mc_tick.mob_kind_name(kind) != "armadillo" || mv.no_ai[mi] & mc_tick.STILL_TOLD != 0u8 { return }
-    let id = mv.id[mi]
-    let danger = is_players(slots.view_of(), hit.cause_eid) || host.mobs.find_index_by_id(hit.cause_eid).is_some()
-    if danger {
-        brain_remember(mut host, mi, "minecraft:danger_detected_recently", anvil.NbtTag.Byte { v: 1i8 }, 80i64)
-        if mi < host.mech.minds.len() && host.mech.minds[mi].id == id {
-            let end = host.mech.minds[mi].brain.now + 81i64
-            host.mech.minds[mi].brain.known.insert("danger_detected_recently", Recollection { value: 1i64, until: end })
-        }
-        if curled(host, mi) || mob_is_wet(host, mi) || mob_tags(host, mi).contains("leash") || mob_vehicle(host, id) != 0 || rider_id(slots.view_of(), host, id) != 0 || memories(host, mi).contains("minecraft:is_panicking") { return }
-    } else if !scares(hit.source) || !curled(host, mi) { return }
-    armadillo_state(mut slots, mut host, mi, if danger { "rolling" } else { "idle" })
-}
-
-priv fn armadillo_state(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, state: str) {
-    let mv = host.mobs.mobs.view_of_mut()
-    let id = mv.id[mi]
-    let kind = mv.kind[mi]
-    if state == "rolling" { mv.in_love[mi] = 0u16 }
-    if state == "rolling" || state == "idle" {
-        mob_says(mut slots, mut host, mi, if state == "rolling" { "entity.armadillo.roll" } else { "entity.armadillo.unroll_finish" })
-    } else if (state == "scared" || state == "unrolling") && mv.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
-        let sname: str = if state == "scared" { "entity.armadillo.land" } else { "entity.armadillo.unroll_start" }
-        play_named(mut slots, DIM_OVERWORLD, sname, SOURCE_NEUTRAL, mv.x[mi], mv.y[mi], mv.z[mi], 1.0f32, 1.0f32, 0)
-    }
-    set_mob_tag(mut host, mi, "state", anvil.NbtTag.String { v: state.clone() })
-    host.mech.looks.insert(id, look_from_tags(kind, mob_tags(host, mi), mut host.books))
-    show_animal(mut slots, host, mi, 17u8, 28, place_of("idle rolling scared unrolling", state).to_u8())
+    let name: str = mc_tick.mob_kind_name(kind)
+    if name != "camel" && name != "armadillo" || name == "armadillo" && mv.no_ai[mi] & mc_tick.STILL_TOLD != 0u8 { return }
+    let danger: bool = is_players(slots.view_of(), hit.cause_eid) || host.mobs.find_index_by_id(hit.cause_eid).is_some()
+    wake_mind(mut host, mi)
+    let m = Mind {}
+    take_mind(mut host, mi, mut m)
+    // @derived net/minecraft/world/entity/animal/camel/Camel.actuallyHurt
+    if name == "camel" { camel_stands_at_once(mut slots, mut host, mi, mut m) }
+    else if danger {
+        keep_in_mind(mut m.brain, "danger_detected_recently", Recollection { value: 1i64 }, 80i64)
+        if can_curl(slots.view_of(), host, mi, m) { armadillo_rolls_up(mut slots, mut host, mi, mut m) }
+    } else if is_among(hit.source, PANIC_WORLD_CAUSES_1211) { let _ = armadillo_unrolls(mut slots, mut host, mi, mut m) }
+    lend_mind(mut host, mi, mut m)
+    write_mind(mut host, mi)
 }
 
 /// @derived net/minecraft/world/entity/monster/Slime.playerTouch

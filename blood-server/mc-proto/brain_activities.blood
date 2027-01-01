@@ -14,7 +14,7 @@ priv fn activate(mut host: WorldHost, mi: u64, mut b: MobBrain, activity: str) -
         let values = row.split(":")
         if values[0] != "core" && b.active.contains(values[0]) { erase = values[2].split(",") }
     }
-    for key in erase.view_of() { if !key.is_empty() { forget(mut host, mi, mut b, key) } }
+    for key in erase.view_of() { if !key.is_empty() { forgets(mut b, key) } }
     b.active = ["core", activity.clone()]
     true
 }
@@ -28,7 +28,7 @@ priv fn follow_schedule(mut host: WorldHost, mi: u64, mut b: MobBrain) {
         if row_number(pair[0]).to_i64() > host.day_time % 24000i64 { break }
         name = pair[1].clone()
     }
-    if !activate(mut host, mi, mut b, name) { let _ = activate(mut host, mi, mut b, "idle") }
+    if !activate(mut host, mi, mut b, name) { let _ = activate(mut host, mi, mut b, b.fallback) }
 }
 
 /// @derived net/minecraft/world/entity/ai/Brain.setActiveActivityToFirstValid
@@ -45,46 +45,7 @@ priv fn choose_activity(mut host: WorldHost, mi: u64, mut b: MobBrain) {
         "warden" => "emerge dig roar fight investigate sniff idle",
         _ => return,
     }
-    // @derived net/minecraft/world/entity/animal/axolotl/AxolotlAi.updateActivity
-    let axolotl: bool = b.kind == "axolotl"
-    if axolotl && b.active.contains("play_dead") { return }
-    let fought: bool = axolotl && b.active.contains("fight")
-    for activity in order.split(" ") { if activate(mut host, mi, mut b, activity) { break } }
-    // One that has fought leaves fish alone for a while.
-    if fought && !b.active.contains("fight") { remember_number(mut host, mi, mut b, "has_hunting_cooldown", 1i64, 2400i64) }
-}
-
-/// Read only the keys registered by this brain. Trackers and sensed entities belong to the
-/// running session, while the game's memory codecs store counters, global positions and flags.
-priv fn restore_memories(host: WorldHost, mi: u64, mut b: MobBrain) {
-    let saved = memories(host, mi)
-    for entry in saved.entries.view_of() {
-        let key = entry.name.replace("minecraft:", "")
-        if !b.registered.contains(key) || b.known.contains(key) { continue }
-        let .Compound { compound } = entry.tag else { continue }
-        let ttl = pd_int(compound, "ttl") ?? 0i64
-        let memory = Recollection { value: pd_int(compound, "value") ?? 1i64, until: if ttl > 0i64 { b.now + ttl } else { 0i64 } }
-        if compound.get_view("value") is .Some(.Compound { compound: global }) && global.get_view("pos") is .Some(.IntArray { items }) && items.len() == 3u64 {
-            memory.at = [items[0].to_f64() + 0.5, items[1].to_f64(), items[2].to_f64() + 0.5]
-        }
-        b.known.insert(key, memory)
-    }
-}
-
-/// @derived net/minecraft/world/entity/ai/Brain.forgetOutdatedMemories
-priv fn expire_memories(mut host: WorldHost, mi: u64, mut b: MobBrain) {
-    for key in b.known.keys().view_of() {
-        let v = recall(b, key)
-        if v.until == 0i64 { continue }
-        let left = v.until - b.now
-        if left <= 0i64 { forget(mut host, mi, mut b, key); continue }
-        if !saved_memory(key) { continue }
-        let all = memories(host, mi)
-        let full = "minecraft:${key}"
-        if all.get_view(full) is .Some(.Compound { compound }) && compound.find_index("value") is .Some(at) {
-            brain_remember(mut host, mi, full, compound.entries[at].tag.clone(), left - 1i64)
-        }
-    }
+    for activity in order.split(" ") { if activate(mut host, mi, mut b, activity) { return } }
 }
 
 /// @derived net/minecraft/world/entity/animal/armadillo/Armadillo.customServerAiStep
@@ -106,54 +67,15 @@ priv fn shed_scute(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     set_mob_tag(mut host, mi, "scute_time", anvil.NbtTag.Int { v: left })
 }
 
-/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.wasHurtBy
-/// @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.wasHurtBy
-priv fn brain_hurt(slots: [SessionSlot], mut host: WorldHost, mi: u64, by: i32) {
-    let mv = host.mobs.mobs.view_of()
-    let kind = mc_tick.mob_kind_name(mv.kind[mi])
-    if kind == "warden" {
-        if !may_attack(slots, host, by) { return }
-        let words = mob_uuid_words(host, by)
-        for slot in slots {
-            if slot.conn.entity_id == by { words = uuid_ints(slot.conn.uuid.view_of()); break }
-        }
-        let suspect = anvil.NbtCompound.new()
-        suspect.set("anger", anvil.NbtTag.Int { v: 100 })
-        suspect.set("uuid", anvil.NbtTag.IntArray { items: move words })
-        let anger = anvil.NbtCompound.new()
-        anger.set("suspects", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, [anvil.NbtTag.Compound { compound: move suspect }]) })
-        set_mob_tag(mut host, mi, "anger", anvil.NbtTag.Compound { compound: move anger })
-        brain_remember(mut host, mi, "minecraft:sonic_boom_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 200i64)
-        wake_mind(mut host, mi)
-        host.mech.minds[mi].target = by
-        return
-    }
-    if kind != "piglin" && kind != "piglin_brute" && kind != "hoglin" && kind != "zoglin" { return }
-    if kind == "hoglin" { hoglin_hurt(slots, mut host, mi, by); return }
-    if !may_attack(slots, host, by) || mv.age[mi] < 0 { return }
-    let other = brain_species(host, by)
-    if kind == "piglin" && other == "piglin" { return }
-    if kind == "zoglin" {
-        wake_mind(mut host, mi)
-        {
-            host.mech.minds[mi].target = by
-            let expires = host.mech.minds[mi].brain.now + 200i64
-            host.mech.minds[mi].brain.known.insert("attack_target", Recollection { entity: by, until: expires })
-        }
-        return
-    }
-    let words = mob_uuid_words(host, by)
-    for slot in slots {
-        if slot.conn.entity_id == by { words = uuid_ints(slot.conn.uuid.view_of()); break }
-    }
-    brain_remember(mut host, mi, "minecraft:angry_at", anvil.NbtTag.IntArray { items: move words }, 600i64)
-    if other == "player" && kind == "piglin" { brain_remember(mut host, mi, "minecraft:admiring_disabled", anvil.NbtTag.Byte { v: 1i8 }, 400i64) }
-    if mi < host.mech.minds.len() && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] {
-        let tick = host.mech.minds[mi].brain.now
-        host.mech.minds[mi].brain.known.insert("angry_at", Recollection { entity: by, until: tick + 601i64 })
-        if other == "player" && kind == "piglin" {
-            host.mech.minds[mi].brain.known.insert("admiring_disabled", Recollection { value: 1i64, until: tick + 401i64 })
-        }
+/// Somebody hurt one that thinks with a brain: `straight`, by their own hand.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.setLastHurtByMob
+priv fn brain_hurt(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, by: i32, straight: bool) {
+    match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
+        "warden" => warden_was_hurt(mut slots, mut host, mi, by, straight),
+        "piglin" | "piglin_brute" => piglin_was_hurt(mut slots, mut host, mi, by),
+        "hoglin" | "zoglin" => hoglin_was_hurt(slots.view_of(), mut host, mi, by),
+        _ => {},
     }
 }
 
@@ -161,33 +83,4 @@ priv fn brain_hurt(slots: [SessionSlot], mut host: WorldHost, mi: u64, by: i32) 
 priv fn can_curl(slots: [SessionSlot], host: WorldHost, mi: u64, m: Mind) -> bool {
     !m.brain.known.contains("is_panicking") && !mob_is_wet(host, mi) && !mob_tags(host, mi).contains("leash")
         && mob_vehicle(host, m.id) == 0 && rider_id(slots, host, m.id) == 0
-}
-
-/// @derived net/minecraft/world/entity/animal/armadillo/Armadillo.isScaredBy
-/// @derived net/minecraft/world/entity/ai/sensing/MobSensor.doTick
-priv fn armadillo_danger(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
-    let key = "danger_detected_recently"
-    if !can_curl(slots, host, mi, m) {
-        if m.brain.known.contains(key) { forget(mut host, mi, mut m.brain, key) }
-        return
-    }
-    let mv = host.mobs.mobs.view_of()
-    let from = brain_feet(host, mi)
-    for i in 0u64..slots.len() + host.mobs.len() {
-        let other = if i < slots.len() { sighted_player(slots, i) } else { sighted_mob(host, i - slots.len()) }
-        let .Some(s) = other else { continue }
-        if s.id == m.id { continue }
-        let player = i < slots.len()
-        let width = if player { 0.6 } else { mob_width(mv.kind[i - slots.len()]) }
-        let height = if player { 1.8 } else { mob_height(mv.kind[i - slots.len()]) }
-        let reach = 7.0 + (width + mob_width(mv.kind[mi])) / 2.0
-        if abs_f64(from[0] - s.x) >= reach || abs_f64(from[2] - s.z) >= reach || s.y + height <= from[1] - 2.0 || s.y >= from[1] + mob_height(mv.kind[mi]) + 2.0 { continue }
-        if (mv.hurt_by[mi] == s.id && mv.lived[mi] - mv.hurt_at[mi] <= 100u32)
-            || (if player { slots[i].conn.sprinting || slots[i].conn.seated_on != 0 } else { mob_is_undead(mv.kind[i - slots.len()]) }) {
-            let end = m.brain.now + 81i64
-            m.brain.known.insert(key, Recollection { value: 1i64, until: end })
-            brain_remember(mut host, mi, "minecraft:danger_detected_recently", anvil.NbtTag.Byte { v: 1i8 }, 80i64)
-            return
-        }
-    }
 }

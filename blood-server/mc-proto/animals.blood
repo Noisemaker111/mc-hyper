@@ -135,16 +135,10 @@ pub fn write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
         7
     } else if sleeping {
         2
-    } else if has_mind && host.mech.minds[mi].brain.stance != STANCE_PLAIN {
-        host.mech.minds[mi].brain.stance
-    } else if has_mind && kname == "warden" && host.mech.minds[mi].brain.pose_change == "roaring" {
-        11
-    } else if has_mind && kname == "warden" && host.mech.minds[mi].brain.pose_change == "sniffing" {
-        12
-    } else if has_mind && kname == "warden" && host.mech.minds[mi].brain.pose_change == "emerging" {
-        13
-    } else if has_mind && kname == "warden" && host.mech.minds[mi].brain.pose_change == "digging" {
-        14
+    } else if kname == "camel" && camel_sits(host, mi) {
+        STANCE_SITTING
+    } else if has_mind && host.mech.minds[mi].stance != 0 {
+        host.mech.minds[mi].stance
     } else if has_mind && host.mech.minds[mi].crouching {
         5
     } else {
@@ -231,20 +225,13 @@ pub fn write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
             out.push_byte(host.mech.minds[mi].spell_id)
         }
         if kname == "sniffer" {
-            let sid: i32 = match host.mech.minds[mi].brain.pose_change {
-                "feeling_happy" => 1,
-                "scenting" => 2,
-                "sniffing" => 3,
-                "searching" => 4,
-                "digging" => 5,
-                "rising" => 6,
-                _ => 0,
-            }
+            let sid: i32 = host.mech.minds[mi].sniffs
             if sid != 0 {
                 out.push_byte(17u8)
                 write_varint(mut out, 27)
                 write_varint(mut out, sid)
             }
+            say_int(mut out, 18u8, host.mech.minds[mi].seed_at, 0)
         }
         if on_wings(kname) { write_wing_data(mut out, host, mi, kname) }
         if kname == "wolf" && host.mech.minds[mi].wolf_begging {
@@ -361,6 +348,19 @@ priv fn show_animal(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, index
     out.push_byte(index)
     write_varint(mut out, kind)
     out.push_byte(value)
+    out.push_byte(0xffu8)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
+/// A changed number about the mob in slot `mi`, for whoever sees it.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+priv fn show_number(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, index: u8, v: i32) {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, host.mobs.mobs.view_of().id[mi])
+    out.push_byte(index)
+    write_varint(mut out, 1)
+    write_varint(mut out, v)
     out.push_byte(0xffu8)
     send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
 }
@@ -482,34 +482,21 @@ fn breed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pi: u64) {
     let eid: i32 = mv.id[mi]
     let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
     let feeders: [i32; 2] = [mv.fed_by[mi], mv.fed_by[pi]]
-    // A frog has no young with it, only spawn to lay.
-    // @derived net/minecraft/world/entity/animal/frog/Frog.spawnChildFromBreeding
-    if mc_tick.mob_kind_name(kind) == "frog" {
-        let rest = host.mobs.mobs.view_of_mut()
-        for i in [mi, pi] {
-            rest.age[i] = PARENT_AGE
-            rest.in_love[i] = 0u16
-            rest.courting[i] = 0u8
-        }
-        count_bred(mut slots, mut host, mi, pi, feeders)
-        show_hearts(mut slots, mi, eid)
-        if host.rules.is_on("doMobLoot") {
-            let points: i32 = mob_roll(mut host, mi, 7) + 1
-            drop_orb(mut host.mech, mut host.mobs.next_entity_id, DIM_OVERWORLD, x, y, z, points)
-        }
-        brain_remember_int(mut host, mi, "is_pregnant", 1i64)
-        return
-    }
-    let .Some(ci) = breed_offspring(mut host, mi, pi) else { return }
+    let name: str = mc_tick.mob_kind_name(kind)
+    // A frog lays its spawn later and a sniffer an egg at once, and neither has young.
+    let lays: bool = name == "frog" || name == "sniffer"
+    let born: Option<u64> = if lays { .None } else { breed_offspring(mut host, mi, pi) }
+    if !lays && born.is_none() { return }
     let mv = host.mobs.mobs.view_of_mut()
-    let child = mv.id[ci]
-    mv.yaw[ci] = 0.0f32
-    mv.x[ci] = x
-    mv.y[ci] = y
-    mv.z[ci] = z
-    mv.last_sent_x[ci] = x
-    mv.last_sent_y[ci] = y
-    mv.last_sent_z[ci] = z
+    if born is .Some(ci) {
+        mv.yaw[ci] = 0.0f32
+        mv.x[ci] = x
+        mv.y[ci] = y
+        mv.z[ci] = z
+        mv.last_sent_x[ci] = x
+        mv.last_sent_y[ci] = y
+        mv.last_sent_z[ci] = z
+    }
     for i in [mi, pi] {
         mv.age[i] = PARENT_AGE
         mv.in_love[i] = 0u16
@@ -525,16 +512,27 @@ fn breed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pi: u64) {
     }
     show_hearts(mut slots, mi, eid)
     if host.rules.is_on("doMobLoot") {
-        let points: i32 = 1 + world_roll(mut host, 7u64)
+        let points: i32 = 1 + mob_roll(mut host, mi, 7)
         drop_orb(mut host.mech, mut host.mobs.next_entity_id, DIM_OVERWORLD, x, y, z, points)
     }
+    host.entities_dirty = true
+    // @derived net/minecraft/world/entity/animal/frog/Frog.spawnChildFromBreeding
+    if name == "frog" { brain_keeps(mut host, mi, "is_pregnant", Recollection { value: 1i64 }) }
+    // @derived net/minecraft/world/entity/animal/sniffer/Sniffer.spawnChildFromBreeding
+    if name == "sniffer" {
+        let dice = mob_dice(host, mi)
+        let pitch: f32 = (next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 0.5f32
+        keep_dice(mut host, mi, dice)
+        brain_sound(mut slots, host, mi, "block.sniffer_egg.plop", 1.0f32, pitch)
+        mob_lets_fall(mut slots, mut host, mi, stack_named("sniffer_egg", 1))
+    }
+    let .Some(ci) = born else { return }
     let bodies = host.mobs.entities.view_of_mut()
     bodies.x[ci] = x
     bodies.y[ci] = y
     bodies.z[ci] = z
     make_young(mut host, ci)
-    if host.mob_spawns_heard { host.born_mobs.push((child, 0)) }
-    host.entities_dirty = true
+    if host.mob_spawns_heard { host.born_mobs.push((host.mobs.mobs.view_of().id[ci], 0)) }
 }
 
 /// One tick of every animal growing up, resting from a birth, or walking to the one it is in love with.

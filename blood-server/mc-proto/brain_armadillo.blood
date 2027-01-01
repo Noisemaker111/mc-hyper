@@ -1,0 +1,93 @@
+/// An armadillo rolls up when scared, peeks out while the danger lasts, and unrolls once it is over.
+namespace mc_proto
+
+/// @derived net/minecraft/world/entity/animal/armadillo/Armadillo.switchToState
+priv fn armadillo_turns(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, state: str) {
+    let mv = host.mobs.mobs.view_of()
+    let (id, kind): (i32, u8) = (mv.id[mi], mv.kind[mi])
+    set_mob_tag(mut host, mi, "state", anvil.NbtTag.String { v: state.clone() })
+    host.mech.looks.insert(id, look_from_tags(kind, mob_tags(host, mi), mut host.books))
+    show_animal(mut slots, host, mi, 17u8, 28, place_of("idle rolling scared unrolling", state).to_u8())
+}
+
+/// @derived net/minecraft/world/entity/animal/armadillo/Armadillo.rollUp
+priv fn armadillo_rolls_up(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
+    if curled(host, mi) { return }
+    // @derived net/minecraft/world/entity/Mob.stopInPlace
+    walk_stop(mut m.walk)
+    m.walk.forward = 0.0f32
+    m.walk.op = MOVE_WAITS
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.in_love[mi] = 0u16
+    mob_says(mut slots, mut host, mi, "entity.armadillo.roll")
+    m.brain.pose_ticks = 0
+    armadillo_turns(mut slots, mut host, mi, "rolling")
+}
+
+/// @derived net/minecraft/world/entity/animal/armadillo/Armadillo.rollOut
+/// @derived net/minecraft/world/entity/animal/armadillo/ArmadilloAi.ARMADILLO_ROLLING_OUT
+priv fn armadillo_unrolls(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) -> bool {
+    if !curled(host, mi) { return false }
+    mob_says(mut slots, mut host, mi, "entity.armadillo.unroll_finish")
+    m.brain.pose_ticks = 0
+    armadillo_turns(mut slots, mut host, mi, "idle")
+    true
+}
+
+/// How long until it peeks out again.
+///
+/// @derived net/minecraft/world/entity/animal/armadillo/ArmadilloAi$ArmadilloBallUp.pickNextPeekTimer
+priv fn armadillo_next_peek(mut host: WorldHost, mi: u64) -> i32 {
+    let dice = mob_dice(host, mi)
+    let time: i32 = 50 + roll_within(mut dice, 100, 400)
+    keep_dice(mut host, mi, dice)
+    time
+}
+
+/// @derived net/minecraft/world/entity/animal/armadillo/ArmadilloAi$ArmadilloBallUp.tick
+priv fn armadillo_keeps_balled(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    if n.delay > 0 { n.delay -= 1 }
+    let state: str = pd_str(mob_tags(host, mi), "state")
+    let grounded: bool = host.mobs.mobs.view_of().on_ground[mi] != 0u8
+    if state == "rolling" && m.brain.pose_ticks > 10 {
+        m.brain.pose_ticks = 0
+        armadillo_turns(mut slots, mut host, mi, "scared")
+        if grounded { brain_sound(mut slots, host, mi, "entity.armadillo.land", 1.0f32, 1.0f32) }
+        return
+    }
+    let left: i64 = left_in_mind(m.brain, "danger_detected_recently")
+    let near: bool = left > 75i64
+    if near != n.flag { n.delay = armadillo_next_peek(mut host, mi) }
+    n.flag = near
+    if state == "scared" {
+        if n.delay == 0 && grounded && near {
+            mob_event(mut slots, host, mi, 64u8)
+            n.delay = armadillo_next_peek(mut host, mi)
+        }
+        if left < 30i64 {
+            brain_sound(mut slots, host, mi, "entity.armadillo.unroll_start", 1.0f32, 1.0f32)
+            m.brain.pose_ticks = 0
+            armadillo_turns(mut slots, mut host, mi, "unrolling")
+        }
+    } else if state == "unrolling" && left > 30i64 {
+        m.brain.pose_ticks = 0
+        armadillo_turns(mut slots, mut host, mi, "scared")
+    }
+}
+
+/// A sound the mob itself makes, as loud and as high as it is told, unless it is silent.
+///
+/// @derived net/minecraft/world/entity/Entity.playSound
+priv fn brain_sound(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, name: str, loud: f32, high: f32) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(mv.kind[mi]), mv.x[mi], mv.y[mi], mv.z[mi], loud, high, 0)
+}
+
+/// A sound that stays with the mob as it moves, silent or not.
+///
+/// @derived net/minecraft/server/level/ServerLevel.playSound
+priv fn brain_sound_on(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, name: str, source: i32, loud: f32, high: f32) {
+    let mv = host.mobs.mobs.view_of()
+    play_named_on(mut slots, DIM_OVERWORLD, mv.id[mi], name, source, mv.x[mi], mv.y[mi], mv.z[mi], loud, high, 0)
+}

@@ -1,0 +1,569 @@
+/// The warden: whom it suspects and how much, how it sniffs, roars, digs, and what it does without touching.
+namespace mc_proto
+
+/// A suspect, and how angry the warden is with them.
+///
+/// @derived net/minecraft/world/entity/monster/warden/AngerManagement
+@derive(Copy)
+struct Suspect {
+    who: [i32; 4] = [0; 4]
+    anger: i32 = 0
+}
+
+/// How angry it is before it goes for somebody, and before it is heard to be stirred.
+///
+/// @derived net/minecraft/world/entity/monster/warden/AngerLevel
+priv const WARDEN_ANGRY: i32 = 80
+priv const WARDEN_STIRRED: i32 = 40
+
+/// What each look at the mob's hearing, smell and temper is put off by.
+///
+/// @derived net/minecraft/world/entity/monster/warden/WardenAi.DIGGING_COOLDOWN
+priv const WARDEN_DIGS_AFTER: i64 = 1200i64
+
+/// Everybody it suspects, in the order it thinks of them.
+///
+/// @derived net/minecraft/world/entity/monster/warden/AngerManagement.codec
+priv fn suspects_of(host: WorldHost, mi: u64) -> Vec<Suspect> {
+    let out: Vec<Suspect> = []
+    if tag_compound(mob_tags(host, mi), "anger").get_view("suspects") is .Some(.List { list }) {
+        for item in list.items.view_of() {
+            let .Compound { compound } = item else { continue }
+            let .Some(.IntArray { items }) = compound.get_view("uuid") else { continue }
+            if items.len() == 4u64 { out.push(Suspect { who: [items[0u64], items[1u64], items[2u64], items[3u64]], anger: (pd_int(compound, "anger") ?? 0i64).to_i32() }) }
+        }
+    }
+    out
+}
+
+/// Those it is angry with come first, players before others, then whoever angers it most.
+///
+/// @derived net/minecraft/world/entity/monster/warden/AngerManagement$Sorter.compare
+priv fn suspected_before(slots: [SessionSlot], a: Suspect, b: Suspect) -> bool {
+    let (angry_a, angry_b): (bool, bool) = (a.anger >= WARDEN_ANGRY, b.anger >= WARDEN_ANGRY)
+    if angry_a != angry_b { return angry_a }
+    let (player_a, player_b): (bool, bool) = (player_with(slots, a.who).is_some(), player_with(slots, b.who).is_some())
+    if player_a != player_b { return player_a }
+    a.anger > b.anger
+}
+
+/// @derived net/minecraft/server/level/ServerLevel.getEntity
+priv fn player_with(slots: [SessionSlot], who: [i32; 4]) -> Option<u64> {
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
+        let words = uuid_ints(slots[si].conn.uuid.view_of())
+        if words.len() == 4u64 && [words[0u64], words[1u64], words[2u64], words[3u64]] == who { return .Some(si) }
+    }
+    .None
+}
+
+/// Who is meant by `who`, by entity id: nobody here by nought.
+///
+/// @derived net/minecraft/server/level/ServerLevel.getEntity
+priv fn one_with(slots: [SessionSlot], host: WorldHost, who: [i32; 4]) -> i32 {
+    if player_with(slots, who) is .Some(si) { return slots[si].conn.entity_id }
+    mob_by_uuid(host, who)
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/AngerManagement.sortAndUpdateHighestAnger
+/// @derived net/minecraft/world/entity/monster/warden/AngerManagement.createUuidAngerPairs
+priv fn keep_suspects(slots: [SessionSlot], mut host: WorldHost, mi: u64, all: [Suspect]) {
+    let sorted: Vec<Suspect> = []
+    for s in all {
+        sorted.push(s)
+        let at: u64 = sorted.len() - 1u64
+        while at > 0u64 && suspected_before(slots, s, sorted[at - 1u64]) {
+            sorted[at] = sorted[at - 1u64]
+            at -= 1u64
+        }
+        sorted[at] = s
+    }
+    let items: Vec<anvil.NbtTag> = []
+    for s in sorted.view_of() {
+        let one = anvil.NbtCompound.new()
+        one.push("uuid", anvil.NbtTag.IntArray { items: [s.who[0u64], s.who[1u64], s.who[2u64], s.who[3u64]] })
+        one.push("anger", anvil.NbtTag.Int { v: s.anger })
+        items.push(anvil.NbtTag.Compound { compound: move one })
+    }
+    let anger = anvil.NbtCompound.new()
+    anger.push("suspects", anvil.NbtTag.List { list: anvil.NbtList.new(if items.is_empty() { anvil.TAG_END } else { anvil.TAG_COMPOUND }, move items) })
+    set_mob_tag(mut host, mi, "anger", anvil.NbtTag.Compound { compound: move anger })
+}
+
+/// How angry it is with whom it attacks, or else with whoever angers it most.
+///
+/// @derived net/minecraft/world/entity/monster/warden/Warden.getActiveAnger
+/// @derived net/minecraft/world/entity/monster/warden/AngerManagement.getActiveAnger
+priv fn warden_anger(slots: [SessionSlot], host: WorldHost, mi: u64, b: MobBrain) -> i32 {
+    let whom: i32 = recall(b, "attack_target").entity
+    let who: [i32; 4] = if whom != 0 { who_it_is(slots, host, whom) } else { [0; 4] }
+    let most: i32 = 0
+    for s in suspects_of(host, mi).view_of() {
+        if whom != 0 && s.who == who { return s.anger }
+        if whom == 0 { most = std.num.max(most, s.anger) }
+    }
+    most
+}
+
+/// Whom it is angry with, nobody by nought.
+///
+/// @derived net/minecraft/world/entity/monster/warden/Warden.getEntityAngryAt
+priv fn warden_angry_at(slots: [SessionSlot], host: WorldHost, mi: u64, b: MobBrain) -> i32 {
+    if warden_anger(slots, host, mi, b) < WARDEN_ANGRY { return 0 }
+    warden_suspects_most(slots, host, mi)
+}
+
+/// The first of those it thinks of whom it could go for.
+///
+/// @derived net/minecraft/world/entity/monster/warden/AngerManagement.getActiveEntity
+priv fn warden_suspects_most(slots: [SessionSlot], host: WorldHost, mi: u64) -> i32 {
+    for s in suspects_of(host, mi).view_of() {
+        let id: i32 = one_with(slots, host, s.who)
+        if id != 0 && warden_may_hunt(slots, host, mi, id) { return id }
+    }
+    0
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/Warden.clearAnger
+priv fn warden_forgives(slots: [SessionSlot], mut host: WorldHost, mi: u64, whom: i32) {
+    let who = who_it_is(slots, host, whom)
+    let left: Vec<Suspect> = []
+    for s in suspects_of(host, mi).view_of() { if s.who != who { left.push(s) } }
+    keep_suspects(slots, mut host, mi, left.view_of())
+}
+
+/// Somebody angers it by so much more, and it may be heard to listen.
+///
+/// @derived net/minecraft/world/entity/monster/warden/Warden.increaseAngerAt
+/// @derived net/minecraft/world/entity/monster/warden/AngerManagement.increaseAnger
+priv fn warden_resents(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, whom: i32, more: i32, heard: bool) {
+    if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_TOLD != 0u8 || whom == 0 || !warden_may_hunt(slots.view_of(), host, mi, whom) { return }
+    warden_digs_later(mut m.brain)
+    let after_player: bool = slot_at(slots.view_of(), recall(m.brain, "attack_target").entity).is_some()
+    let who = who_it_is(slots.view_of(), host, whom)
+    let all: Vec<Suspect> = []
+    let now: i32 = std.num.min(150, more)
+    let known: bool = false
+    for s in suspects_of(host, mi).view_of() {
+        let one: Suspect = s
+        if s.who == who {
+            one.anger = std.num.min(150, s.anger + more)
+            now = one.anger
+            known = true
+        }
+        all.push(one)
+    }
+    if !known { all.push(Suspect { who, anger: now }) }
+    keep_suspects(slots.view_of(), mut host, mi, all.view_of())
+    if slot_at(slots.view_of(), whom).is_some() && !after_player && now >= WARDEN_ANGRY { forgets(mut m.brain, "attack_target") }
+    if heard && m.stance != STANCE_ROARING {
+        let sound: str = if warden_anger(slots.view_of(), host, mi, m.brain) >= WARDEN_STIRRED { "entity.warden.listening_angry" } else { "entity.warden.listening" }
+        brain_sound(mut slots, host, mi, sound, 10.0f32, blow_pitch(mut host, mi))
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/WardenAi.setDigCooldown
+priv fn warden_digs_later(mut b: MobBrain) { if b.known.contains("dig_cooldown") { keep_in_mind(mut b, "dig_cooldown", Recollection { value: 1i64 }, WARDEN_DIGS_AFTER) } }
+
+/// It goes to see what stirred there.
+///
+/// @derived net/minecraft/world/entity/monster/warden/WardenAi.setDisturbanceLocation
+priv fn warden_disturbed(slots: [SessionSlot], host: WorldHost, mi: u64, mut b: MobBrain, at: mc_world.BlockPos) {
+    if host.border.distance(at.x.to_f64() + 0.5, at.z.to_f64() + 0.5) < 0.0 || warden_angry_at(slots, host, mi, b) != 0 || b.known.contains("attack_target") { return }
+    warden_digs_later(mut b)
+    keep_in_mind(mut b, "sniff_cooldown", Recollection { value: 1i64 }, 100i64)
+    keep_in_mind(mut b, "look_target", place_kept(at), 100i64)
+    keep_in_mind(mut b, "disturbance_location", place_kept(at), 100i64)
+    forgets(mut b, "walk_target")
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/Warden.setAttackTarget
+priv fn warden_turns_on(mut b: MobBrain, whom: i32) {
+    forgets(mut b, "roar_target")
+    keep_in_mind(mut b, "attack_target", Recollection { entity: whom })
+    forgets(mut b, "cant_reach_walk_target_since")
+    keep_in_mind(mut b, "sonic_boom_cooldown", Recollection { value: 1i64 }, 200i64)
+}
+
+/// Somebody hurt it.
+///
+/// @derived net/minecraft/world/entity/monster/warden/Warden.hurt
+priv fn warden_was_hurt(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, by: i32, straight: bool) {
+    if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_TOLD != 0u8 { return }
+    wake_mind(mut host, mi)
+    let m = Mind {}
+    take_mind(mut host, mi, mut m)
+    if m.stance != STANCE_DIGGING && m.stance != STANCE_EMERGING {
+        warden_resents(mut slots, mut host, mi, mut m, by, WARDEN_ANGRY + 20, false)
+        if !m.brain.known.contains("attack_target") && sighted_again(slots.view_of(), host, by).is_some() && (straight || near_in(slots.view_of(), host, mi, by, 5.0, 5.0)) { warden_turns_on(mut m.brain, by) }
+    }
+    lend_mind(mut host, mi, mut m)
+    write_mind(mut host, mi)
+}
+
+/// Somebody bumped into it.
+///
+/// @derived net/minecraft/world/entity/monster/warden/Warden.doPush
+pub fn warden_is_touched(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, by: i32) {
+    if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_TOLD != 0u8 { return }
+    wake_mind(mut host, mi)
+    let m = Mind {}
+    take_mind(mut host, mi, mut m)
+    if !m.brain.known.contains("touch_cooldown") {
+        keep_in_mind(mut m.brain, "touch_cooldown", Recollection { value: 1i64 }, 20i64)
+        warden_resents(mut slots, mut host, mi, mut m, by, 35, true)
+        if somebody_at(slots.view_of(), host, by) is .Some(at) { warden_disturbed(slots.view_of(), host, mi, mut m.brain, falling_place(at[0u64], at[1u64], at[2u64])) }
+    }
+    lend_mind(mut host, mi, mut m)
+    write_mind(mut host, mi)
+}
+
+/// Whether somebody is nearer than so far along the ground, and than so far up or down.
+///
+/// @derived net/minecraft/world/entity/Entity.closerThan
+priv fn near_in(slots: [SessionSlot], host: WorldHost, mi: u64, id: i32, flat: f64, high: f64) -> bool {
+    let .Some(at) = somebody_at(slots, host, id) else { return false }
+    let me = brain_feet(host, mi)
+    let (dx, dz): (f64, f64) = (at[0u64] - me[0u64], at[2u64] - me[2u64])
+    dx * dx + dz * dz < flat * flat && abs_f64(at[1u64] - me[1u64]) < high
+}
+
+/// What it does at once, of what only wardens do.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/warden/SetWardenLookTarget.create
+/// @derived net/minecraft/world/entity/ai/behavior/warden/SetRoarTarget.create
+/// @derived net/minecraft/world/entity/ai/behavior/warden/TryToSniff.create
+/// @derived net/minecraft/world/entity/ai/behavior/GoToTargetLocation.create
+/// @derived net/minecraft/world/entity/monster/warden/WardenAi.DIG_COOLDOWN_SETTER
+priv fn warden_triggers(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) -> Option<bool> {
+    match n.action {
+        "SetWardenLookTarget" => {
+            let what = if m.brain.known.contains("roar_target") { recall(m.brain, "roar_target") } else if m.brain.known.contains("disturbance_location") { recall(m.brain, "disturbance_location") } else { return .Some(false) }
+            keep_in_mind(mut m.brain, "look_target", place_kept(block_of_kept(slots.view_of(), host, what)))
+        },
+        "SetRoarTarget" => {
+            let whom: i32 = warden_angry_at(slots.view_of(), host, mi, m.brain)
+            if whom == 0 { return .Some(false) }
+            keep_in_mind(mut m.brain, "roar_target", Recollection { entity: whom })
+            forgets(mut m.brain, "cant_reach_walk_target_since")
+        },
+        "TryToSniff" => {
+            keep_in_mind(mut m.brain, "is_sniffing", Recollection { value: 1i64 })
+            keep_in_mind(mut m.brain, "sniff_cooldown", Recollection { value: 1i64 }, roll_within(mut host.dice, 100, 200).to_i64())
+            forgets(mut m.brain, "walk_target")
+            mob_stance(mut slots, mut host, mi, mut m, STANCE_SNIFFING)
+        },
+        "GoToTargetLocation" => {
+            let to = block_of_kept(slots.view_of(), host, recall(m.brain, "disturbance_location"))
+            let from = feet_of(host, mi)
+            let (near, pace): (i32, f64) = (behavior_arg(n, 0u64).to_i32(), behavior_arg(n, 1u64))
+            if far_squared(to, from) >= (near * near).to_i64() {
+                let (dx, dz): (i32, i32) = (java_next_int(mut host.dice, 3) - 1, java_next_int(mut host.dice, 3) - 1)
+                let by = place_kept(mc_world.BlockPos { x: to.x + dx, y: to.y, z: to.z + dz })
+                keep_in_mind(mut m.brain, "look_target", by)
+                remember_walk(mut m.brain, by, pace, near)
+            }
+        },
+        "WardenAi" => warden_digs_later(mut m.brain),
+        _ => return .None,
+    }
+    .Some(true)
+}
+
+/// Whether it may begin what only it does; nothing for what others do too.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/warden/Digging.checkExtraStartConditions
+/// @derived net/minecraft/world/entity/ai/behavior/warden/SonicBoom.checkExtraStartConditions
+/// @derived net/minecraft/world/entity/ai/behavior/warden/ForceUnmount.checkExtraStartConditions
+priv fn warden_may_start(slots: [SessionSlot], host: WorldHost, mi: u64, m: Mind, n: Behavior) -> bool {
+    match n.action {
+        "Digging" => {
+            let mv = host.mobs.mobs.view_of()
+            mv.on_ground[mi] != 0u8 || mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || in_lava(host, mi)
+        },
+        "SonicBoom" => near_in(slots, host, mi, recall(m.brain, "attack_target").entity, 15.0, 20.0),
+        "ForceUnmount" => mob_vehicle(host, m.id) != 0,
+        // Roar, Sniffing and Emerging ask for no more than what is in mind.
+        _ => true,
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/warden/Roar.start
+/// @derived net/minecraft/world/entity/ai/behavior/warden/SonicBoom.start
+/// @derived net/minecraft/world/entity/ai/behavior/warden/Digging.start
+/// @derived net/minecraft/world/entity/ai/behavior/warden/Emerging.start
+/// @derived net/minecraft/world/entity/ai/behavior/warden/Sniffing.start
+/// @derived net/minecraft/world/entity/ai/behavior/warden/ForceUnmount.start
+priv fn warden_starts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
+    match n.action {
+        "Roar" => {
+            keep_in_mind(mut m.brain, "roar_sound_delay", Recollection { value: 1i64 }, 25i64)
+            forgets(mut m.brain, "walk_target")
+            let whom: i32 = recall(m.brain, "roar_target").entity
+            keep_in_mind(mut m.brain, "look_target", one_kept(slots.view_of(), host, whom, true))
+            mob_stance(mut slots, mut host, mi, mut m, STANCE_ROARING)
+            warden_resents(mut slots, mut host, mi, mut m, whom, 20, false)
+        },
+        "SonicBoom" => {
+            keep_in_mind(mut m.brain, "attack_cooling_down", Recollection { value: 1i64 }, 60i64)
+            keep_in_mind(mut m.brain, "sonic_boom_sound_delay", Recollection { value: 1i64 }, 34i64)
+            mob_event(mut slots, host, mi, 62u8)
+            brain_sound(mut slots, host, mi, "entity.warden.sonic_charge", 3.0f32, 1.0f32)
+        },
+        "Digging" => if host.mobs.mobs.view_of().on_ground[mi] != 0u8 {
+            mob_stance(mut slots, mut host, mi, mut m, STANCE_DIGGING)
+            brain_sound(mut slots, host, mi, "entity.warden.dig", 5.0f32, 1.0f32)
+        } else {
+            brain_sound(mut slots, host, mi, "entity.warden.agitated", 5.0f32, 1.0f32)
+            m.leaves = true
+        },
+        "Emerging" => {
+            mob_stance(mut slots, mut host, mi, mut m, STANCE_EMERGING)
+            brain_sound(mut slots, host, mi, "entity.warden.emerge", 5.0f32, 1.0f32)
+        },
+        "Sniffing" => brain_sound(mut slots, host, mi, "entity.warden.sniff", 5.0f32, 1.0f32),
+        "ForceUnmount" => mob_gets_off(mut slots, mut host, m.id),
+        _ => {},
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/warden/Roar.tick
+/// @derived net/minecraft/world/entity/ai/behavior/warden/SonicBoom.tick
+priv fn warden_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) {
+    if n.action == "Roar" {
+        if m.brain.known.contains("roar_sound_delay") || m.brain.known.contains("roar_sound_cooldown") { return }
+        keep_in_mind(mut m.brain, "roar_sound_cooldown", Recollection { value: 1i64 }, 59i64)
+        brain_sound(mut slots, host, mi, "entity.warden.roar", 3.0f32, 1.0f32)
+    } else if n.action == "SonicBoom" {
+        let whom: i32 = recall(m.brain, "attack_target").entity
+        if somebody_at(slots.view_of(), host, whom) is .Some(at) { look_at(mut m, at[0u64], at[1u64], at[2u64], m.turn_rate, m.max_pitch) }
+        if m.brain.known.contains("sonic_boom_sound_delay") || m.brain.known.contains("sonic_boom_sound_cooldown") { return }
+        keep_in_mind(mut m.brain, "sonic_boom_sound_cooldown", Recollection { value: 1i64 }, 26i64)
+        if whom != 0 && warden_may_hunt(slots.view_of(), host, mi, whom) && near_in(slots.view_of(), host, mi, whom, 15.0, 20.0) { warden_booms(mut slots, mut host, mi, mut m, whom) }
+    }
+}
+
+/// The boom goes straight through whatever is between.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/warden/SonicBoom.tick
+priv fn warden_booms(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, whom: i32) {
+    let .Some(at) = somebody_at(slots.view_of(), host, whom) else { return }
+    let me = brain_feet(host, mi)
+    // @derived net/minecraft/world/entity/EntityType.WARDEN
+    let chest: [f64; 3] = [me[0u64], me[1u64] + 1.600000023841858, me[2u64]]
+    let (dx, dy, dz): (f64, f64, f64) = (at[0u64] - chest[0u64], at[1u64] + at[3u64] - chest[1u64], at[2u64] - chest[2u64])
+    let long: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let (ux, uy, uz): (f64, f64, f64) = if long < 1.0e-4 { (0.0, 0.0, 0.0) } else { (dx / long, dy / long, dz / long) }
+    let boom: i32 = place_of(PARTICLES_1211, "minecraft:sonic_boom")
+    for i in 1i32..floor_f64_i32(long) + 7 {
+        let by: f64 = i.to_f64()
+        send_particles(mut slots, DIM_OVERWORLD, boom, chest[0u64] + ux * by, chest[1u64] + uy * by, chest[2u64] + uz * by, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1)
+    }
+    brain_sound(mut slots, host, mi, "entity.warden.sonic_boom", 3.0f32, 1.0f32)
+    lend_mind(mut host, mi, mut m)
+    if brain_hits(mut slots, mut host, mi, whom, 10.0f32, DAMAGE_TYPE_SONIC_BOOM, "was obliterated by a sonically-charged shriek") {
+        let steady: f64 = if host.mobs.find_index_by_id(whom) is .Some(ti) { mob_attribute(mut host, ti, ATTR_KNOCKBACK_RESISTANCE) } else if slot_at(slots.view_of(), whom) is .Some(si) { player_value(slots[si].conn, ATTR_KNOCKBACK_RESISTANCE, 0.0) } else { 0.0 }
+        let (high, flat): (f64, f64) = (0.5 * (1.0 - steady), 2.5 * (1.0 - steady))
+        if host.mobs.find_index_by_id(whom) is .Some(ti) { push_mob(mut slots, mut host, ti, ux * flat, uy * high, uz * flat) }
+        else if slot_at(slots.view_of(), whom) is .Some(si) { shove_player(mut slots[si].conn, ux * flat, uy * high, uz * flat) }
+    }
+    take_mind(mut host, mi, mut m)
+}
+
+/// A blow of its own making, and not with what it strikes with. Whether it hurt.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+priv fn brain_hits(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, whom: i32, damage: f32, source: i32, words: str) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let (id, x, z): (i32, f64, f64) = (mv.id[mi], mv.x[mi], mv.z[mi])
+    if host.mobs.find_index_by_id(whom) is .Some(ti) {
+        let (kx, kz): (f64, f64) = knock_from(mut host.chance, x - mv.x[ti], z - mv.z[ti])
+        return strike_mob(mut slots, mut host, ti, MobHit { target_eid: whom, dmg: damage, kb_x: kx, kb_y: HIT_LIFT, kb_z: kz, source, cause_eid: id, direct_eid: id }, .None, true) is .Some(_)
+    }
+    let .Some(si) = slot_at(slots.view_of(), whom) else { return false }
+    if shield_stops(mut slots, si, x, z, damage, true, source, id, host.books) { return false }
+    let had: f32 = slots[si].conn.health + slots[si].conn.absorption
+    let _ = apply_damage_to_player(mut slots, si, damage, source, id, words)
+    if slots[si].conn.health + slots[si].conn.absorption >= had && !slots[si].conn.is_dead { return false }
+    shove(mut slots[si].conn, 0.4000000059604645, slots[si].conn.x - x, slots[si].conn.z - z)
+    true
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/warden/Roar.stop
+/// @derived net/minecraft/world/entity/ai/behavior/warden/SonicBoom.stop
+/// @derived net/minecraft/world/entity/ai/behavior/warden/Digging.stop
+/// @derived net/minecraft/world/entity/ai/behavior/warden/Emerging.stop
+/// @derived net/minecraft/world/entity/ai/behavior/warden/Sniffing.stop
+priv fn warden_stops(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) {
+    match n.action {
+        "Roar" => {
+            if m.stance == STANCE_ROARING { mob_stance(mut slots, mut host, mi, mut m, STANCE_STANDING) }
+            if m.brain.known.contains("roar_target") { warden_turns_on(mut m.brain, recall(m.brain, "roar_target").entity) }
+            forgets(mut m.brain, "roar_target")
+        },
+        "SonicBoom" => keep_in_mind(mut m.brain, "sonic_boom_cooldown", Recollection { value: 1i64 }, 40i64),
+        "Digging" => m.leaves = true,
+        "Emerging" => if m.stance == STANCE_EMERGING { mob_stance(mut slots, mut host, mi, mut m, STANCE_STANDING) },
+        "Sniffing" => {
+            if m.stance == STANCE_SNIFFING { mob_stance(mut slots, mut host, mi, mut m, STANCE_STANDING) }
+            forgets(mut m.brain, "is_sniffing")
+            let whom: i32 = recall(m.brain, "nearest_attackable").entity
+            if whom == 0 || !warden_may_hunt(slots.view_of(), host, mi, whom) { return }
+            if near_in(slots.view_of(), host, mi, whom, 6.0, 20.0) { warden_resents(mut slots, mut host, mi, mut m, whom, 35, true) }
+            if !m.brain.known.contains("disturbance_location") && somebody_at(slots.view_of(), host, whom) is .Some(at) { warden_disturbed(slots.view_of(), host, mi, mut m.brain, falling_place(at[0u64], at[1u64], at[2u64])) }
+        },
+        _ => {},
+    }
+}
+
+/// What a warden does each tick once its brain has had its turn: it darkens the sight of who is near, and calms.
+///
+/// @derived net/minecraft/world/entity/monster/warden/Warden.customServerAiStep
+/// @derived net/minecraft/world/entity/monster/warden/AngerManagement.tick
+priv fn warden_settles(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
+    let lived: i32 = host.mobs.mobs.view_of().lived[mi].to_i32()
+    if (lived + m.id) % 120 == 0 { warden_darkens(mut slots, host, mi) }
+    if lived % 20 == 0 {
+        let left: Vec<Suspect> = []
+        for s in suspects_of(host, mi).view_of() {
+            let id: i32 = one_with(slots.view_of(), host, s.who)
+            // One who is not here is still thought of.
+            if s.anger > 1 && (id == 0 || warden_may_hunt(slots.view_of(), host, mi, id)) { left.push(Suspect { who: s.who, anger: s.anger - 1 }) }
+        }
+        keep_suspects(slots.view_of(), mut host, mi, left.view_of())
+        let shown: i32 = warden_anger(slots.view_of(), host, mi, m.brain)
+        if shown != m.shown_anger {
+            m.shown_anger = shown
+            show_number(mut slots, host, mi, 16u8, shown)
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/Warden.applyDarknessAround
+/// @derived net/minecraft/world/effect/MobEffectUtil.addEffectToPlayersAround
+priv fn warden_darkens(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
+    let me = brain_feet(host, mi)
+    for si in 0u64..slots.len() {
+        let c = slots[si].conn
+        if !slots[si].active || c.phase != ConnPhase.Play || c.game_mode != 0 && c.game_mode != 2 || c.dimension != DIM_OVERWORLD { continue }
+        if are_allied(slots.view_of(), host, mi, c.entity_id) || far_apart(me, [c.x, c.y, c.z]) >= 400.0 { continue }
+        let dark: bool = for e in c.effects.view_of() { if e.id == EFFECT_DARKNESS && (e.ticks < 0 || e.ticks > 199) { break true } } else { false }
+        if !dark { apply_effect(mut slots, si, ActiveEffect { id: EFFECT_DARKNESS, amplifier: 0, ticks: 260, ambient: false, visible: false, icon: false }) }
+    }
+}
+
+
+/// What it mutters, by how angry it is; nothing while it roars, digs or comes up.
+///
+/// @derived net/minecraft/world/entity/monster/warden/Warden.getAmbientSound
+/// @derived net/minecraft/world/entity/monster/warden/AngerLevel.byAnger
+priv fn warden_mutters(host: WorldHost, mi: u64) -> str {
+    let b = brain_in(host, mi)
+    let stance: i32 = if mi < host.mech.minds.len() && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] { host.mech.minds[mi].stance } else { STANCE_STANDING }
+    if stance == STANCE_ROARING || stance == STANCE_DIGGING || stance == STANCE_EMERGING { return "" }
+    let most: i32 = warden_anger([], host, mi, b)
+    if most >= WARDEN_ANGRY { "entity.warden.angry" } else if most >= WARDEN_STIRRED { "entity.warden.agitated" } else { "entity.warden.ambient" }
+}
+
+// ---- what it hears ----
+
+/// Something stirred: every warden near enough, with nothing between that swallows it, takes the nearest such thing of this tick to heart.
+///
+/// @derived net/minecraft/world/level/gameevent/GameEventDispatcher.post
+/// @derived net/minecraft/world/level/gameevent/vibrations/VibrationSystem$Listener.handleGameEvent
+/// @derived net/minecraft/world/level/gameevent/vibrations/VibrationSelector.addCandidate
+/// @derived net/minecraft/world/entity/monster/warden/Warden$VibrationUser.canReceiveVibration
+fn wardens_hear(slots: [SessionSlot], mut host: WorldHost, event: str, at: [f64; 3], by: i32) {
+    if by != 0 && brain_species(host, by) == "warden" { return }
+    let warden: u8 = mc_tick.parse_mob_kind("warden") ?? 0u8
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.kind[mi] != warden || mv.no_ai[mi] & mc_tick.STILL_TOLD != 0u8 { continue }
+        let ear: [f64; 3] = [mv.x[mi], mv.y[mi] + mob_eyes(host, mi), mv.z[mi]]
+        let (here, there) = (falling_place(ear[0u64], ear[1u64], ear[2u64]), falling_place(at[0u64], at[1u64], at[2u64]))
+        if far_squared(here, there) > 256i64 || host.border.distance(there.x.to_f64() + 0.5, there.z.to_f64() + 0.5) < 0.0 { continue }
+        let m = Mind {}
+        wake_mind(mut host, mi)
+        take_mind(mut host, mi, mut m)
+        let hears: bool = !m.brain.known.contains("vibration_cooldown") && m.stance != STANCE_DIGGING && m.stance != STANCE_EMERGING && (by == 0 || warden_may_hunt(slots, host, mi, by))
+        lend_mind(mut host, mi, mut m)
+        if !hears { continue }
+        let listener = tag_compound(mob_tags(host, mi), "listener")
+        let far: f32 = std.f64.sqrt(far_apart(ear, at)).to_f32()
+        let selector = tag_compound(listener, "selector")
+        if listener.contains("event") || selector.contains("event") && (pd_int(selector, "tick") != .Some(host.world_age) || (pd_float(tag_compound(selector, "event"), "distance") ?? 0.0) <= far.to_f64()) || muffled(host, at, here) { continue }
+        let one = anvil.NbtCompound.new()
+        one.push("distance", anvil.NbtTag.Float { v: far })
+        one.push("game_event", nbt_word("minecraft:${event}"))
+        one.push("pos", double_list(at))
+        let who = who_it_is(slots, host, by)
+        if by != 0 { one.push("source", anvil.NbtTag.IntArray { items: [who[0u64], who[1u64], who[2u64], who[3u64]] }) }
+        let chosen = anvil.NbtCompound.new()
+        chosen.push("event", anvil.NbtTag.Compound { compound: move one })
+        chosen.push("tick", anvil.NbtTag.Long { v: host.world_age })
+        listener.set("selector", anvil.NbtTag.Compound { compound: move chosen })
+        set_mob_tag(mut host, mi, "listener", anvil.NbtTag.Compound { compound: move listener })
+    }
+}
+
+/// What a warden heard takes a tick for each block to get to it.
+///
+/// @derived net/minecraft/world/entity/monster/warden/Warden.tick
+/// @derived net/minecraft/world/level/gameevent/vibrations/VibrationSystem$Ticker.tick
+/// @derived net/minecraft/world/level/gameevent/vibrations/VibrationSystem$Ticker.trySelectAndScheduleVibration
+/// @derived net/minecraft/world/level/gameevent/vibrations/VibrationSystem$Ticker.receiveVibration
+pub fn wardens_listen(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64, stop: u64) {
+    let warden: u8 = mc_tick.parse_mob_kind("warden") ?? 0u8
+    for mi in first..stop {
+        let mv = host.mobs.mobs.view_of()
+        if mv.kind[mi] != warden || mv.alive[mi] == mc_tick.MOB_GONE { continue }
+        let listener = tag_compound(mob_tags(host, mi), "listener")
+        let event = tag_compound(listener, "event")
+        let delay: i32 = mc_world.compound_int_or(listener, "event_delay", 0)
+        if event.entries.is_empty() {
+            let selector = tag_compound(listener, "selector")
+            if !selector.contains("event") || (pd_int(selector, "tick") ?? -1i64) >= host.world_age { continue }
+            event = tag_compound(selector, "event")
+            delay = (pd_float(event, "distance") ?? 0.0).to_i32()
+            let none = anvil.NbtCompound.new()
+            none.push("tick", anvil.NbtTag.Long { v: -1i64 })
+            listener.set("selector", anvil.NbtTag.Compound { compound: move none })
+        }
+        delay = std.num.max(0, delay - 1)
+        listener.set("event_delay", anvil.NbtTag.Int { v: delay })
+        if delay > 0 { listener.set("event", anvil.NbtTag.Compound { compound: event.clone() }) }
+        else if listener.find_index("event") is .Some(index) { let _ = try listener.entries.remove(index) }
+        set_mob_tag(mut host, mi, "listener", anvil.NbtTag.Compound { compound: move listener })
+        if delay > 0 || mv.alive[mi] != mc_tick.MOB_LIVING { continue }
+        let at = pd_numbers(event, "pos")
+        if at.len() != 3u64 { continue }
+        let by: i32 = if event.get_view("source") is .Some(.IntArray { items }) && items.len() == 4u64 { one_with(slots.view_of(), host, [items[0u64], items[1u64], items[2u64], items[3u64]]) } else { 0 }
+        let m = Mind {}
+        wake_mind(mut host, mi)
+        take_mind(mut host, mi, mut m)
+        warden_heard(mut slots, mut host, mi, mut m, falling_place(at[0u64], at[1u64], at[2u64]), by)
+        lend_mind(mut host, mi, mut m)
+        write_mind(mut host, mi)
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/Warden$VibrationUser.onReceiveVibration
+priv fn warden_heard(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, at: mc_world.BlockPos, by: i32) {
+    keep_in_mind(mut m.brain, "vibration_cooldown", Recollection { value: 1i64 }, 40i64)
+    mob_event(mut slots, host, mi, 61u8)
+    brain_sound(mut slots, host, mi, "entity.warden.tendril_clicks", 5.0f32, blow_pitch(mut host, mi))
+    warden_resents(mut slots, mut host, mi, mut m, by, 35, true)
+    if warden_anger(slots.view_of(), host, mi, m.brain) >= WARDEN_ANGRY { return }
+    let most: i32 = warden_suspects_most(slots.view_of(), host, mi)
+    if most == 0 || most == by { warden_disturbed(slots.view_of(), host, mi, mut m.brain, at) }
+}
+
+/// A step is felt by wardens unless wool takes it up.
+///
+/// @derived net/minecraft/world/level/gameevent/vibrations/VibrationSystem$User.isValidVibration
+/// @derived net/minecraft/tags/BlockTags.DAMPENS_VIBRATIONS
+fn step_stirs(slots: [SessionSlot], mut host: WorldHost, at: [f64; 3], ground: u32, by: i32) {
+    let name: str = short_name(ground)
+    if mc_world.is_air_state(ground) || name.ends_with("_wool") || name.ends_with("_carpet") { return }
+    wardens_hear(slots, mut host, "step", at, by)
+}

@@ -109,6 +109,7 @@ priv fn walk_takes(mut w: Walk, move found: Walk) {
     w.target = found.target
     w.sought = w.sought || found.sought
     w.reaches = found.reaches
+    w.stuck = found.stuck
     w.swims = found.swims
     w.waded = w.waded || found.waded
     w.pace = found.pace
@@ -386,17 +387,18 @@ priv fn steady_place(host: WorldHost, mi: u64, who: mc_rules.Walker, x: i32, y: 
     !mc_world.is_air_state(walk_block(host, x, y - 1, z))
 }
 
-/// As `random_place`, keeping within `spread` to either side of the way that lies along `heading` when there is one.
+/// As `random_place`, keeping within `spread` to either side of the way that lies along `heading` when there is one; with
+/// `by_village`, the nearer a village the better.
 ///
 /// @derived net/minecraft/world/entity/ai/util/DefaultRandomPos.getPosAway
 /// @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomPos
-pub fn place_towards(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker, reach: i32, climb: i32, land: bool, heading: Option<(f64, f64)>, spread: f64 = QUARTER_TURN) -> Option<[f64; 3]> {
+pub fn place_towards(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker, reach: i32, climb: i32, land: bool, heading: Option<(f64, f64)>, spread: f64 = QUARTER_TURN, by_village: bool = false) -> Option<[f64; 3]> {
     if who.flies && heading is .None { return ground_spot(mut host, mut dice, mi, reach, climb, land) }
     let best: f32 = NEVER_LIKED
     let found: Option<[f64; 3]> = .None
     for _ in 0i32..10i32 {
         let .Some(p) = draws_place(host, mut dice, mi, who, reach, climb, land, heading, spread) else { continue }
-        let worth: f32 = liked(host, mi, p.x, p.y, p.z)
+        let worth: f32 = if by_village { 0.0f32 - sections_to_village(host, p).to_f32() } else { liked(host, mi, p.x, p.y, p.z) }
         if worth > best {
             best = worth
             found = .Some([p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5])
@@ -517,7 +519,7 @@ pub fn walk_within(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace
     let same: bool = found.nodes.len() == w.path.len() && for i in 0u64..w.path.len() { if found.nodes[i] != w.path[i] { break false } } else { true }
     if who.amphibious { w.waded = true }
     w.reaches = found.reached
-    if !found.nodes.is_empty() { w.sought = true; walk_waits_anew(mut w) }
+    if !found.nodes.is_empty() { w.sought = true; walk_waits_anew(mut w); w.stuck = false }
     if !same {
         w.path = found.nodes.clone()
         w.kinds = found.kinds.clone()

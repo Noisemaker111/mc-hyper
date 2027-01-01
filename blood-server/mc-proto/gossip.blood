@@ -220,45 +220,6 @@ pub fn VillagerTradeState.should_restock(mut v: VillagerTradeState, now: i64, da
 
 // ---- in the world ----
 
-/// Ticks between two looks at the shelves.
-///
-/// @derived net/minecraft/world/entity/ai/behavior/WorkAtPoi.CHECK_COOLDOWN
-priv const WORK_EVERY_TICKS: i64 = 300i64
-
-/// When villagers work, by the time of day.
-///
-/// @derived net/minecraft/world/entity/schedule/Schedule.VILLAGER_DEFAULT
-priv const WORK_FROM: i64 = 2000i64
-priv const WORK_TO: i64 = 9000i64
-
-/// Villagers with a workstation near fill their shelves in working hours, and all of them forget. Stock has one stand at its
-/// workstation for the first; ours do not walk there yet.
-///
-/// @derived net/minecraft/world/entity/ai/behavior/WorkAtPoi.checkExtraStartConditions
-/// @derived net/minecraft/world/entity/ai/behavior/WorkAtPoi.useWorkstation
-pub fn step_villager_stock(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
-    let day: i64 = host.day_time % 24000i64
-    let ids: Vec<i32> = []
-    let mv = host.mobs.mobs.view_of()
-    for mi in 0u64..host.mobs.len() {
-        if mv.alive[mi] == mc_tick.MOB_LIVING && mv.kind[mi] == mc_tick.MOB_KIND_VILLAGER && (host.world_age + mv.id[mi].to_i64()) % WORK_EVERY_TICKS == 0i64 { ids.push(mv.id[mi]) }
-    }
-    for eid in ids.view_of() {
-        let .Some(mi) = host.mobs.find_index_by_id(eid) else { continue }
-        let .Some(v) = host.mech.villagers.remove(eid) else { continue }
-        v.fade(host.world_age)
-        let works: bool = v.job != 0 && v.site.is_some() && day >= WORK_FROM && day < WORK_TO && host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_AT_ALL == 0u8
-        let filled = false
-        if works && java_next_int(mut host.dice, 2) == 0 && v.should_restock(host.world_age, host.day_count * 24000i64 + host.day_time) {
-            v.restock(host.world_age)
-            filled = true
-        }
-        host.mech.villagers.insert(eid, move v)
-        host.entities_dirty = true
-        if filled { tell_traders(mut slots, host, eid) }
-    }
-}
-
 /// Shows the offers again to whoever is trading with this villager.
 ///
 /// @derived net/minecraft/world/entity/npc/Villager.resendOffersToTradingPlayer
@@ -302,8 +263,6 @@ pub fn villager_wronged(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
 
 /// @derived net/minecraft/world/entity/npc/Villager.maybeDecayGossip
 priv fn villager_gossip_clock(mut host: WorldHost, mi: u64) {
-    // Villager.customServerAiStep rolls the one-in-a-hundred raid check even outside a raid.
-    let _ = mob_roll(mut host, mi, 100)
     let id = host.mobs.mobs.view_of().id[mi]
     if host.mech.villagers.remove(id) is .Some(v) {
         v.fade(host.world_age)
