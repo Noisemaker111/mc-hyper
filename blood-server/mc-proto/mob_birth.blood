@@ -224,7 +224,8 @@ priv fn Newborn.dress(mut b: Newborn) {
         "drowned" => if next_float(mut b.world).to_f64() > 0.9 { b.wear(MAIN_HAND, if java_next_int(mut b.world, 16) < 10 { "trident" } else { "fishing_rod" }) },
         "zombified_piglin" => b.wear(MAIN_HAND, "golden_sword"),
         "wither_skeleton" => b.wear(MAIN_HAND, "stone_sword"),
-        "vindicator" => b.wear(MAIN_HAND, "iron_axe"),
+        // One that comes with a raid is armed as it joins (`arm_raider`).
+        "vindicator" => if !b.tags.contains("RaidId") { b.wear(MAIN_HAND, "iron_axe") },
         "pillager" => b.wear(MAIN_HAND, "crossbow"),
         "piglin_brute" => b.wear(MAIN_HAND, "golden_axe"),
         "vex" => {
@@ -281,6 +282,37 @@ priv fn Newborn.enchant_all(mut b: Newborn) {
     b.may_enchant(MAIN_HAND, 0.25f32)
     if b.name == "pillager" && java_next_int(mut b.world, 300) == 0 { b.enchant_gear(MAIN_HAND, [ItemEnchantment { id: enchantment_name_to_id("piercing") ?? 0, level: 1 }]) }
     for i in 0u64..4u64 { b.may_enchant(FEET + i, 0.5f32) }
+}
+
+/// Puts a leader's banner on the head of the mob in slot `mi`, which it always drops.
+///
+/// @derived net/minecraft/world/entity/raid/Raid.setLeader
+pub fn give_banner(mut host: WorldHost, mi: u64) {
+    let .Some(banner) = read_snbt(LEADER_BANNER) else { return }
+    let b = newborn(host, mi, 0.0f32)
+    set_gear(mut b.tags, HEAD, anvil.NbtTag.Compound { compound: move banner })
+    set_gear_drops(mut b.tags, HEAD, 2.0f32)
+    settle_born(mut host, mi, move b)
+}
+
+/// What a raider of a wave has in hand: a vindicator its axe, now and then sharp, a pillager now and then a quicker crossbow, the
+/// likelier the worse the omen.
+///
+/// @derived net/minecraft/world/entity/monster/Vindicator.applyRaidBuffs
+/// @derived net/minecraft/world/entity/monster/Pillager.applyRaidBuffs
+pub fn arm_raider(mut host: WorldHost, mi: u64, wave: i32, odds: f32) {
+    let b = newborn(host, mi, 0.0f32)
+    if b.name != "vindicator" && b.name != "pillager" { return }
+    let better: bool = next_float(mut b.own) <= odds
+    let late: bool = wave > raid_num_groups(DIFFICULTY_NORMAL)
+    if b.name == "vindicator" {
+        b.wear(MAIN_HAND, "iron_axe")
+        if better { b.enchant_gear(MAIN_HAND, [ItemEnchantment { id: enchantment_name_to_id("sharpness") ?? 0, level: if late { 2 } else { 1 } }]) }
+    } else if better && wave > raid_num_groups(DIFFICULTY_EASY) {
+        b.wear(MAIN_HAND, "crossbow")
+        b.enchant_gear(MAIN_HAND, [ItemEnchantment { id: enchantment_name_to_id("quick_charge") ?? 0, level: if late { 2 } else { 1 } }])
+    }
+    settle_born(mut host, mi, move b)
 }
 
 /// The banner the leader of a patrol wears.
@@ -592,7 +624,10 @@ priv fn Newborn.is_born(mut b: Newborn, why: Birth, given: Option<Litter>, at: m
             b.enchant_all()
         },
         "illusioner" => b.wear(MAIN_HAND, "bow"),
-        "warden" => b.remember("dig_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 1200i64),
+        "warden" => {
+            b.remember("dig_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 1200i64)
+            if why is .Triggered { b.remember("is_emerging", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 134i64) }
+        },
         _ => {},
     }
     let raids: bool = match name {
