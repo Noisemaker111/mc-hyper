@@ -155,8 +155,6 @@ pub struct Mind {
     /// Whom an enderman was after when last looked at, and the tick of its life since which; nought when after nobody.
     pub ender_prey: i32 = 0
     pub ender_since: u32 = 0u32
-    /// A silverfish has gone into a stone.
-    pub goes_in: bool = false
     /// Ticks before it may push off the ground again.
     ///
     /// @derived net/minecraft/world/entity/LivingEntity.noJumpDelay
@@ -420,14 +418,6 @@ priv fn aims_of(kind: u8) -> Vec<Aim> {
     aims
 }
 
-/// Whether the mob's hunting of players is its target goals' to decide.
-///
-/// @derived net/minecraft/world/entity/Mob.registerGoals
-priv fn hunts_by_goals(m: Mind) -> bool {
-    for aim in m.aims.view_of() { if aim_seeks_players(aim) { return true } }
-    false
-}
-
 /// @derived net/minecraft/world/entity/Mob.registerGoals
 priv fn new_mind(id: i32, kind: u8, yaw: f32, x: f64, z: f64) -> Mind {
     let m = Mind {
@@ -670,7 +660,7 @@ priv fn begins(slots: [SessionSlot], host: WorldHost, mut goal: Goal, mut dice: 
 ///
 /// @derived net/minecraft/world/entity/ai/goal/GoalSelector.tick
 /// @derived net/minecraft/world/entity/ai/goal/GoalSelector.tickRunningGoals
-priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64, walks: bool, hunts: bool) {
+priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64, walks: bool) {
     let mv = host.mobs.mobs.view_of()
     let full: bool = (mv.lived[mi] + mv.id[mi].to_u32()) % 2u32 == 0u32 || mv.lived[mi] <= 1u32
     let species: str = mc_tick.mob_kind_name(mv.kind[mi])
@@ -682,7 +672,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         for at in 0u64..m.goals.len() {
             let goal: Goal = m.goals[at]
             if !goal.running { continue }
-            let gives_way: bool = goal.sort != FLOAT && goal.sort != PANIC && goal.sort != AVOID && (hunts || goal.sort == LOOK_AROUND && walks)
+            let gives_way: bool = goal.sort == LOOK_AROUND && walks
             let continues = if goal.sort >= LAND_FIRST && goal.sort <= LAND_LAST {
                 land_goes_on(slots, mut host, mi, mut m, mut goal, mut dice)
             } else if sea_goal(goal.sort) { sea_goes_on(slots, mut host, mut m, mut goal, mut dice, mi) } else if goal.sort >= SLIME_FLOAT && goal.sort <= SLIME_JUMP { slime_ready(slots, host, mi, m, mut goal) } else if goal.sort == EAT_GRASS { goal.left > 0 } else if goal.sort == SILVERFISH_MERGE { !goal.level && !walk_done(m.walk) } else if goal.sort == USE_ITEM { true } else if goal.sort >= MELEE {
@@ -696,12 +686,23 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             }
             m.goals[at] = goal
         }
+        // Which goal holds the legs, the head and the jumps. One that is made to end still holds the rest of what it held until
+        // the next time round.
+        let holds: [Option<u64>; 3] = [.None, .None, .None]
+        for at in 0u64..m.goals.len() {
+            if !m.goals[at].running { continue }
+            let takes: u8 = goal_takes(m.goals[at].sort, species)
+            for part in 0u64..3u64 { if (takes >> part.to_u8()) & 1u8 != 0u8 { holds[part] = .Some(at) } }
+        }
         for at in 0u64..m.goals.len() {
             let goal: Goal = m.goals[at]
-            if goal.running || goal.sort == LOOK_AROUND && walks || hunts && goal.sort != FLOAT && goal.sort != PANIC && goal.sort != AVOID { continue }
+            if goal.running || goal.sort == LOOK_AROUND && walks { continue }
             // A goal gives way only to one of a smaller number that holds some of what it holds.
+            let takes: u8 = goal_takes(goal.sort, species)
             let held = false
-            for other in m.goals.view_of() { if other.running && goal_takes(other.sort, species) & goal_takes(goal.sort, species) != 0u8 && (other.priority <= goal.priority || stubborn(other.sort) || holds_fast(other.sort)) { held = true } }
+            for part in 0u64..3u64 {
+                if (takes >> part.to_u8()) & 1u8 != 0u8 && holds[part] is .Some(by) && (m.goals[by].priority <= goal.priority || stubborn(m.goals[by].sort) || holds_fast(m.goals[by].sort)) { held = true }
+            }
             if held { continue }
             let starts: bool = lets_begin(host, mi, m, goal) && match goal.sort {
                 _ if sea_goal(goal.sort) => sea_begins(slots, mut host, mut m, mut goal, mut dice, mi),
@@ -732,9 +733,13 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             }
             // What ends, and what starts, may take a turn at the mob's own dice.
             keep_dice(mut host, mi, dice)
-            for other in 0u64..m.goals.len() {
+            for part in 0u64..3u64 {
+                if (takes >> part.to_u8()) & 1u8 == 0u8 { continue }
+                let held_by: Option<u64> = holds[part]
+                holds[part] = .Some(at)
+                let .Some(other) = held_by else { continue }
                 let was: Goal = m.goals[other]
-                if !was.running || goal_takes(was.sort, species) & goal_takes(goal.sort, species) == 0u8 { continue }
+                if !was.running { continue }
                 ends(slots, mut host, mi, mut m, mut was, mut dice)
                 m.goals[other] = was
             }
@@ -896,12 +901,12 @@ fn goal_holds(sort: u8) -> u8 {
         SIT_DOWN => MOVES | JUMPS,
         FLOCK | SQUID_SWIM | SQUID_FLEE | TURTLE_HOME | TURTLE_TRAVEL | FIND_WATER | FOLLOW_BOAT | DOLPHIN_PLAY | PUFFER_PUFF | DROWNED_SWIM_UP => 0u8,
         TURTLE_EGG | TURTLE_WATER | DROWNED_BEACH => MOVES | JUMPS,
-        SWELL | CARAVAN | BEE_FLOWER | BEE_WANDER | DROWNED_WATER | SILVERFISH_MERGE | VEX_RANDOM => MOVES,
+        SWELL | BEE_FLOWER | BEE_WANDER | DROWNED_WATER | SILVERFISH_MERGE | VEX_RANDOM => MOVES,
         TRIDENT | SWIM_PLAYER | BREATH_AIR => MOVES | LOOKS,
-        WITHER_IDLE | TRADE_PLAYER => MOVES | LOOKS | JUMPS,
-        BEG | LOOK_TRADER | GHAST_LOOK => LOOKS,
+        WITHER_IDLE => MOVES | LOOKS | JUMPS,
+        BEG | GHAST_LOOK => LOOKS,
         BEE_LOCATE_HIVE | BEE_CROP | GHAST_FIREBALL | PHANTOM_ATTACK => 0u8,
-        SHOULDER | BEE_HIVE | SILVERFISH_WAKE | USE_ITEM => 0u8,
+        SHOULDER | BEE_HIVE | USE_ITEM => 0u8,
         STROLL | PANIC | AVOID | RETURN_HOME | FLEE_SUN | PATROL | TAKE_BANNER | RAID_MARCH | RAID_HOMES | CELEBRATE => MOVES,
         LEAP | DOLPHIN_JUMP => MOVES | JUMPS,
         RESTRICT_SUN | STAND => 0u8,
@@ -1145,23 +1150,6 @@ priv fn turn_head(mut m: Mind, x: f64, y: f64, z: f64, walks: bool, tilted: f32 
     pitch
 }
 
-/// Sets the chase after the player the target goals chose, and calls it off when they chose none.
-///
-/// @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.canUse
-priv fn hunt_as_aimed(slots: [SessionSlot], mut host: WorldHost, m: Mind, mi: u64) {
-    let player = false
-    for si in 0u64..slots.len() { if m.target != 0 && slots[si].conn.entity_id == m.target { player = true } }
-    let mv = host.mobs.mobs.view_of_mut()
-    mv.aimed[mi] = 1u8
-    // What lives in water goes after its prey by its own goals, and not by the older chase over land.
-    if is_seafaring(mc_tick.mob_kind_name(mv.kind[mi])) { mv.engaged[mi] = 0u8; return }
-    if !player {
-        mv.engaged[mi] = 0u8
-    } else if mv.engaged[mi] == 0u8 {
-        mv.engaged[mi] = mc_tick.MOB_TARGETING
-    }
-}
-
 /// One tick of every thinking mob's goals and head.
 ///
 /// @derived net/minecraft/world/entity/Mob.serverAiStep
@@ -1181,30 +1169,16 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         let id: i32 = mv.id[mi]
         let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
         let walks: bool = mv.ai_timer[mi] > 0u16
-        let engaged: bool = mv.engaged[mi] >= mc_tick.MOB_HUNTING
         let yaw: f32 = mv.yaw[mi]
         let kind: u8 = mv.kind[mi]
         let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
         let kind_now: str = mc_tick.mob_kind_name(kind)
         let winged: bool = on_wings(kind_now)
         if m.id != id { m = fresh_mind(host, mi) }
+        // Who asks the world how it swims asks there, also while its mind is out of its place.
+        host.mech.minds[mi].sea = m.sea
         m.eyes = mob_eyes(host, mi)
         m.mounted = rider_id(slots, host, id) != 0
-        let fleeing = false
-        for goal in m.goals.view_of() { if goal.sort == PANIC && goal.running { fleeing = true } }
-        let hunts: bool = engaged && !m.alone && !fleeing && !winged
-        if hunts {
-            // What hunts looks at whom it hunts, ahead of any glance.
-            // @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.tick
-            let near: f64 = -1.0
-            for si in 0u64..slots.len() {
-                let .Some(s) = sighted_player(slots, si) else { continue }
-                let away: f64 = far_apart([x, y, z], [s.x, s.y, s.z])
-                if away > 1600.0 || near >= 0.0 && away >= near { continue }
-                near = away
-                look_at(mut m, s.x, s.y + s.eyes, s.z, 30.0f32, 30.0f32)
-            }
-        }
         // One grazing does nothing else.
         // @derived net/minecraft/world/entity/animal/horse/AbstractHorse.isImmobile
         let grazes: bool = m.grazing > 0 || m.standing > 0 || ravager_held(host, mi)
@@ -1215,10 +1189,7 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         m.eyes = mob_eyes(host, mi)
         let early_anger: bool = m.neutral && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "enderman"
         if early_anger { update_anger(slots, mut host, mut m, mi) }
-        m.walk.told = .None
-        if !grazes { run_goals(slots, mut host, mut m, mi, walks || !walk_done(m.walk), hunts) }
-        // @derived net/minecraft/world/entity/Mob.serverAiStep
-        if hunts { walk_stop(mut m.walk) }
+        if !grazes { run_goals(slots, mut host, mut m, mi, walks) }
         // A bee at a flower goes nowhere else.
         // @derived net/minecraft/world/entity/animal/Bee.createNavigation
         if !grazes && !m.wings.bee.pollinating { walk_tick(host, mut m.walk, mi) }
@@ -1253,15 +1224,10 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         }
         // What the older passes then leave to the goals.
         for goal in m.goals.view_of() {
-            let bit: u8 = match goal.sort { STROLL => 1u8, PANIC => 2u8, BREED => 4u8, _ => 0u8 }
+            let bit: u8 = match goal.sort { STROLL => 1u8, PANIC => 2u8, _ => 0u8 }
             let mv_roams = host.mobs.mobs.view_of_mut()
             mv_roams.roams[mi] |= bit
         }
-        if winged {
-            let mv_own = host.mobs.mobs.view_of_mut()
-            mv_own.aimed[mi] = 1u8
-            mv_own.engaged[mi] = 0u8
-        } else if hunts_by_goals(m) { hunt_as_aimed(slots, mut host, m, mi) }
         for goal in m.goals.view_of() {
             if goal.sort != FLOAT { continue }
             let mv_floats = host.mobs.mobs.view_of_mut()
@@ -1276,7 +1242,7 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         // @derived net/minecraft/world/entity/animal/Fox$FoxLookControl.tick
         let sleeps: bool = mname_h == "fox" && fox_is(m, FOX_SLEEPS)
         let tipped: f32 = host.mobs.mobs.view_of().pitch[mi]
-        let pitch: f32 = if grazes || held || sleeps || looks_as_it_swims(mut host, mut m, mi, mname_h) { host.mobs.mobs.view_of().pitch[mi] } else { turn_head(mut m, x, y, z, walks || hunts || !walk_done(m.walk), if m.tongue_target != 0 || m.wings.bee.pollinating { tipped } else { tilt_kept(host, mi, m) }) }
+        let pitch: f32 = if grazes || held || sleeps || looks_as_it_swims(mut host, mut m, mi, mname_h) { host.mobs.mobs.view_of().pitch[mi] } else { turn_head(mut m, x, y, z, walks || !walk_done(m.walk), if m.tongue_target != 0 || m.wings.bee.pollinating { tipped } else { tilt_kept(host, mi, m) }) }
         if mname_h == "armadillo" && pd_str(mob_tags(host, mi), "state") != "idle" { m.head = prev_head }
         jumps_if_asked(mut host, mut m, mi)
         host.mech.minds[mi] = m

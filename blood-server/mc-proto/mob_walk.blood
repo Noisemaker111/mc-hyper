@@ -19,7 +19,7 @@ pub struct Walk {
     pub speed_factor: f64 = 1.0
     pub avoid_sun: bool = false
     pub swims: bool = false
-    /// The pace the move control was told this tick by the navigation, before a brain thinks better of it.
+    /// The pace the move control was last told, which stands until the navigation tells it another.
     pub told: Option<f64> = .None
     pub pace: f64 = 0.0
     pub ticks: i32 = 0
@@ -151,6 +151,32 @@ priv fn water_navigation(kind: u8) -> bool {
     false
 }
 
+/// How much deeper than others one that is after somebody lets itself down, by what health it can spare; a creeper spares all.
+///
+/// @derived net/minecraft/world/entity/Mob.getMaxFallDistance
+/// @derived net/minecraft/world/entity/monster/Creeper.getMaxFallDistance
+priv fn dares_to_fall(mut host: WorldHost, mi: u64) -> i32 {
+    if mob_target(host, mi) == 0 { return 0 }
+    let mv = host.mobs.mobs.view_of()
+    let health: f32 = mv.health[mi]
+    if mv.kind[mi] == mc_tick.MOB_KIND_CREEPER { return std.f64.floor((health - 1.0f32).to_f64()).to_i32() }
+    let most: f32 = mob_attribute(mut host, mi, ATTR_MAX_HEALTH).to_f32()
+    std.num.max(0, (health - most * 0.33f32).to_i32() - (3 - host.rules.difficulty.to_u32().to_i32()) * 4)
+}
+
+/// Whether doors are no walls to one whose kind does not always open them: a zombie that breaks them, a vindicator while the village
+/// is being raided.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.setCanBreakDoors
+/// @derived net/minecraft/world/entity/monster/Vindicator.customServerAiStep
+priv fn gets_through_doors(host: WorldHost, mi: u64) -> bool {
+    match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
+        "zombie" | "husk" | "zombie_villager" | "zombified_piglin" => has_tag(host, mi, "CanBreakDoors"),
+        "vindicator" => nearby_raid(host, feet_of(host, mi), 96).is_some(),
+        _ => false,
+    }
+}
+
 /// Capabilities and costs read from the mob's own navigation.
 ///
 /// @derived net/minecraft/world/entity/Mob.createNavigation
@@ -179,9 +205,9 @@ pub fn walker_of(mut host: WorldHost, mi: u64) -> Option<mc_rules.Walker> {
             costs[at] = row_number(pair[1u64]).to_f32()
         }
         return .Some(mc_rules.Walker {
-            x, y, z, step_up, width: (mob_width(kind) * grown).to_f32(), height: (mob_height(kind) * grown).to_f32(), max_fall: row_number(told[2u64]).to_i64().to_i32(),
+            x, y, z, step_up, width: (mob_width(kind) * grown).to_f32(), height: (mob_height(kind) * grown).to_f32(), max_fall: row_number(told[2u64]).to_i64().to_i32() + dares_to_fall(mut host, mi),
             swims: water_navigation(kind) || sea_of(host, mi).swims, breaches: mc_tick.mob_kind_name(kind) == "dolphin",
-            on_ground: grounded, in_water: wet, floats: told[0u64] == "1", opens_doors: told[1u64] == "1", costs,
+            on_ground: grounded, in_water: wet, floats: told[0u64] == "1", opens_doors: told[1u64] == "1" || gets_through_doors(host, mi), costs,
         })
     }
     let name: str = mc_tick.mob_kind_name(kind)
