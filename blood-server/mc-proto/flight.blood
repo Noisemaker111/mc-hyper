@@ -1,0 +1,512 @@
+/// How a mob on the wing gets about: where in the air it thinks of going, the way there through the air, the following of it, and
+/// the control that turns, lifts and drives it. The search itself is `mc_rules.find_path`; what walks is in mob_walk.
+namespace mc_proto
+
+/// Whether the kind finds its way through the air.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/FlyingPathNavigation
+fn flies(name: str) -> bool { name == "allay" || name == "bee" || name == "parrot" || name == "wither" }
+
+/// Whether the flyer stays up when it has nowhere to go.
+///
+/// @derived net/minecraft/world/entity/ai/control/FlyingMoveControl.hoversInPlace
+priv fn hovers(name: str) -> bool { name == "allay" || name == "bee" }
+
+/// How far a flyer's nose may tip in a tick.
+///
+/// @derived net/minecraft/world/entity/ai/control/FlyingMoveControl.maxTurn
+priv fn tips_by(name: str) -> f32 { if name == "allay" || name == "bee" { 20.0f32 } else { 10.0f32 } }
+
+/// What the flyer pays to cross each kind of place. Farm animals and bees keep from fire as all animals do.
+///
+/// @derived net/minecraft/world/entity/animal/Bee
+/// @derived net/minecraft/world/entity/animal/Parrot
+/// @derived net/minecraft/world/entity/animal/Animal
+priv fn flight_costs(name: str) -> [f32; 26] {
+    let costs: [f32; 26] = mc_rules.path_costs()
+    if name == "bee" || name == "parrot" {
+        costs[mc_rules.PATH_DANGER_FIRE.to_u64()] = -1.0f32
+        costs[mc_rules.PATH_DAMAGE_FIRE.to_u64()] = -1.0f32
+        costs[mc_rules.PATH_COCOA.to_u64()] = -1.0f32
+    }
+    if name == "bee" {
+        costs[mc_rules.PATH_WATER.to_u64()] = -1.0f32
+        costs[mc_rules.PATH_WATER_BORDER.to_u64()] = 16.0f32
+        costs[mc_rules.PATH_FENCE.to_u64()] = -1.0f32
+    }
+    costs
+}
+
+/// @derived net/minecraft/world/entity/Mob.createNavigation
+priv fn flyer_of(host: WorldHost, mi: u64) -> mc_rules.Walker {
+    let mv = host.mobs.mobs.view_of()
+    let kind: u8 = mv.kind[mi]
+    let grown: f64 = age_scale(host, mi)
+    mc_rules.Walker {
+        x: mv.x[mi], y: mv.y[mi], z: mv.z[mi],
+        width: (mob_width(kind) * grown).to_f32(), height: (mob_height(kind) * grown).to_f32(),
+        on_ground: mv.on_ground[mi] != 0u8, in_water: mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8,
+        // Every one of them floats: a bee as well, once it has the goal of keeping its head up.
+        floats: true, flies: true, costs: flight_costs(mc_tick.mob_kind_name(kind)),
+    }
+}
+
+/// Where the flyer is taken to set out from: where it is, or when that is no place to be, one of its corners; a small one tries
+/// ten places about it at random.
+///
+/// @derived net/minecraft/world/level/pathfinder/FlyNodeEvaluator.getStart
+/// @derived net/minecraft/world/level/pathfinder/FlyNodeEvaluator.iteratePathfindingStartNodeCandidatePositions
+priv fn takes_off(mut host: WorldHost, mi: u64, who: mc_rules.Walker) -> mc_rules.BlockPos {
+    let (bx, by, bz): (i32, i32, i32) = (floor_f64_i32(who.x), floor_f64_i32(who.y), floor_f64_i32(who.z))
+    let y: i32 = floor_f64_i32(who.y + 0.5)
+    if who.floats && who.in_water {
+        y = by
+        while is_block(walk_block(host, bx, y, bz), "water") { y += 1 }
+    }
+    let here = mc_rules.BlockPos { x: bx, y, z: bz }
+    if mc_rules.takes_off_from(host, DIM_OVERWORLD, who, here) { return here }
+    let half: f64 = who.width.to_f64() / 2.0
+    let (wide, tall): (f64, f64) = (who.width.to_f64(), who.height.to_f64())
+    if (wide + tall + wide) / 3.0 >= 1.0 {
+        for (sx, sz) in [(-half, -half), (-half, half), (half, -half), (half, half)] {
+            let corner = mc_rules.BlockPos { x: floor_f64_i32(who.x + sx), y: by, z: floor_f64_i32(who.z + sz) }
+            if mc_rules.takes_off_from(host, DIM_OVERWORLD, who, corner) { return corner }
+        }
+        return here
+    }
+    let out: f64 = std.num.max(0.0, 1.1f32.to_f64() - wide)
+    let up: f64 = std.num.max(0.0, 1.1f32.to_f64() - tall)
+    let lo: [i32; 3] = [floor_f64_i32(who.x - half - out), floor_f64_i32(who.y - up), floor_f64_i32(who.z - half - out)]
+    let hi: [i32; 3] = [floor_f64_i32(who.x + half + out), floor_f64_i32(who.y + tall + up), floor_f64_i32(who.z + half + out)]
+    let dice = mob_dice(host, mi)
+    let found: Option<mc_rules.BlockPos> = .None
+    for _ in 0i32..10i32 {
+        let x: i32 = lo[0u64] + java_next_int(mut dice, hi[0u64] - lo[0u64] + 1)
+        let at: i32 = lo[1u64] + java_next_int(mut dice, hi[1u64] - lo[1u64] + 1)
+        let z: i32 = lo[2u64] + java_next_int(mut dice, hi[2u64] - lo[2u64] + 1)
+        let spot = mc_rules.BlockPos { x, y: at, z }
+        if mc_rules.takes_off_from(host, DIM_OVERWORLD, who, spot) {
+            found = .Some(spot)
+            break
+        }
+    }
+    keep_dice(mut host, mi, dice)
+    found ?? here
+}
+
+/// Whether the flyer may look for a way now: not while something carries it, unless they are in water or lava.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/FlyingPathNavigation.canUpdatePath
+priv fn finds_ways(host: WorldHost, mi: u64) -> bool {
+    mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 || mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0 || mob_vehicle(host, host.mobs.mobs.view_of().id[mi]) == 0
+}
+
+/// Finds the way through the air to within `short` of a place and sets off along it; whether there is any. The dice it may roll
+/// are the mob's own, so whoever holds them has to have put them back (`keep_dice`) and to take them up again.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.createPath
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.moveTo
+pub fn fly_within(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace: f64, short: i32) -> bool {
+    let goal = mc_rules.BlockPos { x: floor_f64_i32(to[0u64]), y: floor_f64_i32(to[1u64]), z: floor_f64_i32(to[2u64]) }
+    let who: mc_rules.Walker = flyer_of(host, mi)
+    if who.y < who.lowest.to_f64() || !finds_ways(host, mi) {
+        walk_stop(mut w)
+        return false
+    }
+    // A way still being followed to the same place stands.
+    if walk_done(w) || w.target[0u64] != goal.x || w.target[1u64] != goal.y || w.target[2u64] != goal.z {
+        if w.wades { who.costs[mc_rules.PATH_WATER.to_u64()] = 0.0f32 }
+        let range: f32 = mob_attribute(mut host, mi, ATTR_FOLLOW_RANGE).to_f32()
+        let from = takes_off(mut host, mi, who)
+        let found = mc_rules.find_path(host, DIM_OVERWORLD, who, goal, short, range, -1, w.effort, .Some(from))
+        w.target = [goal.x, goal.y, goal.z]
+        walk_waits_anew(mut w)
+        w.reaches = found.reached
+        let same: bool = found.nodes.len() == w.path.len() && !w.path.is_empty() && for i in 0u64..w.path.len() { if found.nodes[i] != w.path[i] { break false } } else { true }
+        if !same {
+            w.path = found.nodes.clone()
+            w.kinds = found.kinds.clone()
+            w.next = 0u64
+        }
+        if walk_done(w) { return false }
+    }
+    over_cauldrons(host, mut w)
+    w.pace = pace
+    w.checked_at = w.ticks
+    w.checked = [who.x, who.y, who.z]
+    true
+}
+
+/// A way that leads into a cauldron leads over it.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.trimPath
+priv fn over_cauldrons(host: WorldHost, mut w: Walk) {
+    for i in 0u64..w.path.len() {
+        let at = w.path[i]
+        if !short_name(walk_block(host, at.x, at.y, at.z)).ends_with("cauldron") { continue }
+        w.path[i] = mc_rules.BlockPos { x: at.x, y: at.y + 1, z: at.z }
+        if i + 1u64 < w.path.len() && at.y >= w.path[i + 1u64].y {
+            let after = w.path[i + 1u64]
+            w.path[i + 1u64] = mc_rules.BlockPos { x: after.x, y: at.y + 1, z: after.z }
+        }
+    }
+}
+
+/// Whether nothing solid and no water or lava lies between the flyer's feet and the middle of it at `to`.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/FlyingPathNavigation.canMoveDirectly
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.isClearForMovementBetween
+priv fn flies_straight(host: WorldHost, feet: [f64; 3], to: [f64; 3], tall: f64) -> bool {
+    let mid: [f64; 3] = [to[0u64], to[1u64] + tall * 0.5, to[2u64]]
+    let way: [f64; 3] = [mid[0u64] - feet[0u64], mid[1u64] - feet[1u64], mid[2u64] - feet[2u64]]
+    let area = Box {
+        lo: [std.num.min(feet[0u64], mid[0u64]), std.num.min(feet[1u64], mid[1u64]), std.num.min(feet[2u64], mid[2u64])],
+        hi: [std.num.max(feet[0u64], mid[0u64]), std.num.max(feet[1u64], mid[1u64]), std.num.max(feet[2u64], mid[2u64])],
+    }
+    let inside: [f64; 3] = [feet[0u64] + way[0u64] * 0.001, feet[1u64] + way[1u64] * 0.001, feet[2u64] + way[2u64] * 0.001]
+    let met: Vec<Box> = solids_in(host, DIM_OVERWORLD, area)
+    for x in floor_f64_i32(area.lo[0u64])..=floor_f64_i32(area.hi[0u64]) {
+        for y in floor_f64_i32(area.lo[1u64])..=floor_f64_i32(area.hi[1u64]) {
+            for z in floor_f64_i32(area.lo[2u64])..=floor_f64_i32(area.hi[2u64]) {
+                let state: u32 = walk_block(host, x, y, z)
+                if fluid_of(state).kind == 0u8 { continue }
+                let at = mc_world.BlockPos { x, y, z }
+                let (fx, fy, fz): (f64, f64, f64) = (x.to_f64(), y.to_f64(), z.to_f64())
+                met.push(Box { lo: [fx, fy, fz], hi: [fx + 1.0, fy + fluid_top(host, DIM_OVERWORLD, at, state), fz + 1.0] })
+            }
+        }
+    }
+    for b in met.view_of() {
+        if inside[0u64] >= b.lo[0u64] && inside[0u64] < b.hi[0u64] && inside[1u64] >= b.lo[1u64] && inside[1u64] < b.hi[1u64] && inside[2u64] >= b.lo[2u64] && inside[2u64] < b.hi[2u64] { return false }
+    }
+    clip_boxes(met.view_of(), feet, way) is .None
+}
+
+/// One tick of a flyer's navigation: on to the next place once near enough to this one or once the way to it is clear, and the
+/// control told where.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/FlyingPathNavigation.tick
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.followThePath
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.doStuckDetection
+pub fn fly_tick(host: WorldHost, mut w: Walk, mi: u64) {
+    w.ticks += 1
+    if walk_done(w) { return }
+    let mv = host.mobs.mobs.view_of()
+    let feet: [f64; 3] = [mv.x[mi], mv.y[mi], mv.z[mi]]
+    let grown: f64 = age_scale(host, mi)
+    let wide: f32 = (mob_width(mv.kind[mi]) * grown).to_f32()
+    let node: mc_rules.BlockPos = w.path[w.next]
+    if finds_ways(host, mi) {
+        let near: f64 = (if wide > 0.75f32 { wide / 2.0f32 } else { 0.75f32 - wide / 2.0f32 }).to_f64()
+        let close: bool = std.f64.abs(feet[0u64] - (node.x.to_f64() + 0.5)) < near && std.f64.abs(feet[2u64] - (node.z.to_f64() + 0.5)) < near && std.f64.abs(feet[1u64] - node.y.to_f64()) < 1.0
+        if close || cuts_corner(w, "") && flies_past(host, w, node, feet, wide, mob_height(mv.kind[mi]) * grown) { w.next += 1u64 }
+        if w.ticks - w.checked_at > 100 {
+            let speed: f32 = if w.speed >= 1.0f32 { w.speed } else { w.speed * w.speed }
+            let least: f64 = (speed * 100.0f32 * 0.25f32).to_f64()
+            w.stuck = far_apart(feet, w.checked) < least * least
+            if w.stuck { walk_stop(mut w) }
+            w.checked_at = w.ticks
+            w.checked = feet
+        }
+        walk_times_out(host, mut w, feet, w.speed)
+    } else {
+        let at: [f64; 3] = node_point(node, wide)
+        if floor_f64_i32(feet[0u64]) == floor_f64_i32(at[0u64]) && floor_f64_i32(feet[1u64]) == floor_f64_i32(at[1u64]) && floor_f64_i32(feet[2u64]) == floor_f64_i32(at[2u64]) { w.next += 1u64 }
+    }
+    if walk_done(w) { return }
+    fly_at(mut w, node_point(w.path[w.next], wide), w.pace)
+}
+
+/// Tells the control where to go and how fast.
+///
+/// @derived net/minecraft/world/entity/ai/control/MoveControl.setWantedPosition
+fn fly_at(mut w: Walk, to: [f64; 3], drive: f64) {
+    w.wanted = to
+    w.drive = drive
+    if w.op != MOVE_JUMPS { w.op = MOVE_TO }
+}
+
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.shouldTargetNextNodeInDirection
+priv fn flies_past(host: WorldHost, w: Walk, node: mc_rules.BlockPos, feet: [f64; 3], wide: f32, tall: f64) -> bool {
+    if w.next + 1u64 >= w.path.len() { return false }
+    if far_apart(feet, [node.x.to_f64() + 0.5, node.y.to_f64(), node.z.to_f64() + 0.5]) >= 4.0 { return false }
+    flies_straight(host, feet, node_point(node, wide), tall) || passed_node(w, node, feet)
+}
+
+/// Keeps the mob in slot `mi` from falling, or lets it.
+///
+/// @derived net/minecraft/world/entity/Entity.setNoGravity
+fn hold_up(mut host: WorldHost, mut w: Walk, mi: u64, on: bool) {
+    if has_tag(host, mi, "NoGravity") == on { return }
+    let mv = host.mobs.mobs.view_of()
+    let (eid, kind): (i32, u8) = (mv.id[mi], mv.kind[mi])
+    if on { set_mob_tag(mut host, mi, "NoGravity", nbt_flag(true)) } else { forget_tag(mut host, mi, "NoGravity") }
+    w.lift_changed = true
+    host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
+}
+
+/// `from` turned towards `to` and brought back into one turn about.
+///
+/// @derived net/minecraft/world/entity/ai/control/MoveControl.rotlerp
+fn turned_round(from: f32, to: f32, most: f32) -> f32 {
+    let turned: f32 = turned_towards(from, to, most)
+    if turned < 0.0f32 { turned + 360.0f32 } else if turned > 360.0f32 { turned - 360.0f32 } else { turned }
+}
+
+/// One tick of a flyer's move control: it faces where it is going, tips its nose, and pushes ahead and up or down. With nowhere to
+/// go it hangs in the air or comes down, by its kind.
+///
+/// @derived net/minecraft/world/entity/ai/control/FlyingMoveControl.tick
+pub fn fly_steer(mut host: WorldHost, mut w: Walk, mi: u64) {
+    let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    if w.op != MOVE_TO {
+        if !hovers(name) { hold_up(mut host, mut w, mi, false) }
+        w.up = 0.0f32
+        w.forward = 0.0f32
+        return
+    }
+    w.op = MOVE_WAITS
+    hold_up(mut host, mut w, mi, true)
+    let mv = host.mobs.mobs.view_of()
+    let (dx, dy, dz): (f64, f64, f64) = (w.wanted[0u64] - mv.x[mi], w.wanted[1u64] - mv.y[mi], w.wanted[2u64] - mv.z[mi])
+    if dx * dx + dy * dy + dz * dz < 2.5000003e-7f32.to_f64() {
+        w.up = 0.0f32
+        w.forward = 0.0f32
+        return
+    }
+    let grounded: bool = mv.on_ground[mi] != 0u8
+    let (yaw, pitch): (f32, f32) = (mv.yaw[mi], mv.pitch[mi])
+    yaw = turned_round(yaw, (game_atan2(dz, dx) * 57.2957763671875).to_f32() - 90.0f32, 90.0f32)
+    let own: f64 = if grounded { walking_speed(mut host, mi) } else { mob_attribute(mut host, mi, ATTR_FLYING_SPEED) }
+    let speed: f32 = (w.drive * own).to_f32()
+    w.speed = speed
+    w.forward = speed
+    let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
+    if std.f64.abs(dy) > 1.0e-5f32.to_f64() || std.f64.abs(flat) > 1.0e-5f32.to_f64() {
+        pitch = turned_round(pitch, (0.0 - game_atan2(dy, flat) * 57.2957763671875).to_f32(), tips_by(name))
+        w.up = if dy > 0.0 { speed } else { 0.0f32 - speed }
+    }
+    let turn = host.mobs.mobs.view_of_mut()
+    turn.yaw[mi] = yaw
+    turn.pitch[mi] = pitch
+}
+
+/// Which way the mob in slot `mi` looks along the ground, its head turned to `head`, as long as its nose is level.
+///
+/// @derived net/minecraft/world/entity/Entity.getViewVector
+/// @derived net/minecraft/world/entity/Entity.calculateViewVector
+fn view_way(host: WorldHost, mi: u64, head: f32) -> [f64; 3] {
+    let rad: f32 = std.f64.PI.to_f32() / 180.0f32
+    let down: f32 = host.mobs.mobs.view_of().pitch[mi] * rad
+    let round: f32 = (0.0f32 - head) * rad
+    let level: f32 = game_cos(down)
+    [(game_sin(round) * level).to_f64(), (0.0f32 - game_sin(down)).to_f64(), (game_cos(round) * level).to_f64()]
+}
+
+/// How a flyer picks a spot: to hang a little over something solid, anywhere in air or water, or in air alone.
+priv const SPOT_HOVER: u8 = 0u8
+priv const SPOT_AIR_OR_WATER: u8 = 1u8
+priv const SPOT_AIR: u8 = 2u8
+
+/// The side of a block a mob could stand on, whole.
+///
+/// @derived net/minecraft/world/level/block/Block.isFaceFull
+priv fn whole_top(state: u32) -> bool {
+    let tops: Vec<mc_rules.Box> = []
+    for b in walk_boxes(state).view_of() { if b.hi[1u64] >= 0.9999999 { tops.push(b) } }
+    if tops.is_empty() { return false }
+    // Each sixteenth of the face has to be under one of them.
+    for i in 0i32..16i32 {
+        for k in 0i32..16i32 {
+            let (x, z): (f64, f64) = ((i.to_f64() + 0.5) / 16.0, (k.to_f64() + 0.5) / 16.0)
+            if !(for b in tops.view_of() { if b.lo[0u64] < x && x < b.hi[0u64] && b.lo[2u64] < z && z < b.hi[2u64] { break true } } else { false }) { return false }
+        }
+    }
+    true
+}
+
+/// Whether the flyer thinks of a place as one to end up at.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/FlyingPathNavigation.isStableDestination
+/// @derived net/minecraft/world/entity/animal/Bee.createNavigation
+priv fn settles_at(host: WorldHost, name: str, x: i32, y: i32, z: i32) -> bool {
+    if name == "bee" { return !mc_world.is_air_state(walk_block(host, x, y - 1, z)) }
+    whole_top(walk_block(host, x, y, z))
+}
+
+/// The place a mob is kept near, when there is one: how far it may stray, and whether it is near enough now for that to hold it.
+@derive(Copy)
+priv struct Tether {
+    x: i32
+    y: i32
+    z: i32
+    strays: i32
+    holds: bool
+}
+
+/// @derived net/minecraft/world/entity/ai/util/GoalUtils.mobRestricted
+priv fn tether_of(host: WorldHost, mi: u64, reach: i32) -> Tether {
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z, strays): (i32, i32, i32, i32) = (mv.home_x[mi], mv.home_y[mi], mv.home_z[mi], mv.home_reach[mi])
+    let near: f64 = (strays + reach + 1).to_f64()
+    let holds: bool = strays >= 0 && far_apart([x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5], [mv.x[mi], mv.y[mi], mv.z[mi]]) < near * near
+    Tether { x, y, z, strays, holds }
+}
+
+/// One with a home leans towards it.
+///
+/// @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomPosTowardDirection
+priv fn leans_home(home: Tether, who: mc_rules.Walker, mut dice: JavaRandom, reach: i32, dx: i32, dz: i32) -> (i32, i32) {
+    if home.strays < 0 || reach <= 1 { return (dx, dz) }
+    let ox: i32 = java_next_int(mut dice, reach / 2)
+    let oz: i32 = java_next_int(mut dice, reach / 2)
+    (dx + (if who.x > home.x.to_f64() { 0 - ox } else { ox }), dz + (if who.z > home.z.to_f64() { 0 - oz } else { oz }))
+}
+
+/// @derived net/minecraft/world/entity/ai/util/GoalUtils.isRestricted
+priv fn past_tether(home: Tether, x: i32, y: i32, z: i32) -> bool {
+    home.holds && (x - home.x) * (x - home.x) + (y - home.y) * (y - home.y) + (z - home.z) * (z - home.z) >= home.strays * home.strays
+}
+
+/// The best liked of ten places ahead, along `way` or as much as `half` a turn off it.
+///
+/// @derived net/minecraft/world/entity/ai/util/HoverRandomPos.getPos
+/// @derived net/minecraft/world/entity/ai/util/AirAndWaterRandomPos.generateRandomPos
+/// @derived net/minecraft/world/entity/ai/util/AirRandomPos.getPosTowards
+priv fn air_spot(mut host: WorldHost, mut dice: JavaRandom, mi: u64, sort: u8, reach: i32, climb: i32, lift: i32, way: (f64, f64), half: f64) -> Option<[f64; 3]> {
+    let who: mc_rules.Walker = flyer_of(host, mi)
+    let mv = host.mobs.mobs.view_of()
+    let kind: u8 = mv.kind[mi]
+    let name: str = mc_tick.mob_kind_name(kind)
+    let home: Tether = tether_of(host, mi, reach)
+    let middle: f64 = game_atan2(way.1, way.0) - (std.f64.PI / 2.0).to_f32().to_f64()
+    let best: f32 = 0.0f32
+    let found: Option<[f64; 3]> = .None
+    for _ in 0i32..10i32 {
+        let angle: f64 = middle + (2.0f32 * next_float(mut dice) - 1.0f32).to_f64() * half
+        let out: f64 = std.f64.sqrt(next_double(mut dice)) * std.f64.sqrt(2.0).to_f32().to_f64() * reach.to_f64()
+        let east: f64 = 0.0 - out * std.f64.sin(angle)
+        let south: f64 = out * std.f64.cos(angle)
+        if std.f64.abs(east) > reach.to_f64() || std.f64.abs(south) > reach.to_f64() { continue }
+        let dy: i32 = java_next_int(mut dice, 2 * climb + 1) - climb + lift
+        let (dx, dz): (i32, i32) = leans_home(home, who, mut dice, reach, floor_f64_i32(east), floor_f64_i32(south))
+        let x: i32 = floor_f64_i32(dx.to_f64() + who.x)
+        let y: i32 = floor_f64_i32(dy.to_f64() + who.y)
+        let z: i32 = floor_f64_i32(dz.to_f64() + who.z)
+        if y < who.lowest || y > 320 || past_tether(home, x, y, z) { continue }
+        if sort == SPOT_HOVER {
+            if !settles_at(host, name, x, y, z) { continue }
+            let above: i32 = java_next_int(mut dice, 3) + 1
+            if is_solid(host, walk_block(host, x, y, z)) {
+                y += 1
+                while y < 320 && is_solid(host, walk_block(host, x, y, z)) { y += 1 }
+                let over: i32 = y
+                while y < 320 && y - over < above && !is_solid(host, walk_block(host, x, y + 1, z)) { y += 1 }
+            }
+        } else {
+            while y < 320 && is_solid(host, walk_block(host, x, y, z)) { y += 1 }
+        }
+        if who.costs[mc_rules.path_kind_at(host, DIM_OVERWORLD, x, y, z, who.lowest).to_u64()] != 0.0f32 { continue }
+        if sort != SPOT_AIR_OR_WATER && fluid_of(walk_block(host, x, y, z)).kind == FLUID_WATER { continue }
+        let worth: f32 = liked(mut host, mi, x, y, z)
+        if found.is_none() || worth > best {
+            best = worth
+            found = .Some([x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5])
+        }
+    }
+    found
+}
+
+/// Somewhere in the air ahead: over something, or failing that anywhere.
+///
+/// @derived net/minecraft/world/entity/ai/goal/WaterAvoidingRandomFlyingGoal.getPosition
+/// @derived net/minecraft/world/entity/animal/Bee$BeeWanderGoal.findPos
+fn flight_spot(mut host: WorldHost, mut dice: JavaRandom, mi: u64, way: (f64, f64)) -> Option<[f64; 3]> {
+    let half: f64 = (std.f64.PI / 2.0).to_f32().to_f64()
+    let over = air_spot(mut host, mut dice, mi, SPOT_HOVER, 8, 7, 0, way, half)
+    if over.is_some() { return over }
+    air_spot(mut host, mut dice, mi, SPOT_AIR_OR_WATER, 8, 4, -2, way, half)
+}
+
+/// Somewhere ahead in the air or in the water, up to ten blocks off.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/RandomStroll.getTargetFlyPos
+fn flight_wander(mut host: WorldHost, mut dice: JavaRandom, mi: u64, way: (f64, f64)) -> Option<[f64; 3]> {
+    air_spot(mut host, mut dice, mi, SPOT_AIR_OR_WATER, 10, 7, -2, way, (std.f64.PI / 2.0).to_f32().to_f64())
+}
+
+/// Where a flyer's stroll goes: a parrot likes the top of a tree.
+///
+/// @derived net/minecraft/world/entity/animal/Parrot$ParrotWanderGoal.getPosition
+/// @derived net/minecraft/world/entity/ai/goal/WaterAvoidingRandomFlyingGoal.getPosition
+fn flight_stroll(mut host: WorldHost, mut dice: JavaRandom, mi: u64, head: f32, chance: f32) -> Option<[f64; 3]> {
+    let found: Option<[f64; 3]> = .None
+    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "parrot" {
+        if mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 { found = land_spot(mut host, mut dice, mi, 15, 15) }
+        if next_float(mut dice) >= chance { found = tree_top(host, mi) }
+    }
+    if found.is_some() { return found }
+    let way: [f64; 3] = view_way(host, mi, head)
+    flight_spot(mut host, mut dice, mi, (way[0u64], way[2u64]))
+}
+
+/// The best liked of ten places a flyer could come down on.
+///
+/// @derived net/minecraft/world/entity/ai/util/LandRandomPos.getPos
+fn land_spot(mut host: WorldHost, mut dice: JavaRandom, mi: u64, reach: i32, climb: i32) -> Option<[f64; 3]> { ground_spot(mut host, mut dice, mi, reach, climb, true) }
+
+/// As `land_spot`; without `lifts` a place inside something is left there, and only one the flyer could be at counts.
+///
+/// @derived net/minecraft/world/entity/ai/util/DefaultRandomPos.getPos
+fn ground_spot(mut host: WorldHost, mut dice: JavaRandom, mi: u64, reach: i32, climb: i32, lifts: bool) -> Option<[f64; 3]> {
+    let who: mc_rules.Walker = flyer_of(host, mi)
+    let mv = host.mobs.mobs.view_of()
+    let kind: u8 = mv.kind[mi]
+    let name: str = mc_tick.mob_kind_name(kind)
+    let home: Tether = tether_of(host, mi, reach)
+    let best: f32 = 0.0f32
+    let found: Option<[f64; 3]> = .None
+    for _ in 0i32..10i32 {
+        let east: i32 = java_next_int(mut dice, 2 * reach + 1) - reach
+        let dy: i32 = java_next_int(mut dice, 2 * climb + 1) - climb
+        let south: i32 = java_next_int(mut dice, 2 * reach + 1) - reach
+        let (dx, dz): (i32, i32) = leans_home(home, who, mut dice, reach, east, south)
+        let x: i32 = floor_f64_i32(dx.to_f64() + who.x)
+        let y: i32 = floor_f64_i32(dy.to_f64() + who.y)
+        let z: i32 = floor_f64_i32(dz.to_f64() + who.z)
+        if y < who.lowest || y > 320 || past_tether(home, x, y, z) || !settles_at(host, name, x, y, z) { continue }
+        if lifts {
+            while y < 320 && is_solid(host, walk_block(host, x, y, z)) { y += 1 }
+            if fluid_of(walk_block(host, x, y, z)).kind == FLUID_WATER { continue }
+        }
+        if who.costs[mc_rules.path_kind_at(host, DIM_OVERWORLD, x, y, z, who.lowest).to_u64()] != 0.0f32 { continue }
+        let worth: f32 = liked(mut host, mi, x, y, z)
+        if found.is_none() || worth > best {
+            best = worth
+            found = .Some([x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5])
+        }
+    }
+    found
+}
+
+/// The first open place on leaves or a log within three blocks to the side and six up or down.
+///
+/// @derived net/minecraft/world/entity/animal/Parrot$ParrotWanderGoal.getTreePos
+priv fn tree_top(host: WorldHost, mi: u64) -> Option<[f64; 3]> {
+    let mv = host.mobs.mobs.view_of()
+    let (px, py, pz): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    for z in floor_f64_i32(pz - 3.0)..=floor_f64_i32(pz + 3.0) {
+        for y in floor_f64_i32(py - 6.0)..=floor_f64_i32(py + 6.0) {
+            for x in floor_f64_i32(px - 3.0)..=floor_f64_i32(px + 3.0) {
+                if x == floor_f64_i32(px) && y == floor_f64_i32(py) && z == floor_f64_i32(pz) { continue }
+                let under: u32 = walk_block(host, x, y - 1, z)
+                if mc_world.is_air_state(under) { continue }
+                let name: str = short_name(under)
+                if !name.ends_with("_leaves") && !spawn_block_in_tag("logs", spawn_block_id(under)) { continue }
+                if mc_world.is_air_state(walk_block(host, x, y, z)) && mc_world.is_air_state(walk_block(host, x, y + 1, z)) { return .Some([x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5]) }
+            }
+        }
+    }
+    .None
+}
+

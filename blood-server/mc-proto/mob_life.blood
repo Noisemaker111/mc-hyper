@@ -79,6 +79,28 @@ pub fn mob_swings(mut slots: Vec<SessionSlot>, mi: u64, eid: i32) {
     send_to_mob_watchers(mut slots, mi, S2C_ANIMATE, out.view_of())
 }
 
+/// Whether its own movement is heard. The rest still stir what listens for steps and strokes.
+///
+/// @derived net/minecraft/world/entity/Entity.getMovementEmission
+fn moves_aloud(name: str) -> bool {
+    match name {
+        "bat" | "breeze" | "elder_guardian" | "endermite" | "glow_squid" | "guardian" | "shulker" | "silverfish" | "squid" => false,
+        _ => true,
+    }
+}
+
+/// How far it has gone when its next step or stroke falls.
+///
+/// @derived net/minecraft/world/entity/Entity.nextStep
+fn step_after(name: str, walked: f32) -> f32 {
+    match name {
+        "warden" => walked + 0.55f32,
+        "strider" => walked + 0.6f32,
+        "turtle" => walked + 0.15f32,
+        _ => floor_f64_i32(walked.to_f64()).to_f32() + 1.0f32,
+    }
+}
+
 /// What a mob's own feet sound like, and how loud; none for one heard by the ground it treads, and an empty name for one
 /// whose feet are never heard.
 ///
@@ -362,9 +384,9 @@ priv fn holding_up(host: WorldHost, mi: u64) -> Option<mc_world.BlockPos> {
     if mv.on_ground[mi] == 0u8 { return .None }
     let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
     let half: f64 = mob_width(mv.kind[mi]) * age_scale(host, mi) / 2.0
-    let went: [f64; 2] = if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] { host.mech.mob_exposure[mi].went } else { [0.0; 2] }
-    for back in [[0.0f64, 0.0f64], went] {
-        let under = Box { lo: [x - half - back[0u64], y - 1.0e-6, z - half - back[1u64]], hi: [x + half - back[0u64], y, z + half - back[1u64]] }
+    let went: [f64; 3] = if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] { host.mech.mob_exposure[mi].went } else { [0.0; 3] }
+    for back in [[0.0f64, 0.0f64, 0.0f64], went] {
+        let under = Box { lo: [x - half - back[0u64], y - 1.0e-6, z - half - back[2u64]], hi: [x + half - back[0u64], y, z + half - back[2u64]] }
         let best: Option<mc_world.BlockPos> = .None
         let least: f64 = 0.0
         // From the last place to the first, so that of two as near the later one stays.
@@ -415,7 +437,7 @@ priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
     if !down { return }
     let mv = host.mobs.mobs.view_of_mut()
     let kname: str = mc_tick.mob_kind_name(mv.kind[mi])
-    mv.next_step[mi] = if kname == "warden" { mv.walked[mi] + 0.55f32 } else if kname == "strider" { mv.walked[mi] + 0.6f32 } else if kname == "turtle" { mv.walked[mi] + 0.15f32 } else { floor_f64_i32(mv.walked[mi].to_f64()).to_f32() + 1.0f32 }
+    mv.next_step[mi] = step_after(kname, mv.walked[mi])
     let quiet = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
     let (x, y, z, kind, eid): (f64, f64, f64, u8, i32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi], mv.id[mi])
     if down && !host.block_entities.sensors.is_empty() && mc_tick.mob_kind_name(kind) != "warden" {

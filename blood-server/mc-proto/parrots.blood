@@ -1,0 +1,314 @@
+/// Parrots: they keep other mobs company, mock them, ride on their owner's shoulder, and beat their wings aloud.
+namespace mc_proto
+
+/// What a parrot has in mind and never saves.
+pub struct ParrotMind {
+    /// Ticks since it came into the world, or off a shoulder: for the first hundred it stays off it.
+    ///
+    /// @derived net/minecraft/world/entity/animal/ShoulderRidingEntity.rideCooldownCounter
+    pub about_for: i32 = 0
+    /// How far it has gone, how far it will have at its next wingbeat, and how hard it beats.
+    ///
+    /// @derived net/minecraft/world/entity/animal/Parrot.nextFlap
+    pub flown: f32 = 0.0f32
+    pub next_beat: f32 = 1.0f32
+    pub beats: f32 = 0.0f32
+}
+
+/// What a parrot sounds like when it takes off a monster; its own voice for any other mob.
+///
+/// @derived net/minecraft/world/entity/animal/Parrot.MOB_SOUND_MAP
+priv const MOCKED: [str; 36] = [
+    "blaze", "bogged", "breeze", "cave_spider", "creeper", "drowned", "elder_guardian", "ender_dragon", "endermite", "evoker", "ghast", "guardian",
+    "hoglin", "husk", "illusioner", "magma_cube", "phantom", "piglin", "piglin_brute", "pillager", "ravager", "shulker", "silverfish", "skeleton",
+    "slime", "spider", "stray", "vex", "vindicator", "warden", "witch", "wither", "wither_skeleton", "zoglin", "zombie", "zombie_villager",
+]
+
+/// @derived net/minecraft/world/entity/animal/Parrot.getImitatedSound
+priv fn mocking(name: str) -> str {
+    for m in MOCKED { if m == name { return "entity.parrot.imitate.${if m == "cave_spider" { "spider" } else { m }}" } }
+    "entity.parrot.ambient"
+}
+
+/// What a parrot says of itself, once in a thousand times the voice of a monster that is not even there.
+///
+/// @derived net/minecraft/world/entity/animal/Parrot.getAmbient
+fn parrot_voice(mut host: WorldHost) -> str {
+    if host.rules.difficulty == DIFFICULTY_PEACEFUL || java_next_int(mut host.dice, 1000) != 0 { return "entity.parrot.ambient" }
+    mocking(MOCKED[java_next_int(mut host.dice, 36).to_i64().to_u64()])
+}
+
+/// A parrot at `at`, or the one on a shoulder there, mocks a mob within twenty blocks; whether it did.
+///
+/// @derived net/minecraft/world/entity/animal/Parrot.imitateNearbyMobs
+priv fn mocks_someone(mut host: WorldHost, about: Box, at: (f64, f64, f64), dim: u8, source: i32) -> bool {
+    if java_next_int(mut host.dice, 2) != 0 { return false }
+    let mv = host.mobs.mobs.view_of()
+    let near: Vec<u64> = []
+    let wide = Box { lo: [about.lo[0u64] - 20.0, about.lo[1u64] - 20.0, about.lo[2u64] - 20.0], hi: [about.hi[0u64] + 20.0, about.hi[1u64] + 20.0, about.hi[2u64] + 20.0] }
+    for oi in 0u64..host.mobs.len() {
+        if dim != DIM_OVERWORLD || mv.alive[oi] == mc_tick.MOB_GONE || mocking(mc_tick.mob_kind_name(mv.kind[oi])) == "entity.parrot.ambient" || !overlaps(wide, own_body(host, oi, 0.0)) { continue }
+        near.push(oi)
+    }
+    if near.is_empty() { return false }
+    let whom: u64 = near[java_next_int(mut host.dice, near.len().to_i32()).to_i64().to_u64()]
+    if host.mobs.mobs.view_of().no_ai[whom] & mc_tick.STILL_SILENT != 0u8 { return false }
+    let voice: str = mocking(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[whom]))
+    let pitch: f32 = parrot_pitch(mut host.dice)
+    note_sound(mut host, dim, at, sound_id(voice), source, (0.7f32, pitch), 0)
+    true
+}
+
+/// @derived net/minecraft/world/entity/animal/Parrot.getPitch
+priv fn parrot_pitch(mut dice: JavaRandom) -> f32 { (next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32 }
+
+/// What a parrot does ahead of its goals.
+///
+/// @derived net/minecraft/world/entity/animal/Parrot.aiStep
+/// @derived net/minecraft/world/entity/animal/ShoulderRidingEntity.tick
+fn parrot_before(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] { host.mech.minds[mi].wings.parrot.about_for += 1 }
+    if java_next_int(mut host.dice, 400) != 0 || mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    let here = brain_feet(host, mi)
+    let _ = mocks_someone(mut host, own_body(host, mi, 0.0), (here[0u64], here[1u64], here[2u64]), DIM_OVERWORLD, SOURCE_NEUTRAL)
+}
+
+/// The beat of its wings, heard each time it has gone far enough through the air.
+///
+/// @derived net/minecraft/world/entity/Entity.processFlappingMovement
+/// @derived net/minecraft/world/entity/animal/Parrot.onFlap
+/// @derived net/minecraft/world/entity/animal/Parrot.calculateFlapping
+fn parrot_after(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z, eid): (f64, f64, f64, i32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.id[mi])
+    let flies_now: bool = mv.on_ground[mi] == 0u8
+    let m: ParrotMind = std.mem.replace(mut host.mech.minds[mi].wings.parrot, ParrotMind {})
+    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid { let w: [f64; 3] = host.mech.mob_exposure[mi].went; m.flown += (std.f64.sqrt(w[0u64] * w[0u64] + w[1u64] * w[1u64] + w[2u64] * w[2u64]) * 0.6).to_f32() }
+    if m.flown > m.next_beat && flies_now && mc_world.is_air_state(walk_block(host, floor_f64_i32(x), floor_f64_i32(y - 1.0e-5f32.to_f64()), floor_f64_i32(z))) {
+        wing_says(mut host, mi, "entity.parrot.fly", 0.15f32, 1.0f32)
+        m.next_beat = m.flown + m.beats / 2.0f32
+    }
+    let carried: bool = mob_vehicle(host, eid) != 0
+    m.beats = std.num.clamp(m.beats + (if flies_now && !carried { 4.0f32 } else { -1.0f32 }) * 0.3f32, 0.0f32, 1.0f32)
+    host.mech.minds[mi].wings.parrot = move m
+}
+
+// ---- Company ----
+
+/// How near a mob has to be for a parrot to take to it.
+///
+/// @derived net/minecraft/world/entity/animal/Parrot.registerGoals
+priv const COMPANY_REACH: f64 = 7.0
+
+/// Whether another kind of mob is near enough to go after, or the one it goes after is still worth the way.
+///
+/// @derived net/minecraft/world/entity/ai/goal/FollowMobGoal.canUse
+/// @derived net/minecraft/world/entity/ai/goal/FollowMobGoal.canContinueToUse
+fn parrot_has_company(host: WorldHost, mi: u64, m: Mind, mut g: Goal) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    if g.running {
+        let .Some(oi) = host.mobs.find_index_by_id(g.seen) else { return false }
+        return !walk_done(m.walk) && far_apart(brain_feet(host, mi), brain_feet(host, oi)) > 9.0
+    }
+    let about: Box = own_body(host, mi, COMPANY_REACH)
+    let first: i32 = 0
+    for oi in 0u64..host.mobs.len() {
+        let id: i32 = mv.id[oi]
+        if oi == mi || mv.alive[oi] != mc_tick.MOB_LIVING || mv.kind[oi] == mv.kind[mi] || first != 0 && id > first || mc_tick.mob_kind_name(mv.kind[oi]) == "armor_stand" { continue }
+        if !overlaps(about, own_body(host, oi, 0.0)) || mob_effect_level(host.mech.mob_effects.view_of(), id, EFFECT_INVISIBILITY) > 0 { continue }
+        first = id
+    }
+    g.seen = first
+    first != 0
+}
+
+/// It comes up to three blocks, and backs off from one that looks at it or is closer than that.
+///
+/// @derived net/minecraft/world/entity/ai/goal/FollowMobGoal.tick
+fn parrot_keeps_company(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    let .Some(oi) = host.mobs.find_index_by_id(g.seen) else { return }
+    if tied_to(mob_tags(host, mi)).is_some() { return }
+    let here = brain_feet(host, mi)
+    let there = brain_feet(host, oi)
+    let eyes: f64 = mc_world.kind_eyes(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[oi])) * age_scale(host, oi)
+    look_at(mut m, there[0u64], there[1u64] + eyes, there[2u64], 10.0f32, m.max_pitch)
+    g.left -= 1
+    if g.left > 0 { return }
+    g.left = 5
+    let far: f64 = far_apart(here, there)
+    if far > 9.0 {
+        let _ = walk_to(mut host, mut m.walk, mi, there, g.reach)
+        return
+    }
+    walk_stop(mut m.walk)
+    let looks_at_it: bool = oi < host.mech.minds.len() && host.mech.minds[oi].id == g.seen && host.mech.minds[oi].wanted == here
+    if far <= 3.0 || looks_at_it {
+        let _ = walk_to(mut host, mut m.walk, mi, [here[0u64] - (there[0u64] - here[0u64]), here[1u64], here[2u64] - (there[2u64] - here[2u64])], g.reach)
+    }
+}
+
+// ---- The shoulder ----
+
+/// The player a tame mob belongs to, wherever they are in its world.
+///
+/// @derived net/minecraft/world/entity/OwnableEntity.getOwner
+priv fn owner_slot(slots: [SessionSlot], host: WorldHost, mi: u64) -> Option<u64> {
+    for si in 0u64..slots.len() {
+        let c = slots[si].conn
+        if slots[si].active && c.phase == ConnPhase.Play && c.dimension == DIM_OVERWORLD && c.uuid.len() == 16u64 && owns(host, mi, c.uuid.view_of()) { return .Some(si) }
+    }
+    .None
+}
+
+/// Whether a player's body is in powder snow.
+///
+/// @derived net/minecraft/world/entity/Entity.isInPowderSnow
+priv fn snowed_in(host: WorldHost, c: ConnState) -> bool {
+    !snow_round(host, c.dimension, c.x, c.y, c.z, 0.6, if c.sneaking { 1.5 } else { 1.8 }, block_named("powder_snow")).is_empty()
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/LandOnOwnersShoulderGoal.canUse
+fn parrot_may_perch(slots: [SessionSlot], host: WorldHost, mi: u64, m: Mind, g: Goal) -> bool {
+    let .Some(si) = owner_slot(slots, host, mi) else { return false }
+    let c = slots[si].conn
+    if c.game_mode == 3 || c.abilities().flying || touching(host, c).1 || snowed_in(host, c) { return false }
+    !has_tag(host, mi, "Sitting") && m.wings.parrot.about_for > 100
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/LandOnOwnersShoulderGoal.start
+fn parrot_sets_out(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    g.seen = if owner_slot(slots, host, mi) is .Some(si) { slots[si].conn.entity_id } else { 0 }
+}
+
+/// Once it touches its owner it sits down on a shoulder.
+///
+/// @derived net/minecraft/world/entity/ai/goal/LandOnOwnersShoulderGoal.tick
+fn parrot_perches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    if m.sitting || tied_to(mob_tags(host, mi)).is_some() { return }
+    for s in slots {
+        if s.conn.entity_id != g.seen { continue }
+        let tall: f64 = if s.conn.sneaking { 1.5 } else { 1.8 }
+        if overlaps(own_body(host, mi, 0.0), box_at(s.conn.x, s.conn.y, s.conn.z, 0.3, tall)) { m.wings.deeds.push(WingDeed.Perches { on: g.seen }) }
+    }
+}
+
+/// The parrot in slot `mi` is gone from the world onto a free shoulder of its owner; false when there is none, or the owner is in
+/// the air, in water or in the saddle.
+///
+/// @derived net/minecraft/world/entity/animal/ShoulderRidingEntity.setEntityOnShoulder
+/// @derived net/minecraft/world/entity/player/Player.setEntityOnShoulder
+fn parrot_sits_down(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, on: i32) -> bool {
+    let .Some(si) = slot_of(slots, on) else { return false }
+    let c = slots[si].conn
+    if c.seated_on != 0 || !c.on_ground || touching(host, c).1 || snowed_in(host, c) { return false }
+    let side: u64 = if c.shoulders[0u64].is_empty() { 0u64 } else if c.shoulders[1u64].is_empty() { 1u64 } else { return false }
+    if mc_world.save_entity_tag(mob_record(host, mi)) is .Compound { compound: saved } {
+        slots[si].conn.shoulders[side] = anvil.encode_nbt(anvil.NbtRoot.unnamed(saved.clone()))
+    } else { return false }
+    slots[si].conn.perched_at = host.world_age
+    tell_shoulder(mut slots, si, side)
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    remove_mob(mut slots, mut host, eid)
+    true
+}
+
+/// What sits on a player's shoulder, as clients are told of it: 19 is the left one, 20 the right.
+///
+/// @derived net/minecraft/world/entity/player/Player.DATA_SHOULDER_LEFT
+/// @derived net/minecraft/world/entity/player/Player.DATA_SHOULDER_RIGHT
+fn shoulder_packet(c: ConnState, side: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    write_varint(mut out, c.entity_id)
+    out.push_byte(19u8 + side.to_u8())
+    write_varint(mut out, 16)
+    let perched: anvil.NbtCompound = anvil.NbtCompound.new()
+    if (try anvil.decode_nbt(c.shoulders[side].view_of())) is .Ok(root) { perched = root.value.clone() }
+    write_wire_tag(mut out, anvil.NbtTag.Compound { compound: move perched })
+    out.push_byte(255u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn tell_shoulder(mut slots: Vec<SessionSlot>, si: u64, side: u64) {
+    let packet = shoulder_packet(slots[si].conn, side)
+    broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, packet.view_of())
+}
+
+/// Birds on shoulders talk, and leave when their owner falls, flies, swims, sleeps or is hurt.
+///
+/// @derived net/minecraft/world/entity/player/Player.aiStep
+/// @derived net/minecraft/world/entity/player/Player.playShoulderEntityAmbientSound
+pub fn step_shoulders(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
+        let shaken: bool = slots[si].conn.shaken
+        slots[si].conn.shaken = false
+        if slots[si].conn.shoulders[0u64].is_empty() && slots[si].conn.shoulders[1u64].is_empty() { continue }
+        let c = slots[si].conn
+        let (at, dim): ((f64, f64, f64), u8) = ((c.x, c.y, c.z), c.dimension)
+        for side in 0u64..2u64 {
+            if slots[si].conn.is_dead || slots[si].conn.shoulders[side].is_empty() || java_next_int(mut host.dice, 200) != 0 { continue }
+            let quiet: bool = (try anvil.decode_nbt(slots[si].conn.shoulders[side].view_of())) is .Ok(root) && tag_is_on(root.value, "Silent")
+            if quiet || mocks_someone(mut host, box_at(at.0, at.1, at.2, 0.3, 1.8), at, dim, SOURCE_PLAYERS) { continue }
+            let voice: str = parrot_voice(mut host)
+            let pitch: f32 = parrot_pitch(mut host.dice)
+            note_sound(mut host, dim, at, sound_id(voice), SOURCE_PLAYERS, (1.0f32, pitch), 0)
+        }
+        let goes: bool = shaken || slots[si].conn.is_dead || slots[si].conn.fall_distance > 0.5f32 || slots[si].conn.sleeping || slots[si].conn.abilities().flying || touching(host, slots[si].conn).1 || snowed_in(host, slots[si].conn)
+        if goes { leave_shoulders(mut slots, mut host, si) }
+    }
+}
+
+/// Whoever sits on the player's shoulders is back in the world, unless it only just sat down.
+///
+/// @derived net/minecraft/world/entity/player/Player.removeEntitiesOnShoulder
+/// @derived net/minecraft/world/entity/player/Player.respawnEntityOnShoulder
+priv fn leave_shoulders(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64) {
+    if slots[si].conn.perched_at + 20i64 >= host.world_age || slots[si].conn.dimension != DIM_OVERWORLD { return }
+    for side in 0u64..2u64 {
+        if slots[si].conn.shoulders[side].is_empty() { continue }
+        let raw: Vec<u8> = std.mem.replace(mut slots[si].conn.shoulders[side], [])
+        tell_shoulder(mut slots, si, side)
+        let root = anvil.decode_nbt(raw.view_of()) catch { _ => continue }
+        let tags: anvil.NbtCompound = root.value.clone()
+        let name: str = pd_str(tags, "id").replace("minecraft:", "")
+        let .Some(kind) = mc_tick.parse_mob_kind(name) else { continue }
+        tags.set("Owner", anvil.NbtTag.IntArray { items: uuid_ints(slots[si].conn.uuid.view_of()) })
+        let c = slots[si].conn
+        let eid: i32 = host.put_mob(kind, c.x, c.y + 0.7f32.to_f64(), c.z, 0)
+        dress_summoned(mut host, eid, name, tag_words(anvil.NbtTag.Compound { compound: move tags }))
+        if host.mobs.find_index_by_id(eid) is .Some(mi) { set_rider_at(mut host, mi, (slots[si].conn.x, slots[si].conn.y + 0.7f32.to_f64(), slots[si].conn.z), true) }
+        host.entities_dirty = true
+    }
+}
+
+// ---- Coming back to an owner ----
+
+/// A tame one too far behind turns up beside its owner, on ground fit to stand on, two or three blocks off; only what flies lands
+/// on leaves.
+///
+/// @derived net/minecraft/world/entity/TamableAnimal.teleportToAroundBlockPos
+/// @derived net/minecraft/world/entity/TamableAnimal.canTeleportTo
+fn turns_up_beside(mut host: WorldHost, mi: u64, mut w: Walk, at: mc_world.BlockPos) -> bool {
+    let .Some(who) = walker_of(mut host, mi) else { return false }
+    let dice = mob_dice(host, mi)
+    let from = feet_of(host, mi)
+    let found: Option<mc_world.BlockPos> = .None
+    for _ in 0i32..10i32 {
+        let dx: i32 = java_next_int(mut dice, 7) - 3
+        let dz: i32 = java_next_int(mut dice, 7) - 3
+        if dx > -2 && dx < 2 && dz > -2 && dz < 2 { continue }
+        let p = mc_world.BlockPos { x: at.x + dx, y: at.y + java_next_int(mut dice, 3) - 1, z: at.z + dz }
+        if mc_rules.path_kind_at(host, DIM_OVERWORLD, p.x, p.y, p.z, who.lowest) != mc_rules.PATH_WALKABLE { continue }
+        if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) != "parrot" && short_name(walk_block(host, p.x, p.y - 1, p.z)).ends_with("_leaves") { continue }
+        let there: Box = shifted(own_body(host, mi, 0.0), [(p.x - from.x).to_f64(), (p.y - from.y).to_f64(), (p.z - from.z).to_f64()])
+        if !solids_in(host, DIM_OVERWORLD, there).is_empty() { continue }
+        found = .Some(p)
+        break
+    }
+    keep_dice(mut host, mi, dice)
+    let .Some(p) = found else { return false }
+    set_rider_at(mut host, mi, (p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5), true)
+    walk_stop(mut w)
+    true
+}

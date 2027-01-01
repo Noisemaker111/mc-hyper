@@ -91,6 +91,21 @@ pub fn mob_winds_up(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     }
 }
 
+const DAMAGE_TYPE_STING: i32 = 38
+
+/// A sting does a whole number of harm, no weapon helping it.
+///
+/// @derived net/minecraft/world/entity/animal/Bee.doHurtTarget
+fn sting_harm(mut host: WorldHost, mi: u64) -> f32 { mob_attribute(mut host, mi, BLOW_ATTRIBUTE).to_i32().to_f32() }
+
+/// The poison of a sting, none on easy.
+///
+/// @derived net/minecraft/world/entity/animal/Bee.doHurtTarget
+fn sting_poison(host: WorldHost) -> Option<ActiveEffect> {
+    let seconds: i32 = if host.rules.difficulty == DIFFICULTY_NORMAL { 10 } else if host.rules.difficulty == DIFFICULTY_HARD { 18 } else { return .None }
+    .Some(ActiveEffect { id: EFFECT_POISON, amplifier: 0, ticks: seconds * 20 })
+}
+
 /// What a blow that landed adds.
 ///
 /// @derived net/minecraft/world/entity/animal/Bee.doHurtTarget
@@ -98,8 +113,10 @@ pub fn mob_landed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
         "bee" => {
             set_mob_tag(mut host, mi, "HasStung", anvil.NbtTag.Byte { v: 1i8 })
+            if mi < host.mech.minds.len() { host.mech.minds[mi].wings.bee.rolling = false }
             set_mob_tag(mut host, mi, "AngerTime", anvil.NbtTag.Int { v: 0 })
             forget_tag(mut host, mi, "AngryAt")
+            lets_go(mut host, mi)
             if mi < host.mech.minds.len() && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] { host.mech.minds[mi].target = 0 }
             retell(mut slots, mut host, mi)
             blow_sound(mut slots, host, mi, "entity.bee.sting", 1.0f32, 1.0f32)
@@ -119,15 +136,17 @@ pub fn mob_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, ti: 
     // A creeper's blow is its blast, which is not this.
     if name == "creeper" { return true }
     mob_winds_up(mut slots, mut host, mi)
-    let damage: f32 = mob_rolled_blow(mut host, mi, [see_mob(mut host, ti)])
+    let stings: bool = name == "bee"
+    let damage: f32 = if stings { sting_harm(mut host, mi) } else { mob_rolled_blow(mut host, mi, [see_mob(mut host, ti)]) }
     let lift: f64 = if name == "iron_golem" { HIT_LIFT + 0.4 } else { HIT_LIFT }
     let mv = host.mobs.mobs.view_of()
     let (kx, kz): (f64, f64) = knock_from(mut host.chance, mv.x[mi] - mv.x[ti], mv.z[mi] - mv.z[ti])
-    let hit = MobHit { target_eid: mv.id[ti], dmg: damage, kb_x: kx, kb_y: lift, kb_z: kz, source: DAMAGE_TYPE_MOB_ATTACK, cause_eid: mv.id[mi], direct_eid: mv.id[mi] }
+    let hit = MobHit { target_eid: mv.id[ti], dmg: damage, kb_x: kx, kb_y: lift, kb_z: kz, source: if stings { DAMAGE_TYPE_STING } else { DAMAGE_TYPE_MOB_ATTACK }, cause_eid: mv.id[mi], direct_eid: mv.id[mi] }
     let hurt: bool = strike_mob(mut slots, mut host, ti, hit, .None, true) is .Some(_)
     if hurt {
         let weapon: ItemStack = weapon_behind(slots, mut host, hit.cause_eid, hit.direct_eid)
         blow_follows(mut slots, mut host, Landed { victim: hit.target_eid, by: hit.cause_eid, direct: hit.direct_eid, source: hit.source, dim: DIM_OVERWORLD }, weapon)
+        if stings && sting_poison(host) is .Some(poison) && mob_with_id(host, hit.target_eid) is .Some(stung) { add_mob_effect(mut slots, mut host, stung, poison) }
         if mob_with_id(host, hit.cause_eid) is .Some(now) {
             mob_landed(mut slots, mut host, now)
             if name == "warden" {

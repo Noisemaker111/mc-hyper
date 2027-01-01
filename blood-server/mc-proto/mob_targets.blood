@@ -259,7 +259,7 @@ priv fn nearest_prey(slots: [SessionSlot], mut host: WorldHost, aim: Aim, mi: u6
     if aim_is(aim, "Llama$$LlamaAttackWolfGoal") { reach *= 0.25 }
     if aim.whom == WHOM_JOHNNY && !pd_str(mob_tags(host, mi), "CustomName").contains("Johnny") { return 0 }
     if aim.whom == WHOM_RAIDER && raid_of(host, mi).is_none() { return 0 }
-    if aim.whom == WHOM_PLAYER || aim.whom == WHOM_GUARDIAN_PREY || aim.whom == WHOM_JOHNNY {
+    if aim.whom == WHOM_PLAYER || aim.whom == WHOM_GUARDIAN_PREY || aim.whom == WHOM_JOHNNY || aim.whom == WHOM_WITHER_PREY {
         for si in 0u64..slots.len() {
             let .Some(s) = sighted_player(slots, si) else { continue }
             if !may_attack(slots, host, s.id) { continue }
@@ -316,7 +316,7 @@ priv fn aim_begins(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut 
         }
         return false
     }
-    if aim.sort == AIM_DEFEND_VILLAGE || aim.sort == AIM_COPY_OWNER {
+    if aim.sort == AIM_DEFEND_VILLAGE {
         return false
     }
     if aim.sort == AIM_FOX_TRUSTED {
@@ -350,6 +350,8 @@ priv fn aim_begins(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut 
         if aim_is(aim, "Phantom$$PhantomAttackPlayerTargetGoal") {
             if aim.unseen > 0 { aim.unseen -= 1; return false }
             aim.unseen = 30
+            aim.found = phantom_prey(slots, host, mi, eyes)
+            return aim.found != 0
         }
         if aim_is(aim, "NearestHealableRaiderTargetGoal") {
             if next_bits(mut dice, 1u64) == 0u64 { return false }
@@ -381,6 +383,37 @@ priv fn aim_begins(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut 
     host.mobs.find_index_by_id(by.id).is_none() && when > aim.stamp
 }
 
+/// The highest player a phantom can make out, well below it or above, but not far to the side.
+///
+/// @derived net/minecraft/world/entity/monster/Phantom$PhantomAttackPlayerTargetGoal.canUse
+priv fn phantom_prey(slots: [SessionSlot], host: WorldHost, mi: u64, eyes: f64) -> i32 {
+    let b: Box = own_body(host, mi, 0.0)
+    let best: i32 = 0
+    let top: f64 = 0.0
+    for si in 0u64..slots.len() {
+        let .Some(s) = sighted_player(slots, si) else { continue }
+        if s.x < b.lo[0u64] - 16.0 || s.x >= b.hi[0u64] + 16.0 || s.y < b.lo[1u64] - 64.0 || s.y >= b.hi[1u64] + 64.0 || s.z < b.lo[2u64] - 16.0 || s.z >= b.hi[2u64] + 16.0 { continue }
+        if best != 0 && s.y <= top || !may_attack(slots, host, s.id) || !aim_reaches(host, mi, eyes, s, 64.0, true) { continue }
+        best = s.id
+        top = s.y
+    }
+    best
+}
+
+/// A vex goes for whomever the one that called it up is after.
+///
+/// @derived net/minecraft/world/entity/monster/Vex$VexCopyOwnerTargetGoal.canUse
+priv fn copies_owner(slots: [SessionSlot], host: WorldHost, mut aim: Aim, m: Mind, mi: u64) -> bool {
+    if m.wings.owner == 0 { return false }
+    let .Some(oi) = host.mobs.find_index_by_id(m.wings.owner) else { return false }
+    let whom: i32 = mob_target(host, oi)
+    let .Some(s) = sighted_again(slots, host, whom) else { return false }
+    let mv = host.mobs.mobs.view_of()
+    if whom == m.id || mv.home_reach[mi] >= 0 && far_apart([mv.home_x[mi].to_f64(), mv.home_y[mi].to_f64(), mv.home_z[mi].to_f64()], [s.x.floor(), s.y.floor(), s.z.floor()]) >= (mv.home_reach[mi] * mv.home_reach[mi]).to_f64() { return false }
+    aim.found = whom
+    true
+}
+
 /// Hands the mob's target to the others of its kind about that have none.
 ///
 /// @derived net/minecraft/world/entity/ai/goal/target/HurtByTargetGoal.alertOthers
@@ -400,6 +433,9 @@ priv fn alert_others(mut host: WorldHost, mi: u64, on: i32) {
 priv fn aim_goes_on(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut m: Mind, mi: u64) -> bool {
     if aim.sort == AIM_UNIVERSAL_ANGER { return false }
     if aim_is(aim, "Bee$$BeeHurtByOtherGoal") && tag_said(host, mi, "AngerTime") == 0i64 { return false }
+    if aim_is(aim, "Bee$$BeeBecomeAngryTargetGoal") && (m.target == 0 || tag_said(host, mi, "AngerTime") <= 0i64 || has_tag(host, mi, "HasStung")) { return false }
+    // @derived net/minecraft/world/entity/monster/Phantom$PhantomAttackPlayerTargetGoal.canContinueToUse
+    if aim_is(aim, "Phantom$$PhantomAttackPlayerTargetGoal") { return m.target != 0 && may_attack(slots, host, m.target) && sighted_again(slots, host, m.target) is .Some(s) && aim_sees(host, mi, m.eyes, s) }
     let on: i32 = if m.target != 0 { m.target } else { aim.found }
     if on == 0 || !may_attack(slots, host, on) { return false }
     let .Some(s) = sighted_again(slots, host, on) else { return false }
@@ -437,7 +473,7 @@ pub fn run_aims(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut dice
         if aim.sort != AIM_UNIVERSAL_ANGER {
             for other in m.aims.view_of() { if other.running && other.priority <= aim.priority { held = true } }
         }
-        if held || !aim_begins(slots, mut host, mut aim, mut dice, mi, m.eyes) {
+        if held || !(if aim.sort == AIM_COPY_OWNER { copies_owner(slots, host, mut aim, m, mi) } else { aim_begins(slots, mut host, mut aim, mut dice, mi, m.eyes) }) {
             m.aims[at] = aim
             continue
         }
@@ -459,7 +495,7 @@ pub fn run_aims(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut dice
             aim.stamp = when
             aim.unseen_memory = 300
             if aim.alerts { alert_others(mut host, mi, by.id) }
-        } else if aim.sort == AIM_NEAREST || aim.sort == AIM_OWNER_HURT_BY || aim.sort == AIM_OWNER_HURT {
+        } else if aim.sort == AIM_NEAREST || aim.sort == AIM_OWNER_HURT_BY || aim.sort == AIM_OWNER_HURT || aim.sort == AIM_COPY_OWNER {
             if m.target == 0 { roused(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]), mut m, mut dice) }
             m.target = aim.found
         }
@@ -517,6 +553,7 @@ fn update_anger(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64)
     if left == original && !changed { return }
     if left <= 0 {
         m.target = 0
+        lets_go(mut host, mi)
         forget_tag(mut host, mi, "AngryAt")
         tags = mob_tags(host, mi)
     }
@@ -539,6 +576,28 @@ priv fn calls_kin(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
     m.temper.alert_in = 80 + mob_roll(mut host, mi, 41)
 }
 
+/// The mob in slot `mi` holds nothing against anyone any more, and remembers when it let go.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.setLastHurtByMob
+pub fn lets_go(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.hurt_by[mi] = 0
+    mv.hurt_at[mi] = mv.lived[mi]
+}
+
+/// Who hurt it is forgotten once they are dead or gone, and after a hundred ticks.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.baseTick
+pub fn grudge_wanes(slots: [SessionSlot], mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let by: i32 = mv.hurt_by[mi]
+    if by == 0 { return }
+    let about: bool = for s in slots { if s.active && s.conn.entity_id == by && s.conn.phase == ConnPhase.Play && s.conn.health > 0.0f32 { break true } } else {
+        host.mobs.find_index_by_id(by) is .Some(oi) && mv.alive[oi] == mc_tick.MOB_LIVING
+    }
+    if !about || mv.lived[mi] - mv.hurt_at[mi] > 100u32 { lets_go(mut host, mi) }
+}
+
 /// @derived net/minecraft/world/entity/NeutralMob.playerDied
 pub fn neutral_player_died(mut host: WorldHost, mi: u64, player: ConnState) {
     let mv = host.mobs.mobs.view_of()
@@ -550,6 +609,6 @@ pub fn neutral_player_died(mut host: WorldHost, mi: u64, player: ConnState) {
     set_mob_tag(mut host, mi, "AngerTime", anvil.NbtTag.Int { v: 0 })
     set_mob_target(mut host, mi, 0)
     let cleared = host.mobs.mobs.view_of_mut()
-    cleared.hurt_by[mi] = 0
     cleared.engaged[mi] = 0u8
+    lets_go(mut host, mi)
 }
