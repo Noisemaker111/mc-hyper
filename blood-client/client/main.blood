@@ -663,7 +663,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let live_food = conn.food
     let live_armor = if armor_override >= 0 { armor_override } else if conn.got_armor { conn.armor } else { worn_armor_points(conn.container.player_slots.view_of()) }
     let live_air = if air_override >= 0 { air_override } else { conn.air }
-    let live_using_item = conn.self_using_item
+    let live_using_item = conn.using_hand != 0u8
     // `speed` as the server says it, for a picture of somebody standing: not sprinting.
     let live_pace = ViewPace { speed: conn.combat.own_attributes[ATTRIBUTE_MOVEMENT_SPEED.to_u64()].to_f32(), walking: conn.combat.walk_speed, flying: (conn.combat.abilities_flags & 2u8) != 0u8 }
     if conn.combat.border_updates > 0u64 {
@@ -1214,11 +1214,16 @@ priv fn run_interactive_window_client(
     let view_clock = ViewClock {}
     let screen_effects = ScreenEffects {}
     let own_look: Option<(f32, f32)> = .None
+    // The attack, use, drop and swap keys pressed since the last tick.
+    let hits = false
+    let uses = false
+    let drops = false
+    let swaps = false
     let jar_bytes: Vec<u8> = []
     if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
     if assets_path != bare_jar && std.mem.take(mut sounds.book) is .Some(book) { book.lay_over(jar_bytes.view_of()); sounds.book = .Some(move book) }
     let shown_background = ""
-    let began = std.sys.Clock.now()
+    let began = first_frame_ns
     let asked_for: Vec<u8> = []
     if (try zip.Archive.from_bytes_with(jar_bytes.view_of(), jar_zip_options())) is .Ok(jar) && (try jar.bytes("assets/minecraft/regional_compliancies.json", jar_zip_options())) is .Ok(file) { asked_for = file }
     let regional = RegionalNotices.of(asked_for.view_of(), query_country())
@@ -1241,11 +1246,11 @@ priv fn run_interactive_window_client(
         if conn.won {
             conn.won = false
             credits.show(jar_bytes.view_of(), username, assets.registry)
-            credits_ns = std.sys.Clock.now()
+            credits_ns = puppet.now(first_frame_ns)
         }
         // Rolled to the end or left with Escape, the credits ask to be put back in the world.
         if credits.open {
-            let at = std.sys.Clock.now()
+            let at = puppet.now(first_frame_ns)
             let done = credits.roll((at - credits_ns).to_f32() / 50_000_000.0f32, st.up, st.sprint, (cur_h / (if cur_h >= 960u32 { 3u32 } else { 2u32 })).to_i32())
             credits_ns = at
             if done || st.escape_pressed {
@@ -1488,7 +1493,7 @@ priv fn run_interactive_window_client(
             }
             if conn.combat.has_forced_hotbar { selected_slot = conn.combat.forced_hotbar_slot; conn.combat.has_forced_hotbar = false }
         }
-        let now = if puppet.on { first_frame_ns + puppet.ticks * 50_000_000u64 } else { std.sys.Clock.now() }; let mc_tick = (now - last_hud_ns) / 50_000_000u64 + frames_in_window
+        let now = puppet.now(first_frame_ns); let mc_tick = (now - last_hud_ns) / 50_000_000u64 + frames_in_window
         let _ = assets.tick_animations_gpu(mc_tick)
         let raw_dt = if puppet.on { 0.05 } else { ns_to_ms(now - last_frame_ns) / 1000.0 }
         last_frame_ns = now
@@ -1507,39 +1512,14 @@ priv fn run_interactive_window_client(
         tick_accum_sec += if raw_dt > 0.5 { 0.5f32 } else { raw_dt.to_f32() }
         let ui_open = conn.container.is_open() || chat_input.open || paused || switcher.open || credits.open
         let (fov_option, fov_effects) = (setting_view_degrees(settings.view_of()), setting_number(settings.view_of(), "fovEffectScale", 1.0f32))
-        let used_item = if use_key.held == 2u8 { conn.container.off_hand_item().item_id } else { conn.container.hotbar_item(selected_slot).item_id }
-        let in_use = conn.self_using_item || use_key.held != 0u8
+        let used_item = if conn.using_hand == 2u8 { conn.container.off_hand_item().item_id } else { conn.container.hotbar_item(selected_slot).item_id }
+        let in_use = conn.using_hand != 0u8
         let scoping = in_use && used_item == ITEM_ID_SPYGLASS
         let auto_jump = (setting_value(settings.view_of(), "autoJump") ?? "false") == "true"
         let sense: Option<f64> = try std.num.parse_f64(setting_value(settings.view_of(), "mouseSensitivity") ?? "0.5")
         cam.mouse_sensitivity = (sense ?? 0.5).to_f32()
         let given: Vec<SoundCue> = []
         if trims_told != conn.registries_received { trims_told = conn.registries_received; assets.registry.learn_trims(world.registries); world.trims_new = true }
-        let ticked = 0u32
-        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; ticked += 1u32
-            let speed = conn.combat.own_attributes[ATTRIBUTE_MOVEMENT_SPEED.to_u64()] * (if own.mover.sped { 1.3 } else { 1.0 })
-            let pace = ViewPace { speed: speed.to_f32(), walking: conn.combat.walk_speed, flying: own.mover.flying, drawn: if in_use && used_item == ITEM_ID_BOW { .Some(use_ticks.to_i32()) } else { .None }, scoping }
-            view_clock.tick(if world.watched != 0 { 1.0f32 } else { pace.width(fov_effects) })
-            conn.combat.tick_titles(); conn.mob_effects.tick(); conn.combat.tick_chat(conn.chat_messages.view_of()); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; world.tick_cracks(); needle_ticks += 1u32
-            if connected { connected = tick_own(mut own, mut world, assets.registry, mut particles.engine, mut conn, mut followers, mut given, st, mut cam, selected_slot, ui_open, auto_jump) }
-            tick_own_rockets(mut own, mut world, assets.registry, mut particles.engine)
-            vignette += (vignette_strength_at(world, cam.position) - vignette) * 0.01f32
-            let ears = Ears { x: cam.position.x.to_f64(), y: cam.position.y.to_f64(), z: cam.position.z.to_f64(), right: cam.right(), up: cam.up(), ahead: cam.forward() }
-            soundscape.tick(mut sounds, world, assets.registry.particle_art.facts, ears, Hearer { feet: own.feet(), eye: own.eye_at(1.0f32), game_mode: conn.game_mode, boss_music: conn.boss_bar.active && (conn.boss_bar.flags & 2u8) != 0u8 })
-            let in_portal = own.mover.near_portal()
-            // A portal shuts whatever screen is open over it.
-            if in_portal && !paused {
-                chat_input.open = false
-                if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
-            }
-            portal.was = portal.intensity
-            portal.intensity = own.mover.spin
-            let swirl: Vec<SoundCue> = []
-            let v = own.mover.v
-            followers.tick(mut world, Rider { vehicle: conn.combat.riding_vehicle_eid, underwater: own.mover.under_water, gliding: own.mover.gliding, rush: (v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64]).to_f32() }, mut swirl)
-            while (try swirl.pop()) is .Ok(cue) { world.sounds.push(move cue) }
-        }
-        while (try given.pop()) is .Ok(cue) { world.sounds.push(move cue) }
         if conn.container.kind == CONTAINER_DYNAMIC {
             let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
             refresh_mount(mut conn.container, world, assets.registry, (st.cursor_x.to_f32() / g_scale).to_i32(), (st.cursor_y.to_f32() / g_scale).to_i32(), (cur_w.to_f32() / g_scale).to_i32(), (cur_h.to_f32() / g_scale).to_i32())
@@ -1618,6 +1598,157 @@ priv fn run_interactive_window_client(
             cam.step(CameraInput { forward: false, backward: false, left: false, right: false, up: false, down: false, mouse_dx: st.mouse_dx.to_f32() * steadied, mouse_dy: st.mouse_dy.to_f32() * steadied, dt_sec: 0.0f32 })
             own.hold_view(mut cam)
         }
+        // What the keys do to the world waits for the tick, and comes before the player moves in it: it is seen from where
+        // the last tick left them.
+        // @derived net/minecraft/client/Minecraft.handleKeybinds
+        if conn.swung { conn.swung = false; mining.trigger_swing() }
+        mining.animate(dt)
+        let due = 0u32
+        let owed = tick_accum_sec
+        while owed >= 0.05f32 { owed -= 0.05f32; due += 1u32 }
+        let (gone, live) = (conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32), connected && conn.phase == ClientPhase.Play)
+        // The death screen and a bed's are screens as well.
+        let screened = ui_open || gone || world.self_sleeping
+        hits = !screened && (hits || st.lmb_clicked)
+        uses = !screened && (uses || st.rmb_clicked)
+        drops = !screened && (drops || st.drop_pressed)
+        swaps = !screened && (swaps || st.swap_offhand)
+        if !ui_open {
+            if gone {
+                // `DeathScreen`: only a click on Respawn, once its buttons are live, comes back.
+                let on = death_button_at(cur_w.to_f32(), cur_h.to_f32(), if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }, st.cursor_x.to_f32(), st.cursor_y.to_f32())
+                if on == 0 && st.lmb_clicked && conn.combat.dead_ticks >= 20u32 && connected && conn.phase == ClientPhase.Play {
+                    conn.combat.player_dead = false; connected = conn.send_respawn_request()
+                }
+            }
+        }
+        if due > 0u32 && !screened {
+            if swaps && live { connected = conn.send_inventory_action(6) }
+            if drops && live {
+                // The arm swings for what was let go of.
+                let empty = conn.container.hotbar_item(selected_slot).is_empty()
+                connected = conn.send_inventory_action(if st.sprint { 3 } else { 4 })
+                if connected && !empty { connected = conn.send_swing(0); mining.trigger_swing() }
+            }
+            drops = false; swaps = false
+            let eye: [f64; 3] = [own.mover.at[0u64], own.mover.at[1u64] + own.mover.eye_height().to_f64(), own.mover.at[2u64]]
+            let is_creative = conn.game_mode == 1u8
+            if conn.using_hand != 0u8 {
+                hits = false; uses = false
+                if !st.rmb_held {
+                    conn.using_hand = 0u8
+                    if live { connected = conn.send_release_use_item() }
+                }
+            }
+            for _ in 0u32..due {
+                let seen = seen_by(world, eye, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg(), conn.combat.own_attributes[6u64], conn.combat.own_attributes[9u64], conn.entity_id)
+                if hits && mining.missed == 0u32 {
+                    if seen.entity is .Some(struck) {
+                        mining.trigger_swing()
+                        if live { connected = conn.send_attack_entity(struck.entity_id, own.mover.keys.sneak) }
+                    } else if seen.block is .Some(_) {
+                        mining.pressed = true
+                    } else {
+                        if mode_has_miss_time(conn.game_mode) { mining.missed = 10u32 }
+                        mining.trigger_swing()
+                        if live { connected = conn.send_swing(0) }
+                    }
+                }
+                hits = false
+                let clicked = uses && !mining.active && !mining.pressed
+                uses = false
+                if clicked && seen.entity.is_none() && conn.container.hotbar_item(selected_slot).item_id == ITEM_ID_WRITABLE_BOOK {
+                    if seen.block is .Some(hit) && is_interactive_container_block(hit.state_id) {} else {
+                        let written = conn.container.book_at(36 + selected_slot.to_i32())
+                        draft = BookDraft.of(selected_slot.to_i32(), written.view_of())
+                        paused = true; menu_name = "BookEditScreen"; menu_turned.clear(); menu_scroll = 0
+                    }
+                }
+                if use_key.presses(clicked, st.rmb_held && st.captured && !mining.active && !mining.pressed, 1.0f32, conn.using_hand != 0u8) {
+                    let aim = UseAim {
+                        block: seen.block, entity: match seen.entity { .Some(e) => .Some((e.entity_id, e.entity_type)), .None => .None },
+                        entity_at: match seen.entity { .Some(e) => e.at, .None => [0.0f32, 0.0f32, 0.0f32] },
+                        sneaking: own.mover.keys.sneak, gliding: own.mover.gliding, yaw: cam.to_mc_yaw_deg(), pitch: cam.to_mc_pitch_deg(), feet: own.feet(),
+                    }
+                    let used = conn.start_use(mut world, selected_slot, aim)
+                    if used.commands is .Some(opened) {
+                        // What an earlier opening left is not what the server holds now.
+                        if !opened.cart { let _ = world.block_entities.remove(mc_pack_block_pos_1211(opened.x, opened.y, opened.z)) }
+                        let cart = opened.cart
+                        commanding = opened
+                        paused = true; menu_name = if cart { "MinecartCommandBlockEditScreen" } else { "CommandBlockEditScreen" }; menu_turned.clear(); menu_scroll = 0
+                    }
+                    if used.area is .Some(opened) {
+                        let _ = world.block_entities.remove(mc_pack_block_pos_1211(opened.x, opened.y, opened.z))
+                        let jigsaw = opened.jigsaw
+                        editing = opened
+                        paused = true; menu_name = if jigsaw { "JigsawBlockEditScreen" } else { "StructureBlockEditScreen" }; menu_turned.clear(); menu_scroll = 0
+                    }
+                    if used.swing { mining.trigger_swing() }
+                    if used.placed is .Some(put) { blocks_placed += 1u64; world.sounds.push(block_place_cue(put.state.to_u16(), put.pos.x, put.pos.y, put.pos.z)) }
+                }
+                // A swing at nothing holds the key off for half a second, until it is let go.
+                if !st.lmb_held { mining.missed = 0u32 }
+                if mining.missed > 0u32 { mining.missed -= 1u32; continue }
+                if conn.using_hand != 0u8 { continue }
+                let held_id = conn.container.hotbar_item(selected_slot)
+                let per_tick = match seen.block { .Some(h) => dig_per_tick(world.get_block(h.bx, h.by, h.bz), if held_id.is_empty() { 0 } else { held_id.item_id }, conn.combat.own_attributes, conn.combat.mining_speed_mult(), is_water_state(world.get_block(eye[0u64].to_i64().to_i32(), eye[1u64].to_i64().to_i32(), eye[2u64].to_i64().to_i32())), own.mover.on_ground), .None => 0.0f32 }
+                let acts: Vec<MiningAction> = []
+                mining.step_dig(st.lmb_held && st.captured, seen.block, per_tick, is_creative, held_id, mut acts)
+                for i in 0u64..acts.len() {
+                    let live = connected && conn.phase == ClientPhase.Play
+                    match acts[i] {
+                        MiningAction.StartDig { bx, by, bz } => { predict_attack(mut world, bx, by, bz) },
+                        MiningAction.CreativeDig { bx, by, bz } => {
+                            // A sword and its like swing without breaking; the server is still told.
+                            if may_break(item_name_of(held_id), true) {
+                                particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
+                                world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
+                                predict_break(mut world, bx, by, bz); blocks_broken += 1u64
+                            }
+                        },
+                        MiningAction.FinishDig { bx, by, bz } => {
+                            particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
+                            world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
+                            predict_break(mut world, bx, by, bz); blocks_broken += 1u64
+                        },
+                        MiningAction.Broke { bx, by, bz } => {
+                            particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
+                            world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
+                            predict_break(mut world, bx, by, bz); blocks_broken += 1u64
+                        },
+                        MiningAction.AbortDig { .. } | MiningAction.Swing | MiningAction.Idle => {},
+                    }
+                    if live { connected = say_dig(mut conn, acts[i]) }
+                }
+            }
+        }
+
+        let ticked = 0u32
+        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; ticked += 1u32
+            let speed = conn.combat.own_attributes[ATTRIBUTE_MOVEMENT_SPEED.to_u64()] * (if own.mover.sped { 1.3 } else { 1.0 })
+            let pace = ViewPace { speed: speed.to_f32(), walking: conn.combat.walk_speed, flying: own.mover.flying, drawn: if in_use && used_item == ITEM_ID_BOW { .Some(use_ticks.to_i32()) } else { .None }, scoping }
+            view_clock.tick(if world.watched != 0 { 1.0f32 } else { pace.width(fov_effects) })
+            conn.combat.tick_titles(); conn.mob_effects.tick(); conn.combat.tick_chat(conn.chat_messages.view_of()); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; world.tick_cracks(); needle_ticks += 1u32
+            if connected { connected = tick_own(mut own, mut world, assets.registry, mut particles.engine, mut conn, mut followers, mut given, st, mut cam, selected_slot, ui_open, auto_jump) }
+            tick_own_rockets(mut own, mut world, assets.registry, mut particles.engine)
+            vignette += (vignette_strength_at(world, cam.position) - vignette) * 0.01f32
+            let ears = Ears { x: cam.position.x.to_f64(), y: cam.position.y.to_f64(), z: cam.position.z.to_f64(), right: cam.right(), up: cam.up(), ahead: cam.forward() }
+            soundscape.tick(mut sounds, world, assets.registry.particle_art.facts, ears, Hearer { feet: own.feet(), eye: own.eye_at(1.0f32), game_mode: conn.game_mode, boss_music: conn.boss_bar.active && (conn.boss_bar.flags & 2u8) != 0u8 })
+            let in_portal = own.mover.near_portal()
+            // A portal shuts whatever screen is open over it.
+            if in_portal && !paused {
+                chat_input.open = false
+                if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
+            }
+            portal.was = portal.intensity
+            portal.intensity = own.mover.spin
+            let swirl: Vec<SoundCue> = []
+            let v = own.mover.v
+            followers.tick(mut world, Rider { vehicle: conn.combat.riding_vehicle_eid, underwater: own.mover.under_water, gliding: own.mover.gliding, rush: (v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64]).to_f32() }, mut swirl)
+            while (try swirl.pop()) is .Ok(cue) { world.sounds.push(move cue) }
+        }
+        while (try given.pop()) is .Ok(cue) { world.sounds.push(move cue) }
         let part = tick_accum_sec * 20.0f32
         world.blocks_part = if connected { .Some(part) } else { .None }
         own.follow_turn(mut cam, part)
@@ -1645,108 +1776,6 @@ priv fn run_interactive_window_client(
         let swims = swirl * distortion * distortion
         cam.swim = if swims > 0.0f32 { .Some(swim_matrix(swims, view_clock.ticks.to_f32() + part, queasy)) } else { .None }
 
-        let eye: [f64; 3] = [own.mover.at[0u64], own.mover.at[1u64] + own.mover.eye_height().to_f64(), own.mover.at[2u64]]
-        let reach = if conn.game_mode == 1u8 { 5.0 } else { 4.5 }
-        let hit_opt = pick_seen(world, eye, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg(), reach)
-        let ent_max_d = match hit_opt { .Some(h) => if h.dist < ENTITY_REACH_BLOCKS { h.dist } else { ENTITY_REACH_BLOCKS }, .None => ENTITY_REACH_BLOCKS }
-        let ent_hit = raycast_entities(world, cam.position, cam.forward(), ent_max_d, conn.entity_id)
-        let is_creative = conn.game_mode == 1u8
-        mining.animate(dt)
-        if !ui_open {
-            if st.drop_pressed && connected && conn.phase == ClientPhase.Play { connected = conn.send_inventory_action(if st.sprint { 3 } else { 4 }) }
-            if st.swap_offhand && connected && conn.phase == ClientPhase.Play { connected = conn.send_inventory_action(6) }
-            if conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32) {
-                // `DeathScreen`: only a click on Respawn, once its buttons are live, comes back.
-                let on = death_button_at(cur_w.to_f32(), cur_h.to_f32(), if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }, st.cursor_x.to_f32(), st.cursor_y.to_f32())
-                if on == 0 && st.lmb_clicked && conn.combat.dead_ticks >= 20u32 && connected && conn.phase == ClientPhase.Play {
-                    conn.combat.player_dead = false; connected = conn.send_respawn_request()
-                }
-            } else if st.lmb_clicked && ent_hit is .Some(eh) {
-                mining.trigger_swing()
-                if connected && conn.phase == ClientPhase.Play { connected = conn.send_attack_entity(eh.entity_id, own.mover.keys.sneak) }
-            } else if st.rmb_clicked && ent_hit is .Some(_) {
-                // The use key below says it: nothing is dug meanwhile.
-            } else {
-                // A swing at nothing holds digging off for half a second, until the button is let go.
-                if !st.lmb_held { mining.missed = 0u32 }
-                if st.lmb_clicked && st.captured && mining.missed == 0u32 {
-                    mining.pressed = true
-                    if hit_opt.is_none() && mode_has_miss_time(conn.game_mode) { mining.missed = 10u32 }
-                }
-                for _ in 0u32..ticked {
-                    let held_id = conn.container.hotbar_item(selected_slot)
-                    let per_tick = match hit_opt { .Some(h) => dig_per_tick(world.get_block(h.bx, h.by, h.bz), if held_id.is_empty() { 0 } else { held_id.item_id }, conn.combat.own_attributes, conn.combat.mining_speed_mult(), is_water_state(world.get_block(eye[0u64].to_i64().to_i32(), eye[1u64].to_i64().to_i32(), eye[2u64].to_i64().to_i32())), own.mover.on_ground), .None => 0.0f32 }
-                    let acts: Vec<MiningAction> = []
-                    mining.step_dig(st.lmb_held && st.captured && mining.missed == 0u32, hit_opt, per_tick, is_creative, held_id, mut acts)
-                    if mining.missed > 0u32 { mining.missed -= 1u32 }
-                    for i in 0u64..acts.len() {
-                        let live = connected && conn.phase == ClientPhase.Play
-                        match acts[i] {
-                            MiningAction.StartDig { bx, by, bz } => { predict_attack(mut world, bx, by, bz) },
-                            MiningAction.CreativeDig { bx, by, bz } => {
-                                // A sword and its like swing without breaking; the server is still told.
-                                if may_break(item_name_of(held_id), true) {
-                                    particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
-                                    world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
-                                    predict_break(mut world, bx, by, bz); blocks_broken += 1u64
-                                }
-                            },
-                            MiningAction.FinishDig { bx, by, bz } => {
-                                particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
-                                world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
-                                predict_break(mut world, bx, by, bz); blocks_broken += 1u64
-                            },
-                            MiningAction.Broke { bx, by, bz } => {
-                                particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
-                                world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
-                                predict_break(mut world, bx, by, bz); blocks_broken += 1u64
-                            },
-                            MiningAction.AbortDig { .. } | MiningAction.Swing | MiningAction.Idle => {},
-                        }
-                        if live { connected = say_dig(mut conn, acts[i]) }
-                    }
-                }
-            }
-
-            if st.rmb_clicked && ent_hit.is_none() && conn.container.hotbar_item(selected_slot).item_id == ITEM_ID_WRITABLE_BOOK {
-                if hit_opt is .Some(hit) && is_interactive_container_block(hit.state_id) {} else {
-                    let written = conn.container.book_at(36 + selected_slot.to_i32())
-                    draft = BookDraft.of(selected_slot.to_i32(), written.view_of())
-                    paused = true; menu_name = "BookEditScreen"; menu_turned.clear(); menu_scroll = 0
-                }
-            }
-            let in_hand = conn.container.hotbar_item(selected_slot)
-            let in_hand_name = if use_key.held == 2u8 { item_name_of(conn.container.off_hand_item()) } else { item_name_of(in_hand) }
-            if use_key.presses(st.rmb_clicked, st.rmb_held && st.captured, dt * 20.0f32, in_hand_name) && !mining.active {
-                let aim = UseAim {
-                    block: hit_opt, entity: match ent_hit { .Some(e) => .Some((e.entity_id, e.entity_type)), .None => .None },
-                    entity_at: match ent_hit { .Some(e) => hit_on(world, e, cam.position, cam.forward()), .None => [0.0f32, 0.0f32, 0.0f32] },
-                    sneaking: own.mover.keys.sneak, gliding: own.mover.gliding, yaw: cam.to_mc_yaw_deg(), pitch: cam.to_mc_pitch_deg(), feet: own.feet(),
-                }
-                let used = conn.start_use(mut world, selected_slot, aim)
-                if used.commands is .Some(opened) {
-                    // What an earlier opening left is not what the server holds now.
-                    if !opened.cart { let _ = world.block_entities.remove(mc_pack_block_pos_1211(opened.x, opened.y, opened.z)) }
-                    let cart = opened.cart
-                    commanding = opened
-                    paused = true; menu_name = if cart { "MinecartCommandBlockEditScreen" } else { "CommandBlockEditScreen" }; menu_turned.clear(); menu_scroll = 0
-                }
-                if used.area is .Some(opened) {
-                    let _ = world.block_entities.remove(mc_pack_block_pos_1211(opened.x, opened.y, opened.z))
-                    let jigsaw = opened.jigsaw
-                    editing = opened
-                    paused = true; menu_name = if jigsaw { "JigsawBlockEditScreen" } else { "StructureBlockEditScreen" }; menu_turned.clear(); menu_scroll = 0
-                }
-                if used.swing { mining.trigger_swing() }
-                if used.held != 0u8 { use_key.held = used.held; use_key.ticks = 0.0f32; use_key.taken = item_name_of(if used.held == 2u8 { conn.container.off_hand_item() } else { conn.container.hotbar_item(selected_slot) }) }
-                if used.placed is .Some(put) { blocks_placed += 1u64; world.sounds.push(block_place_cue(put.state.to_u16(), put.pos.x, put.pos.y, put.pos.z)) }
-            }
-        }
-        if use_key.held != 0u8 && (!st.rmb_held || ui_open) {
-            use_key.held = 0u8
-            if connected && conn.phase == ClientPhase.Play { connected = conn.send_release_use_item() }
-        }
-
         if world.has_item_entities() || world.entity_texts.len() > 0u64 || world.displays.len() > 0u64 { world.entities_dirty = true }
         let rode = own.ease_mount(mut world, part)
         if world.dirty_chunks.len() > 0u64 || world.entities_dirty {
@@ -1769,7 +1798,7 @@ priv fn run_interactive_window_client(
         world.set_crack(conn.entity_id, mining.bx, mining.by, mining.bz, if mining.active { mining.stage } else { -1 })
         sync_crack_overlay(mut world, assets.registry, [cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()], mut cracks_up)
 
-        let active_using_item = conn.self_using_item || use_key.held != 0u8
+        let active_using_item = conn.using_hand != 0u8
         use_ticks = if active_using_item { use_ticks + dt * 20.0f32 } else { 0.0f32 }
         let holder = Holder { id: conn.entity_id, x: own.mover.at[0u64], y: own.mover.at[1u64], z: own.mover.at[2u64], yaw_deg: cam.to_mc_yaw_deg(), dimension: world.dimension, fishing: world.entities.get_view(world.own_bobber) is .Some(_) }
         for _ in 0u32..needle_ticks {
@@ -1778,7 +1807,7 @@ priv fn run_interactive_window_client(
         }
         needle_ticks = 0u32
         let hand = HandMoment {
-            main: world.needles.shown(conn.container.hotbar_item(selected_slot), holder, holder.id + SEED_RIGHT_HAND), off: world.needles.shown(conn.container.off_hand_item(), holder, holder.id + SEED_LEFT_HAND), using: if use_key.held != 0u8 { use_key.held } else if active_using_item { 1u8 } else { 0u8 }, use_ticks,
+            main: world.needles.shown(conn.container.hotbar_item(selected_slot), holder, holder.id + SEED_RIGHT_HAND), off: world.needles.shown(conn.container.off_hand_item(), holder, holder.id + SEED_LEFT_HAND), using: conn.using_hand, use_ticks,
             main_raised: 1.0f32, off_raised: 1.0f32, swing: mining.swing_progress, slim_arms: conn.container.player_slim,
         }
         // `GameRenderer.renderItemInHand`: a spectator has no hand.
@@ -1906,7 +1935,7 @@ priv fn run_interactive_window_client(
         if puppet.on {
             let screen = if paused { menu_name.clone() } else if conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32) { "DeathScreen" } else if chat_input.open { "ChatScreen" } else if conn.container.is_open() { vanilla_screen_of(conn.container) } else if world.self_sleeping { "InBedChatScreen" } else { "" }
             let feet = own.mover.at
-            write_line("@{\"pos\":[${feet[0u64]},${feet[1u64]},${feet[2u64]}],\"look\":[${cam.to_mc_yaw_deg()},${cam.to_mc_pitch_deg()}],\"ground\":${own.mover.on_ground},\"health\":${conn.health},\"food\":${conn.food},\"slot\":${selected_slot},\"screen\":\"${screen}\"}")
+            write_line("@{\"pos\":[${feet[0u64]},${feet[1u64]},${feet[2u64]}],\"look\":[${cam.to_mc_yaw_deg()},${cam.to_mc_pitch_deg()}],\"ground\":${own.mover.on_ground},\"health\":${conn.health},\"food\":${conn.food},\"slot\":${selected_slot},\"screen\":\"${screen}\",${puppet_holds(conn, world, own, selected_slot, assets.registry.lang_en_us)}}")
         }
         frames_in_window += 1u64
         if now - last_hud_ns >= 500_000_000u64 {
@@ -2376,10 +2405,4 @@ priv fn run_cpu_frame_bench(assets_path: str, frames: u64) -> u8 needs { std.sys
     let fps = 1000.0 / per_frame_ms
     write_line("bench_cpu frames=${frames} total_ms=${total_ms} ms_per_frame=${per_frame_ms} cpu_fps=${fps} ent_ms=${ns_to_ms(ent_ns) / frames.to_f64()} pack_ms=${ns_to_ms(pack_ns) / frames.to_f64()} cull_ms=${ns_to_ms(cull_ns) / frames.to_f64()} hud_ms=${ns_to_ms(hud_ns) / frames.to_f64()} checksum=${checksum}")
     0u8
-}
-
-/// Where the look lands on an entity, from that entity's position.
-priv fn hit_on(world: VoxelWorld, hit: EntityRaycastHit, eye: math.Vec3, ahead: math.Vec3) -> [f32; 3] {
-    let .Some(e) = world.entities.lookup(hit.entity_id) else { return [0.0f32, 0.0f32, 0.0f32] }
-    [(eye.x.to_f64() + (ahead.x * hit.dist).to_f64() - e.x).to_f32(), (eye.y.to_f64() + (ahead.y * hit.dist).to_f64() - e.y).to_f32(), (eye.z.to_f64() + (ahead.z * hit.dist).to_f64() - e.z).to_f32()]
 }
