@@ -41,6 +41,26 @@ pub struct Walk {
     pub phantom_has_anchor: bool = false
     pub phantom_target: [f64; 3] = [0.0; 3]
     pub phantom_has_target: bool = true
+    /// What each place of the path is, and whether the path gets where it was asked to.
+    pub kinds: Vec<u8> = []
+    pub reached: bool = false
+    /// The pace the move control was last asked for, and the speed it last gave.
+    pub drive: f64 = 0.0
+    pub speed: f32 = 0.0f32
+    /// How much harder than usual it looks for a way.
+    ///
+    /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.maxVisitedNodesMultiplier
+    pub effort: f32 = 1.0f32
+    /// Whether water is no hindrance just now.
+    pub wades: bool = false
+    /// It has got nowhere for too long, and the clock on the place it makes for.
+    ///
+    /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.doStuckDetection
+    pub stuck: bool = false
+    pub late_node: mc_rules.BlockPos = mc_rules.BlockPos { x: 0, y: 0, z: 0 }
+    pub late_by: i64 = 0i64
+    pub late_seen: i64 = 0i64
+    pub late_limit: f64 = 0.0
 }
 
 /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.isDone
@@ -108,18 +128,14 @@ pub fn walker_of(mut host: WorldHost, mi: u64) -> Option<mc_rules.Walker> {
         })
     }
     let name: str = mc_tick.mob_kind_name(kind)
+    if flies(name) { return .Some(flyer_of(host, mi)) }
     let amphibious: bool = name == "frog" || name == "axolotl" || name == "turtle"
-    let flying: bool = name == "allay" || name == "bee" || name == "parrot" || name == "wither"
-    if amphibious || flying {
+    if amphibious {
         let costs: [f32; 26] = mc_rules.path_costs()
-        if amphibious {
-            costs[9u64] = 0.0f32
-            if name == "frog" { costs[10u64] = 0.0f32 }
-        }
-        if name != "wither" {
-            costs[13u64] = 16.0f32
-            costs[14u64] = -1.0f32
-        }
+        costs[9u64] = 0.0f32
+        if name == "frog" { costs[10u64] = 0.0f32 }
+        costs[13u64] = 16.0f32
+        costs[14u64] = -1.0f32
         return .Some(mc_rules.Walker {
             x, y, z, width: (mob_width(kind) * grown).to_f32(), height: (mob_height(kind) * grown).to_f32(), max_fall: 3,
             swims: false, breaches: false,
@@ -193,6 +209,8 @@ priv fn local_sky_light(host: WorldHost, x: i32, y: i32, z: i32) -> i32 {
 /// @derived net/minecraft/world/entity/animal/Animal.getWalkTargetValue
 /// @derived net/minecraft/world/entity/monster/Monster.getWalkTargetValue
 priv fn liked(mut host: WorldHost, kind: u8, x: i32, y: i32, z: i32) -> f32 {
+    // @derived net/minecraft/world/entity/animal/Bee.getWalkTargetValue
+    if mc_tick.mob_kind_name(kind) == "bee" { return if mc_world.is_air_state(walk_block(host, x, y, z)) { 10.0f32 } else { 0.0f32 } }
     let id: i32 = mc_tick.mob_kind_entity_type(kind)
     let monster: bool = mc_world.entity_is(id, "h")
     let animal: bool = !monster && mc_world.entity_is(id, "a")
@@ -222,6 +240,7 @@ pub fn random_place(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_
 /// @derived net/minecraft/world/entity/ai/util/DefaultRandomPos.getPosAway
 /// @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomDirectionWithinRadians
 pub fn place_towards(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker, reach: i32, climb: i32, land: bool, heading: Option<(f64, f64)>) -> Option<[f64; 3]> {
+    if who.flies && heading is .None { return ground_spot(mut host, mut dice, mi, reach, climb, land) }
     let mv = host.mobs.mobs.view_of()
     let kind: u8 = mv.kind[mi]
     // @derived net/minecraft/world/entity/Mob.restrictTo
@@ -284,48 +303,6 @@ pub fn place_towards(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc
     found
 }
 
-/// @derived net/minecraft/world/entity/ai/util/HoverRandomPos.getPos
-/// @derived net/minecraft/world/entity/ai/util/AirAndWaterRandomPos.getPos
-pub fn hover_place(mut host: WorldHost, mut dice: JavaRandom, mi: u64, reach: i32, climb: i32, y_off: i32, above_max: i32, above_min: i32) -> Option<[f64; 3]> {
-    let mv = host.mobs.mobs.view_of()
-    let (mx, my, mz, yaw): (f64, f64, f64, f32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.yaw[mi])
-    let rad: f32 = yaw * 0.017453292f32
-    let ax: f64 = (0.0f32 - game_sin(rad)).to_f64()
-    let az: f64 = game_cos(rad).to_f64()
-    let half: f32 = std.f64.PI.to_f32() / 2.0f32
-    let middle: f64 = game_atan2(az, ax) - std.f32.to_f64(half)
-    let best: f32 = -99999.0f32
-    let found: Option<[f64; 3]> = .None
-    let kind: u8 = mv.kind[mi]
-    for _ in 0i32..10i32 {
-        let angle: f64 = middle + std.f32.to_f64(2.0f32 * next_float(mut dice) - 1.0f32) * std.f32.to_f64(half)
-        let out: f64 = std.f64.sqrt(next_double(mut dice)) * std.f32.to_f64(std.f64.sqrt(2.0).to_f32()) * reach.to_f64()
-        let east: f64 = 0.0 - out * std.f64.sin(angle)
-        let south: f64 = out * std.f64.cos(angle)
-        if std.f64.abs(east) > reach.to_f64() || std.f64.abs(south) > reach.to_f64() { continue }
-        let dy: i32 = java_next_int(mut dice, 2 * climb + 1) - climb + y_off
-        let x: i32 = floor_f64_i32(mx) + floor_f64_i32(east)
-        let y: i32 = floor_f64_i32(my) + dy
-        let z: i32 = floor_f64_i32(mz) + floor_f64_i32(south)
-        if y < -64 || y > 320 || host.chunk_index.lookup(mc_world.BlockPos { x, y, z }.chunk_pos()).is_none() { continue }
-        if above_max > 0 {
-            let extra: i32 = java_next_int(mut dice, above_max - above_min + 1) + above_min
-            if walk_solid(walk_block(host, x, y, z)) {
-                while y < 320 && walk_solid(walk_block(host, x, y, z)) { y += 1 }
-                let moved: i32 = 0
-                while moved < extra && y < 320 && !walk_solid(walk_block(host, x, y + 1, z)) { y += 1; moved += 1 }
-            }
-        }
-        if walk_solid(walk_block(host, x, y, z)) || mc_world.is_fluid_state(walk_block(host, x, y, z)) { continue }
-        let worth: f32 = liked(mut host, kind, x, y, z)
-        if found.is_none() || worth > best {
-            best = worth
-            found = .Some([x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5])
-        }
-    }
-    found
-}
-
 /// Finds the way to a place and sets off along it at `pace` times the mob's speed.
 ///
 /// @derived net/minecraft/world/entity/ai/navigation/GroundPathNavigation.createPath
@@ -336,19 +313,19 @@ pub fn walk_to(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace: f6
 ///
 /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.createPath
 pub fn walk_within(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace: f64, short: i32) -> bool {
+    if flies(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])) { return fly_within(mut host, mut w, mi, to, pace, short) }
     let .Some(who) = walker_of(mut host, mi) else { return false }
-    let mname: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
-    let flying: bool = mname == "allay" || mname == "bee" || mname == "parrot" || mname == "wither"
-    if !flying && !(if who.swims { who.breaches } else { who.on_ground }) && !who.in_water && mob_fluid_height(host, mi, FLUID_LAVA_KIND) <= 0.0 { return false }
+    if w.wades { who.costs[mc_rules.PATH_WATER.to_u64()] = 0.0f32 }
+    if !(if who.swims { who.breaches } else { who.on_ground }) && !who.in_water && mob_fluid_height(host, mi, FLUID_LAVA_KIND) <= 0.0 { return false }
     w.swims = who.swims
     let x: i32 = floor_f64_i32(to[0u64])
     let y: i32 = floor_f64_i32(to[1u64])
     let z: i32 = floor_f64_i32(to[2u64])
-    if !who.swims && !flying && walk_block(host, x, y, z) == mc_world.AIR_STATE {
+    if !who.swims && walk_block(host, x, y, z) == mc_world.AIR_STATE {
         let under: i32 = y - 1
         while under > who.lowest && walk_block(host, x, under, z) == mc_world.AIR_STATE { under -= 1 }
         if under > who.lowest { y = under + 1 }
-    } else if !who.swims && !flying {
+    } else if !who.swims {
         while y < 320 && walk_solid(walk_block(host, x, y, z)) { y += 1 }
     }
     // A path still being walked to the same place stands.
@@ -360,34 +337,6 @@ pub fn walk_within(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace
         return true
     }
     w.target = [x, y, z]
-    if flying {
-        let sx: i32 = floor_f64_i32(who.x)
-        let sy: i32 = floor_f64_i32(who.y)
-        let sz: i32 = floor_f64_i32(who.z)
-        if mc_world.is_fluid_state(walk_block(host, sx, sy, sz)) { return false }
-        let nx: i32 = sx + (if x > sx { 1 } else if x < sx { -1 } else { 0 })
-        let ny: i32 = sy + (if y > sy { 1 } else if y < sy { -1 } else { 0 })
-        let nz: i32 = sz + (if z > sz { 1 } else if z < sz { -1 } else { 0 })
-        let nodes: Vec<mc_rules.BlockPos> = []
-        let st_n: u32 = walk_block(host, nx, ny, nz)
-        let st_s: u32 = walk_block(host, nx, sy, nz)
-        let st_u: u32 = walk_block(host, nx, sy + 1, nz)
-        if !walk_solid(st_n) && !mc_world.is_fluid_state(st_n) {
-            nodes.push(mc_rules.BlockPos { x: nx, y: ny, z: nz })
-        } else if ny < sy && !walk_solid(st_u) && !mc_world.is_fluid_state(st_u) && !walk_solid(walk_block(host, sx, sy + 4, sz)) {
-            nodes.push(mc_rules.BlockPos { x: nx, y: sy + 1, z: nz })
-        } else if !walk_solid(st_s) && !mc_world.is_fluid_state(st_s) {
-            nodes.push(mc_rules.BlockPos { x: nx, y: sy, z: nz })
-        }
-        if nx != x || ny != y || nz != z { nodes.push(mc_rules.BlockPos { x, y, z }) }
-        w.path = nodes
-        w.next = 0u64
-        if walk_done(w) { return false }
-        w.pace = pace
-        w.checked_at = w.ticks
-        w.checked = [who.x, std.f64.floor(who.y + 0.5), who.z]
-        return true
-    }
     let range: f32 = mob_attribute(mut host, mi, ATTR_FOLLOW_RANGE).to_f32()
     let found = mc_rules.find_path(host, DIM_OVERWORLD, who, mc_rules.BlockPos { x, y, z }, short, range)
     let same: bool = found.nodes.len() == w.path.len() && for i in 0u64..w.path.len() { if found.nodes[i] != w.path[i] { break false } } else { true }
@@ -426,6 +375,7 @@ priv fn node_point(node: mc_rules.BlockPos, width: f32) -> [f64; 3] {
 /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.tick
 /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.followThePath
 pub fn walk_tick(host: WorldHost, mut w: Walk, mi: u64) {
+    if flies(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])) { fly_tick(host, mut w, mi); return }
     w.ticks += 1
     if walk_done(w) { return }
     let mv = host.mobs.mobs.view_of()
@@ -436,8 +386,7 @@ pub fn walk_tick(host: WorldHost, mut w: Walk, mi: u64) {
     let near: f64 = (if wide > 0.75f32 { wide / 2.0f32 } else { 0.75f32 - wide / 2.0f32 }).to_f64()
     let node: mc_rules.BlockPos = w.path[w.next]
     let mob_kind_name: str = mc_tick.mob_kind_name(kind)
-    let flies: bool = mob_kind_name == "allay" || mob_kind_name == "bee" || mob_kind_name == "parrot" || mob_kind_name == "wither"
-    if flies || (if w.swims { mob_kind_name == "dolphin" } else { grounded }) || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 || mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0 {
+    if (if w.swims { mob_kind_name == "dolphin" } else { grounded }) || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 || mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0 {
         let close: bool = std.f64.abs(x - (node.x.to_f64() + 0.5)) < near && std.f64.abs(z - (node.z.to_f64() + 0.5)) < near && std.f64.abs(y - node.y.to_f64()) < 1.0
         if close || passed_node(w, node, feet) { w.next += 1u64 }
         if w.ticks - w.checked_at > 100 {
@@ -492,47 +441,7 @@ pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
     let wet_now: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
     let young: bool = mv.age[mi] < 0
     let mob_name: str = mc_tick.mob_kind_name(kind)
-    // @derived net/minecraft/world/entity/ai/control/FlyingMoveControl.tick
-    if mob_name == "allay" || mob_name == "bee" || mob_name == "parrot" || mob_name == "wither" {
-        let hovers: bool = mob_name != "parrot"
-        if w.op != MOVE_TO {
-            if !hovers && has_tag(host, mi, "NoGravity") {
-                let eid: i32 = mv.id[mi]
-                set_mob_tag(mut host, mi, "NoGravity", nbt_flag(false))
-                host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
-            }
-            w.forward = 0.0f32
-            w.up = 0.0f32
-            return false
-        }
-        w.op = MOVE_WAITS
-        if !has_tag(host, mi, "NoGravity") {
-            let eid: i32 = mv.id[mi]
-            set_mob_tag(mut host, mi, "NoGravity", nbt_flag(true))
-            host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
-        }
-        let (dx, dy, dz): (f64, f64, f64) = (w.wanted[0u64] - x, w.wanted[1u64] - y, w.wanted[2u64] - z)
-        if dx * dx + dy * dy + dz * dz < 2.5000003e-7 {
-            w.forward = 0.0f32
-            w.up = 0.0f32
-            return false
-        }
-        let wanted: f32 = (game_atan2(dz, dx) * 57.2957763671875).to_f32() - 90.0f32
-        let turned: f32 = turned_towards(yaw, wanted, 90.0f32)
-        if turned < 0.0f32 { turned += 360.0f32 } else if turned > 360.0f32 { turned -= 360.0f32 }
-        let turn = host.mobs.mobs.view_of_mut()
-        turn.yaw[mi] = turned
-        let fly_base: f64 = if grounded { walking_speed(mut host, mi) } else { mob_attribute(mut host, mi, ATTR_FLYING_SPEED) }
-        let fly_speed: f32 = (w.pace * fly_base * w.speed_factor).to_f32()
-        w.forward = fly_speed
-        let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
-        if std.f64.abs(dy) > 1.0e-5 || std.f64.abs(flat) > 1.0e-5 {
-            w.up = if dy > 0.0 { fly_speed } else { 0.0f32 - fly_speed }
-        } else {
-            w.up = 0.0f32
-        }
-        return false
-    }
+    if flies(mob_name) { fly_steer(mut host, mut w, mi); return false }
     // @derived net/minecraft/world/entity/monster/Phantom$PhantomMoveControl.tick
     if mob_name == "phantom" {
         w.up = 0.0f32

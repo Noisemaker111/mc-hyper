@@ -674,10 +674,11 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     if g.sort == BEE_WANDER {
         if g.running { return !walk_done(m.walk) }
         if !walk_done(m.walk) || java_next_int(mut dice, 10) != 0 { return false }
-        let spot = hover_place(mut host, mut dice, mi, 8, 7, 0, 3, 1)
-        let to_opt = if spot.is_some() { spot } else { hover_place(mut host, mut dice, mi, 8, 4, -2, 0, 0) }
-        let .Some(to) = to_opt else { return false }
+        let way = view_way(host, mi, m.head)
+        let .Some(to) = flight_spot(mut host, mut dice, mi, (way[0u64], way[2u64])) else { return false }
+        keep_dice(mut host, mi, dice)
         let _ = walk_to(mut host, mut m.walk, mi, to, 1.0)
+        dice = mob_dice(host, mi)
         return true
     }
     if g.sort == BEE_LOCATE_HIVE {
@@ -1074,7 +1075,10 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     // createPath(target, 0) is used to decide whether to start. The first tick
     // requests moveTo(target, speed) against that same path.
     let path = Walk {}
-    if walk_within(mut host, mut path, mi, [t.x,t.y,t.z], g.reach, 0) {
+    keep_dice(mut host, mi, dice)
+    let found: bool = walk_within(mut host, mut path, mi, [t.x,t.y,t.z], g.reach, 0)
+    dice = mob_dice(host, mi)
+    if found {
         m.pending_walk = move path
         return true
     }

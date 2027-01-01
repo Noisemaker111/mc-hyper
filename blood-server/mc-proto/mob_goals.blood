@@ -692,6 +692,8 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
                 m.goals[other] = was
             }
             goal.running = true
+            // What starts may look for a way, and that may take a turn at the mob's own dice.
+            keep_dice(mut host, mi, dice)
             if goal.sort == EAT_GRASS {
                 walk_stop(mut m.walk)
                 goal.left = 20
@@ -723,6 +725,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
                 let to: [f64; 3] = m.stroll_to
                 let _ = walk_within(mut host, mut m.walk, mi, to, goal.reach, 0)
             }
+            dice = mob_dice(host, mi)
         }
         keep_dice(mut host, mi, dice)
     }
@@ -961,7 +964,9 @@ priv fn sets_out(mut host: WorldHost, mut m: Mind, goal: Goal, mut dice: JavaRan
     if mv.idle[mi] >= 100u16 { return false }
     if java_next_int(mut dice, goal.left) != 0 { return false }
     let .Some(who) = walker_of(mut host, mi) else { return false }
-    let found: Option<[f64; 3]> = if goal.level {
+    let found: Option<[f64; 3]> = if who.flies {
+        flight_stroll(mut host, mut dice, mi, m.head, goal.chance)
+    } else if goal.level {
         swimmable_place(mut host, mut dice, mi, who, 10, 7)
     } else if goal.chance < 0.0f32 {
         random_place(mut host, mut dice, mi, who, 10, 7, false)

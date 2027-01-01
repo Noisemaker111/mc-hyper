@@ -62,6 +62,8 @@ pub struct Walker {
     pub opens_doors: bool = false
     pub passes_doors: bool = true
     pub lowest: i32 = -64
+    /// Whether it goes through the air rather than over the ground.
+    pub flies: bool = false
     pub costs: [f32; 26]
 }
 
@@ -137,7 +139,13 @@ pub fn path_kind_at<W: ?Discard + BlockAccess>(world: W, dim: u8, x: i32, y: i32
     if under == PATH_DAMAGE_FIRE || under == PATH_DAMAGE_OTHER || under == PATH_STICKY_HONEY || under == PATH_DAMAGE_CAUTIOUS { return under }
     if under == PATH_POWDER_SNOW { return PATH_DANGER_POWDER_SNOW }
     if under == PATH_TRAPDOOR { return PATH_DANGER_TRAPDOOR }
-    // @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.checkNeighbourBlocks
+    kind_beside(world, dim, x, y, z, PATH_WALKABLE)
+}
+
+/// What the blocks round about make of a place that is `plain` by itself.
+///
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.checkNeighbourBlocks
+priv fn kind_beside<W: ?Discard + BlockAccess>(world: W, dim: u8, x: i32, y: i32, z: i32, plain: u8) -> u8 {
     for dx in -1i32..=1i32 {
         for dy in -1i32..=1i32 {
             for dz in -1i32..=1i32 {
@@ -150,7 +158,34 @@ pub fn path_kind_at<W: ?Discard + BlockAccess>(world: W, dim: u8, x: i32, y: i32
             }
         }
     }
-    PATH_WALKABLE
+    plain
+}
+
+/// What a place in the air is to a flyer: open over the open and over water, somewhere to settle over most else.
+///
+/// @derived net/minecraft/world/level/pathfinder/FlyNodeEvaluator.getPathType
+priv fn air_kind_at<W: ?Discard + BlockAccess>(world: W, dim: u8, who: Walker, x: i32, y: i32, z: i32) -> u8 {
+    let kind: u8 = path_kind_of(path_cell(world, dim, x, y, z))
+    if kind != PATH_OPEN { return kind }
+    if y >= who.lowest + 1 {
+        let under: u8 = path_kind_of(path_cell(world, dim, x, y - 1, z))
+        if under == PATH_DAMAGE_FIRE || under == PATH_LAVA { return PATH_DAMAGE_FIRE }
+        if under == PATH_DAMAGE_OTHER || under == PATH_COCOA { return under }
+        if under == PATH_FENCE {
+            // The post it sits on itself does not count.
+            if x != floor_to_i32(who.x) || y - 1 != floor_to_i32(who.y) || z != floor_to_i32(who.z) { return PATH_FENCE }
+        } else if under != PATH_OPEN && under != PATH_WATER {
+            kind = PATH_WALKABLE
+        }
+    }
+    kind_beside(world, dim, x, y, z, kind)
+}
+
+/// What a place is by itself to this walker, on foot or on the wing.
+///
+/// @derived net/minecraft/world/level/pathfinder/NodeEvaluator.getPathType
+priv fn kind_to<W: ?Discard + BlockAccess>(world: W, dim: u8, who: Walker, x: i32, y: i32, z: i32) -> u8 {
+    if who.flies { air_kind_at(world, dim, who, x, y, z) } else { path_kind_at(world, dim, x, y, z, who.lowest) }
 }
 
 priv fn cost_of(s: Search, kind: u8) -> f32 { s.who.costs[kind.to_u64()] }
@@ -173,12 +208,12 @@ priv fn kind_of_body<W: ?Discard + BlockAccess>(world: W, s: Search, x: i32, y: 
     for i in 0..wide {
         for j in 0..tall {
             for k in 0..wide {
-                let kind: u8 = path_kind_at(world, s.dim, x + i, y + j, z + k, s.who.lowest)
+                let kind: u8 = kind_to(world, s.dim, s.who, x + i, y + j, z + k)
                 if kind == PATH_DOOR_WOOD_CLOSED && s.who.opens_doors && s.who.passes_doors { kind = PATH_WALKABLE_DOOR }
                 if kind == PATH_DOOR_OPEN && !s.who.passes_doors { kind = PATH_BLOCKED }
                 if kind == PATH_RAIL {
                     let (mx, my, mz): (i32, i32, i32) = (floor_to_i32(s.who.x), floor_to_i32(s.who.y), floor_to_i32(s.who.z))
-                    if path_kind_at(world, s.dim, mx, my, mz, s.who.lowest) != PATH_RAIL && path_kind_at(world, s.dim, mx, my - 1, mz, s.who.lowest) != PATH_RAIL { kind = PATH_UNPASSABLE_RAIL }
+                    if kind_to(world, s.dim, s.who, mx, my, mz) != PATH_RAIL && kind_to(world, s.dim, s.who, mx, my - 1, mz) != PATH_RAIL { kind = PATH_UNPASSABLE_RAIL }
                 }
                 seen |= 1u32 << kind.to_u32()
             }
@@ -192,7 +227,7 @@ priv fn kind_of_body<W: ?Discard + BlockAccess>(world: W, s: Search, x: i32, y: 
         if s.who.costs[n] < 0.0f32 { return n.to_u32().to_u8() }
         if s.who.costs[n] >= cost_of(s, worst) { worst = n.to_u32().to_u8() }
     }
-    if wide <= 1 && worst != PATH_OPEN && cost_of(s, worst) == 0.0f32 && path_kind_at(world, s.dim, x, y, z, s.who.lowest) == PATH_OPEN { PATH_OPEN } else { worst }
+    if wide <= 1 && worst != PATH_OPEN && cost_of(s, worst) == 0.0f32 && kind_to(world, s.dim, s.who, x, y, z) == PATH_OPEN { PATH_OPEN } else { worst }
 }
 
 priv fn floor_to_i32(v: f64) -> i32 { std.f64.floor(v).to_i64().to_i32() }
@@ -408,12 +443,68 @@ priv fn swim_neighbors<W: ?Discard + BlockAccess>(world: W, mut s: Search, at: P
     }
 }
 
+/// A place a flyer can go on to, none where it will not go at all. Each time a place to settle is looked at it costs one more.
+///
+/// @derived net/minecraft/world/level/pathfinder/FlyNodeEvaluator.findAcceptedNode
+priv fn air_node<W: ?Discard + BlockAccess>(world: W, mut s: Search, x: i32, y: i32, z: i32) -> i32 {
+    let kind: u8 = kind_for(world, mut s, x, y, z)
+    let cost: f32 = cost_of(s, kind)
+    if cost < 0.0f32 { return -1 }
+    let i: i32 = node_costing(mut s, x, y, z, kind, cost)
+    if kind == PATH_WALKABLE {
+        let n: PathNode = node(s, i)
+        n.cost += 1.0f32
+        keep(mut s, i, n)
+    }
+    i
+}
+
+/// The places a flyer may go on to from a node: the six it touches, and those cornerwise from it past places all of which are free.
+///
+/// @derived net/minecraft/world/level/pathfinder/FlyNodeEvaluator.getNeighbors
+priv fn air_neighbors<W: ?Discard + BlockAccess>(world: W, mut s: Search, at: PathNode, mut out: Vec<i32>) {
+    // In the order the game asks: to the side each way, up and down, slantwise up and down, and the corners. By where each lies
+    // from the node, `beside` keeps which are free: 9 up, 3 across, 1 along.
+    let ways: [[i32; 3]; 26] = [
+        [0, 0, 1], [-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 1, 0], [0, -1, 0],
+        [0, 1, 1], [-1, 1, 0], [1, 1, 0], [0, 1, -1], [0, -1, 1], [-1, -1, 0], [1, -1, 0], [0, -1, -1],
+        [1, 0, -1], [1, 0, 1], [-1, 0, -1], [-1, 0, 1],
+        [1, 1, -1], [1, 1, 1], [-1, 1, -1], [-1, 1, 1], [1, -1, -1], [1, -1, 1], [-1, -1, -1], [-1, -1, 1],
+    ]
+    let free: [bool; 27] = [false; 27]
+    for w in 0u64..26u64 {
+        let (dx, dy, dz): (i32, i32, i32) = (ways[w][0u64], ways[w][1u64], ways[w][2u64])
+        let i: i32 = air_node(world, mut s, at.x + dx, at.y + dy, at.z + dz)
+        free[air_slot(dx, dy, dz)] = i >= 0
+        if i < 0 || node(s, i).closed { continue }
+        // Each place reached by leaving out some of the steps to this one has to be free as well.
+        let clear = true
+        for left in 1i32..7i32 {
+            let (a, b, c): (i32, i32, i32) = (if left & 1 != 0 { dx } else { 0 }, if left & 2 != 0 { dy } else { 0 }, if left & 4 != 0 { dz } else { 0 })
+            if a == 0 && b == 0 && c == 0 || a == dx && b == dy && c == dz { continue }
+            if !free[air_slot(a, b, c)] { clear = false }
+        }
+        if clear { out.push(i) }
+    }
+}
+
+priv fn air_slot(dx: i32, dy: i32, dz: i32) -> u64 { ((dy + 1) * 9 + (dx + 1) * 3 + dz + 1).to_i64().to_u64() }
+
+/// Whether a flyer may set out from a place.
+///
+/// @derived net/minecraft/world/level/pathfinder/FlyNodeEvaluator.canStartAt
+pub fn takes_off_from<W: ?Discard + BlockAccess>(world: W, dim: u8, who: Walker, at: BlockPos) -> bool {
+    let s = Search { dim, who, known: Map.new<i64, i32>(), kinds: Map.new<BlockPos, u8>() }
+    cost_of(s, kind_for(world, mut s, at.x, at.y, at.z)) >= 0.0f32
+}
+
 /// The places a walker may go on to from a node: the four beside it, and between two of those where neither is in the way.
 ///
 /// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getNeighbors
 priv fn neighbors<W: ?Discard + BlockAccess>(world: W, mut s: Search, i: i32, mut out: Vec<i32>) {
     let at: PathNode = node(s, i)
     if s.who.swims { swim_neighbors(world, mut s, at, mut out); return }
+    if s.who.flies { air_neighbors(world, mut s, at, mut out); return }
     let over: u8 = kind_for(world, mut s, at.x, at.y + 1, at.z)
     let here: u8 = kind_for(world, mut s, at.x, at.y, at.z)
     let steps: i32 = if cost_of(s, over) >= 0.0f32 && here != PATH_STICKY_HONEY { floor_to_i32(std.f64.max(1.0, s.who.step_up.to_f64())) } else { 0 }
@@ -507,6 +598,8 @@ priv fn node_gap(a: PathNode, b: PathNode) -> f32 {
 /// @derived net/minecraft/world/level/pathfinder/Path
 pub struct Path {
     pub nodes: Vec<BlockPos>
+    /// What each of those places is to the walker.
+    pub kinds: Vec<u8>
     pub target: BlockPos
     pub reached: bool
 }
@@ -560,21 +653,26 @@ priv fn start_of<W: ?Discard + BlockAccess>(world: W, mut s: Search) -> i32 {
             }
         }
     }
-    let i: i32 = node_at(mut s, sx, sy, sz)
+    start_at(world, mut s, BlockPos { x: sx, y: sy, z: sz })
+}
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getStartNode
+priv fn start_at<W: ?Discard + BlockAccess>(world: W, mut s: Search, at: BlockPos) -> i32 {
+    let i: i32 = node_at(mut s, at.x, at.y, at.z)
     let n: PathNode = node(s, i)
-    n.kind = kind_for(world, mut s, sx, sy, sz)
+    n.kind = kind_for(world, mut s, at.x, at.y, at.z)
     n.cost = cost_of(s, n.kind)
     keep(mut s, i, n)
     i
 }
 
 /// The way from the walker to `target`: found when it comes within `within` steps of it, else to the nearest it can. It looks no
-/// further than `range` and at sixteen places for each block of it.
+/// further than `range` and at `effort` times sixteen places for each block of it. A flyer sets out from `from`.
 ///
 /// @derived net/minecraft/world/level/pathfinder/PathFinder.findPath
-pub fn find_path<W: ?Discard + BlockAccess>(world: W, dim: u8, who: Walker, target: BlockPos, within: i32, range: f32) -> Path {
+pub fn find_path<W: ?Discard + BlockAccess>(world: W, dim: u8, who: Walker, target: BlockPos, within: i32, range: f32, effort: f32 = 1.0f32, from: Option<BlockPos> = .None) -> Path {
     let s = Search { dim, who, known: Map.new<i64, i32>(), kinds: Map.new<BlockPos, u8>() }
-    let start: i32 = start_of(world, mut s)
+    let start: i32 = if from is .Some(at) { start_at(world, mut s, at) } else { start_of(world, mut s) }
     let goal = PathNode { x: target.x, y: target.y, z: target.z }
     let best: i32 = start
     let nearest: f32 = node_gap(node(s, start), goal)
@@ -585,7 +683,7 @@ pub fn find_path<W: ?Discard + BlockAccess>(world: W, dim: u8, who: Walker, targ
     keep(mut s, start, first)
     s.open.push(start)
     let seen: i32 = 0
-    let most: i32 = floor_to_i32(range.to_f64() * 16.0)
+    let most: i32 = (floor_to_i32(range.to_f64() * 16.0).to_f32() * effort).to_i32()
     let reached = false
     let around: Vec<i32> = []
     while s.open.len() > 0u64 {
@@ -640,13 +738,15 @@ pub fn find_path<W: ?Discard + BlockAccess>(world: W, dim: u8, who: Walker, targ
         }
     }
     let nodes: Vec<BlockPos> = []
+    let kinds: Vec<u8> = []
     let back: i32 = best
     while back >= 0 {
         let n: PathNode = node(s, back)
         nodes.push(BlockPos { x: n.x, y: n.y, z: n.z })
+        kinds.push(n.kind)
         back = n.from
     }
-    let ordered: Vec<BlockPos> = []
-    for i in 0u64..nodes.len() { ordered.push(nodes[nodes.len() - 1u64 - i]) }
-    Path { nodes: move ordered, target, reached }
+    nodes.reverse()
+    kinds.reverse()
+    Path { nodes: move nodes, kinds: move kinds, target, reached }
 }
