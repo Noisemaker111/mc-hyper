@@ -1,6 +1,6 @@
 // parity-diff: first-divergence reporting, eps/NaN/Infinity handling, crate hints, golden guard, negative control.
 import { test, expect, beforeAll, afterAll } from "bun:test";
-import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { readFileSync, readdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ROOT } from "./machine.ts";
@@ -190,27 +190,25 @@ test("missing tick diverges; negative control detects a planted bug", () => {
   expect(negativeControl(fixture, clone(fixture)).same).toBe(true);
 });
 
-test("checkGoldenGuard: golden+implementation in one change set is violated, either alone is ok", () => {
-  expect(checkGoldenGuard(["fixtures/golden/sample-tick-v1.json"]).violated).toBe(false);
-  expect(checkGoldenGuard(["crates/mchyper-world/src/lib.rs"]).violated).toBe(false);
-  expect(checkGoldenGuard(["native/mchyper/src/lib.rs"]).ok).toBe(true);
-  expect(checkGoldenGuard(["tools/lib/machine.ts"]).violated).toBe(false);
-  expect(checkGoldenGuard([]).violated).toBe(false);
+test("checkGoldenGuard: a change of what judges and of what is judged is violated, either alone is ok", () => {
+  const scorer = ["truth-pack/server-numbers/recorded/mobs.said.gz", "truth-pack/server/MANIFEST", "fixtures/golden/sample-tick-v1.json", "tools/playable/steps.ts", "agent/session/channels.json", "blood-server/mc-proto/replay.blood", ".github/workflows/checks.yml", "tools/parity-diff.ts"];
+  const product = ["blood-server/mc-proto/mobs.blood", "blood-client/client/hud.blood", "blood-rules/placing.blood", "blood-worldgen/noise.blood", "agent/src/Agent.java"];
+  expect(checkGoldenGuard(scorer).ok).toBe(true);
+  expect(checkGoldenGuard(product).ok).toBe(true);
+  expect(checkGoldenGuard([]).ok).toBe(true);
+  for (const s of scorer) for (const p of product) {
+    const r = checkGoldenGuard([s, p, "tools/lib/machine.ts"]);
+    expect(r.violated).toBe(true);
+    expect(r.goldenFiles).toEqual([s]);
+    expect(r.implementationFiles).toEqual([p]);
+  }
+  expect(checkGoldenGuard(["truth-pack/README.md", "blood-client/client/hud.blood"]).ok).toBe(true);
+  expect(checkGoldenGuard(["truth-pack/server/score.ts", "blood-server/README.md"]).ok).toBe(true);
+  expect(checkGoldenGuard(["./truth-pack\\server\\score.ts", "blood-server\\mc-proto\\mobs.blood"]).violated).toBe(true);
+});
 
-  let r = checkGoldenGuard(["fixtures/golden/README.md", "native/mchyper/src/lib.rs"]);
-  expect(r.violated).toBe(true);
-  expect(r.ok).toBe(false);
-  expect(r.goldenFiles).toEqual(["fixtures/golden/README.md"]);
-  expect(r.implementationFiles).toEqual(["native/mchyper/src/lib.rs"]);
-
-  r = checkGoldenGuard(["./tools/parity-diff.ts", "./crates/mchyper-core/src/lib.rs"]);
-  expect(r.violated).toBe(true);
-
-  r = checkGoldenGuard(["tools/parity-diff.ts", "fixtures/golden/sample-tick-v1.json"]);
-  expect(r.violated).toBe(false);
-
-  r = checkGoldenGuard(["fixtures\\golden\\sample-tick-v1.json", "native\\x.rs"]);
-  expect(r.violated).toBe(true);
+test("every product folder there is, is watched", () => {
+  for (const d of readdirSync(ROOT, { withFileTypes: true })) if (d.isDirectory() && d.name.startsWith("blood-")) expect(checkGoldenGuard(["truth-pack/x.ts", `${d.name}/x.blood`]).violated).toBe(true);
 });
 
 let dir: string;

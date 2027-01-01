@@ -1,48 +1,44 @@
 # `blood-mixin`
 
-100% pure-Blood (`v0.0.19`, zero C FFI) JVMS §4 classfile binary serializer + SpongePowered `@Mixin` / MixinExtras, Fabric Access Widener, and NeoForge/Forge Access Transformer bytecode weaver, reading Fabric, Quilt, NeoForge and Forge mod JARs.
+**Paused.** Work on mods is on hold. The code is kept, and nothing here is a claim that a given mod works.
 
-## Modules
+A bytecode weaver in Blood. It reads Fabric, Quilt, NeoForge and Forge mod jars, applies their SpongePowered Mixins (with MixinExtras), Fabric access wideners and NeoForge or Forge access transformers to class files, and writes the changed classes. This package has no C of its own. [`blood-jvm`](../blood-jvm/README.md), [`blood-mod-aot`](../blood-mod-aot/README.md) and the Blood server depend on it. NeoForge packs do not go through it: there the pack's own Sponge Mixin weaves, run by `blood-jvm`.
 
-- [`classfile.blood`](classfile.blood) — Lossless JVMS §4 parser (all 17 constant-pool tags, exact MUTF-8 bytes, full recursive `RuntimeVisibleAnnotations` / `RuntimeInvisibleAnnotations` including nested `@At(...)`, structured `CodeAttr` + raw attribute preservation) and deduplicating constant-pool builder.
-- [`writer.blood`](writer.blood) — Lossless JVMS §4 binary serializer (`write_class`, `encode_mutf8`, `BootstrapMethods` syncing).
-- [`jar_zip.blood`](jar_zip.blood) — Tolerant JAR reader (strict `pkg/zip` fast path, bounded central-directory fallback for real-world mod JARs with duplicate entries).
-- [`mixin_meta.blood`](mixin_meta.blood) — Parsers for `*.mixins.json` / `*.mixin.json`, `*.refmap.json` (`mappings` + `data.<env>` remapping), Fabric `*.accesswidener` (v1/v2, `accessible`/`extendable`/`mutable` + `transitive-*`), NeoForge/Forge `META-INF/accesstransformer*.cfg`, Mixin & MixinExtras bytecode annotations (`@Mixin`, `@Inject`, `@Redirect`, `@ModifyVariable`, `@ModifyArg`, `@ModifyArgs`, `@ModifyConstant`, `@ModifyReturnValue`, MixinExtras `@WrapOperation` / `@ModifyExpressionValue` / `@WrapWithCondition` / `@WrapMethod` / `@ModifyReceiver` / `@Local`, `@Overwrite`, `@Accessor`, `@Invoker`, `@Shadow`, `@Unique`, `@Mutable`, `@At`), `quilt.mod.json`, `neoforge.mods.toml` / `mods.toml`, and a recursive Jar-in-Jar (`META-INF/jars/*.jar` and `META-INF/jarjar/*.jar`) mod loader.
-- [`weaver.blood`](weaver.blood) — Bytecode weaver & in-memory pipeline (`weave_jar_bytes_in_memory`): Access Widener/Transformer flag & `InnerClasses` upgrades, full JVMS §6 instruction walker, two-pass insertion/replacement splicer with JVMS §4.7.4/§4.10.1 frame-safe `StackMapTable` synthesis (`java -Xverify:all`-verified), cross-class CP & `BootstrapMethods` importer (`ldc` -> `ldc_w`), priority-ordered multi-mixin weaving, `@Accessor`, `@Invoker`, `@Overwrite`, `@Unique` members/duck interfaces, `@Inject` (`HEAD`/`RETURN`/`TAIL`/`INVOKE`/`FIELD`), `@Redirect` (`INVOKE`/`FIELD`), `@ModifyVariable`, `@ModifyArg`, `@ModifyArgs`, `@ModifyConstant`, `@ModifyReturnValue`, `@WrapOperation` (`INVOKE`/`FIELD`/`NEW`/`INSTANCEOF`/`CONSTANT`), `@ModifyExpressionValue` (including `@Expression` + `@Definition`), `@WrapWithCondition`, `@WrapMethod`, `@ModifyReceiver`, and `@Local` capture.
-- [`refmap.blood`](refmap.blood) — `*.refmap.json`: the running game's names for what a mixin names.
-- [`sites.blood`](sites.blood) — finds each injector's targets in the bytecode as it was before any mixin, so an ordinal still counts a call an earlier mixin replaced; `shift = AFTER` and `BY` as Sponge places them (a branch to what follows skips the code); the locals `CAPTURE_...` hands over, a loop's unnamed ones included. A handler that wove nothing, or got no value for an argument, is reported.
-- [`chained.blood`](chained.blood) — `@WrapOperation` on a call another mixin already wrapped or redirected.
-- [`member_merge.blood`](member_merge.blood) — plain members, lambdas, `super` calls, and field initialisers cut out of the mixin's constructor by Sponge's line-number rule.
-- [`mixin_owned.blood`](mixin_owned.blood), [`sugar.blood`](sugar.blood) — accessor and inner classes a mixin brings along; MixinExtras `LocalRef` and `@Share`.
-- [`main.blood`](main.blood) — CLI (`roundtrip`, `inspect`, `weave`).
-- [`mixin_tests.blood`](mixin_tests.blood) — Unit & round-trip test suite.
+| File | What it does |
+| --- | --- |
+| `classfile.blood` | Parses a class file (JVMS §4) without losing anything: the exact bytes of names, unknown attributes, annotations |
+| `writer.blood` | Writes one back |
+| `jar_zip.blood` | Reads a jar. `pkg/zip` is strict; jars it refuses, such as those with an entry twice, are read through a bounded fallback |
+| `discovery.blood` | Which mixin configs, access wideners and transformers each loader's metadata declares |
+| `mixin_meta.blood` | Parses those files and the Mixin and MixinExtras annotations, and finds jars inside jars |
+| `refmap.blood` | `*.refmap.json`: the running game's names for what a mixin names |
+| `sites.blood` | Finds each injector's targets |
+| `weaver.blood` | Applies access rules and injectors |
+| `member_merge.blood` | The fields, methods, lambdas and initializers a mixin brings |
+| `chained.blood` | `@WrapOperation` on a call another mixin already wrapped or redirected |
+| `mixin_owned.blood` | Which mixins a config's plugin refuses, and accessor and inner classes a mixin brings along |
+| `sugar.blood` | MixinExtras' `LocalRef` and `@Share` |
+| `frames.blood` | Computes every woven method's stack map by data flow (JVMS §4.10.1) |
+| `main.blood`, `mixin_tests.blood` | The command line, and the tests |
 
-## Build & Gates (the Linux build host)
+Things worth knowing:
+
+- Targets are found in the bytecode as it was before any mixin, so an ordinal still counts a call that an earlier mixin replaced.
+- A mixin's field initializers are cut out of its constructor by Sponge's line-number rule.
+- Only the configs that the running loader declares are read, and a target without the client's entry point gets no `client` mixins.
+- Where two different reference types meet and the original code had no frame, the stack map says `java/lang/Object`.
+- A handler that wove nothing, or got no value for an argument, is reported and not silently dropped.
+
+## Use
+
+Run these from the repository root.
 
 ```sh
-blood check --all-errors
-BLOOD_RT_SCRUB=1 blood test --release
-blood lint classfile.blood writer.blood mixin_meta.blood jar_zip.blood weaver.blood main.blood mixin_tests.blood
-blood build -o blood-mixin
+blood test mixin
+blood build mixin.main -o blood-mixin-cli
+./blood-mixin-cli roundtrip a.jar [b.jar...]                         # parse and write every class; exits 1 if a byte differs
+./blood-mixin-cli inspect mod.jar [...]                              # configs, annotations and access rules of a mod
+./blood-mixin-cli weave target.jar mod.jar [...] [--out-dir DIR]
 ```
 
-Checked 2026-12-25: `blood test` passes, with the tests of every package that depends on it.
-
-## Verified Real-JAR Results (Linux build host, JDK 25 `javap -v` + `java -Xverify:all`)
-
-As recorded in [`scoreboard.md`](../scoreboard.md); update both together after a new measured run.
-
-1. **Lossless Byte-for-Byte Round-Trip** (`roundtrip`):
-   - **23,649 / 23,649** unmodified `.class` files (**127.56 MB**, `diff=0`) across MC 1.21.1 `server-srg.jar`, MC 26.3 `client.jar`, Sodium, FerriteCore, ModernFix, Waystones, Create, and Applied Energistics 2 in **986 ms**.
-2. **Real modpack weaving** (`weave`):
-   - **Sodium + Nvidium** -> MC 26.3 `26.3-client.jar`: **261 mixins** applied, **383/383 `javap -v` pass** (0 fails, `334.2 ms`), MixinExtras queue `0`.
-   - **ATM10, 468 mods** (all 468 JARs load, including the duplicate-entry `ars_nouveau` JAR and 54 `META-INF/jarjar/*.jar` mods) -> MC 1.21.1 SRG server JAR: **1,098 classes** emitted, **1,720 mixins** applied, `0` errors, `2.50 s`. `javap -v` passed on the earlier 1,083 classes; the 15 added by JarJar recursion were checked by self-reparse only.
-3. **Real Multi-Mixin + Refmap + Woven MC 26.3 `Mth` (`java -Xverify:all`)**:
-   - Real `javac 25` multi-mixin pack (`*.refmap.json` + AW + `@ModifyVariable`, `@ModifyArg`, `@Redirect(FIELD)`, `@Inject(INVOKE/FIELD/HEAD/TAIL)`, chained priority-ordered `@ModifyReturnValue`, cancellable `CallbackInfoReturnable`) woven onto real MC 26.3 `net/minecraft/util/Mth` + `WorldBench`: **100% `javap -v` + `java -Xverify:all` pass** and bit-exact execution in `blood-jvm run-woven` vs HotSpot 25.
-
-## Remaining Queue
-
-- `bun tools/mixin-scan.ts <binary>` ranks what is not woven across 618 NeoForge 1.21.1 mods, or with `--fabric` 150 Fabric 1.21.1 mods, and runs Java's verifier over the woven classes ([NeoForge](../docs/mixin-scan.md), [Fabric](../docs/mixin-scan-fabric.md)). It weaves through the same `WeavePlan` a server's boot uses. Left: a few `@ModifyVariable` locals, `shift = BY` on `@ModifyVariable`, some handler arguments without a value, methods whose stack map cannot be computed (`WEAVE_ERR`, 11 NeoForge mods), and with every mod woven together one class Java rejects on each loader (`class_2852` on Fabric, the client's `MapRenderer$MapInstance` on NeoForge); four more Fabric classes need a mod built for Java 25, which the Java 21 verifier cannot read.
-- Only the configs the running loader declares are read (`neoforge.mods.toml` and the manifest, or `fabric.mod.json`), and a target without the client entry point gets no `client` mixins.
-- `frames.blood` computes every woven method's stack map by data flow; two different reference types meeting with no frame in the original code become `java/lang/Object`.
-- Quilt support is covered by unit tests only; no live Quilt pack has been verified end-to-end.
+`bun tools/mixin-scan.ts BINARY [JDK 21 home] [--fabric]` weaves a large set of real NeoForge or Fabric 1.21.1 mods, ranks what could not be woven and runs Java's own verifier over the result. It reads the mods from a folder whose path is fixed in the script, so set that first. It reports in [docs/mixin-scan.md](../docs/mixin-scan.md) and [docs/mixin-scan-fabric.md](../docs/mixin-scan-fabric.md); those list what is missing. Quilt is covered by unit tests only.

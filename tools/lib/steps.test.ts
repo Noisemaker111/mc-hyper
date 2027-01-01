@@ -2,7 +2,7 @@
 // (2026-12-14): pass 1 found cargo missing, rustup was installed, pass 2 failed for another reason that a third pass
 // (run only to print the causes) no longer hit, so the job exited 2 printing no cause at all.
 import { test, expect, beforeAll } from "bun:test";
-import { mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, writeFileSync, rmSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { ROOT } from "./machine.ts";
 import { preflightJob, preflightSteps, preflightReport } from "./steps.ts";
@@ -47,9 +47,11 @@ test("a step killed by a signal is named, with no output", () => {
 
 test("steps that can run report nothing, and leave no run folder behind", () => {
   const p = step("fine", `import { main } from ${RUN};\nawait main("fine", {}, async () => { throw new Error("body must not run in preflight"); });`);
-  const before = existsSync(join(ROOT, ".runs", "logs")) ? require("node:fs").readdirSync(join(ROOT, ".runs", "logs")).length : 0;
+  // This step's own folders, by its name: other test files run at the same time and keep theirs beside them.
+  const logs = join(ROOT, ".runs", "logs"), kept = () => (existsSync(logs) ? readdirSync(logs).filter((f) => f.startsWith("fine-")).sort() : []);
+  const before = kept();
   const r = preflightJob([[p]], () => { throw new Error("nothing to install"); }, process.env, T);
   expect(r.ok).toBe(true);
   expect(r.report).toBe("");
-  expect(require("node:fs").readdirSync(join(ROOT, ".runs", "logs")).length).toBe(before);
+  expect(kept()).toEqual(before);
 });
