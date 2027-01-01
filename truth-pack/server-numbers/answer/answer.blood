@@ -14,6 +14,8 @@ struct Asking {
     laid: Map<mc_world.BlockPos, u32>
     /// Which of the mobs\' scenes is laid.
     place: str = ""
+    /// Whether the scene floats over the flat world the game was asked in.
+    flat: bool = false
     /// The jar is fixed for this question file. Each world owns its own layout and random state.
     structure_templates: Vec<overworld.Template> = []
 }
@@ -88,12 +90,39 @@ fn Asking.lay(mut a: Asking, mut host: WorldHost) {
 /// The ticks waited for, as `Scene.waits` writes them.
 fn asked_waits(host: WorldHost) -> str {
     let out: Vec<str> = []
+    // The game's asker gathers them in a set: two blocks that waited at one place for the same tick read as one.
+    let known: Set<str> = Set.new<str>()
     for t in host.tick_sched.heap.view_of() {
+        if !watched(t.pos.x, t.pos.z) { continue }
         let kind: str = if t.kind == TICK_KIND_FLUID { "f" } else { "b" }
-        out.push("~${t.pos.x - ASKED_X},${t.pos.y - ASKED_Y},${t.pos.z - ASKED_Z},$kind,${t.trigger_tick - host.world_age},${t.priority}")
+        let one: str = "~${t.pos.x - ASKED_X},${t.pos.y - ASKED_Y},${t.pos.z - ASKED_Z},$kind,${t.trigger_tick - host.world_age},${t.priority}"
+        if known.insert(one.clone()) { out.push(move one) }
     }
     out.sort()
     std.text.join(out, " ")
+}
+
+/// How far under the scene's middle the game was looked at for changed blocks: `Scene.DOWN`.
+const FLAT_DOWN: i32 = 6
+
+/// Whether a column is in the four chunks round the scene, which are all that `Scene.waits` and `Watch.held` look into.
+fn watched(x: i32, z: i32) -> bool { x >= 0 && x < 32 && z >= 0 && z < 32 }
+
+/// The layers of the flat world the game was asked in, from the lowest block up.
+fn flat_layers() -> [u32; 4] { [block_named("bedrock"), block_named("dirt"), block_named("dirt"), block_named("grass_block")] }
+
+/// Makes the land round the scene that flat world, from one chunk to another each way.
+fn lay_flat_world(mut host: WorldHost, from: i32, to: i32) needs { std.sys.Fs } {
+    let layers = flat_layers()
+    for cx in from..=to { for cz in from..=to {
+        let cp = mc_world.ChunkPos { x: cx, z: cz }
+        let _ = host.ensure_chunk_loaded_in_dim(DIM_OVERWORLD, cp)
+        let chunk = mc_world.Chunk.new_empty(cp)
+        for x in 0u8..16u8 { for z in 0u8..16u8 { for y in 0u64..4u64 { let _ = try chunk.set_block(x, y.to_i64().to_i32() - 64, z, layers[y]) } } }
+        let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else { continue }
+        Shared.with_mutex(bucket.handle) { mut r => let _ = r.insert_chunk(move chunk) }
+        bucket.release()
+    } }
 }
 
 /// Writes what stands otherwise than it was laid, lowest and then northmost and westmost first, and puts it back.
@@ -117,6 +146,8 @@ fn Asking.changes(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, 
         let was: u32 = a.laid.lookup(p) ?? mc_world.AIR_STATE
         let now: u32 = get_block_or_air(host, p)
         if now == was { continue }
+        // Far under the scene the game was neither looked at nor put back: `Scene.changes` and `Scene.putBack` begin some blocks below the floor.
+        if a.flat && y < ASKED_Y - FLAT_DOWN { continue }
         if !first { out.push_byte(32u8) }
         first = false
         out.push_str("${x - ASKED_X},${y - ASKED_Y},${z - ASKED_Z},${now}")

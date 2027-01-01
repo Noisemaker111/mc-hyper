@@ -217,6 +217,7 @@ priv fn command_holders(mut host: WorldHost) -> Map<str, str> {
         }
     }
     for pos in positions.view_of() {
+        if !watched(pos.x, pos.z) { continue }
         // Watch.held reads saveCustomOnly, without the holder’s own component map.
         // Components of the individual items inside it remain part of Items.
         let .Some(tags) = tile_data(DIM_OVERWORLD, pos, mut host) else { continue }
@@ -343,7 +344,18 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     let line = asked_line(asked_word(words, "run"))
     let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
     if line.is_empty() { out.push_byte(63u8); return }
-    host.block_entities = BlockEntityStore.new()
+    if !a.flat {
+        // A game test server keeps the chunks within three of the spawn at 0, 0 loaded, and no others.
+        lay_flat_world(mut host, -3, 3)
+        a.flat = true
+        for p in a.laid.keys_view() { let _ = try host.set_block(p, a.laid.lookup(p) ?? mc_world.AIR_STATE) }
+        asked_quiet(mut host)
+    }
+    // `Scene.putBack` leaves what is far under the scene as it stands.
+    for i in 0u64..host.block_entities.entries.len() {
+        let pos = host.block_entities.entries[i].pos
+        if pos.y >= ASKED_Y - FLAT_DOWN { let _ = host.block_entities.remove_at(pos) }
+    }
     asked_scene(mut host, mut slots, seed)
     slots[0].active = false
     // Watch.count resets the counter to 1000 before making the first player.
@@ -388,6 +400,8 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     host.rules = GameRules.new()
     host.rules.difficulty = DIFFICULTY_NORMAL
     host.rules.flat = true
+    // The layers of the game test world, which a structure put down by hand asks for the ground.
+    host.rules.layers = flat_layers()[0..4].to_vec()
     host.set_day_time(6000i64)
     host.world_age = 1000i64
     host.tick_rate = TickRate.new()

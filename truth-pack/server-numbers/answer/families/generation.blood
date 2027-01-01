@@ -203,6 +203,13 @@ fn Asking.answer_set(mut a: Asking, mut out: std.bytes.Bytes, name: str) {
     out.push_str(" at=")
     let land = overworld.Land.of_world(made_int(a.said("world")), world)
     let first = true
+    if overworld.SETS[set * 7u64] == 0 {
+        // Of a set on rings the game keeps the chunks themselves, in the order it drew them.
+        let all: Vec<str> = []
+        for (x, z) in land.ring_places(set).view_of() { all.push("$x,$z") }
+        out.push_str(std.text.join(all, "+"))
+        return
+    }
     for x in -60i32..=60 { for z in -60i32..=60 {
         if !land.set_begins(set, x, z) { continue }
         if !first { out.push_byte(43u8) }
@@ -417,8 +424,8 @@ fn Asking.answer_structure(mut a: Asking, jar: str, mut out: std.bytes.Bytes, na
         let turn: str = if p.turn is .Some(t) { match t { .None => "none", .Cw90 => "clockwise_90", .Cw180 => "clockwise_180", .Ccw90 => "counterclockwise_90" } } else { "null" }
         let line: str = "${ascii_lower(p.id)}:${b.x0},${b.y0},${b.z0},${b.x1},${b.y1},${b.z1}:${p.depth}:$way:$turn"
         if p.part is .Some(part) { line.push(":${made_part(part)}") } else if !p.template.is_empty() {
-            // Cast pieces face north whatever their turn; a city's leave out the folder they are in.
-            line = "${ascii_lower(p.id)}:${b.x0},${b.y0},${b.z0},${b.x1},${b.y1},${b.z1}:${p.depth}:north:$turn:${p.template.replace("end_city/", "")}:none"
+            // Cast pieces face north whatever their turn; a city's and a mansion's leave out the folder they are in.
+            line = "${ascii_lower(p.id)}:${b.x0},${b.y0},${b.z0},${b.x1},${b.y1},${b.z1}:${p.depth}:north:$turn:${p.template.replace("end_city/", "").replace("woodland_mansion/", "")}:none"
         }
         all.push(line.clone())
     }
