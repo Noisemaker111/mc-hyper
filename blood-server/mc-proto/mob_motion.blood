@@ -69,7 +69,6 @@ priv fn move_with_riders(mut host: WorldHost, riders: [SessionSlot]) -> u64 {
     let stop = host.mobs.len()
     let moved = move_mob_range(mut host, riders, 0u64, stop)
     move_passengers(mut host)
-    turn_bodies(mut host)
     moved
 }
 
@@ -300,6 +299,8 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
             if was_climbing && bumped { v[1u64] = 0.2 }
         }
     }
+    // What it ran into is out of its way by the time its strokes are heard.
+    let strokes_at: [f64; 3] = v
     let went_to: [f64; 3] = [x + got[0u64], y + got[1u64], z + got[2u64]]
     if goes != COASTS {
         let water_slow: f64 = if name == "polar_bear" { 0.9800000190734863 } else { 0.800000011920929 }
@@ -395,6 +396,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
                 e.fire_ticks = 0
             }
             e.water_motion = way
+            e.stroke_motion = strokes_at
             host.mech.mob_exposure[mi] = e
         }
     }
@@ -738,13 +740,28 @@ pub fn move_active_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64
         if mi < host.mech.mob_exposure.len() { host.mech.mob_exposure[mi].no_physics = false }
         let kind = mc_tick.mob_kind_name(mv.kind[mi])
         if kind == "snow_golem" { snow_trail(mut slots, mut host, mi) }
+        water_is_heard(mut slots, mut host, mi)
         mob_settles(mut slots, mut host, mi)
         sea_after_travel(mut slots, mut host, mi, kind)
         school_thins(mut host, mi)
+        // What a kind does after all else, it does once its body has turned.
+        if mi < host.mech.minds.len() { turn_mobs(mut host, mi, mi + 1u64) }
         after_travel(mut slots, mut host, mi)
     }
     jostle(mut slots, mut host)
     moved
+}
+
+/// What a mob's own move made of splashing and swimming is heard at once.
+///
+/// @derived net/minecraft/world/entity/Entity.waterSwimSound
+/// @derived net/minecraft/world/entity/Entity.doWaterSplashEffect
+priv fn water_is_heard(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if mi >= host.mech.mob_exposure.len() || host.mech.mob_exposure[mi].mob_id != host.mobs.mobs.view_of().id[mi] { return }
+    let e: MobExposure = host.mech.mob_exposure[mi]
+    if e.splash_pitch <= 0.0f32 && e.stroke_pitch <= 0.0f32 { return }
+    water_sounds(mut slots, mut host, mi, mut e)
+    host.mech.mob_exposure[mi] = e
 }
 
 /// How much of its next move is left to a mob whose body is in a web, a sweet berry bush or loose snow; the last of several counts.
