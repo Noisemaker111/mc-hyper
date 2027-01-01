@@ -59,7 +59,8 @@ function build(client: string): string {
   for (const f of files) h.update(f).update("\0").update(fs.readFileSync(path.join(client, f))).update("\0");
   const exe = path.join(CACHE, "bins", h.digest("hex").slice(0, 20));
   if (fs.existsSync(exe)) return exe;
-  const work = path.join(CACHE, "work", crypto.createHash("sha256").update(path.resolve(client)).digest("hex").slice(0, 8));
+  // One copy for every checkout: a new branch's folder starts from what the last one compiled, in seconds, not from nothing.
+  const work = path.join(CACHE, "work", "client");
   fs.mkdirSync(work, { recursive: true }); fs.mkdirSync(path.dirname(exe), { recursive: true });
   const done = turn(`${work}.pid`);
   try {

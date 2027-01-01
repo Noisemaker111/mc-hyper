@@ -8,6 +8,7 @@
  *   bun truth-pack/server-numbers/score.ts                  # the score, by kind, and what this change made right or wrong
  *   bun truth-pack/server-numbers/score.ts sugar_cane       # only things with this in their name, each wrong answer beside vanilla's
  *   bun truth-pack/server-numbers/score.ts --json           # one line for tools
+ *   bun truth-pack/server-numbers/score.ts --check          # only whether the answering program still compiles over this server
  */
 import { Database } from "bun:sqlite";
 import { spawn, spawnSync } from "node:child_process";
@@ -24,12 +25,13 @@ const comparer = readFileSync(import.meta.path);
 const HERE = import.meta.dir, RECORDED = join(HERE, "recorded");
 const sha = (...parts: (string | Buffer)[]) => { const h = createHash("sha256"); for (const p of parts) h.update(p); return h.digest("hex").slice(0, 20); };
 const args = process.argv.slice(2);
-let json = false, diff = false, limit = 40;
+let onlyCheck = false, json = false, diff = false, limit = 40;
 const onlyList: string[] = [];
 const wanted: string[] = [];
 for (let i = 0; i < args.length; i++) {
   const a = args[i]!;
   if (a === "--json") json = true;
+  else if (a === "--check") onlyCheck = true;
   else if (a === "--diff") diff = true;
   else if (a === "--only" || a === "--family") {
     const next = args[++i];
@@ -287,6 +289,7 @@ ${calls.join("\n")}
   mkdirSync(BIN_DIR, { recursive: true });
   const binary = join(BIN_DIR, key);
   if (existsSync(binary)) {
+    if (onlyCheck) return { binary, coreHash, familyFiles };
     try { const now = new Date(); utimesSync(binary, now, now); } catch { /* ignore */ }
     return { binary, coreHash, familyFiles };
   }
@@ -309,7 +312,13 @@ ${calls.join("\n")}
       if (fetched.code !== 0) throw new Error(`the server's Blood packages do not arrive:\n${fetched.text.slice(-2000)}`);
       writeFileSync(pkgStampFile, pkgStamp);
     }
-    const part = `${binary}.${process.pid}.part`, r = await run([blood, "--db", join(COMPILER, "db"), "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", part], join(src, "blood-server/app"), 290_000);
+    const app = join(src, "blood-server/app");
+    if (onlyCheck) {
+      const r = await run([blood, "--db", join(COMPILER, "db"), "check"], app, 120_000);
+      if (r.code !== 0) throw new Error(`the answering program does not compile over this server (${r.code ?? "out of time"}). truth-pack/server-numbers/answer/ calls something in blood-server/mc-proto by the name or with the arguments it says. Keep that name, or give the new argument a default, and the scorer can follow in its own pull request\n${r.text.slice(-4000)}`);
+      return;
+    }
+    const part = `${binary}.${process.pid}.part`, r = await run([blood, "--db", join(COMPILER, "db"), "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", part], app, 290_000);
     if (r.code !== 0 || !existsSync(part)) throw new Error(`the server does not build with the answering program (${r.code ?? "out of time"}):\n${r.text.slice(-4000)}`);
     renameSync(part, binary);
     pruneLru(BIN_DIR, 8, /^[0-9a-f]{20}$/);
@@ -500,6 +509,7 @@ function partial(askedText: string, reference: Buffer, said: string) {
 }
 
 async function main() {
+  if (onlyCheck) { await build(); console.log("the answering program compiles over this server"); return; }
   mkdirSync(WORK, { recursive: true });
   const from = performance.now(), [info, stock] = await Promise.all([build(), stockFolder()]), jar = join(stock, "versions/1.21.1/server-1.21.1.jar"), built = performance.now();
   const out = new Map<string, Result>();
