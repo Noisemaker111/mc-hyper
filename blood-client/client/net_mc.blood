@@ -4358,6 +4358,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             conn.mob_effects = MobEffectsState.empty()
             conn.xp_level = 0; conn.xp_progress = 0.0f32; conn.xp_total = 0
             conn.food = 20; conn.saturation = 5.0f32
+            conn.combat.hearts.told = false; conn.combat.hearts.safe_for = 0
             if kept & 2u8 == 0u8 { conn.health = 20.0f32 }
             conn.dimension = new_dim
             if conn.game_mode != new_gm { conn.previous_game_mode = .Some(conn.game_mode) }
@@ -4473,6 +4474,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         }
     } else if packet_id == S2C_SET_HEALTH {
         if (try decode_set_health_packet(raw)) is .Ok((hp, fd, sat)) {
+            if conn.combat.hearts.hear(conn.health, hp) { conn.combat.hurt_left = HURT_LASTS }
             conn.health = hp
             conn.food = fd
             conn.saturation = sat
@@ -4612,7 +4614,10 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         // `EntityEvent.USE_ITEM_COMPLETE` for this player: what was held in use is used up now.
         if packet_id == S2C_ENTITY_EVENT && raw.len() >= 5u64 && raw[4u64] == 9u8 && conn.using_hand != 0u8 && (try mc_read_i32_be(raw, 0u64)) is .Ok((eid, _)) && eid == conn.entity_id {
             let slot: u64 = if conn.using_hand == 1u8 { 36u64 + (conn.using_hotbar % 9u32).to_u64() } else { 45u64 }
+            let eaten = conn.container.player_slots[slot]
             predict_finish_use(mut conn.container, slot, conn.game_mode == 1u8)
+            // @derived net/minecraft/world/item/ChorusFruitItem.finishUsingItem
+            if item_name_of(eaten) == "chorus_fruit" && !conn.combat.rests(eaten.item_id) { conn.combat.cooldowns.push(ItemCooldown { item_id: eaten.item_id, total: 20, left: 20 }) }
             conn.using_hand = 0u8
         }
     } else if packet_id == S2C_PLAYER_INFO_UPDATE {
