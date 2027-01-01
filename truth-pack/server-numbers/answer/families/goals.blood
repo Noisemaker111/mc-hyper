@@ -118,6 +118,8 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     host.mech.minds = []
     host.drops = ItemDropPool.new()
     host.mobs.next_entity_id = 1001
+    // One is made at noon (`Scene.putBack`), which is when a villager first looks at what its day holds.
+    host.day_time = 6000i64
     let eid: i32 = host.put_mob(kind, ASKED_X.to_f64() + 0.5, ASKED_Y.to_f64(), ASKED_Z.to_f64() + 0.5, 0)
     let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
     let mv = host.mobs.mobs.view_of_mut()
@@ -525,8 +527,16 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     host.dice = JavaRandom.from_long(seed)
     host.chance = JavaRandom.from_long(seed)
     host.mech.sense_dice = JavaRandom.from_long(seed)
+    // One that has goals and a brain thinks with both: of a goal's own asking, its brain is as `AskMobs.settle` leaves it.
+    if !is_brain {
+        wake_mind(mut host, mi)
+        if mi < host.mech.minds.len() { for i in 0u64..host.mech.minds[mi].brain.wakes.len() { host.mech.minds[mi].brain.wakes[i] = 1 } }
+    }
     // Each choice among behaviours has dice of its own, and the asker sets those too.
-    if is_brain { for i in 0u64..host.mech.minds[mi].brain.nodes.len() { host.mech.minds[mi].brain.nodes[i].random = JavaRandom.from_long(seed) } }
+    if mi < host.mech.minds.len() { for i in 0u64..host.mech.minds[mi].brain.nodes.len() { host.mech.minds[mi].brain.nodes[i].random = JavaRandom.from_long(seed) } }
+    // The asker reads a villager's mind by saving it, and saving one asks it for its offers.
+    // @derived net/minecraft/world/entity/npc/AbstractVillager.addAdditionalSaveData
+    if name == "villager" { let _ = ready_offers(mut host, eid) }
     let before = asked_state(host, mi)
     // Vanilla shows it alight only once it has ticked.
     if asked_word(words, "is").split(",").contains("fire") { let _ = before.remove("told.0") }
@@ -556,6 +566,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         if goal_mob_gone(host, mi) { break }
     }
     let seen: Map<str, str> = Map.new<str, str>()
+    if name == "villager" { let _ = ready_offers(mut host, eid) }
     let now = asked_state(host, mi)
     for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
     if now.contains("removed") && name == "creeper" { seen.insert("removed", "discarded") }
@@ -615,6 +626,15 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
 fn Asking.route_goals(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     // What looks far about it, as a turtle on its travels, finds the asker's flat world loaded.
     if thing.starts_with("goal/") { asked_flat_world(mut host, false) }
+    // The asker asks everything three times over, and each time a villager takes a bed or a place of work nobody gives it back.
+    if thing.starts_with("goal/villager~brain~") {
+        let from: u64 = a.at
+        for _ in 0i32..2i32 {
+            let unheard = std.bytes.Bytes.new()
+            let _ = a.answer_goal(mut host, mut slots, mut unheard, thing)
+            a.at = from
+        }
+    }
     a.answer_goal(mut host, mut slots, mut out, thing)
 }
 
