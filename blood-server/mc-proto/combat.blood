@@ -405,6 +405,14 @@ priv fn speed_after(mut host: WorldHost, mi: u64, hit: MobHit) -> [f64; 3] {
 /// @derived net/minecraft/world/entity/LivingEntity.PLAYER_HURT_EXPERIENCE_TIME
 priv const HURT_BY_PLAYER_TICKS: i64 = 100i64
 
+/// A blow that did nothing to it still makes an enderman think of being elsewhere.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.hurt
+priv fn blow_fails(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: str, hit: MobHit) -> Option<bool> {
+    if name == "enderman" { after_blow(mut slots, mut host, mi, name, hit, 0.0f32) }
+    .None
+}
+
 /// @derived net/minecraft/world/entity/LivingEntity.hurt
 pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit, killer: Option<u64>, own_loot: bool) -> Option<bool> {
     let target_eid: i32 = hit.target_eid
@@ -422,8 +430,8 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     let my: f64 = host.mobs.mobs.view_of().y[mi]
     let mz: f64 = host.mobs.mobs.view_of().z[mi]
     let id: i32 = mc_tick.mob_kind_entity_type(mob_kind)
-    if host.mobs.mobs.view_of().alive[mi] != mc_tick.MOB_LIVING { return .None }
-    if mc_world.harm_is(hit.source, mc_world.HARM_IS_FIRE_1211) && mob_effect_level(host.mech.mob_effects.view_of(), target_eid, EFFECT_FIRE_RESISTANCE) > 0 { return .None }
+    if host.mobs.mobs.view_of().alive[mi] != mc_tick.MOB_LIVING { return blow_fails(mut slots, mut host, mi, name, hit) }
+    if mc_world.harm_is(hit.source, mc_world.HARM_IS_FIRE_1211) && mob_effect_level(host.mech.mob_effects.view_of(), target_eid, EFFECT_FIRE_RESISTANCE) > 0 { return blow_fails(mut slots, mut host, mi, name, hit) }
     let dealt: f32 = match own_way(mut slots, mut host, mi, name, hit, killer) {
         .Over { struck } => return struck,
         .Goes { damage } => damage,
@@ -439,7 +447,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     }
     let glancing: bool = host.mobs.mobs.view_of().invulnerable_time[mi] > 10u8 || host.mobs.mobs.view_of().hurt_cooldown[mi] > 0u8
     let before: f32 = host.mobs.mobs.view_of().last_hurt[mi]
-    if glancing && dealt <= before { return if name == "ender_dragon" { .Some(false) } else { .None } }
+    if glancing && dealt <= before { return if name == "ender_dragon" { .Some(false) } else { blow_fails(mut slots, mut host, mi, name, hit) } }
     let after: [f64; 3] = if glancing { let now: Moving = mob_now(host, mi)
         [now.vx, now.vy, now.vz] } else { speed_after(mut host, mi, hit) }
     let weapon: ItemStack = weapon_behind(slots, mut host, hit.cause_eid, hit.direct_eid)

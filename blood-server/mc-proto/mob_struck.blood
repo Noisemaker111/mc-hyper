@@ -221,20 +221,30 @@ priv fn send_drift(mut slots: Vec<SessionSlot>, dim: u8, kind: i32, at: [f64; 3]
     }
 }
 
-/// An enderman tries for a spot up to 32 blocks off: onto the first ground below it, if there is room and it is dry. Whether it went.
+/// An enderman tries for a spot up to 32 blocks off. Whether it went.
 ///
 /// @derived net/minecraft/world/entity/monster/EnderMan.teleport
-/// @derived net/minecraft/world/entity/LivingEntity.randomTeleport
 pub fn enderman_jumps(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) -> bool {
     let mv = host.mobs.mobs.view_of()
     if mv.alive[mi] != mc_tick.MOB_LIVING { return false }
-    let (eid, kind, was_x, was_y, was_z): (i32, u8, f64, f64, f64) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
-    let silent: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
     let dice = mob_dice(host, mi)
-    let x: f64 = was_x + (next_double(mut dice) - 0.5) * 64.0
-    let y: f64 = was_y + (java_next_int(mut dice, 64) - 32).to_f64()
-    let z: f64 = was_z + (next_double(mut dice) - 0.5) * 64.0
+    let x: f64 = mv.x[mi] + (next_double(mut dice) - 0.5) * 64.0
+    let y: f64 = mv.y[mi] + (java_next_int(mut dice, 64) - 32).to_f64()
+    let z: f64 = mv.z[mi] + (next_double(mut dice) - 0.5) * 64.0
     keep_dice(mut host, mi, dice)
+    enderman_goes(mut slots, mut host, mi, x, y, z)
+}
+
+/// An enderman puts itself on the first ground under there, if there is room and it is dry. Whether it went. It is heard twice where
+/// it comes out: the game plays the first sound at where it was a tick ago, which the jump itself has just set to where it is.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.teleport
+/// @derived net/minecraft/world/entity/LivingEntity.randomTeleport
+/// @derived net/minecraft/world/entity/Entity.teleportTo
+pub fn enderman_goes(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, x: f64, y: f64, z: f64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, kind, was_y): (i32, u8, f64) = (mv.id[mi], mv.kind[mi], mv.y[mi])
+    let silent: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
     let (bx, bz): (i32, i32) = (floor_f64_i32(x), floor_f64_i32(z))
     if host.chunk_index.lookup(mc_world.ChunkPos { x: mc_world.floor_div_16(bx), z: mc_world.floor_div_16(bz) }).is_none() { return false }
     let under: i32 = floor_f64_i32(y)
@@ -247,10 +257,12 @@ pub fn enderman_jumps(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
         to -= 1.0
         at -= 1
     }
-    if at <= WORLD_FLOOR { return false }
     let half: f64 = mob_width(kind) / 2.0
     let body = Box { lo: [x - half, to, z - half], hi: [x + half, to + mob_height(kind), z + half] }
-    if !solids_in(host, DIM_OVERWORLD, body).is_empty() || is_wet_box(host, body) { return false }
+    let goes: bool = at > WORLD_FLOOR && solids_in(host, DIM_OVERWORLD, body).is_empty() && !is_wet_box(host, body)
+    // One that finds no room is put back where it was, which is a jump too.
+    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid { host.mech.mob_exposure[mi].last_y = if goes { to } else { was_y } }
+    if !goes { return false }
     let mv_to = host.mobs.mobs.view_of_mut()
     mv_to.x[mi] = x
     mv_to.y[mi] = to
@@ -260,22 +272,41 @@ pub fn enderman_jumps(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64)
     mv_to.last_sent_z[mi] = z
     mv_to.moved[mi] = 0u8
     let (yaw, pitch): (f32, f32) = (mv_to.yaw[mi], mv_to.pitch[mi])
-    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid {
-        host.mech.mob_exposure[mi].last_y = to
-        host.mech.mob_exposure[mi].fallen = 0.0f32
-    }
     let ev = host.mobs.entities.view_of_mut()
     ev.x[mi] = x
     ev.y[mi] = to
     ev.z[mi] = z
+    if mi < host.mech.minds.len() && host.mech.minds[mi].id == eid { walk_stop(mut host.mech.minds[mi].walk) }
     broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, encode_entity_event(eid, EVENT_TELEPORTS).view_of())
     broadcast_to_all_play(mut slots, S2C_TELEPORT_ENTITY, encode_teleport_entity(eid, x, to, z, yaw, pitch, true).view_of())
-    let lived_now: u32 = host.mobs.mobs.view_of().lived[mi]
-    if !silent {
-        let (ox, oy, oz): (f64, f64, f64) = if lived_now <= 1u32 { (0.0, 0.0, 0.0) } else { (was_x, was_y, was_z) }
-        for (sx, sy, sz) in [(ox, oy, oz), (x, to, z)] { play_named(mut slots, DIM_OVERWORLD, "entity.enderman.teleport", mob_sound_source(kind), sx, sy, sz, 1.0f32, 1.0f32, 0) }
-    }
+    if !silent { for _ in 0i32..2i32 { play_named(mut slots, DIM_OVERWORLD, "entity.enderman.teleport", mob_sound_source(kind), x, to, z, 1.0f32, 1.0f32, 0) } }
     true
+}
+
+/// By day one that has been after nobody for thirty seconds loses heart under the open sky, and is somewhere else.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.customServerAiStep
+/// @derived net/minecraft/world/entity/monster/EnderMan.setTarget
+priv fn enderman_by_day(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let target: i32 = mob_target(host, mi)
+    let lived: u32 = host.mobs.mobs.view_of().lived[mi]
+    if target != host.mech.minds[mi].ender_prey {
+        host.mech.minds[mi].ender_prey = target
+        host.mech.minds[mi].ender_since = if target == 0 { 0u32 } else { lived }
+    }
+    let dark: i32 = sky_dimmed(host)
+    if dark >= 4 || lived < host.mech.minds[mi].ender_since + 600u32 { return }
+    let feet = feet_of(host, mi)
+    if feet.y < host.surface_y_at(feet.x, feet.z) { return }
+    let light: f32 = (15 - dark).to_f32() / 15.0f32
+    let bright: f32 = light / (4.0f32 - 3.0f32 * light)
+    if bright <= 0.5f32 { return }
+    let dice = mob_dice(host, mi)
+    let roll: f32 = next_float(mut dice)
+    keep_dice(mut host, mi, dice)
+    if roll * 30.0f32 >= (bright - 0.4f32) * 2.0f32 { return }
+    set_mob_target(mut host, mi, 0)
+    let _ = enderman_jumps(mut slots, mut host, mi)
 }
 
 /// @derived net/minecraft/world/entity/LivingEntity.randomTeleport
