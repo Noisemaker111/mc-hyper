@@ -35,7 +35,7 @@ priv fn with(state: u16, key: str, value: str) -> u16 { mc_rules.state_with_prop
 
 priv fn state_number(state: u16, key: str) -> i32 { number_of(mc_rules.state_prop(state.to_u32(), key) ?? "") }
 
-priv fn default_of(name: str) -> Option<u16> {
+fn default_of(name: str) -> Option<u16> {
     if mc_rules.block_default_state("minecraft:${name}") is .Some(s) { .Some(s.to_u16()) } else { .None }
 }
 
@@ -98,6 +98,15 @@ pub fn ContainerScreenState.fill_one(mut st: ContainerScreenState, slot: u64, fi
     }
     st.spend_one(slot, false)
     st.gain(filled)
+}
+
+/// A stack goes to the inventory's first free slot.
+/// @derived net/minecraft/world/entity/player/Inventory.getFreeSlot
+fn ContainerScreenState.put_away(mut st: ContainerScreenState, item: ContainerSlotItem) {
+    for i in 0u64..36u64 {
+        let at = if i < 9u64 { 36u64 + i } else { i }
+        if at < st.player_slots.len() && st.player_slots[at].is_empty() { st.player_slots[at] = item; return }
+    }
 }
 
 /// Sets a block and lets the six beside it take the shape their new neighbour gives them.
@@ -191,6 +200,8 @@ priv fn bite(mut world: VoxelWorld, hit: RaycastHit, hungry: bool) -> bool {
 
 /// A state's bit in `action_bits` for giving way to a block put there.
 priv const GIVES_WAY: u16 = 4096u16
+/// Its bit for being solid by the old count of materials, which is what a frame or a painting hangs on.
+priv const ONCE_SOLID: u16 = 16384u16
 
 /// What the block itself makes of a click with `name` in `slot`, doing on the client what vanilla's does there.
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.useItemOn
@@ -406,14 +417,18 @@ pub fn predict_item_on(mut world: VoxelWorld, mut st: ContainerScreenState, slot
     }
     // Entities the server makes: the client only spends the item, where one could stand.
     let in_front = world.get_block(bx, by, bz) == STATE_AIR && world.get_block(bx, by + 1, bz) == STATE_AIR
-    let solid = !mc_rules.vanilla_passable(state.to_u32()) && !block.ends_with("candle") && block != "powder_snow"
+    let solid = mc_rules.WorldHost.new(0u8).action_bits(state.to_u32()) & ONCE_SOLID != 0u16
+    // What stands half a block over its own cell leaves no room on top.
+    let under = short_of(world.get_block(bx, by - 1, bz))
+    let tall = under.ends_with("_fence") || under.ends_with("_wall") || under.ends_with("_fence_gate")
+    let room = in_front && !tall
     let took: Took = if name == "armor_stand" {
-        if hit.face_id != 0 && in_front { .Swing } else { .Fail }
+        if hit.face_id != 0 && room { .Swing } else { .Fail }
     } else if name == "end_crystal" {
         if (block == "obsidian" || block == "bedrock") && world.get_block(x, y + 1, z) == STATE_AIR { .Swing } else { .Fail }
     } else if name == "item_frame" || name == "glow_item_frame" {
         // It hangs on a solid face, and the click counts even where it cannot.
-        if solid { .Swing } else { .Still }
+        if solid && !(tall && hit.face_id == 1) { .Swing } else { .Still }
     } else if name.ends_with("minecart") {
         if block == "rail" || block.ends_with("_rail") { .Swing } else { .Fail }
     } else if name == "painting" {
