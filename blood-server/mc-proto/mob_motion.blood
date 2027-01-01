@@ -401,7 +401,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
         if enters || wet {
             let e = host.mech.mob_exposure[mi]
             // One that has gone into a stone this tick moves no further than the move itself.
-            if !ghost && !goes_into_stone(host, mi) { e.doused = false }
+            if !ghost && !is_leaving(host, mi) { e.doused = false }
             e.fallen = if got[1u64] < 0.0 && counts_fall(name) { (0.0 - got[1u64]).to_f32() } else { 0.0f32 }
             if enters && e.sampled {
                 e.splash_pitch = splash_pitch(mut host, mi)
@@ -801,6 +801,9 @@ fn after_shoves(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let id: i32 = mv.id[mi]
     match mc_tick.mob_kind_name(mv.kind[mi]) {
         "panda" => panda_after_travel(mut slots, mut host, mi),
+        // One that has dug itself in, or had no ground to, is no more once this tick is over.
+        // @derived net/minecraft/world/entity/ai/behavior/warden/Digging.stop
+        "warden" => if mi < host.mech.minds.len() && host.mech.minds[mi].id == id && host.mech.minds[mi].leaves { remove_mob_at(mut slots, mut host, mi) },
         "fox" => fox_after_shoves(mut slots, mut host, mi),
         "iron_golem" | "polar_bear" | "wolf" => {
             if mi >= host.mech.minds.len() || host.mech.minds[mi].id != id || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { return }
@@ -910,6 +913,11 @@ priv fn after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
 
 /// @derived net/minecraft/world/entity/Entity.isRemoved
 priv fn goes_into_stone(host: WorldHost, mi: u64) -> bool { mi < host.mech.minds.len() && host.mech.minds[mi].goes_in && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] }
+
+/// Whether it is no more but for the rest of this tick.
+///
+/// @derived net/minecraft/world/entity/Entity.isRemoved
+priv fn is_leaving(host: WorldHost, mi: u64) -> bool { goes_into_stone(host, mi) || mi < host.mech.minds.len() && host.mech.minds[mi].leaves && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] }
 
 /// A silverfish that has made a stone its home this tick is gone once the tick is over.
 ///

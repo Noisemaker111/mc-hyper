@@ -74,6 +74,7 @@ priv fn villager_begins_anew(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
     give_senses(mut host.mech.sense_dice, mut b)
     b.known = std.mem.replace(mut m.brain.known, Map.new())
     b.now = m.brain.now
+    b.clock = m.brain.clock
     b.doors = m.brain.doors.clone()
     b.beds = m.brain.beds.clone()
     b.posts = m.brain.posts.clone()
@@ -242,9 +243,9 @@ priv fn villager_triggers(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: 
             if m.brain.posts.is_empty() { return .Some(false) }
             let to = m.brain.posts[java_next_int(mut host.dice, m.brain.posts.len().to_i64().to_i32()).to_u64()]
             if !near_middle(brain_pos(m.brain, "job_site"), brain_feet(host, mi), behavior_arg(n, 0u64)) { return .Some(false) }
-            if m.brain.now > n.since {
+            if m.brain.clock > n.since {
                 remember_walk(mut m.brain, place_kept(to), behavior_arg(n, 2u64), behavior_arg(n, 3u64).to_i32())
-                n.since = m.brain.now + 100i64
+                n.since = m.brain.clock + 100i64
             }
         },
         "VillageBoundRandomStroll" => brain_strolls_in_village(mut host, mi, mut m, behavior_arg(n, 0u64).to_i32(), behavior_arg(n, 1u64).to_i32(), behavior_arg(n, 2u64)),
@@ -345,13 +346,13 @@ priv fn nothing_over(host: WorldHost, mi: u64, at: mc_world.BlockPos) -> bool { 
 priv fn strolls_by(mut host: WorldHost, mi: u64, mut m: Mind, mut next: i64, about: bool, key: str, within: f64, pace: f64, close: i32) -> bool {
     let place = brain_pos(m.brain, key)
     if !near_middle(place, brain_feet(host, mi), within) { return false }
-    if m.brain.now <= next { return true }
+    if m.brain.clock <= next { return true }
     if !about {
         remember_walk(mut m.brain, place_kept(place), pace, close)
-        next = m.brain.now + 80i64
+        next = m.brain.clock + 80i64
         return true
     }
-    next = m.brain.now + 180i64
+    next = m.brain.clock + 180i64
     let .Some(who) = walker_of(mut host, mi) else { return true }
     let dice = mob_dice(host, mi)
     let found = random_place(mut host, mut dice, mi, who, 8, 6, true)
@@ -676,12 +677,12 @@ priv fn villager_starts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
         // @derived net/minecraft/world/entity/ai/behavior/GiveGiftToHero.start
         "GiveGiftToHero" => if visible_hero(slots.view_of(), m.brain) is .Some(hero) {
             n.flag = false
-            n.since = m.brain.now
+            n.since = m.brain.clock
             keep_in_mind(mut m.brain, "interaction_target", Recollection { entity: hero.id })
             keep_in_mind(mut m.brain, "look_target", one_kept(slots.view_of(), host, hero.id, true))
         },
         // @derived net/minecraft/world/entity/ai/behavior/SleepInBed.start
-        "SleepInBed" => if m.brain.now > n.since {
+        "SleepInBed" => if m.brain.clock > n.since {
             let nowhere = mc_world.BlockPos { x: 0, y: -2048, z: 0 }
             shuts_doors(slots.view_of(), mut host, mi, mut m, nowhere, nowhere)
             village_sleep(mut slots, mut host, mi, mut m, true)
@@ -692,7 +693,7 @@ priv fn villager_starts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
             meet_each_other(slots.view_of(), mut host, mi, mut m, whom, 0.5, 2)
             both_show(mut slots, host, mi, whom, 18u8)
             let dice = mob_dice(host, mi)
-            n.since = m.brain.now + (275 + java_next_int(mut dice, 50)).to_i64()
+            n.since = m.brain.clock + (275 + java_next_int(mut dice, 50)).to_i64()
             keep_dice(mut host, mi, dice)
         },
         "WorkAtPoi" => villager_works(mut slots, mut host, mi, mut m),
@@ -704,12 +705,12 @@ priv fn villager_starts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
             n.flag = host.mobs.find_index_by_id(whom) is .Some(oi) && villager_job(mut host, oi) == "farmer" && villager_job(mut host, mi) != "farmer"
         },
         // @derived net/minecraft/world/entity/ai/behavior/HarvestFarmland.start
-        "HarvestFarmland" => if m.brain.now > n.since && !n.spare.is_empty() { goes_and_looks(mut m, n.spare[0u64]) },
+        "HarvestFarmland" => if m.brain.clock > n.since && !n.spare.is_empty() { goes_and_looks(mut m, n.spare[0u64]) },
         // @derived net/minecraft/world/entity/ai/behavior/UseBonemeal.start
         "UseBonemeal" => {
             goes_and_looks(mut m, n.spots[0u64])
             villager_holds(mut slots, mut host, mi, stack_named("bone_meal", 1), .None)
-                    n.pace = m.brain.now.to_f64()
+                    n.pace = m.brain.clock.to_f64()
             n.count = 0
         },
         // @derived net/minecraft/world/entity/ai/behavior/JumpOnBed.start
@@ -743,7 +744,7 @@ priv fn villager_goes_on(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u
             let pos = brain_pos(m.brain, "home")
             m.brain.known.contains("home") && m.brain.active.contains("rest") && brain_feet(host, mi)[1u64] > pos.y.to_f64() + 0.4 && near_middle(pos, brain_feet(host, mi), 1.14)
         },
-        "VillagerMakeLove" => m.brain.now <= n.since && village_partner(slots.view_of(), mut host, mi, mut m) != 0,
+        "VillagerMakeLove" => m.brain.clock <= n.since && village_partner(slots.view_of(), mut host, mi, mut m) != 0,
         "CelebrateVillagersSurvivedRaid" => for r in host.mech.raids.view_of() { if r.id == n.count { break r.status != "stopped" } } else { false },
         "WorkAtPoi" => m.brain.known.contains("job_site") && near_middle(brain_pos(m.brain, "job_site"), brain_feet(host, mi), 1.73),
         "TradeWithVillager" => trades_with(slots.view_of(), host, mi, mut m) != 0,
@@ -767,7 +768,7 @@ priv fn over_bed(host: WorldHost, mi: u64) -> bool {
 /// @derived net/minecraft/world/entity/ai/behavior/Behavior.tick
 priv fn villager_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
     match n.action {
-        "VillagerPanicTrigger" => if m.brain.now % 100i64 == 0i64 {
+        "VillagerPanicTrigger" => if m.brain.clock % 100i64 == 0i64 {
             lend_mind(mut host, mi, mut m)
             villager_spawn_golem_if_needed(mut host, mi, host.world_age, 3)
             take_mind(mut host, mi, mut m)
@@ -780,7 +781,7 @@ priv fn villager_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64
         "GiveGiftToHero" => if visible_hero(slots.view_of(), m.brain) is .Some(hero) {
             keep_in_mind(mut m.brain, "look_target", one_kept(slots.view_of(), host, hero.id, true))
             if far_squared(feet_of(host, mi), falling_place(hero.x, hero.y, hero.z)) >= 25i64 { remember_walk(mut m.brain, one_kept(slots.view_of(), host, hero.id, false), 0.5, 5) }
-            else if m.brain.now - n.since > 20i64 {
+            else if m.brain.clock - n.since > 20i64 {
                 give_gift(mut slots, mut host, mi, [hero.x, hero.y, hero.z])
                 n.flag = true
             }
@@ -826,7 +827,7 @@ priv fn villager_stops(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64
         // @derived net/minecraft/world/entity/ai/behavior/SleepInBed.stop
         "SleepInBed" => if villager_sleeps(host, mi) {
             village_sleep(mut slots, mut host, mi, mut m, false)
-            n.since = m.brain.now + 40i64
+            n.since = m.brain.clock + 40i64
         },
         "VillagerMakeLove" => forgets(mut m.brain, "breed_target"),
         "TradeWithVillager" => forgets(mut m.brain, "interaction_target"),
@@ -836,7 +837,7 @@ priv fn villager_stops(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64
             forgets(mut m.brain, "look_target")
             forgets(mut m.brain, "walk_target")
             n.count = 0
-            n.since = m.brain.now + 40i64
+            n.since = m.brain.clock + 40i64
         },
         // @derived net/minecraft/world/entity/ai/behavior/UseBonemeal.stop
         "UseBonemeal" => {
@@ -939,7 +940,7 @@ priv fn villagers_court(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
     let whom: i32 = recall(m.brain, "breed_target").entity
     if !(away_from(slots.view_of(), host, mi, whom) is .Some(away) && away <= 5.0) { return }
     meet_each_other(slots.view_of(), mut host, mi, mut m, whom, 0.5, 2)
-    if m.brain.now >= n.since {
+    if m.brain.clock >= n.since {
         if host.mobs.find_index_by_id(whom) is .Some(oi) { village_birth(mut slots, mut host, mi, oi, m.brain) }
         return
     }
@@ -1147,7 +1148,7 @@ priv fn draws_field(mut host: WorldHost, mut n: Behavior) {
 priv fn tends_field(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
     if !n.spare.is_empty() && !near_middle(n.spare[0u64], brain_feet(host, mi), 1.0) { return }
     n.count += 1
-    if n.spare.is_empty() || m.brain.now <= n.since { return }
+    if n.spare.is_empty() || m.brain.clock <= n.since { return }
     let at = n.spare[0u64]
     let state: u32 = get_block_or_air(host, at)
     let under: u32 = get_block_or_air(host, step(at, DOWN))
@@ -1173,7 +1174,7 @@ priv fn tends_field(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) 
         n.spots = move left
         draws_field(mut host, mut n)
         if !n.spare.is_empty() {
-            n.since = m.brain.now + 20i64
+            n.since = m.brain.clock + 20i64
             goes_and_looks(mut m, n.spare[0u64])
         }
     }
@@ -1204,7 +1205,7 @@ priv fn finds_crop(mut host: WorldHost, mi: u64, mut n: Behavior) {
 /// @derived net/minecraft/world/level/block/CropBlock.growCrops
 priv fn spreads_meal(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
     let at = n.spots[0u64]
-    if m.brain.now.to_f64() < n.pace || !near_middle(at, brain_feet(host, mi), 1.0) { return }
+    if m.brain.clock.to_f64() < n.pace || !near_middle(at, brain_feet(host, mi), 1.0) { return }
     let all = villager_things(mut host, mi)
     let state: u32 = get_block_or_air(host, at)
     let most: i32 = crop_age(state)
@@ -1221,7 +1222,7 @@ priv fn spreads_meal(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior)
         note_level_event(mut host, 1505, at, 15)
         finds_crop(mut host, mi, mut n)
         if !n.spots.is_empty() { goes_and_looks(mut m, n.spots[0u64]) }
-        n.pace = (m.brain.now + 40i64).to_f64()
+        n.pace = (m.brain.clock + 40i64).to_f64()
     }
     n.count += 1
 }
