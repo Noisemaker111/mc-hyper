@@ -156,6 +156,8 @@ pub struct Mind {
     pub tilt: f32 = 0.0f32
     pub from_x: f64 = 0.0
     pub from_z: f64 = 0.0
+    /// How far along it went in its last tick.
+    pub went: [f64; 2] = [0.0; 2]
     pub eyes: f64 = 0.0
     pub goals: Vec<Goal> = []
     /// The goals of its target selector, and whom it is after by entity id.
@@ -1335,14 +1337,9 @@ priv fn rabbit_control(mut host: WorldHost, mi: u64, mut m: Mind) {
     if !m.rabbit_can_jump { m.rabbit_want_jump = false }
 }
 
-/// Turns every thinking mob's body after it has moved, as the game does at the end of its tick.
+/// Turns a thinking mob's body after it has moved, as the game does at the end of its tick.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.tick
-pub fn turn_bodies(mut host: WorldHost) {
-    let stop = std.num.min(host.mobs.len(), host.mech.minds.len())
-    turn_mobs(mut host, 0u64, stop)
-}
-
 priv fn turn_mobs(mut host: WorldHost, first: u64, stop: u64) {
     for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
@@ -1352,6 +1349,7 @@ priv fn turn_mobs(mut host: WorldHost, first: u64, stop: u64) {
         if bname == "shulker" { continue }
         let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
         let goes: bool = (x - m.from_x) * (x - m.from_x) + (z - m.from_z) * (z - m.from_z) > 2.5e-7
+        m.went = [x - m.from_x, z - m.from_z]
         m.from_x = x
         m.from_z = z
         let mkind: str = mc_tick.mob_kind_name(mv.kind[mi])
