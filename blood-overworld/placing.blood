@@ -1,0 +1,62 @@
+/// Structures put into a world already made, where somebody asks for one: laid out by the ground of the world they are in, and built on the
+/// patch of `saplings.blood`, a chunk at a time and with the world's own dice.
+namespace overworld
+
+/// Begins a structure in a chunk, whatever is there for a biome and whichever world it is of; `.None` where the ground has no place for it.
+///
+/// @derived net/minecraft/server/commands/PlaceCommand.placeStructure
+pub fn Land.begin_anywhere(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
+    l.anywhere = true
+    let made = l.lay(which.cast_signed().to_i32(), cx, cz)
+    l.anywhere = false
+    made
+}
+
+/// Readies the patch to have a structure built on it in place of any it had, in a world of these heights and this sea.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructureStart.<init>
+pub fn Land.take_start(mut l: Land, move s: Start, low: i32, high: i32, sea: i32) {
+    l.starts.clear()
+    l.starts.push(move s)
+    l.low = low
+    l.high = high
+    l.least = low
+    l.ground.sea = sea
+}
+
+/// Builds what the structure the patch was given has in the chunk in its middle, and gives every block it put down, one over another and all:
+/// sand that is laid anew falls anew.
+///
+/// @derived net/minecraft/server/commands/PlaceCommand.placeStructure
+pub fn Land.raise_taken(mut l: Land) -> Vec<Change> {
+    l.telling = true
+    l.raise_start(0u64, Box { x0: l.cx * 16, y0: l.least, z0: l.cz * 16, x1: l.cx * 16 + 15, y1: l.high, z1: l.cz * 16 + 15 })
+    l.telling = false
+    std.mem.replace(mut l.told, [])
+}
+
+/// Makes the patch again what features grow on.
+///
+/// @derived net/minecraft/server/level/ServerLevel
+pub fn Land.drop_start(mut l: Land) {
+    l.starts.clear()
+    l.low = -64
+    l.high = 319
+    l.least = -63
+    l.ground.sea = 63
+}
+
+/// A flip of a coin with the random no piece is given: a chunk's own while it is made, the world's in one already made.
+///
+/// @derived net/minecraft/server/level/WorldGenRegion.getRandom
+fn Land.loose_flip(mut l: Land) -> bool { if l.dice.old >= 0i64 { l.dice.flip() } else { l.loose.next_bool() } }
+
+/// A fraction drawn with that random.
+///
+/// @derived net/minecraft/server/level/WorldGenRegion.getRandom
+fn Land.loose_float(mut l: Land) -> f32 { if l.dice.old >= 0i64 { l.dice.float() } else { l.loose.next_float() } }
+
+/// A number under a bound drawn with that random.
+///
+/// @derived net/minecraft/server/level/WorldGenRegion.getRandom
+fn Land.loose_under(mut l: Land, bound: i32) -> i32 { if l.dice.old >= 0i64 { l.dice.under(bound) } else { l.loose.next_int_bound(bound.to_i64().to_u32()).to_i64().to_i32() } }

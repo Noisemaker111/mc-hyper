@@ -1,0 +1,1507 @@
+/// Ocean monuments: how their rooms are joined and shared out, and how each is built.
+namespace overworld
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const MONUMENT: u64 = 15
+
+/// The ways a room is open to, as the game numbers them: the opposite of each is the one beside it.
+///
+/// @derived net/minecraft/core/Direction.get3DDataValue
+const SEA_DOWN: u64 = 0
+
+/// @derived net/minecraft/core/Direction.get3DDataValue
+const SEA_UP: u64 = 1
+
+/// @derived net/minecraft/core/Direction.get3DDataValue
+const SEA_NORTH: u64 = 2
+
+/// @derived net/minecraft/core/Direction.get3DDataValue
+const SEA_SOUTH: u64 = 3
+
+/// @derived net/minecraft/core/Direction.get3DDataValue
+const SEA_WEST: u64 = 4
+
+/// @derived net/minecraft/core/Direction.get3DDataValue
+const SEA_EAST: u64 = 5
+
+/// The rooms a monument may have, 5 by 5 on 3 floors, and after them the two in its wings and the one under its roof.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentPiece
+const SEA_ROOMS: u64 = 78
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentPiece
+const SEA_LEFT_WING: i32 = 75
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentPiece
+const SEA_RIGHT_WING: i32 = 76
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentPiece
+const SEA_PENTHOUSE: i32 = 77
+
+/// How the rooms of a monument lie: what is on each side of each, -1 for nothing, and whether the way there is open.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$RoomDefinition
+struct SeaGrid {
+    sides: Vec<i32>
+    ways: Vec<bool>
+    claimed: Vec<bool>
+    seen: Vec<i32>
+}
+
+/// What is built in one or more of its rooms: which of `Land.sea_room`, where, the first of its rooms, and its design.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentPiece
+@derive(Copy)
+struct SeaRoom {
+    kind: u8
+    box: Box
+    here: i32
+    design: i32
+}
+
+/// The inside of a monument.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding
+struct SeaPlan {
+    grid: SeaGrid
+    rooms: Vec<SeaRoom>
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$RoomDefinition.connections
+@inline(always)
+priv fn SeaGrid.next(g: SeaGrid, room: i32, way: u64) -> i32 { g.sides[room.to_i64().to_u64() * 6u64 + way] }
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$RoomDefinition.hasOpening
+@inline(always)
+priv fn SeaGrid.opens(g: SeaGrid, room: i32, way: u64) -> bool { g.ways[room.to_i64().to_u64() * 6u64 + way] }
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$RoomDefinition.countOpenings
+priv fn SeaGrid.openings(g: SeaGrid, room: i32) -> i32 {
+    let n: i32 = 0
+    for way in 0u64..6u64 { if g.opens(room, way) { n += 1 } }
+    n
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$RoomDefinition.setConnection
+priv fn SeaGrid.join(mut g: SeaGrid, room: i32, way: u64, other: i32) {
+    g.sides[room.to_i64().to_u64() * 6u64 + way] = other
+    g.sides[other.to_i64().to_u64() * 6u64 + (way ^ 1u64)] = room
+}
+
+/// Opens a room to all it lies beside.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$RoomDefinition.updateOpenings
+priv fn SeaGrid.open_all(mut g: SeaGrid, room: i32) { for way in 0u64..6u64 { g.ways[room.to_i64().to_u64() * 6u64 + way] = g.next(room, way) >= 0 } }
+
+/// Opens or shuts the way from a room, on both sides.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding.generateRoomGraph
+priv fn SeaGrid.set_way(mut g: SeaGrid, room: i32, way: u64, open: bool) {
+    g.ways[room.to_i64().to_u64() * 6u64 + way] = open
+    g.ways[g.next(room, way).to_i64().to_u64() * 6u64 + (way ^ 1u64)] = open
+}
+
+/// Whether the room one comes in by can be reached from another; `mark` is new for each search.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$RoomDefinition.findSource
+priv fn SeaGrid.leads_out(mut g: SeaGrid, room: i32, mark: i32) -> bool {
+    if room == SEA_ENTRY { return true }
+    g.seen[room.to_i64().to_u64()] = mark
+    for way in 0u64..6u64 {
+        let to = g.next(room, way)
+        if to >= 0 && g.opens(room, way) && g.seen[to.to_i64().to_u64()] != mark && g.leads_out(to, mark) { return true }
+    }
+    false
+}
+
+/// The room one comes in by.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentPiece.getRoomIndex
+const SEA_ENTRY: i32 = 2
+
+/// Whether a room is on a side of another, the way to it is open, and nothing is built in it yet.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$FitDoubleXRoom.fits
+priv fn SeaGrid.free(g: SeaGrid, room: i32, way: u64) -> bool { g.opens(room, way) && !g.claimed[g.next(room, way).to_i64().to_u64()] }
+
+/// Takes a room, and the ones on it to some sides of it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$FitDoubleXYRoom.create
+priv fn SeaGrid.claim(mut g: SeaGrid, room: i32, ways: [u64]) {
+    g.claimed[room.to_i64().to_u64()] = true
+    for i in 0u64..ways.len() {
+        let near = g.next(room, ways[i])
+        g.claim(near, ways[i + 1u64..ways.len()])
+    }
+}
+
+/// Joins the rooms: each to those beside it, but for two ways of each that are shut where all can still be reached. Says the rooms in
+/// the order they were gone through, and the first of the eight the gold is in.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding.generateRoomGraph
+/// @derived net/minecraft/Util.shuffle
+priv fn sea_grid(mut r: worldgen.LegacyRandomSource) -> (SeaGrid, Vec<i32>, i32) {
+    let g = SeaGrid { sides: Vec.filled<i32>(SEA_ROOMS * 6u64, -1), ways: Vec.filled<bool>(SEA_ROOMS * 6u64, false), claimed: Vec.filled<bool>(SEA_ROOMS, false), seen: Vec.filled<i32>(SEA_ROOMS, 0) }
+    let order: Vec<i32> = []
+    for i in 0i32..75 { if is_sea_room(i % 5, i / 25, i / 5 % 5) { order.push(i) } }
+    for k in 0u64..order.len() {
+        let i = order[k]
+        for way in 0u64..6u64 {
+            let (x, y, z): (i32, i32, i32) = (i % 5 + WAYS[way].0, i / 25 + WAYS[way].1, i / 5 % 5 + WAYS[way].2)
+            // Rooms are counted from the front, which is the other way than the game's north.
+            if is_sea_room(x, y, z) { g.join(i, if way == SEA_NORTH || way == SEA_SOUTH { way ^ 1u64 } else { way }, y * 25 + z * 5 + x) }
+        }
+    }
+    g.join(52, SEA_UP, SEA_PENTHOUSE)
+    g.join(25, SEA_SOUTH, SEA_LEFT_WING)
+    g.join(29, SEA_SOUTH, SEA_RIGHT_WING)
+    for special in SEA_LEFT_WING..SEA_PENTHOUSE + 1 { g.claimed[special.to_i64().to_u64()] = true }
+    let core: i32 = 10 + r.next_int_bound(4u32).to_i64().to_i32()
+    g.claim(core, [SEA_EAST, SEA_NORTH, SEA_UP])
+    for k in 0u64..order.len() { g.open_all(order[k]) }
+    g.open_all(SEA_PENTHOUSE)
+    let left: u64 = order.len()
+    while left > 1u64 {
+        let other: u64 = r.next_int_bound(left.to_u32()).to_u64()
+        let kept = order[left - 1u64]
+        order[left - 1u64] = order[other]
+        order[other] = kept
+        left -= 1u64
+    }
+    let mark: i32 = 1
+    for k in 0u64..order.len() {
+        let room = order[k]
+        let shut: i32 = 0
+        for _ in 0i32..5 {
+            if shut == 2 { break }
+            let way: u64 = r.next_int_bound(6u32).to_u64()
+            if !g.opens(room, way) { continue }
+            g.set_way(room, way, false)
+            mark += 1
+            let still: bool = g.leads_out(room, mark - 1)
+            if still {
+                mark += 1
+                still = g.leads_out(g.next(room, way), mark - 1)
+            }
+            if still { shut += 1 } else { g.set_way(room, way, true) }
+        }
+    }
+    (move g, move order, core)
+}
+
+/// Whether there is a room at a place of the grid: 5 by 4 on the two lower floors, 3 by 2 on the upper.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding.generateRoomGraph
+priv fn is_sea_room(x: i32, y: i32, z: i32) -> bool {
+    if y == 2 { return x >= 1 && x < 4 && z >= 0 && z < 2 }
+    y >= 0 && y < 2 && x >= 0 && x < 5 && z >= 0 && z < 4
+}
+
+/// The box of what is built in so many rooms across, up and along from one of them, counted from the front of the lowest floor.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentPiece.makeBoundingBox
+priv fn sea_box(way: u64, room: i32, wide: i32, high: i32, long: i32) -> Box {
+    let (x, y, z): (i32, i32, i32) = (room % 5 * 8, room / 25 * 4, room / 5 % 5 * 8)
+    let (w, d): (i32, i32) = (wide * 8 - 1, long * 8 - 1)
+    let y1: i32 = y + high * 4 - 1
+    match way {
+        2u64 => Box { x0: x, y0: y, z0: -z - d, x1: x + w, y1, z1: -z },
+        3u64 => Box { x0: x, y0: y, z0: z, x1: x + w, y1, z1: z + d },
+        4u64 => Box { x0: -z - d, y0: y, z0: x, x1: -z, y1, z1: x + w },
+        _ => Box { x0: z, y0: y, z0: x, x1: z + d, y1, z1: x + w },
+    }
+}
+
+/// The box between two places.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/BoundingBox.fromCorners
+priv fn corner_box(a: (i32, i32, i32), b: (i32, i32, i32)) -> Box {
+    Box { x0: std.num.min(a.0, b.0), y0: std.num.min(a.1, b.1), z0: std.num.min(a.2, b.2), x1: std.num.max(a.0, b.0), y1: std.num.max(a.1, b.1), z1: std.num.max(a.2, b.2) }
+}
+
+/// Shares the rooms of a monument out: what is built in each, the larger ones first where they fit.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding.<init>
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$FitDoubleXYRoom.fits
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$FitDoubleYZRoom.fits
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$FitDoubleZRoom.fits
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$FitDoubleYRoom.fits
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$FitSimpleTopRoom.fits
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentWingRoom.<init>
+@overflow(wrap)
+priv fn sea_plan(p: Piece, mut r: worldgen.LegacyRandomSource) -> SeaPlan {
+    let (g, order, core) = sea_grid(mut r)
+    g.claimed[SEA_ENTRY.to_i64().to_u64()] = true
+    let rooms: Vec<SeaRoom> = [
+        SeaRoom { kind: 0u8, box: sea_box(p.way, SEA_ENTRY, 1, 1, 1), here: SEA_ENTRY, design: 0 },
+        SeaRoom { kind: 1u8, box: sea_box(p.way, core, 2, 2, 2), here: core, design: 0 },
+    ]
+    for k in 0u64..order.len() {
+        let here = order[k]
+        if g.claimed[here.to_i64().to_u64()] { continue }
+        let across: bool = g.free(here, SEA_EAST)
+        let along: bool = g.free(here, SEA_NORTH)
+        let up: bool = g.free(here, SEA_UP)
+        if across && up && g.free(g.next(here, SEA_EAST), SEA_UP) {
+            g.claim(here, [SEA_EAST, SEA_UP])
+            rooms.push(SeaRoom { kind: 3u8, box: sea_box(p.way, here, 2, 2, 1), here, design: 0 })
+        } else if along && up && g.free(g.next(here, SEA_NORTH), SEA_UP) {
+            g.claim(here, [SEA_NORTH, SEA_UP])
+            rooms.push(SeaRoom { kind: 5u8, box: sea_box(p.way, here, 1, 2, 2), here, design: 0 })
+        } else if along {
+            g.claim(here, [SEA_NORTH])
+            rooms.push(SeaRoom { kind: 6u8, box: sea_box(p.way, here, 1, 1, 2), here, design: 0 })
+        } else if across {
+            g.claim(here, [SEA_EAST])
+            rooms.push(SeaRoom { kind: 2u8, box: sea_box(p.way, here, 2, 1, 1), here, design: 0 })
+        } else if up {
+            g.claim(here, [SEA_UP])
+            rooms.push(SeaRoom { kind: 4u8, box: sea_box(p.way, here, 1, 2, 1), here, design: 0 })
+        } else {
+            g.claim(here, [])
+            let shut: bool = !g.opens(here, SEA_WEST) && !g.opens(here, SEA_EAST) && !g.opens(here, SEA_NORTH) && !g.opens(here, SEA_SOUTH) && !g.opens(here, SEA_UP)
+            let design: i32 = if shut { 0 } else { r.next_int_bound(3u32).to_i64().to_i32() }
+            rooms.push(SeaRoom { kind: if shut { 8u8 } else { 7u8 }, box: sea_box(p.way, here, 1, 1, 1), here, design })
+        }
+    }
+    let by = p.at(9, 0, 22)
+    for i in 0u64..rooms.len() { rooms[i].box = rooms[i].box.moved(by.0, by.1, by.2) }
+    let design: i32 = r.next_int()
+    rooms.push(SeaRoom { kind: 9u8, box: corner_box(p.at(1, 1, 1), p.at(23, 8, 21)), here: SEA_LEFT_WING, design: design & 1 })
+    rooms.push(SeaRoom { kind: 9u8, box: corner_box(p.at(34, 1, 1), p.at(56, 8, 21)), here: SEA_RIGHT_WING, design: (design + 1) & 1 })
+    rooms.push(SeaRoom { kind: 10u8, box: corner_box(p.at(22, 13, 22), p.at(35, 17, 35)), here: SEA_PENTHOUSE, design: 0 })
+    SeaPlan { grid: move g, rooms: move rooms }
+}
+
+/// Lays out a monument, where there is water all round it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentStructure.findGenerationPoint
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentStructure.createTopPiece
+/// @derived net/minecraft/world/level/biome/BiomeSource.getBiomesWithin
+fn Land.lay_monument(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
+    let (x, z): (i32, i32) = (cx * 16 + 9, cz * 16 + 9)
+    if !l.climate.only_within(MONUMENT_ROUND, x, l.ground.sea, z, 29) { return .None }
+    let y = l.occupied(cx * 16 + 8, cz * 16 + 8, true)
+    if !l.welcomes(which, cx * 16 + 8, y, cz * 16 + 8) { return .None }
+    let r = large_feature_random(l.seed, cx, cz)
+    let way = FACINGS[r.next_int_bound(4u32).to_u64()]
+    let box = Box { x0: cx * 16 - 29, y0: 39, z0: cz * 16 - 29, x1: cx * 16 + 28, y1: 61, z1: cz * 16 + 28 }
+    let p = Piece.new(0u8, box, way)
+    let s = Start.new(which, cx, cz, [p])
+    s.sea.push(sea_plan(p, mut r))
+    .Some(move s)
+}
+
+/// Builds this chunk's part of a monument.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding.postProcess
+fn Land.monument_piece(mut l: Land, start: u64, here: Box) {
+    let p = l.starts[start].pieces[0u64]
+    l.sea_outside(p)
+    let .Ok(plan) = try l.starts[start].sea.pop() else { return }
+    for i in 0u64..plan.rooms.len() {
+        let room = plan.rooms[i]
+        if room.box.meets(here) { l.sea_room(Piece.new(room.kind, room.box, p.way), plan.grid, room.here, room.design) }
+    }
+    l.starts[start].sea.push(move plan)
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentPiece
+priv fn Land.sea_room(mut l: Land, p: Piece, g: SeaGrid, here: i32, design: i32) {
+    match p.kind {
+        0u8 => l.sea_entry(p, g, here),
+        1u8 => l.sea_core(p),
+        2u8 => l.sea_pair_across(p, g, here),
+        3u8 => l.sea_pair_across_and_up(p, g, here),
+        4u8 => l.sea_pair_up(p, g, here),
+        5u8 => l.sea_pair_along_and_up(p, g, here),
+        6u8 => l.sea_pair_along(p, g, here),
+        7u8 => l.sea_single(p, g, here, design),
+        8u8 => l.sea_sponges(p, g, here),
+        9u8 => l.sea_wing_room(p, design),
+        _ => l.sea_penthouse(p),
+    }
+}
+
+/// Whether the chunk being decorated has any of the columns between two of a piece.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentPiece.chunkIntersects
+priv fn Land.reaches(l: Land, p: Piece, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+    let b = corner_box(p.at(x0, 0, z0), p.at(x1, 0, z1))
+    b.x0 <= l.cx * 16 + 15 && b.x1 >= l.cx * 16 && b.z0 <= l.cz * 16 + 15 && b.z1 >= l.cz * 16
+}
+
+/// Lets water into a box up to the sea, and air over that; ice stays.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentPiece.generateWaterBox
+priv fn Land.flood(mut l: Land, p: Piece, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) {
+    for y in y0..y1 + 1 {
+        for x in x0..x1 + 1 {
+            for z in z0..z1 + 1 {
+                let at = p.at(x, y, z)
+                let here = l.own_block(at)
+                if here == ICE || here == PACKED_ICE || here == BLUE_ICE || here >= WATER && here <= WATER + 15u16 { continue }
+                l.set_piece(at, if at.1 >= l.ground.sea && here != WATER { 0u16 } else { WATER })
+            }
+        }
+    }
+}
+
+/// Puts a block in place of the water of a box.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentPiece.generateBoxOnFillOnly
+priv fn Land.cover_water(mut l: Land, p: Piece, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state: u16) {
+    for y in y0..y1 + 1 {
+        for x in x0..x1 + 1 {
+            for z in z0..z1 + 1 {
+                let at = p.at(x, y, z)
+                if l.own_block(at) == WATER { l.set_piece(at, state) }
+            }
+        }
+    }
+}
+
+/// Builds the outside of a monument: the water round it, its walls, its roof and its feet.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding.postProcess
+priv fn Land.sea_outside(mut l: Land, p: Piece) {
+    let i: i32 = std.num.max(l.ground.sea, 64) - p.box.y0
+    l.flood(p, 0, 0, 0, 58, i, 58)
+    l.sea_wing(p, false, 0)
+    l.sea_wing(p, true, 33)
+    l.sea_entrance_archs(p)
+    l.sea_entrance_wall(p)
+    l.sea_roof_piece(p)
+    l.sea_lower_wall(p)
+    l.sea_middle_wall(p)
+    l.sea_upper_wall(p)
+    for j in 0i32..7i32 {
+        let k: i32 = 0
+        while k < 7 {
+            if k == 0 && j == 3 {
+                k = 6
+            }
+            let m: i32 = j * 9
+            let n: i32 = k * 9
+            for u in 0i32..4i32 {
+                for w in 0i32..4i32 {
+                    l.set_at(p, m + u, 0, n + w, PRISMARINE_BRICKS)
+                    l.stand_at(p, m + u, -1, n + w, PRISMARINE_BRICKS)
+                }
+            }
+            if j != 0 && j != 6 {
+                k += 6
+            } else {
+                k += 1
+            }
+        }
+    }
+    for a in 0i32..5i32 {
+        l.flood(p, -1 - a, a * 2, -1 - a, -1 - a, 23, 58 + a)
+        l.flood(p, 58 + a, a * 2, -1 - a, 58 + a, 23, 58 + a)
+        l.flood(p, -a, a * 2, -1 - a, 57 + a, 23, -1 - a)
+        l.flood(p, -a, a * 2, 58 + a, 57 + a, 23, 58 + a)
+    }
+}
+
+/// One of the two wings at its front.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding.generateWing
+priv fn Land.sea_wing(mut l: Land, p: Piece, other: bool, at: i32) {
+    if l.reaches(p, at, 0, at + 23, 20) {
+        l.fill(p, at, 0, 0, at + 24, 0, 20, PRISMARINE)
+        l.flood(p, at, 1, 0, at + 24, 10, 20)
+        for i in 0i32..4i32 {
+            l.fill(p, at + i, i + 1, i, at + i, i + 1, 20, PRISMARINE_BRICKS)
+            l.fill(p, at + i + 7, i + 5, i + 7, at + i + 7, i + 5, 20, PRISMARINE_BRICKS)
+            l.fill(p, at + 17 - i, i + 5, i + 7, at + 17 - i, i + 5, 20, PRISMARINE_BRICKS)
+            l.fill(p, at + 24 - i, i + 1, i, at + 24 - i, i + 1, 20, PRISMARINE_BRICKS)
+            l.fill(p, at + i + 1, i + 1, i, at + 23 - i, i + 1, i, PRISMARINE_BRICKS)
+            l.fill(p, at + i + 8, i + 5, i + 7, at + 16 - i, i + 5, i + 7, PRISMARINE_BRICKS)
+        }
+        l.fill(p, at + 4, 4, 4, at + 6, 4, 20, PRISMARINE)
+        l.fill(p, at + 7, 4, 4, at + 17, 4, 6, PRISMARINE)
+        l.fill(p, at + 18, 4, 4, at + 20, 4, 20, PRISMARINE)
+        l.fill(p, at + 11, 8, 11, at + 13, 8, 20, PRISMARINE)
+        l.set_at(p, at + 12, 9, 12, PRISMARINE_BRICKS)
+        l.set_at(p, at + 12, 9, 15, PRISMARINE_BRICKS)
+        l.set_at(p, at + 12, 9, 18, PRISMARINE_BRICKS)
+        let j: i32 = at + (if other { 19 } else { 5 })
+        let k: i32 = at + (if other { 5 } else { 19 })
+        let m: i32 = 20
+        while m >= 5 {
+            l.set_at(p, j, 5, m, PRISMARINE_BRICKS)
+            m -= 3
+        }
+        let n: i32 = 19
+        while n >= 7 {
+            l.set_at(p, k, 5, n, PRISMARINE_BRICKS)
+            n -= 3
+        }
+        for u in 0i32..4i32 {
+            let w: i32 = if other { at + 24 - (17 - u * 3) } else { at + 17 - u * 3 }
+            l.set_at(p, w, 5, 5, PRISMARINE_BRICKS)
+        }
+        l.set_at(p, k, 5, 5, PRISMARINE_BRICKS)
+        l.fill(p, at + 11, 1, 12, at + 13, 7, 12, PRISMARINE)
+        l.fill(p, at + 12, 1, 11, at + 12, 7, 13, PRISMARINE)
+    }
+}
+
+/// The arches before its way in.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding.generateEntranceArchs
+priv fn Land.sea_entrance_archs(mut l: Land, p: Piece) {
+    if l.reaches(p, 22, 5, 35, 17) {
+        l.flood(p, 25, 0, 0, 32, 8, 20)
+        for i in 0i32..4i32 {
+            l.fill(p, 24, 2, 5 + i * 4, 24, 4, 5 + i * 4, PRISMARINE_BRICKS)
+            l.fill(p, 22, 4, 5 + i * 4, 23, 4, 5 + i * 4, PRISMARINE_BRICKS)
+            l.set_at(p, 25, 5, 5 + i * 4, PRISMARINE_BRICKS)
+            l.set_at(p, 26, 6, 5 + i * 4, PRISMARINE_BRICKS)
+            l.set_at(p, 26, 5, 5 + i * 4, SEA_LANTERN)
+            l.fill(p, 33, 2, 5 + i * 4, 33, 4, 5 + i * 4, PRISMARINE_BRICKS)
+            l.fill(p, 34, 4, 5 + i * 4, 35, 4, 5 + i * 4, PRISMARINE_BRICKS)
+            l.set_at(p, 32, 5, 5 + i * 4, PRISMARINE_BRICKS)
+            l.set_at(p, 31, 6, 5 + i * 4, PRISMARINE_BRICKS)
+            l.set_at(p, 31, 5, 5 + i * 4, SEA_LANTERN)
+            l.fill(p, 27, 6, 5 + i * 4, 30, 6, 5 + i * 4, PRISMARINE)
+        }
+    }
+}
+
+/// The wall its way in goes through.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding.generateEntranceWall
+priv fn Land.sea_entrance_wall(mut l: Land, p: Piece) {
+    if l.reaches(p, 15, 20, 42, 21) {
+        l.fill(p, 15, 0, 21, 42, 0, 21, PRISMARINE)
+        l.flood(p, 26, 1, 21, 31, 3, 21)
+        l.fill(p, 21, 12, 21, 36, 12, 21, PRISMARINE)
+        l.fill(p, 17, 11, 21, 40, 11, 21, PRISMARINE)
+        l.fill(p, 16, 10, 21, 41, 10, 21, PRISMARINE)
+        l.fill(p, 15, 7, 21, 42, 9, 21, PRISMARINE)
+        l.fill(p, 16, 6, 21, 41, 6, 21, PRISMARINE)
+        l.fill(p, 17, 5, 21, 40, 5, 21, PRISMARINE)
+        l.fill(p, 21, 4, 21, 36, 4, 21, PRISMARINE)
+        l.fill(p, 22, 3, 21, 26, 3, 21, PRISMARINE)
+        l.fill(p, 31, 3, 21, 35, 3, 21, PRISMARINE)
+        l.fill(p, 23, 2, 21, 25, 2, 21, PRISMARINE)
+        l.fill(p, 32, 2, 21, 34, 2, 21, PRISMARINE)
+        l.fill(p, 28, 4, 20, 29, 4, 21, PRISMARINE_BRICKS)
+        l.set_at(p, 27, 3, 21, PRISMARINE_BRICKS)
+        l.set_at(p, 30, 3, 21, PRISMARINE_BRICKS)
+        l.set_at(p, 26, 2, 21, PRISMARINE_BRICKS)
+        l.set_at(p, 31, 2, 21, PRISMARINE_BRICKS)
+        l.set_at(p, 25, 1, 21, PRISMARINE_BRICKS)
+        l.set_at(p, 32, 1, 21, PRISMARINE_BRICKS)
+        for i in 0i32..7i32 {
+            l.set_at(p, 28 - i, 6 + i, 21, DARK_PRISMARINE)
+            l.set_at(p, 29 + i, 6 + i, 21, DARK_PRISMARINE)
+        }
+        for j in 0i32..4i32 {
+            l.set_at(p, 28 - j, 9 + j, 21, DARK_PRISMARINE)
+            l.set_at(p, 29 + j, 9 + j, 21, DARK_PRISMARINE)
+        }
+        l.set_at(p, 28, 12, 21, DARK_PRISMARINE)
+        l.set_at(p, 29, 12, 21, DARK_PRISMARINE)
+        for k in 0i32..3i32 {
+            l.set_at(p, 22 - k * 2, 8, 21, DARK_PRISMARINE)
+            l.set_at(p, 22 - k * 2, 9, 21, DARK_PRISMARINE)
+            l.set_at(p, 35 + k * 2, 8, 21, DARK_PRISMARINE)
+            l.set_at(p, 35 + k * 2, 9, 21, DARK_PRISMARINE)
+        }
+        l.flood(p, 15, 13, 21, 42, 15, 21)
+        l.flood(p, 15, 1, 21, 15, 6, 21)
+        l.flood(p, 16, 1, 21, 16, 5, 21)
+        l.flood(p, 17, 1, 21, 20, 4, 21)
+        l.flood(p, 21, 1, 21, 21, 3, 21)
+        l.flood(p, 22, 1, 21, 22, 2, 21)
+        l.flood(p, 23, 1, 21, 24, 1, 21)
+        l.flood(p, 42, 1, 21, 42, 6, 21)
+        l.flood(p, 41, 1, 21, 41, 5, 21)
+        l.flood(p, 37, 1, 21, 40, 4, 21)
+        l.flood(p, 36, 1, 21, 36, 3, 21)
+        l.flood(p, 33, 1, 21, 34, 1, 21)
+        l.flood(p, 35, 1, 21, 35, 2, 21)
+    }
+}
+
+/// Its roof.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding.generateRoofPiece
+priv fn Land.sea_roof_piece(mut l: Land, p: Piece) {
+    if l.reaches(p, 21, 21, 36, 36) {
+        l.fill(p, 21, 0, 22, 36, 0, 36, PRISMARINE)
+        l.flood(p, 21, 1, 22, 36, 23, 36)
+        for i in 0i32..4i32 {
+            l.fill(p, 21 + i, 13 + i, 21 + i, 36 - i, 13 + i, 21 + i, PRISMARINE_BRICKS)
+            l.fill(p, 21 + i, 13 + i, 36 - i, 36 - i, 13 + i, 36 - i, PRISMARINE_BRICKS)
+            l.fill(p, 21 + i, 13 + i, 22 + i, 21 + i, 13 + i, 35 - i, PRISMARINE_BRICKS)
+            l.fill(p, 36 - i, 13 + i, 22 + i, 36 - i, 13 + i, 35 - i, PRISMARINE_BRICKS)
+        }
+        l.fill(p, 25, 16, 25, 32, 16, 32, PRISMARINE)
+        l.fill(p, 25, 17, 25, 25, 19, 25, PRISMARINE_BRICKS)
+        l.fill(p, 32, 17, 25, 32, 19, 25, PRISMARINE_BRICKS)
+        l.fill(p, 25, 17, 32, 25, 19, 32, PRISMARINE_BRICKS)
+        l.fill(p, 32, 17, 32, 32, 19, 32, PRISMARINE_BRICKS)
+        l.set_at(p, 26, 20, 26, PRISMARINE_BRICKS)
+        l.set_at(p, 27, 21, 27, PRISMARINE_BRICKS)
+        l.set_at(p, 27, 20, 27, SEA_LANTERN)
+        l.set_at(p, 26, 20, 31, PRISMARINE_BRICKS)
+        l.set_at(p, 27, 21, 30, PRISMARINE_BRICKS)
+        l.set_at(p, 27, 20, 30, SEA_LANTERN)
+        l.set_at(p, 31, 20, 31, PRISMARINE_BRICKS)
+        l.set_at(p, 30, 21, 30, PRISMARINE_BRICKS)
+        l.set_at(p, 30, 20, 30, SEA_LANTERN)
+        l.set_at(p, 31, 20, 26, PRISMARINE_BRICKS)
+        l.set_at(p, 30, 21, 27, PRISMARINE_BRICKS)
+        l.set_at(p, 30, 20, 27, SEA_LANTERN)
+        l.fill(p, 28, 21, 27, 29, 21, 27, PRISMARINE)
+        l.fill(p, 27, 21, 28, 27, 21, 29, PRISMARINE)
+        l.fill(p, 28, 21, 30, 29, 21, 30, PRISMARINE)
+        l.fill(p, 30, 21, 28, 30, 21, 29, PRISMARINE)
+    }
+}
+
+/// Its walls, the lowest step of them.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding.generateLowerWall
+priv fn Land.sea_lower_wall(mut l: Land, p: Piece) {
+    if l.reaches(p, 0, 21, 6, 58) {
+        l.fill(p, 0, 0, 21, 6, 0, 57, PRISMARINE)
+        l.flood(p, 0, 1, 21, 6, 7, 57)
+        l.fill(p, 4, 4, 21, 6, 4, 53, PRISMARINE)
+        for i in 0i32..4i32 {
+            l.fill(p, i, i + 1, 21, i, i + 1, 57 - i, PRISMARINE_BRICKS)
+        }
+        let j: i32 = 23
+        while j < 53 {
+            l.set_at(p, 5, 5, j, PRISMARINE_BRICKS)
+            j += 3
+        }
+        l.set_at(p, 5, 5, 52, PRISMARINE_BRICKS)
+        for k in 0i32..4i32 {
+            l.fill(p, k, k + 1, 21, k, k + 1, 57 - k, PRISMARINE_BRICKS)
+        }
+        l.fill(p, 4, 1, 52, 6, 3, 52, PRISMARINE)
+        l.fill(p, 5, 1, 51, 5, 3, 53, PRISMARINE)
+    }
+    if l.reaches(p, 51, 21, 58, 58) {
+        l.fill(p, 51, 0, 21, 57, 0, 57, PRISMARINE)
+        l.flood(p, 51, 1, 21, 57, 7, 57)
+        l.fill(p, 51, 4, 21, 53, 4, 53, PRISMARINE)
+        for m in 0i32..4i32 {
+            l.fill(p, 57 - m, m + 1, 21, 57 - m, m + 1, 57 - m, PRISMARINE_BRICKS)
+        }
+        let n: i32 = 23
+        while n < 53 {
+            l.set_at(p, 52, 5, n, PRISMARINE_BRICKS)
+            n += 3
+        }
+        l.set_at(p, 52, 5, 52, PRISMARINE_BRICKS)
+        l.fill(p, 51, 1, 52, 53, 3, 52, PRISMARINE)
+        l.fill(p, 52, 1, 51, 52, 3, 53, PRISMARINE)
+    }
+    if l.reaches(p, 0, 51, 57, 57) {
+        l.fill(p, 7, 0, 51, 50, 0, 57, PRISMARINE)
+        l.flood(p, 7, 1, 51, 50, 10, 57)
+        for u in 0i32..4i32 {
+            l.fill(p, u + 1, u + 1, 57 - u, 56 - u, u + 1, 57 - u, PRISMARINE_BRICKS)
+        }
+    }
+}
+
+/// The step over that.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding.generateMiddleWall
+priv fn Land.sea_middle_wall(mut l: Land, p: Piece) {
+    if l.reaches(p, 7, 21, 13, 50) {
+        l.fill(p, 7, 0, 21, 13, 0, 50, PRISMARINE)
+        l.flood(p, 7, 1, 21, 13, 10, 50)
+        l.fill(p, 11, 8, 21, 13, 8, 53, PRISMARINE)
+        for i in 0i32..4i32 {
+            l.fill(p, i + 7, i + 5, 21, i + 7, i + 5, 54, PRISMARINE_BRICKS)
+        }
+        let j: i32 = 21
+        while j <= 45 {
+            l.set_at(p, 12, 9, j, PRISMARINE_BRICKS)
+            j += 3
+        }
+    }
+    if l.reaches(p, 44, 21, 50, 54) {
+        l.fill(p, 44, 0, 21, 50, 0, 50, PRISMARINE)
+        l.flood(p, 44, 1, 21, 50, 10, 50)
+        l.fill(p, 44, 8, 21, 46, 8, 53, PRISMARINE)
+        for k in 0i32..4i32 {
+            l.fill(p, 50 - k, k + 5, 21, 50 - k, k + 5, 54, PRISMARINE_BRICKS)
+        }
+        let m: i32 = 21
+        while m <= 45 {
+            l.set_at(p, 45, 9, m, PRISMARINE_BRICKS)
+            m += 3
+        }
+    }
+    if l.reaches(p, 8, 44, 49, 54) {
+        l.fill(p, 14, 0, 44, 43, 0, 50, PRISMARINE)
+        l.flood(p, 14, 1, 44, 43, 10, 50)
+        let n: i32 = 12
+        while n <= 45 {
+            l.set_at(p, n, 9, 45, PRISMARINE_BRICKS)
+            l.set_at(p, n, 9, 52, PRISMARINE_BRICKS)
+            if n == 12 || n == 18 || n == 24 || n == 33 || n == 39 || n == 45 {
+                l.set_at(p, n, 9, 47, PRISMARINE_BRICKS)
+                l.set_at(p, n, 9, 50, PRISMARINE_BRICKS)
+                l.set_at(p, n, 10, 45, PRISMARINE_BRICKS)
+                l.set_at(p, n, 10, 46, PRISMARINE_BRICKS)
+                l.set_at(p, n, 10, 51, PRISMARINE_BRICKS)
+                l.set_at(p, n, 10, 52, PRISMARINE_BRICKS)
+                l.set_at(p, n, 11, 47, PRISMARINE_BRICKS)
+                l.set_at(p, n, 11, 50, PRISMARINE_BRICKS)
+                l.set_at(p, n, 12, 48, PRISMARINE_BRICKS)
+                l.set_at(p, n, 12, 49, PRISMARINE_BRICKS)
+            }
+            n += 3
+        }
+        for u in 0i32..3i32 {
+            l.fill(p, 8 + u, 5 + u, 54, 49 - u, 5 + u, 54, PRISMARINE)
+        }
+        l.fill(p, 11, 8, 54, 46, 8, 54, PRISMARINE_BRICKS)
+        l.fill(p, 14, 8, 44, 43, 8, 53, PRISMARINE)
+    }
+}
+
+/// The highest step.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$MonumentBuilding.generateUpperWall
+priv fn Land.sea_upper_wall(mut l: Land, p: Piece) {
+    if l.reaches(p, 14, 21, 20, 43) {
+        l.fill(p, 14, 0, 21, 20, 0, 43, PRISMARINE)
+        l.flood(p, 14, 1, 22, 20, 14, 43)
+        l.fill(p, 18, 12, 22, 20, 12, 39, PRISMARINE)
+        l.fill(p, 18, 12, 21, 20, 12, 21, PRISMARINE_BRICKS)
+        for i in 0i32..4i32 {
+            l.fill(p, i + 14, i + 9, 21, i + 14, i + 9, 43 - i, PRISMARINE_BRICKS)
+        }
+        let j: i32 = 23
+        while j <= 39 {
+            l.set_at(p, 19, 13, j, PRISMARINE_BRICKS)
+            j += 3
+        }
+    }
+    if l.reaches(p, 37, 21, 43, 43) {
+        l.fill(p, 37, 0, 21, 43, 0, 43, PRISMARINE)
+        l.flood(p, 37, 1, 22, 43, 14, 43)
+        l.fill(p, 37, 12, 22, 39, 12, 39, PRISMARINE)
+        l.fill(p, 37, 12, 21, 39, 12, 21, PRISMARINE_BRICKS)
+        for k in 0i32..4i32 {
+            l.fill(p, 43 - k, k + 9, 21, 43 - k, k + 9, 43 - k, PRISMARINE_BRICKS)
+        }
+        let m: i32 = 23
+        while m <= 39 {
+            l.set_at(p, 38, 13, m, PRISMARINE_BRICKS)
+            m += 3
+        }
+    }
+    if l.reaches(p, 15, 37, 42, 43) {
+        l.fill(p, 21, 0, 37, 36, 0, 43, PRISMARINE)
+        l.flood(p, 21, 1, 37, 36, 14, 43)
+        l.fill(p, 21, 12, 37, 36, 12, 39, PRISMARINE)
+        for n in 0i32..4i32 {
+            l.fill(p, 15 + n, n + 9, 43 - n, 42 - n, n + 9, 43 - n, PRISMARINE_BRICKS)
+        }
+        let u: i32 = 21
+        while u <= 36 {
+            l.set_at(p, u, 13, 38, PRISMARINE_BRICKS)
+            u += 3
+        }
+    }
+}
+
+/// The floor of a room over another: with a hole where a way goes down.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentPiece.generateDefaultFloor
+priv fn Land.sea_floor(mut l: Land, p: Piece, x: i32, z: i32, holed: bool) {
+    if holed {
+        l.fill(p, x, 0, z, x + 2, 0, z + 7, PRISMARINE)
+        l.fill(p, x + 5, 0, z, x + 7, 0, z + 7, PRISMARINE)
+        l.fill(p, x + 3, 0, z, x + 4, 0, z + 2, PRISMARINE)
+        l.fill(p, x + 3, 0, z + 5, x + 4, 0, z + 7, PRISMARINE)
+        l.fill(p, x + 3, 0, z + 2, x + 4, 0, z + 2, PRISMARINE_BRICKS)
+        l.fill(p, x + 3, 0, z + 5, x + 4, 0, z + 5, PRISMARINE_BRICKS)
+        l.fill(p, x + 2, 0, z + 3, x + 2, 0, z + 4, PRISMARINE_BRICKS)
+        l.fill(p, x + 5, 0, z + 3, x + 5, 0, z + 4, PRISMARINE_BRICKS)
+    } else {
+        l.fill(p, x, 0, z, x + 7, 0, z + 7, PRISMARINE)
+    }
+}
+
+/// The room one comes in by.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentEntryRoom.postProcess
+priv fn Land.sea_entry(mut l: Land, p: Piece, g: SeaGrid, here: i32) {
+    l.fill(p, 0, 3, 0, 2, 3, 7, PRISMARINE_BRICKS)
+    l.fill(p, 5, 3, 0, 7, 3, 7, PRISMARINE_BRICKS)
+    l.fill(p, 0, 2, 0, 1, 2, 7, PRISMARINE_BRICKS)
+    l.fill(p, 6, 2, 0, 7, 2, 7, PRISMARINE_BRICKS)
+    l.fill(p, 0, 1, 0, 0, 1, 7, PRISMARINE_BRICKS)
+    l.fill(p, 7, 1, 0, 7, 1, 7, PRISMARINE_BRICKS)
+    l.fill(p, 0, 1, 7, 7, 3, 7, PRISMARINE_BRICKS)
+    l.fill(p, 1, 1, 0, 2, 3, 0, PRISMARINE_BRICKS)
+    l.fill(p, 5, 1, 0, 6, 3, 0, PRISMARINE_BRICKS)
+    if g.opens(here, SEA_NORTH) {
+        l.flood(p, 3, 1, 7, 4, 2, 7)
+    }
+    if g.opens(here, SEA_WEST) {
+        l.flood(p, 0, 1, 3, 1, 2, 4)
+    }
+    if g.opens(here, SEA_EAST) {
+        l.flood(p, 6, 1, 3, 7, 2, 4)
+    }
+}
+
+/// The room with the gold.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentCoreRoom.postProcess
+priv fn Land.sea_core(mut l: Land, p: Piece) {
+    l.cover_water(p, 1, 8, 0, 14, 8, 14, PRISMARINE)
+    let i: u16 = PRISMARINE_BRICKS
+    l.fill(p, 0, 7, 0, 0, 7, 15, i)
+    l.fill(p, 15, 7, 0, 15, 7, 15, i)
+    l.fill(p, 1, 7, 0, 15, 7, 0, i)
+    l.fill(p, 1, 7, 15, 14, 7, 15, i)
+    for j in 1i32..7i32 {
+        i = PRISMARINE_BRICKS
+        if j == 2 || j == 6 {
+            i = PRISMARINE
+        }
+        let k: i32 = 0
+        while k <= 15 {
+            l.fill(p, k, j, 0, k, j, 1, i)
+            l.fill(p, k, j, 6, k, j, 9, i)
+            l.fill(p, k, j, 14, k, j, 15, i)
+            k += 15
+        }
+        l.fill(p, 1, j, 0, 1, j, 0, i)
+        l.fill(p, 6, j, 0, 9, j, 0, i)
+        l.fill(p, 14, j, 0, 14, j, 0, i)
+        l.fill(p, 1, j, 15, 14, j, 15, i)
+    }
+    l.fill(p, 6, 3, 6, 9, 6, 9, DARK_PRISMARINE)
+    l.fill(p, 7, 4, 7, 8, 5, 8, GOLD_BLOCK)
+    let m: i32 = 3
+    while m <= 6 {
+        let n: i32 = 6
+        while n <= 9 {
+            l.set_at(p, n, m, 6, SEA_LANTERN)
+            l.set_at(p, n, m, 9, SEA_LANTERN)
+            n += 3
+        }
+        m += 3
+    }
+    l.fill(p, 5, 1, 6, 5, 2, 6, PRISMARINE_BRICKS)
+    l.fill(p, 5, 1, 9, 5, 2, 9, PRISMARINE_BRICKS)
+    l.fill(p, 10, 1, 6, 10, 2, 6, PRISMARINE_BRICKS)
+    l.fill(p, 10, 1, 9, 10, 2, 9, PRISMARINE_BRICKS)
+    l.fill(p, 6, 1, 5, 6, 2, 5, PRISMARINE_BRICKS)
+    l.fill(p, 9, 1, 5, 9, 2, 5, PRISMARINE_BRICKS)
+    l.fill(p, 6, 1, 10, 6, 2, 10, PRISMARINE_BRICKS)
+    l.fill(p, 9, 1, 10, 9, 2, 10, PRISMARINE_BRICKS)
+    l.fill(p, 5, 2, 5, 5, 6, 5, PRISMARINE_BRICKS)
+    l.fill(p, 5, 2, 10, 5, 6, 10, PRISMARINE_BRICKS)
+    l.fill(p, 10, 2, 5, 10, 6, 5, PRISMARINE_BRICKS)
+    l.fill(p, 10, 2, 10, 10, 6, 10, PRISMARINE_BRICKS)
+    l.fill(p, 5, 7, 1, 5, 7, 6, PRISMARINE_BRICKS)
+    l.fill(p, 10, 7, 1, 10, 7, 6, PRISMARINE_BRICKS)
+    l.fill(p, 5, 7, 9, 5, 7, 14, PRISMARINE_BRICKS)
+    l.fill(p, 10, 7, 9, 10, 7, 14, PRISMARINE_BRICKS)
+    l.fill(p, 1, 7, 5, 6, 7, 5, PRISMARINE_BRICKS)
+    l.fill(p, 1, 7, 10, 6, 7, 10, PRISMARINE_BRICKS)
+    l.fill(p, 9, 7, 5, 14, 7, 5, PRISMARINE_BRICKS)
+    l.fill(p, 9, 7, 10, 14, 7, 10, PRISMARINE_BRICKS)
+    l.fill(p, 2, 1, 2, 2, 1, 3, PRISMARINE_BRICKS)
+    l.fill(p, 3, 1, 2, 3, 1, 2, PRISMARINE_BRICKS)
+    l.fill(p, 13, 1, 2, 13, 1, 3, PRISMARINE_BRICKS)
+    l.fill(p, 12, 1, 2, 12, 1, 2, PRISMARINE_BRICKS)
+    l.fill(p, 2, 1, 12, 2, 1, 13, PRISMARINE_BRICKS)
+    l.fill(p, 3, 1, 13, 3, 1, 13, PRISMARINE_BRICKS)
+    l.fill(p, 13, 1, 12, 13, 1, 13, PRISMARINE_BRICKS)
+    l.fill(p, 12, 1, 13, 12, 1, 13, PRISMARINE_BRICKS)
+}
+
+/// Two rooms side by side.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentDoubleXRoom.postProcess
+priv fn Land.sea_pair_across(mut l: Land, p: Piece, g: SeaGrid, here: i32) {
+    let i: i32 = g.next(here, SEA_EAST)
+    let j: i32 = here
+    if here / 25 > 0 {
+        l.sea_floor(p, 8, 0, g.opens(i, SEA_DOWN))
+        l.sea_floor(p, 0, 0, g.opens(j, SEA_DOWN))
+    }
+    if g.next(j, SEA_UP) < 0 {
+        l.cover_water(p, 1, 4, 1, 7, 4, 6, PRISMARINE)
+    }
+    if g.next(i, SEA_UP) < 0 {
+        l.cover_water(p, 8, 4, 1, 14, 4, 6, PRISMARINE)
+    }
+    l.fill(p, 0, 3, 0, 0, 3, 7, PRISMARINE_BRICKS)
+    l.fill(p, 15, 3, 0, 15, 3, 7, PRISMARINE_BRICKS)
+    l.fill(p, 1, 3, 0, 15, 3, 0, PRISMARINE_BRICKS)
+    l.fill(p, 1, 3, 7, 14, 3, 7, PRISMARINE_BRICKS)
+    l.fill(p, 0, 2, 0, 0, 2, 7, PRISMARINE)
+    l.fill(p, 15, 2, 0, 15, 2, 7, PRISMARINE)
+    l.fill(p, 1, 2, 0, 15, 2, 0, PRISMARINE)
+    l.fill(p, 1, 2, 7, 14, 2, 7, PRISMARINE)
+    l.fill(p, 0, 1, 0, 0, 1, 7, PRISMARINE_BRICKS)
+    l.fill(p, 15, 1, 0, 15, 1, 7, PRISMARINE_BRICKS)
+    l.fill(p, 1, 1, 0, 15, 1, 0, PRISMARINE_BRICKS)
+    l.fill(p, 1, 1, 7, 14, 1, 7, PRISMARINE_BRICKS)
+    l.fill(p, 5, 1, 0, 10, 1, 4, PRISMARINE_BRICKS)
+    l.fill(p, 6, 2, 0, 9, 2, 3, PRISMARINE)
+    l.fill(p, 5, 3, 0, 10, 3, 4, PRISMARINE_BRICKS)
+    l.set_at(p, 6, 2, 3, SEA_LANTERN)
+    l.set_at(p, 9, 2, 3, SEA_LANTERN)
+    if g.opens(j, SEA_SOUTH) {
+        l.flood(p, 3, 1, 0, 4, 2, 0)
+    }
+    if g.opens(j, SEA_NORTH) {
+        l.flood(p, 3, 1, 7, 4, 2, 7)
+    }
+    if g.opens(j, SEA_WEST) {
+        l.flood(p, 0, 1, 3, 0, 2, 4)
+    }
+    if g.opens(i, SEA_SOUTH) {
+        l.flood(p, 11, 1, 0, 12, 2, 0)
+    }
+    if g.opens(i, SEA_NORTH) {
+        l.flood(p, 11, 1, 7, 12, 2, 7)
+    }
+    if g.opens(i, SEA_EAST) {
+        l.flood(p, 15, 1, 3, 15, 2, 4)
+    }
+}
+
+/// Two rooms side by side with the two over them.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentDoubleXYRoom.postProcess
+priv fn Land.sea_pair_across_and_up(mut l: Land, p: Piece, g: SeaGrid, here: i32) {
+    let i: i32 = g.next(here, SEA_EAST)
+    let j: i32 = here
+    let k: i32 = g.next(j, SEA_UP)
+    let m: i32 = g.next(i, SEA_UP)
+    if here / 25 > 0 {
+        l.sea_floor(p, 8, 0, g.opens(i, SEA_DOWN))
+        l.sea_floor(p, 0, 0, g.opens(j, SEA_DOWN))
+    }
+    if g.next(k, SEA_UP) < 0 {
+        l.cover_water(p, 1, 8, 1, 7, 8, 6, PRISMARINE)
+    }
+    if g.next(m, SEA_UP) < 0 {
+        l.cover_water(p, 8, 8, 1, 14, 8, 6, PRISMARINE)
+    }
+    for n in 1i32..8i32 {
+        let u: u16 = PRISMARINE_BRICKS
+        if n == 2 || n == 6 {
+            u = PRISMARINE
+        }
+        l.fill(p, 0, n, 0, 0, n, 7, u)
+        l.fill(p, 15, n, 0, 15, n, 7, u)
+        l.fill(p, 1, n, 0, 15, n, 0, u)
+        l.fill(p, 1, n, 7, 14, n, 7, u)
+    }
+    l.fill(p, 2, 1, 3, 2, 7, 4, PRISMARINE_BRICKS)
+    l.fill(p, 3, 1, 2, 4, 7, 2, PRISMARINE_BRICKS)
+    l.fill(p, 3, 1, 5, 4, 7, 5, PRISMARINE_BRICKS)
+    l.fill(p, 13, 1, 3, 13, 7, 4, PRISMARINE_BRICKS)
+    l.fill(p, 11, 1, 2, 12, 7, 2, PRISMARINE_BRICKS)
+    l.fill(p, 11, 1, 5, 12, 7, 5, PRISMARINE_BRICKS)
+    l.fill(p, 5, 1, 3, 5, 3, 4, PRISMARINE_BRICKS)
+    l.fill(p, 10, 1, 3, 10, 3, 4, PRISMARINE_BRICKS)
+    l.fill(p, 5, 7, 2, 10, 7, 5, PRISMARINE_BRICKS)
+    l.fill(p, 5, 5, 2, 5, 7, 2, PRISMARINE_BRICKS)
+    l.fill(p, 10, 5, 2, 10, 7, 2, PRISMARINE_BRICKS)
+    l.fill(p, 5, 5, 5, 5, 7, 5, PRISMARINE_BRICKS)
+    l.fill(p, 10, 5, 5, 10, 7, 5, PRISMARINE_BRICKS)
+    l.set_at(p, 6, 6, 2, PRISMARINE_BRICKS)
+    l.set_at(p, 9, 6, 2, PRISMARINE_BRICKS)
+    l.set_at(p, 6, 6, 5, PRISMARINE_BRICKS)
+    l.set_at(p, 9, 6, 5, PRISMARINE_BRICKS)
+    l.fill(p, 5, 4, 3, 6, 4, 4, PRISMARINE_BRICKS)
+    l.fill(p, 9, 4, 3, 10, 4, 4, PRISMARINE_BRICKS)
+    l.set_at(p, 5, 4, 2, SEA_LANTERN)
+    l.set_at(p, 5, 4, 5, SEA_LANTERN)
+    l.set_at(p, 10, 4, 2, SEA_LANTERN)
+    l.set_at(p, 10, 4, 5, SEA_LANTERN)
+    if g.opens(j, SEA_SOUTH) {
+        l.flood(p, 3, 1, 0, 4, 2, 0)
+    }
+    if g.opens(j, SEA_NORTH) {
+        l.flood(p, 3, 1, 7, 4, 2, 7)
+    }
+    if g.opens(j, SEA_WEST) {
+        l.flood(p, 0, 1, 3, 0, 2, 4)
+    }
+    if g.opens(i, SEA_SOUTH) {
+        l.flood(p, 11, 1, 0, 12, 2, 0)
+    }
+    if g.opens(i, SEA_NORTH) {
+        l.flood(p, 11, 1, 7, 12, 2, 7)
+    }
+    if g.opens(i, SEA_EAST) {
+        l.flood(p, 15, 1, 3, 15, 2, 4)
+    }
+    if g.opens(k, SEA_SOUTH) {
+        l.flood(p, 3, 5, 0, 4, 6, 0)
+    }
+    if g.opens(k, SEA_NORTH) {
+        l.flood(p, 3, 5, 7, 4, 6, 7)
+    }
+    if g.opens(k, SEA_WEST) {
+        l.flood(p, 0, 5, 3, 0, 6, 4)
+    }
+    if g.opens(m, SEA_SOUTH) {
+        l.flood(p, 11, 5, 0, 12, 6, 0)
+    }
+    if g.opens(m, SEA_NORTH) {
+        l.flood(p, 11, 5, 7, 12, 6, 7)
+    }
+    if g.opens(m, SEA_EAST) {
+        l.flood(p, 15, 5, 3, 15, 6, 4)
+    }
+}
+
+/// A room and the one over it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentDoubleYRoom.postProcess
+priv fn Land.sea_pair_up(mut l: Land, p: Piece, g: SeaGrid, here: i32) {
+    if here / 25 > 0 {
+        l.sea_floor(p, 0, 0, g.opens(here, SEA_DOWN))
+    }
+    let i: i32 = g.next(here, SEA_UP)
+    if g.next(i, SEA_UP) < 0 {
+        l.cover_water(p, 1, 8, 1, 6, 8, 6, PRISMARINE)
+    }
+    l.fill(p, 0, 4, 0, 0, 4, 7, PRISMARINE_BRICKS)
+    l.fill(p, 7, 4, 0, 7, 4, 7, PRISMARINE_BRICKS)
+    l.fill(p, 1, 4, 0, 6, 4, 0, PRISMARINE_BRICKS)
+    l.fill(p, 1, 4, 7, 6, 4, 7, PRISMARINE_BRICKS)
+    l.fill(p, 2, 4, 1, 2, 4, 2, PRISMARINE_BRICKS)
+    l.fill(p, 1, 4, 2, 1, 4, 2, PRISMARINE_BRICKS)
+    l.fill(p, 5, 4, 1, 5, 4, 2, PRISMARINE_BRICKS)
+    l.fill(p, 6, 4, 2, 6, 4, 2, PRISMARINE_BRICKS)
+    l.fill(p, 2, 4, 5, 2, 4, 6, PRISMARINE_BRICKS)
+    l.fill(p, 1, 4, 5, 1, 4, 5, PRISMARINE_BRICKS)
+    l.fill(p, 5, 4, 5, 5, 4, 6, PRISMARINE_BRICKS)
+    l.fill(p, 6, 4, 5, 6, 4, 5, PRISMARINE_BRICKS)
+    let j: i32 = here
+    let k: i32 = 1
+    while k <= 5 {
+        let m: i32 = 0
+        if g.opens(j, SEA_SOUTH) {
+            l.fill(p, 2, k, m, 2, k + 2, m, PRISMARINE_BRICKS)
+            l.fill(p, 5, k, m, 5, k + 2, m, PRISMARINE_BRICKS)
+            l.fill(p, 3, k + 2, m, 4, k + 2, m, PRISMARINE_BRICKS)
+        } else {
+            l.fill(p, 0, k, m, 7, k + 2, m, PRISMARINE_BRICKS)
+            l.fill(p, 0, k + 1, m, 7, k + 1, m, PRISMARINE)
+        }
+        let n: i32 = 7
+        if g.opens(j, SEA_NORTH) {
+            l.fill(p, 2, k, n, 2, k + 2, n, PRISMARINE_BRICKS)
+            l.fill(p, 5, k, n, 5, k + 2, n, PRISMARINE_BRICKS)
+            l.fill(p, 3, k + 2, n, 4, k + 2, n, PRISMARINE_BRICKS)
+        } else {
+            l.fill(p, 0, k, n, 7, k + 2, n, PRISMARINE_BRICKS)
+            l.fill(p, 0, k + 1, n, 7, k + 1, n, PRISMARINE)
+        }
+        let u: i32 = 0
+        if g.opens(j, SEA_WEST) {
+            l.fill(p, u, k, 2, u, k + 2, 2, PRISMARINE_BRICKS)
+            l.fill(p, u, k, 5, u, k + 2, 5, PRISMARINE_BRICKS)
+            l.fill(p, u, k + 2, 3, u, k + 2, 4, PRISMARINE_BRICKS)
+        } else {
+            l.fill(p, u, k, 0, u, k + 2, 7, PRISMARINE_BRICKS)
+            l.fill(p, u, k + 1, 0, u, k + 1, 7, PRISMARINE)
+        }
+        let w: i32 = 7
+        if g.opens(j, SEA_EAST) {
+            l.fill(p, w, k, 2, w, k + 2, 2, PRISMARINE_BRICKS)
+            l.fill(p, w, k, 5, w, k + 2, 5, PRISMARINE_BRICKS)
+            l.fill(p, w, k + 2, 3, w, k + 2, 4, PRISMARINE_BRICKS)
+        } else {
+            l.fill(p, w, k, 0, w, k + 2, 7, PRISMARINE_BRICKS)
+            l.fill(p, w, k + 1, 0, w, k + 1, 7, PRISMARINE)
+        }
+        j = i
+        k += 4
+    }
+}
+
+/// Two rooms one after the other with the two over them.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentDoubleYZRoom.postProcess
+priv fn Land.sea_pair_along_and_up(mut l: Land, p: Piece, g: SeaGrid, here: i32) {
+    let i: i32 = g.next(here, SEA_NORTH)
+    let j: i32 = here
+    let k: i32 = g.next(i, SEA_UP)
+    let m: i32 = g.next(j, SEA_UP)
+    if here / 25 > 0 {
+        l.sea_floor(p, 0, 8, g.opens(i, SEA_DOWN))
+        l.sea_floor(p, 0, 0, g.opens(j, SEA_DOWN))
+    }
+    if g.next(m, SEA_UP) < 0 {
+        l.cover_water(p, 1, 8, 1, 6, 8, 7, PRISMARINE)
+    }
+    if g.next(k, SEA_UP) < 0 {
+        l.cover_water(p, 1, 8, 8, 6, 8, 14, PRISMARINE)
+    }
+    for n in 1i32..8i32 {
+        let u: u16 = PRISMARINE_BRICKS
+        if n == 2 || n == 6 {
+            u = PRISMARINE
+        }
+        l.fill(p, 0, n, 0, 0, n, 15, u)
+        l.fill(p, 7, n, 0, 7, n, 15, u)
+        l.fill(p, 1, n, 0, 6, n, 0, u)
+        l.fill(p, 1, n, 15, 6, n, 15, u)
+    }
+    for w in 1i32..8i32 {
+        let a: u16 = DARK_PRISMARINE
+        if w == 2 || w == 6 {
+            a = SEA_LANTERN
+        }
+        l.fill(p, 3, w, 7, 4, w, 8, a)
+    }
+    if g.opens(j, SEA_SOUTH) {
+        l.flood(p, 3, 1, 0, 4, 2, 0)
+    }
+    if g.opens(j, SEA_EAST) {
+        l.flood(p, 7, 1, 3, 7, 2, 4)
+    }
+    if g.opens(j, SEA_WEST) {
+        l.flood(p, 0, 1, 3, 0, 2, 4)
+    }
+    if g.opens(i, SEA_NORTH) {
+        l.flood(p, 3, 1, 15, 4, 2, 15)
+    }
+    if g.opens(i, SEA_WEST) {
+        l.flood(p, 0, 1, 11, 0, 2, 12)
+    }
+    if g.opens(i, SEA_EAST) {
+        l.flood(p, 7, 1, 11, 7, 2, 12)
+    }
+    if g.opens(m, SEA_SOUTH) {
+        l.flood(p, 3, 5, 0, 4, 6, 0)
+    }
+    if g.opens(m, SEA_EAST) {
+        l.flood(p, 7, 5, 3, 7, 6, 4)
+        l.fill(p, 5, 4, 2, 6, 4, 5, PRISMARINE_BRICKS)
+        l.fill(p, 6, 1, 2, 6, 3, 2, PRISMARINE_BRICKS)
+        l.fill(p, 6, 1, 5, 6, 3, 5, PRISMARINE_BRICKS)
+    }
+    if g.opens(m, SEA_WEST) {
+        l.flood(p, 0, 5, 3, 0, 6, 4)
+        l.fill(p, 1, 4, 2, 2, 4, 5, PRISMARINE_BRICKS)
+        l.fill(p, 1, 1, 2, 1, 3, 2, PRISMARINE_BRICKS)
+        l.fill(p, 1, 1, 5, 1, 3, 5, PRISMARINE_BRICKS)
+    }
+    if g.opens(k, SEA_NORTH) {
+        l.flood(p, 3, 5, 15, 4, 6, 15)
+    }
+    if g.opens(k, SEA_WEST) {
+        l.flood(p, 0, 5, 11, 0, 6, 12)
+        l.fill(p, 1, 4, 10, 2, 4, 13, PRISMARINE_BRICKS)
+        l.fill(p, 1, 1, 10, 1, 3, 10, PRISMARINE_BRICKS)
+        l.fill(p, 1, 1, 13, 1, 3, 13, PRISMARINE_BRICKS)
+    }
+    if g.opens(k, SEA_EAST) {
+        l.flood(p, 7, 5, 11, 7, 6, 12)
+        l.fill(p, 5, 4, 10, 6, 4, 13, PRISMARINE_BRICKS)
+        l.fill(p, 6, 1, 10, 6, 3, 10, PRISMARINE_BRICKS)
+        l.fill(p, 6, 1, 13, 6, 3, 13, PRISMARINE_BRICKS)
+    }
+}
+
+/// Two rooms one after the other.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentDoubleZRoom.postProcess
+priv fn Land.sea_pair_along(mut l: Land, p: Piece, g: SeaGrid, here: i32) {
+    let i: i32 = g.next(here, SEA_NORTH)
+    let j: i32 = here
+    if here / 25 > 0 {
+        l.sea_floor(p, 0, 8, g.opens(i, SEA_DOWN))
+        l.sea_floor(p, 0, 0, g.opens(j, SEA_DOWN))
+    }
+    if g.next(j, SEA_UP) < 0 {
+        l.cover_water(p, 1, 4, 1, 6, 4, 7, PRISMARINE)
+    }
+    if g.next(i, SEA_UP) < 0 {
+        l.cover_water(p, 1, 4, 8, 6, 4, 14, PRISMARINE)
+    }
+    l.fill(p, 0, 3, 0, 0, 3, 15, PRISMARINE_BRICKS)
+    l.fill(p, 7, 3, 0, 7, 3, 15, PRISMARINE_BRICKS)
+    l.fill(p, 1, 3, 0, 7, 3, 0, PRISMARINE_BRICKS)
+    l.fill(p, 1, 3, 15, 6, 3, 15, PRISMARINE_BRICKS)
+    l.fill(p, 0, 2, 0, 0, 2, 15, PRISMARINE)
+    l.fill(p, 7, 2, 0, 7, 2, 15, PRISMARINE)
+    l.fill(p, 1, 2, 0, 7, 2, 0, PRISMARINE)
+    l.fill(p, 1, 2, 15, 6, 2, 15, PRISMARINE)
+    l.fill(p, 0, 1, 0, 0, 1, 15, PRISMARINE_BRICKS)
+    l.fill(p, 7, 1, 0, 7, 1, 15, PRISMARINE_BRICKS)
+    l.fill(p, 1, 1, 0, 7, 1, 0, PRISMARINE_BRICKS)
+    l.fill(p, 1, 1, 15, 6, 1, 15, PRISMARINE_BRICKS)
+    l.fill(p, 1, 1, 1, 1, 1, 2, PRISMARINE_BRICKS)
+    l.fill(p, 6, 1, 1, 6, 1, 2, PRISMARINE_BRICKS)
+    l.fill(p, 1, 3, 1, 1, 3, 2, PRISMARINE_BRICKS)
+    l.fill(p, 6, 3, 1, 6, 3, 2, PRISMARINE_BRICKS)
+    l.fill(p, 1, 1, 13, 1, 1, 14, PRISMARINE_BRICKS)
+    l.fill(p, 6, 1, 13, 6, 1, 14, PRISMARINE_BRICKS)
+    l.fill(p, 1, 3, 13, 1, 3, 14, PRISMARINE_BRICKS)
+    l.fill(p, 6, 3, 13, 6, 3, 14, PRISMARINE_BRICKS)
+    l.fill(p, 2, 1, 6, 2, 3, 6, PRISMARINE_BRICKS)
+    l.fill(p, 5, 1, 6, 5, 3, 6, PRISMARINE_BRICKS)
+    l.fill(p, 2, 1, 9, 2, 3, 9, PRISMARINE_BRICKS)
+    l.fill(p, 5, 1, 9, 5, 3, 9, PRISMARINE_BRICKS)
+    l.fill(p, 3, 2, 6, 4, 2, 6, PRISMARINE_BRICKS)
+    l.fill(p, 3, 2, 9, 4, 2, 9, PRISMARINE_BRICKS)
+    l.fill(p, 2, 2, 7, 2, 2, 8, PRISMARINE_BRICKS)
+    l.fill(p, 5, 2, 7, 5, 2, 8, PRISMARINE_BRICKS)
+    l.set_at(p, 2, 2, 5, SEA_LANTERN)
+    l.set_at(p, 5, 2, 5, SEA_LANTERN)
+    l.set_at(p, 2, 2, 10, SEA_LANTERN)
+    l.set_at(p, 5, 2, 10, SEA_LANTERN)
+    l.set_at(p, 2, 3, 5, PRISMARINE_BRICKS)
+    l.set_at(p, 5, 3, 5, PRISMARINE_BRICKS)
+    l.set_at(p, 2, 3, 10, PRISMARINE_BRICKS)
+    l.set_at(p, 5, 3, 10, PRISMARINE_BRICKS)
+    if g.opens(j, SEA_SOUTH) {
+        l.flood(p, 3, 1, 0, 4, 2, 0)
+    }
+    if g.opens(j, SEA_EAST) {
+        l.flood(p, 7, 1, 3, 7, 2, 4)
+    }
+    if g.opens(j, SEA_WEST) {
+        l.flood(p, 0, 1, 3, 0, 2, 4)
+    }
+    if g.opens(i, SEA_NORTH) {
+        l.flood(p, 3, 1, 15, 4, 2, 15)
+    }
+    if g.opens(i, SEA_WEST) {
+        l.flood(p, 0, 1, 11, 0, 2, 12)
+    }
+    if g.opens(i, SEA_EAST) {
+        l.flood(p, 7, 1, 11, 7, 2, 12)
+    }
+}
+
+/// One room, of one of three designs.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentSimpleRoom.postProcess
+priv fn Land.sea_single(mut l: Land, p: Piece, g: SeaGrid, here: i32, design: i32) {
+    if here / 25 > 0 {
+        l.sea_floor(p, 0, 0, g.opens(here, SEA_DOWN))
+    }
+    if g.next(here, SEA_UP) < 0 {
+        l.cover_water(p, 1, 4, 1, 6, 4, 6, PRISMARINE)
+    }
+    let i: bool = design != 0 && l.dice.flip() && !g.opens(here, SEA_DOWN) && !g.opens(here, SEA_UP) && g.openings(here) > 1
+    if design == 0 {
+        l.fill(p, 0, 1, 0, 2, 1, 2, PRISMARINE_BRICKS)
+        l.fill(p, 0, 3, 0, 2, 3, 2, PRISMARINE_BRICKS)
+        l.fill(p, 0, 2, 0, 0, 2, 2, PRISMARINE)
+        l.fill(p, 1, 2, 0, 2, 2, 0, PRISMARINE)
+        l.set_at(p, 1, 2, 1, SEA_LANTERN)
+        l.fill(p, 5, 1, 0, 7, 1, 2, PRISMARINE_BRICKS)
+        l.fill(p, 5, 3, 0, 7, 3, 2, PRISMARINE_BRICKS)
+        l.fill(p, 7, 2, 0, 7, 2, 2, PRISMARINE)
+        l.fill(p, 5, 2, 0, 6, 2, 0, PRISMARINE)
+        l.set_at(p, 6, 2, 1, SEA_LANTERN)
+        l.fill(p, 0, 1, 5, 2, 1, 7, PRISMARINE_BRICKS)
+        l.fill(p, 0, 3, 5, 2, 3, 7, PRISMARINE_BRICKS)
+        l.fill(p, 0, 2, 5, 0, 2, 7, PRISMARINE)
+        l.fill(p, 1, 2, 7, 2, 2, 7, PRISMARINE)
+        l.set_at(p, 1, 2, 6, SEA_LANTERN)
+        l.fill(p, 5, 1, 5, 7, 1, 7, PRISMARINE_BRICKS)
+        l.fill(p, 5, 3, 5, 7, 3, 7, PRISMARINE_BRICKS)
+        l.fill(p, 7, 2, 5, 7, 2, 7, PRISMARINE)
+        l.fill(p, 5, 2, 7, 6, 2, 7, PRISMARINE)
+        l.set_at(p, 6, 2, 6, SEA_LANTERN)
+        if g.opens(here, SEA_SOUTH) {
+            l.fill(p, 3, 3, 0, 4, 3, 0, PRISMARINE_BRICKS)
+        } else {
+            l.fill(p, 3, 3, 0, 4, 3, 1, PRISMARINE_BRICKS)
+            l.fill(p, 3, 2, 0, 4, 2, 0, PRISMARINE)
+            l.fill(p, 3, 1, 0, 4, 1, 1, PRISMARINE_BRICKS)
+        }
+        if g.opens(here, SEA_NORTH) {
+            l.fill(p, 3, 3, 7, 4, 3, 7, PRISMARINE_BRICKS)
+        } else {
+            l.fill(p, 3, 3, 6, 4, 3, 7, PRISMARINE_BRICKS)
+            l.fill(p, 3, 2, 7, 4, 2, 7, PRISMARINE)
+            l.fill(p, 3, 1, 6, 4, 1, 7, PRISMARINE_BRICKS)
+        }
+        if g.opens(here, SEA_WEST) {
+            l.fill(p, 0, 3, 3, 0, 3, 4, PRISMARINE_BRICKS)
+        } else {
+            l.fill(p, 0, 3, 3, 1, 3, 4, PRISMARINE_BRICKS)
+            l.fill(p, 0, 2, 3, 0, 2, 4, PRISMARINE)
+            l.fill(p, 0, 1, 3, 1, 1, 4, PRISMARINE_BRICKS)
+        }
+        if g.opens(here, SEA_EAST) {
+            l.fill(p, 7, 3, 3, 7, 3, 4, PRISMARINE_BRICKS)
+        } else {
+            l.fill(p, 6, 3, 3, 7, 3, 4, PRISMARINE_BRICKS)
+            l.fill(p, 7, 2, 3, 7, 2, 4, PRISMARINE)
+            l.fill(p, 6, 1, 3, 7, 1, 4, PRISMARINE_BRICKS)
+        }
+    } else if design == 1 {
+        l.fill(p, 2, 1, 2, 2, 3, 2, PRISMARINE_BRICKS)
+        l.fill(p, 2, 1, 5, 2, 3, 5, PRISMARINE_BRICKS)
+        l.fill(p, 5, 1, 5, 5, 3, 5, PRISMARINE_BRICKS)
+        l.fill(p, 5, 1, 2, 5, 3, 2, PRISMARINE_BRICKS)
+        l.set_at(p, 2, 2, 2, SEA_LANTERN)
+        l.set_at(p, 2, 2, 5, SEA_LANTERN)
+        l.set_at(p, 5, 2, 5, SEA_LANTERN)
+        l.set_at(p, 5, 2, 2, SEA_LANTERN)
+        l.fill(p, 0, 1, 0, 1, 3, 0, PRISMARINE_BRICKS)
+        l.fill(p, 0, 1, 1, 0, 3, 1, PRISMARINE_BRICKS)
+        l.fill(p, 0, 1, 7, 1, 3, 7, PRISMARINE_BRICKS)
+        l.fill(p, 0, 1, 6, 0, 3, 6, PRISMARINE_BRICKS)
+        l.fill(p, 6, 1, 7, 7, 3, 7, PRISMARINE_BRICKS)
+        l.fill(p, 7, 1, 6, 7, 3, 6, PRISMARINE_BRICKS)
+        l.fill(p, 6, 1, 0, 7, 3, 0, PRISMARINE_BRICKS)
+        l.fill(p, 7, 1, 1, 7, 3, 1, PRISMARINE_BRICKS)
+        l.set_at(p, 1, 2, 0, PRISMARINE)
+        l.set_at(p, 0, 2, 1, PRISMARINE)
+        l.set_at(p, 1, 2, 7, PRISMARINE)
+        l.set_at(p, 0, 2, 6, PRISMARINE)
+        l.set_at(p, 6, 2, 7, PRISMARINE)
+        l.set_at(p, 7, 2, 6, PRISMARINE)
+        l.set_at(p, 6, 2, 0, PRISMARINE)
+        l.set_at(p, 7, 2, 1, PRISMARINE)
+        if !g.opens(here, SEA_SOUTH) {
+            l.fill(p, 1, 3, 0, 6, 3, 0, PRISMARINE_BRICKS)
+            l.fill(p, 1, 2, 0, 6, 2, 0, PRISMARINE)
+            l.fill(p, 1, 1, 0, 6, 1, 0, PRISMARINE_BRICKS)
+        }
+        if !g.opens(here, SEA_NORTH) {
+            l.fill(p, 1, 3, 7, 6, 3, 7, PRISMARINE_BRICKS)
+            l.fill(p, 1, 2, 7, 6, 2, 7, PRISMARINE)
+            l.fill(p, 1, 1, 7, 6, 1, 7, PRISMARINE_BRICKS)
+        }
+        if !g.opens(here, SEA_WEST) {
+            l.fill(p, 0, 3, 1, 0, 3, 6, PRISMARINE_BRICKS)
+            l.fill(p, 0, 2, 1, 0, 2, 6, PRISMARINE)
+            l.fill(p, 0, 1, 1, 0, 1, 6, PRISMARINE_BRICKS)
+        }
+        if !g.opens(here, SEA_EAST) {
+            l.fill(p, 7, 3, 1, 7, 3, 6, PRISMARINE_BRICKS)
+            l.fill(p, 7, 2, 1, 7, 2, 6, PRISMARINE)
+            l.fill(p, 7, 1, 1, 7, 1, 6, PRISMARINE_BRICKS)
+        }
+    } else if design == 2 {
+        l.fill(p, 0, 1, 0, 0, 1, 7, PRISMARINE_BRICKS)
+        l.fill(p, 7, 1, 0, 7, 1, 7, PRISMARINE_BRICKS)
+        l.fill(p, 1, 1, 0, 6, 1, 0, PRISMARINE_BRICKS)
+        l.fill(p, 1, 1, 7, 6, 1, 7, PRISMARINE_BRICKS)
+        l.fill(p, 0, 2, 0, 0, 2, 7, DARK_PRISMARINE)
+        l.fill(p, 7, 2, 0, 7, 2, 7, DARK_PRISMARINE)
+        l.fill(p, 1, 2, 0, 6, 2, 0, DARK_PRISMARINE)
+        l.fill(p, 1, 2, 7, 6, 2, 7, DARK_PRISMARINE)
+        l.fill(p, 0, 3, 0, 0, 3, 7, PRISMARINE_BRICKS)
+        l.fill(p, 7, 3, 0, 7, 3, 7, PRISMARINE_BRICKS)
+        l.fill(p, 1, 3, 0, 6, 3, 0, PRISMARINE_BRICKS)
+        l.fill(p, 1, 3, 7, 6, 3, 7, PRISMARINE_BRICKS)
+        l.fill(p, 0, 1, 3, 0, 2, 4, DARK_PRISMARINE)
+        l.fill(p, 7, 1, 3, 7, 2, 4, DARK_PRISMARINE)
+        l.fill(p, 3, 1, 0, 4, 2, 0, DARK_PRISMARINE)
+        l.fill(p, 3, 1, 7, 4, 2, 7, DARK_PRISMARINE)
+        if g.opens(here, SEA_SOUTH) {
+            l.flood(p, 3, 1, 0, 4, 2, 0)
+        }
+        if g.opens(here, SEA_NORTH) {
+            l.flood(p, 3, 1, 7, 4, 2, 7)
+        }
+        if g.opens(here, SEA_WEST) {
+            l.flood(p, 0, 1, 3, 0, 2, 4)
+        }
+        if g.opens(here, SEA_EAST) {
+            l.flood(p, 7, 1, 3, 7, 2, 4)
+        }
+    }
+    if i {
+        l.fill(p, 3, 1, 3, 4, 1, 4, PRISMARINE_BRICKS)
+        l.fill(p, 3, 2, 3, 4, 2, 4, PRISMARINE)
+        l.fill(p, 3, 3, 3, 4, 3, 4, PRISMARINE_BRICKS)
+    }
+}
+
+/// A closed room, hung with sponges.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentSimpleTopRoom.postProcess
+priv fn Land.sea_sponges(mut l: Land, p: Piece, g: SeaGrid, here: i32) {
+    if here / 25 > 0 {
+        l.sea_floor(p, 0, 0, g.opens(here, SEA_DOWN))
+    }
+    if g.next(here, SEA_UP) < 0 {
+        l.cover_water(p, 1, 4, 1, 6, 4, 6, PRISMARINE)
+    }
+    for i in 1i32..7i32 {
+        for j in 1i32..7i32 {
+            if l.dice.under(3) != 0 {
+                let k: i32 = if l.dice.under(4) == 0 { 2 } else { 3 }
+                l.fill(p, i, k, j, i, 3, j, WET_SPONGE)
+            }
+        }
+    }
+    l.fill(p, 0, 1, 0, 0, 1, 7, PRISMARINE_BRICKS)
+    l.fill(p, 7, 1, 0, 7, 1, 7, PRISMARINE_BRICKS)
+    l.fill(p, 1, 1, 0, 6, 1, 0, PRISMARINE_BRICKS)
+    l.fill(p, 1, 1, 7, 6, 1, 7, PRISMARINE_BRICKS)
+    l.fill(p, 0, 2, 0, 0, 2, 7, DARK_PRISMARINE)
+    l.fill(p, 7, 2, 0, 7, 2, 7, DARK_PRISMARINE)
+    l.fill(p, 1, 2, 0, 6, 2, 0, DARK_PRISMARINE)
+    l.fill(p, 1, 2, 7, 6, 2, 7, DARK_PRISMARINE)
+    l.fill(p, 0, 3, 0, 0, 3, 7, PRISMARINE_BRICKS)
+    l.fill(p, 7, 3, 0, 7, 3, 7, PRISMARINE_BRICKS)
+    l.fill(p, 1, 3, 0, 6, 3, 0, PRISMARINE_BRICKS)
+    l.fill(p, 1, 3, 7, 6, 3, 7, PRISMARINE_BRICKS)
+    l.fill(p, 0, 1, 3, 0, 2, 4, DARK_PRISMARINE)
+    l.fill(p, 7, 1, 3, 7, 2, 4, DARK_PRISMARINE)
+    l.fill(p, 3, 1, 0, 4, 2, 0, DARK_PRISMARINE)
+    l.fill(p, 3, 1, 7, 4, 2, 7, DARK_PRISMARINE)
+    if g.opens(here, SEA_SOUTH) {
+        l.flood(p, 3, 1, 0, 4, 2, 0)
+    }
+}
+
+/// The room in a wing, with its guardian.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentWingRoom.postProcess
+priv fn Land.sea_wing_room(mut l: Land, p: Piece, design: i32) {
+    if design == 0 {
+        for i in 0i32..4i32 {
+            l.fill(p, 10 - i, 3 - i, 20 - i, 12 + i, 3 - i, 20, PRISMARINE_BRICKS)
+        }
+        l.fill(p, 7, 0, 6, 15, 0, 16, PRISMARINE_BRICKS)
+        l.fill(p, 6, 0, 6, 6, 3, 20, PRISMARINE_BRICKS)
+        l.fill(p, 16, 0, 6, 16, 3, 20, PRISMARINE_BRICKS)
+        l.fill(p, 7, 1, 7, 7, 1, 20, PRISMARINE_BRICKS)
+        l.fill(p, 15, 1, 7, 15, 1, 20, PRISMARINE_BRICKS)
+        l.fill(p, 7, 1, 6, 9, 3, 6, PRISMARINE_BRICKS)
+        l.fill(p, 13, 1, 6, 15, 3, 6, PRISMARINE_BRICKS)
+        l.fill(p, 8, 1, 7, 9, 1, 7, PRISMARINE_BRICKS)
+        l.fill(p, 13, 1, 7, 14, 1, 7, PRISMARINE_BRICKS)
+        l.fill(p, 9, 0, 5, 13, 0, 5, PRISMARINE_BRICKS)
+        l.fill(p, 10, 0, 7, 12, 0, 7, DARK_PRISMARINE)
+        l.fill(p, 8, 0, 10, 8, 0, 12, DARK_PRISMARINE)
+        l.fill(p, 14, 0, 10, 14, 0, 12, DARK_PRISMARINE)
+        let j: i32 = 18
+        while j >= 7 {
+            l.set_at(p, 6, 3, j, SEA_LANTERN)
+            l.set_at(p, 16, 3, j, SEA_LANTERN)
+            j -= 3
+        }
+        l.set_at(p, 10, 0, 10, SEA_LANTERN)
+        l.set_at(p, 12, 0, 10, SEA_LANTERN)
+        l.set_at(p, 10, 0, 12, SEA_LANTERN)
+        l.set_at(p, 12, 0, 12, SEA_LANTERN)
+        l.set_at(p, 8, 3, 6, SEA_LANTERN)
+        l.set_at(p, 14, 3, 6, SEA_LANTERN)
+        l.set_at(p, 4, 2, 4, PRISMARINE_BRICKS)
+        l.set_at(p, 4, 1, 4, SEA_LANTERN)
+        l.set_at(p, 4, 0, 4, PRISMARINE_BRICKS)
+        l.set_at(p, 18, 2, 4, PRISMARINE_BRICKS)
+        l.set_at(p, 18, 1, 4, SEA_LANTERN)
+        l.set_at(p, 18, 0, 4, PRISMARINE_BRICKS)
+        l.set_at(p, 4, 2, 18, PRISMARINE_BRICKS)
+        l.set_at(p, 4, 1, 18, SEA_LANTERN)
+        l.set_at(p, 4, 0, 18, PRISMARINE_BRICKS)
+        l.set_at(p, 18, 2, 18, PRISMARINE_BRICKS)
+        l.set_at(p, 18, 1, 18, SEA_LANTERN)
+        l.set_at(p, 18, 0, 18, PRISMARINE_BRICKS)
+        l.set_at(p, 9, 7, 20, PRISMARINE_BRICKS)
+        l.set_at(p, 13, 7, 20, PRISMARINE_BRICKS)
+        l.fill(p, 6, 0, 21, 7, 4, 21, PRISMARINE_BRICKS)
+        l.fill(p, 15, 0, 21, 16, 4, 21, PRISMARINE_BRICKS)
+        l.house(p.at(11, 2, 16), "minecraft:elder_guardian")
+    } else if design == 1 {
+        l.fill(p, 9, 3, 18, 13, 3, 20, PRISMARINE_BRICKS)
+        l.fill(p, 9, 0, 18, 9, 2, 18, PRISMARINE_BRICKS)
+        l.fill(p, 13, 0, 18, 13, 2, 18, PRISMARINE_BRICKS)
+        let k: i32 = 9
+        for _ in 0i32..2i32 {
+            l.set_at(p, k, 6, 20, PRISMARINE_BRICKS)
+            l.set_at(p, k, 5, 20, SEA_LANTERN)
+            l.set_at(p, k, 4, 20, PRISMARINE_BRICKS)
+            k = 13
+        }
+        l.fill(p, 7, 3, 7, 15, 3, 14, PRISMARINE_BRICKS)
+        let m: i32 = 10
+        for _ in 0i32..2i32 {
+            l.fill(p, m, 0, 10, m, 6, 10, PRISMARINE_BRICKS)
+            l.fill(p, m, 0, 12, m, 6, 12, PRISMARINE_BRICKS)
+            l.set_at(p, m, 0, 10, SEA_LANTERN)
+            l.set_at(p, m, 0, 12, SEA_LANTERN)
+            l.set_at(p, m, 4, 10, SEA_LANTERN)
+            l.set_at(p, m, 4, 12, SEA_LANTERN)
+            m = 12
+        }
+        m = 8
+        for _ in 0i32..2i32 {
+            l.fill(p, m, 0, 7, m, 2, 7, PRISMARINE_BRICKS)
+            l.fill(p, m, 0, 14, m, 2, 14, PRISMARINE_BRICKS)
+            m = 14
+        }
+        l.fill(p, 8, 3, 8, 8, 3, 13, DARK_PRISMARINE)
+        l.fill(p, 14, 3, 8, 14, 3, 13, DARK_PRISMARINE)
+        l.house(p.at(11, 5, 13), "minecraft:elder_guardian")
+    }
+}
+
+/// The room under the roof, with its guardian.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanMonumentPieces$OceanMonumentPenthouse.postProcess
+priv fn Land.sea_penthouse(mut l: Land, p: Piece) {
+    l.fill(p, 2, -1, 2, 11, -1, 11, PRISMARINE_BRICKS)
+    l.fill(p, 0, -1, 0, 1, -1, 11, PRISMARINE)
+    l.fill(p, 12, -1, 0, 13, -1, 11, PRISMARINE)
+    l.fill(p, 2, -1, 0, 11, -1, 1, PRISMARINE)
+    l.fill(p, 2, -1, 12, 11, -1, 13, PRISMARINE)
+    l.fill(p, 0, 0, 0, 0, 0, 13, PRISMARINE_BRICKS)
+    l.fill(p, 13, 0, 0, 13, 0, 13, PRISMARINE_BRICKS)
+    l.fill(p, 1, 0, 0, 12, 0, 0, PRISMARINE_BRICKS)
+    l.fill(p, 1, 0, 13, 12, 0, 13, PRISMARINE_BRICKS)
+    let i: i32 = 2
+    while i <= 11 {
+        l.set_at(p, 0, 0, i, SEA_LANTERN)
+        l.set_at(p, 13, 0, i, SEA_LANTERN)
+        l.set_at(p, i, 0, 0, SEA_LANTERN)
+        i += 3
+    }
+    l.fill(p, 2, 0, 3, 4, 0, 9, PRISMARINE_BRICKS)
+    l.fill(p, 9, 0, 3, 11, 0, 9, PRISMARINE_BRICKS)
+    l.fill(p, 4, 0, 9, 9, 0, 11, PRISMARINE_BRICKS)
+    l.set_at(p, 5, 0, 8, PRISMARINE_BRICKS)
+    l.set_at(p, 8, 0, 8, PRISMARINE_BRICKS)
+    l.set_at(p, 10, 0, 10, PRISMARINE_BRICKS)
+    l.set_at(p, 3, 0, 10, PRISMARINE_BRICKS)
+    l.fill(p, 3, 0, 3, 3, 0, 7, DARK_PRISMARINE)
+    l.fill(p, 10, 0, 3, 10, 0, 7, DARK_PRISMARINE)
+    l.fill(p, 6, 0, 10, 7, 0, 10, DARK_PRISMARINE)
+    let j: i32 = 3
+    for _ in 0i32..2i32 {
+        let k: i32 = 2
+        while k <= 8 {
+            l.fill(p, j, 0, k, j, 2, k, PRISMARINE_BRICKS)
+            k += 3
+        }
+        j = 10
+    }
+    l.fill(p, 5, 0, 10, 5, 2, 10, PRISMARINE_BRICKS)
+    l.fill(p, 8, 0, 10, 8, 2, 10, PRISMARINE_BRICKS)
+    l.fill(p, 6, -1, 7, 7, -1, 8, DARK_PRISMARINE)
+    l.flood(p, 6, -1, 3, 7, -1, 4)
+    l.house(p.at(6, 1, 6), "minecraft:elder_guardian")
+}

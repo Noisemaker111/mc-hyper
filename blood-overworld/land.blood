@@ -118,6 +118,8 @@ pub struct Land {
     pub world: u64
     low: i32
     high: i32
+    /// The lowest block a structure may put down: not the world's own lowest, but for one put there by hand.
+    least: i32
     pub climate: Climate
     pub ground: Ground
     /// The ground of the Nether or of the End, when it is one of those.
@@ -129,6 +131,8 @@ pub struct Land {
     /// The structures found so far, and which chunks were looked at for them.
     pub starts: Vec<Start>
     searched: Vec<i64>
+    /// The places strongholds have on their rings, empty until asked for.
+    rings: Vec<RingPlace>
     /// The bare heights of chunks structures asked about, a window of 32 x 32.
     height_keys: Vec<i64>
     /// The chunk of the Nether or the End whose bare ground is at hand.
@@ -162,6 +166,9 @@ pub struct Land {
     /// While set, structures are welcome in any biome of their world.
     anywhere: bool
     noted: Vec<(i32, i32, i32)>
+    /// While set, every block put down that was another before is written down, in the order of it.
+    telling: bool
+    told: Vec<Change>
     /// Whether what was built last was a tree, whose blocks are put down without a word to those beside them.
     pub grew_tree: bool
     /// How high the ground of this world is made.
@@ -208,6 +215,7 @@ pub fn Land.of_kind(seed: i64, world: u64, kind: LandKind) -> Land {
         world,
         low: if world == OVERWORLD { -64 } else { 0 },
         high: if world == OVERWORLD { 319 } else { 255 },
+        least: if world == OVERWORLD { -63 } else { 1 },
         nether: move nether,
         end: move end,
         climate: Climate.of_kind(seed, kind),
@@ -216,6 +224,7 @@ pub fn Land.of_kind(seed: i64, world: u64, kind: LandKind) -> Land {
         gone: [],
         starts: [],
         searched: Vec.filled<i64>(4096u64, 9223372036854775807i64),
+        rings: [],
         bare_of: 9223372036854775807i64,
         height_keys: Vec.filled<i64>(1024u64, 9223372036854775807i64),
         known_heights: Vec.filled<i32>(262144u64, 0),
@@ -237,6 +246,8 @@ pub fn Land.of_kind(seed: i64, world: u64, kind: LandKind) -> Land {
         noting: false,
         anywhere: false,
         noted: [],
+        telling: false,
+        told: [],
         grew_tree: false,
         deep: if world == OVERWORLD { 384 } else { 128 },
     }
@@ -510,6 +521,7 @@ pub fn Land.put(mut l: Land, x: i32, y: i32, z: i32, state: u16) {
     let place = block_place(column, y)
     let old: u16 = l.protos[s].blocks[place]
     l.protos[s].blocks[place] = state
+    if l.telling && old != state { l.told.push(Change { x, y, z, state }) }
     let kinds: u64 = l.kinds[state.to_u64() * 3u64]
     for map in 0u64..4u64 {
         let top: i32 = l.protos[s].maps[map * 256u64 + column]

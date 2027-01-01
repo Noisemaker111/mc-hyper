@@ -1,0 +1,652 @@
+/// Woodland mansions: how their corridors and rooms are drawn on a grid, and which of the game's templates go where.
+namespace overworld
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const MANSION: u64 = 16
+
+/// What is at a place of the plan: nothing yet, a corridor, a room, the room one comes in by, or something out of bounds.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+const PLAN_CLEAR: i32 = 0
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+const PLAN_CORRIDOR: i32 = 1
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+const PLAN_ROOM: i32 = 2
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+const PLAN_START: i32 = 3
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+const PLAN_BARRED: i32 = 5
+
+/// What is said of a room on a floor, over its number: how large it is, whether it is told from this place, its door, its stairs, and
+/// that it is a corridor instead.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+const ROOM_SINGLE: i32 = 65536
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+const ROOM_DOUBLE: i32 = 131072
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+const ROOM_SQUARE: i32 = 262144
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+const ROOM_ORIGIN: i32 = 1048576
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+const ROOM_DOOR: i32 = 2097152
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+const ROOM_STAIRS: i32 = 4194304
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+const ROOM_CORRIDOR: i32 = 8388608
+
+/// The ways round a place, clockwise from the north, as in `ROUND`.
+///
+/// @derived net/minecraft/core/Direction$Plane.HORIZONTAL
+const TO_NORTH: u64 = 0
+
+/// @derived net/minecraft/core/Direction$Plane.HORIZONTAL
+const TO_EAST: u64 = 1
+
+/// @derived net/minecraft/core/Direction$Plane.HORIZONTAL
+const TO_SOUTH: u64 = 2
+
+/// @derived net/minecraft/core/Direction$Plane.HORIZONTAL
+const TO_WEST: u64 = 3
+
+/// The way of a room that has no door.
+///
+/// @derived net/minecraft/core/Direction.UP
+const TO_NOWHERE: u64 = 4
+
+/// A plan of 11 by 11 places, `x` and `z` along the mansion's own east and south.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$SimpleGrid
+struct Plan { at: Vec<i32> }
+
+/// How wide and deep a plan is.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+const PLAN: i32 = 11
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$SimpleGrid.<init>
+priv fn Plan.new() -> Plan { Plan { at: Vec.filled<i32>(121u64, 0) } }
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$SimpleGrid.get
+priv fn Plan.get(g: Plan, x: i32, z: i32) -> i32 { if x < 0 || x >= PLAN || z < 0 || z >= PLAN { PLAN_BARRED } else { g.at[(z * PLAN + x).to_i64().to_u64()] } }
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$SimpleGrid.set
+priv fn Plan.set(mut g: Plan, x: i32, z: i32, v: i32) { if x >= 0 && x < PLAN && z >= 0 && z < PLAN { g.at[(z * PLAN + x).to_i64().to_u64()] = v } }
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$SimpleGrid.set
+priv fn Plan.set_all(mut g: Plan, x0: i32, z0: i32, x1: i32, z1: i32, v: i32) { for z in z0..z1 + 1 { for x in x0..x1 + 1 { g.set(x, z, v) } } }
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$SimpleGrid.setif
+priv fn Plan.claim(mut g: Plan, x: i32, z: i32, v: i32) { if g.get(x, z) == PLAN_CLEAR { g.set(x, z, v) } }
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$SimpleGrid.edgesTo
+priv fn Plan.edges(g: Plan, x: i32, z: i32) -> bool {
+    for way in 0u64..4u64 { if g.get(x + ROUND[way].0, z + ROUND[way].1) == PLAN_CORRIDOR { return true } }
+    false
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid.isHouse
+priv fn Plan.house(g: Plan, x: i32, z: i32) -> bool {
+    let v = g.get(x, z)
+    v >= PLAN_CORRIDOR && v < PLAN_BARRED
+}
+
+/// The plans of a mansion: its two lower floors, its upper one, and the rooms of all three.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid
+struct MansionPlan {
+    base: Plan
+    upper: Plan
+    rooms: Vec<Plan>
+}
+
+/// @derived net/minecraft/util/RandomSource.nextBoolean
+@inline(always)
+priv fn coin(mut r: worldgen.LegacyRandomSource) -> bool { r.next_bits(1u32) != 0u32 }
+
+/// Draws a corridor, which winds on `left` times, with rooms along it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid.recursiveCorridor
+priv fn Plan.wind(mut g: Plan, mut r: worldgen.LegacyRandomSource, x: i32, z: i32, way: u64, left: i32) {
+    if left <= 0 { return }
+    let (dx, dz) = ROUND[way]
+    g.set(x, z, PLAN_CORRIDOR)
+    g.claim(x + dx, z + dz, PLAN_CORRIDOR)
+    for _ in 0..8 {
+        // Drawn from the south on, clockwise.
+        let to: u64 = (r.next_int_bound(4u32).to_u64() + 2u64) & 3u64
+        if to == (way ^ 2u64) || to == TO_EAST && coin(mut r) { continue }
+        let (ex, ez) = ROUND[to]
+        if g.get(x + dx + ex, z + dz + ez) == PLAN_CLEAR && g.get(x + dx + ex * 2, z + dz + ez * 2) == PLAN_CLEAR {
+            g.wind(mut r, x + dx + ex, z + dz + ez, to, left - 1)
+            break
+        }
+    }
+    let (ax, az) = ROUND[(way + 1u64) & 3u64]
+    g.claim(x + ax, z + az, PLAN_ROOM)
+    g.claim(x - ax, z - az, PLAN_ROOM)
+    g.claim(x + dx + ax, z + dz + az, PLAN_ROOM)
+    g.claim(x + dx - ax, z + dz - az, PLAN_ROOM)
+    g.claim(x + dx * 2, z + dz * 2, PLAN_ROOM)
+    g.claim(x + ax * 2, z + az * 2, PLAN_ROOM)
+    g.claim(x - ax * 2, z - az * 2, PLAN_ROOM)
+}
+
+/// Fills the nooks of a plan with rooms until none is left.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid.cleanEdges
+priv fn Plan.fill_nooks(mut g: Plan) {
+    let more = true
+    while more {
+        more = false
+        for z in 0..PLAN {
+            for x in 0..PLAN {
+                if g.get(x, z) != PLAN_CLEAR { continue }
+                let beside: i32 = 0
+                for way in 0u64..4u64 { if g.house(x + ROUND[way].0, z + ROUND[way].1) { beside += 1 } }
+                if beside < 2 { continue }
+                let across: i32 = 0
+                for (dx, dz) in [(1i32, 1i32), (-1, 1), (1, -1), (-1, -1)] { if g.house(x + dx, z + dz) { across += 1 } }
+                if beside == 2 && across > 1 { continue }
+                g.set(x, z, PLAN_ROOM)
+                more = true
+            }
+        }
+    }
+}
+
+/// Shares the rooms of a plan out: four together where there is room, else two, else one, each with its number and its door.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid.identifyRooms
+/// @derived net/minecraft/Util.shuffle
+priv fn Plan.number_rooms(g: Plan, mut out: Plan, mut r: worldgen.LegacyRandomSource) {
+    let order: Vec<(i32, i32)> = []
+    for z in 0..PLAN { for x in 0..PLAN { if g.get(x, z) == PLAN_ROOM { order.push((x, z)) } } }
+    let left: u64 = order.len()
+    while left > 1u64 {
+        let other: u64 = r.next_int_bound(left.to_u32()).to_u64()
+        let kept = order[left - 1u64]
+        order[left - 1u64] = order[other]
+        order[other] = kept
+        left -= 1u64
+    }
+    let number: i32 = 10
+    for i in 0u64..order.len() {
+        let (x, z) = order[i]
+        if out.get(x, z) != PLAN_CLEAR { continue }
+        let (x0, x1): (i32, i32) = (x, x)
+        let (z0, z1): (i32, i32) = (z, z)
+        let size: i32 = ROOM_SINGLE
+        // Where to grow to: both ways at once, then one.
+        for (dx, dz) in [(1i32, 1i32), (-1, 1), (-1, -1), (1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let fits = true
+            for (ex, ez) in [(dx, 0i32), (0i32, dz), (dx, dz)] { if (ex != 0 || ez != 0) && (out.get(x + ex, z + ez) != PLAN_CLEAR || g.get(x + ex, z + ez) != PLAN_ROOM) { fits = false } }
+            if !fits { continue }
+            x0 = std.num.min(x, x + dx)
+            x1 = std.num.max(x, x + dx)
+            z0 = std.num.min(z, z + dz)
+            z1 = std.num.max(z, z + dz)
+            size = if dx != 0 && dz != 0 { ROOM_SQUARE } else { ROOM_DOUBLE }
+            break
+        }
+        let fx: i32 = if coin(mut r) { x0 } else { x1 }
+        let fz: i32 = if coin(mut r) { z0 } else { z1 }
+        let door: i32 = ROOM_DOOR
+        // The corner it is told from is one by a corridor: that drawn, the one across from it, and those beside them.
+        if !g.edges(fx, fz) {
+            fx = x0 + x1 - fx
+            fz = z0 + z1 - fz
+            if !g.edges(fx, fz) {
+                fz = z0 + z1 - fz
+                if !g.edges(fx, fz) {
+                    fx = x0 + x1 - fx
+                    fz = z0 + z1 - fz
+                    if !g.edges(fx, fz) {
+                        door = 0
+                        fx = x0
+                        fz = z0
+                    }
+                }
+            }
+        }
+        for pz in z0..z1 + 1 { for px in x0..x1 + 1 { out.set(px, pz, size | number | (if px == fx && pz == fz { ROOM_ORIGIN | door } else { 0 })) } }
+        number += 1
+    }
+}
+
+/// Whether a place of a floor is of the room of a number.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid.isRoomId
+priv fn Plan.is_of(rooms: Plan, x: i32, z: i32, number: i32) -> bool { (rooms.get(x, z) & 65535) == number }
+
+/// Where the other half of a double room is.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid.get1x2RoomDirection
+priv fn Plan.other_half(rooms: Plan, x: i32, z: i32, number: i32) -> Option<u64> {
+    for way in 0u64..4u64 { if rooms.is_of(x + ROUND[way].0, z + ROUND[way].1, number) { return .Some(way) } }
+    .None
+}
+
+/// Draws the plans of a mansion.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid.<init>
+priv fn mansion_plan(mut r: worldgen.LegacyRandomSource) -> MansionPlan {
+    let base = Plan.new()
+    base.set_all(7, 4, 8, 5, PLAN_START)
+    base.set_all(6, 4, 6, 5, PLAN_ROOM)
+    base.set_all(9, 2, 10, 7, PLAN_BARRED)
+    base.set_all(8, 2, 8, 3, PLAN_CORRIDOR)
+    base.set_all(8, 6, 8, 7, PLAN_CORRIDOR)
+    base.set(6, 3, PLAN_CORRIDOR)
+    base.set(6, 6, PLAN_CORRIDOR)
+    base.set_all(0, 0, 11, 1, PLAN_BARRED)
+    base.set_all(0, 9, 11, 11, PLAN_BARRED)
+    base.wind(mut r, 7, 2, TO_WEST, 6)
+    base.wind(mut r, 7, 7, TO_WEST, 6)
+    base.wind(mut r, 5, 3, TO_WEST, 3)
+    base.wind(mut r, 5, 6, TO_WEST, 3)
+    base.fill_nooks()
+    let first = Plan.new()
+    let second = Plan.new()
+    let third = Plan.new()
+    base.number_rooms(mut first, mut r)
+    base.number_rooms(mut second, mut r)
+    first.set_all(8, 4, 8, 5, ROOM_CORRIDOR)
+    second.set_all(8, 4, 8, 5, ROOM_CORRIDOR)
+    let upper = upper_plan(base, mut second, mut third, mut r)
+    upper.number_rooms(mut third, mut r)
+    MansionPlan { base: move base, upper: move upper, rooms: [move first, move second, move third] }
+}
+
+/// Draws the upper floor, round the stairs of a double room under it; all of it is barred where there is no such room or no way on from it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionGrid.setupThirdFloor
+priv fn upper_plan(base: Plan, mut second: Plan, mut third: Plan, mut r: worldgen.LegacyRandomSource) -> Plan {
+    let out = Plan.new()
+    let doubles: Vec<(i32, i32)> = []
+    for z in 0..PLAN { for x in 0..PLAN { if (second.get(x, z) & (983040 | ROOM_DOOR)) == (ROOM_DOUBLE | ROOM_DOOR) { doubles.push((x, z)) } } }
+    if doubles.len() > 0u64 {
+        let (x, z) = doubles[r.next_int_bound(doubles.len().to_u32()).to_u64()]
+        let room = second.get(x, z)
+        second.set(x, z, room | ROOM_STAIRS)
+        let way: u64 = second.other_half(x, z, room & 65535) ?? TO_NORTH
+        let (hx, hz): (i32, i32) = (x + ROUND[way].0, z + ROUND[way].1)
+        for pz in 0..PLAN { for px in 0..PLAN { if !base.house(px, pz) { out.set(px, pz, PLAN_BARRED) } } }
+        out.set(x, z, PLAN_START)
+        out.set(hx, hz, PLAN_START)
+        third.set(hx, hz, ROOM_CORRIDOR)
+        let ways: Vec<u64> = []
+        for to in 0u64..4u64 { if out.get(hx + ROUND[to].0, hz + ROUND[to].1) == PLAN_CLEAR { ways.push(to) } }
+        if ways.len() > 0u64 {
+            let to = ways[r.next_int_bound(ways.len().to_u32()).to_u64()]
+            out.wind(mut r, hx + ROUND[to].0, hz + ROUND[to].1, to, 4)
+            out.fill_nooks()
+            return move out
+        }
+        second.set(x, z, room)
+    }
+    out.set_all(0, 0, PLAN, PLAN, PLAN_BARRED)
+    move out
+}
+
+/// A place so far along a mansion's own east and south.
+///
+/// @derived net/minecraft/core/BlockPos.relative
+/// @derived net/minecraft/world/level/block/Rotation.rotate
+priv fn along(at: (i32, i32, i32), turn: u64, east: i32, south: i32) -> (i32, i32, i32) {
+    let (ex, ez) = ROUND[(turn + TO_EAST) & 3u64]
+    let (sx, sz) = ROUND[(turn + TO_SOUTH) & 3u64]
+    (at.0 + ex * east + sx * south, at.1, at.2 + ez * east + sz * south)
+}
+
+/// @derived net/minecraft/core/BlockPos.above
+priv fn higher(at: (i32, i32, i32), by: i32) -> (i32, i32, i32) { (at.0, at.1 + by, at.2) }
+
+/// A mansion being put together: the templates so far with where each is put, its turn and how it is flipped.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer
+struct MansionBuilder {
+    parts: Vec<(str, (i32, i32, i32), u64, worldgen.StructureMirror)>
+    turn: u64
+    r: worldgen.LegacyRandomSource
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$WoodlandMansionPiece.<init>
+priv fn MansionBuilder.add(mut m: MansionBuilder, name: str, at: (i32, i32, i32), turn: u64) { m.parts.push((name.clone(), at, turn & 3u64, worldgen.StructureMirror.None)) }
+
+/// The corner of a place of the plan, counted from the way in.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.createMansion
+priv fn MansionBuilder.corner(m: MansionBuilder, at: (i32, i32, i32), x: i32, z: i32) -> (i32, i32, i32) { along(at, m.turn, (x - 8) * 8, 8 + (z - 5) * 8) }
+
+/// Goes round the outside of a floor and puts its walls up, from a place and a way till it is there again. Says where that leaves off.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.traverseOuterWalls
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.traverseWallPiece
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.traverseTurn
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.traverseInnerTurn
+priv fn MansionBuilder.walls(mut m: MansionBuilder, wall: str, from: (i32, i32, i32), g: Plan, x0: i32, z0: i32, x1: i32, z1: i32) -> (i32, i32, i32) {
+    let at = from
+    let turn: u64 = m.turn
+    let (x, z): (i32, i32) = (x0, z0)
+    let way: u64 = TO_SOUTH
+    loop {
+        let (dx, dz) = ROUND[way]
+        let (lx, lz) = ROUND[(way + 3u64) & 3u64]
+        let straight = true
+        if !g.house(x + dx, z + dz) {
+            at = along(at, turn, 0, -1)
+            m.add("wall_corner", at, turn)
+            at = along(at, turn, 6, -7)
+            turn = (turn + 1u64) & 3u64
+            way = (way + 1u64) & 3u64
+        } else {
+            x += dx
+            z += dz
+            if g.house(x + lx, z + lz) {
+                at = along(at, turn, 8, 6)
+                turn = (turn + 3u64) & 3u64
+                way = (way + 3u64) & 3u64
+                straight = false
+            }
+        }
+        let round: bool = x == x1 && z == z1 && way == TO_SOUTH
+        if straight && !round {
+            m.add(wall, along(at, turn, 7, 0), turn)
+            at = along(at, turn, 0, 8)
+        }
+        if round { return at }
+    }
+}
+
+/// Puts a roof over the places of a floor that have none over them, and low walls where the floor over it ends with it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.createRoof
+priv fn MansionBuilder.roof(mut m: MansionBuilder, at: (i32, i32, i32), g: Plan, over: Option<Plan>) {
+    let t: u64 = m.turn
+    for part in 0..3 {
+        for z in 0..PLAN {
+            for x in 0..PLAN {
+                let covered: bool = if over is .Some(o) { o.house(x, z) } else { false }
+                if !g.house(x, z) || covered != (part == 1) { continue }
+                let p = m.corner(at, x, z)
+                let east: bool = !g.house(x + 1, z)
+                let west: bool = !g.house(x - 1, z)
+                let north: bool = !g.house(x, z - 1)
+                let south: bool = !g.house(x, z + 1)
+                if part == 0 {
+                    m.add("roof", higher(p, 3), t)
+                    if east { m.add("roof_front", along(p, t, 6, 0), t) }
+                    if west { m.add("roof_front", along(p, t, 0, 7), t + 2u64) }
+                    if north { m.add("roof_front", along(p, t, -1, 0), t + 3u64) }
+                    if south { m.add("roof_front", along(p, t, 6, 6), t + 1u64) }
+                } else if part == 1 {
+                    if east { m.add("small_wall", along(p, t, 7, 0), t) }
+                    if west { m.add("small_wall", along(p, t, -1, 6), t + 2u64) }
+                    if north { m.add("small_wall", along(p, t, 0, -1), t + 3u64) }
+                    if south { m.add("small_wall", along(p, t, 6, 7), t + 1u64) }
+                    if east && north { m.add("small_wall_corner", along(p, t, 7, -2), t) }
+                    if east && south { m.add("small_wall_corner", along(p, t, 8, 7), t + 1u64) }
+                    if west && north { m.add("small_wall_corner", along(p, t, -2, -1), t + 3u64) }
+                    if west && south { m.add("small_wall_corner", along(p, t, -1, 8), t + 2u64) }
+                } else {
+                    if east {
+                        if south { m.add("roof_corner", along(p, t, 6, 6), t) } else if g.house(x + 1, z + 1) { m.add("roof_inner_corner", along(p, t, 6, 5), t) }
+                        if north { m.add("roof_corner", along(p, t, 6, 0), t + 3u64) } else if g.house(x + 1, z - 1) { m.add("roof_inner_corner", along(p, t, 9, -2), t + 1u64) }
+                    }
+                    if west {
+                        if south { m.add("roof_corner", along(p, t, 0, 6), t + 1u64) } else if g.house(x - 1, z + 1) { m.add("roof_inner_corner", along(p, t, -3, 8), t + 3u64) }
+                        if north { m.add("roof_corner", p, t + 2u64) } else if g.house(x - 1, z - 1) { m.add("roof_inner_corner", along(p, t, 0, 1), t + 2u64) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws a room's template: so many of a name.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$FirstFloorRoomCollection
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$SecondFloorRoomCollection
+priv fn MansionBuilder.one_of(mut m: MansionBuilder, name: str, count: u32) -> str { "$name${m.r.next_int_bound(count) + 1u32}" }
+
+/// Puts a room of one place in, turned to its door; one without is a secret.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.addRoom1x1
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.getZeroPositionWithTransform
+priv fn MansionBuilder.single_room(mut m: MansionBuilder, at: (i32, i32, i32), door: Option<u64>, lowest: bool) {
+    let name = if lowest { m.one_of("1x1_a", 5u32) } else { m.one_of("1x1_b", 4u32) }
+    let (turn, east, south): (u64, i32, i32) = match door ?? TO_NOWHERE {
+        TO_EAST => (0u64, 1, 0),
+        TO_NORTH => (3u64, 1, 6),
+        TO_WEST => (2u64, 7, 6),
+        TO_SOUTH => (1u64, 7, 0),
+        _ => {
+            name = m.one_of("1x1_as", 4u32)
+            (0u64, 1, 0)
+        },
+    }
+    m.add(name, along(at, m.turn, east, south), m.turn + turn)
+}
+
+/// Puts a room of two places in: with its door on a long side, on a short one, or without.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.addRoom1x2
+priv fn MansionBuilder.double_room(mut m: MansionBuilder, at: (i32, i32, i32), other: u64, door: u64, lowest: bool, stairs: bool) {
+    let none = worldgen.StructureMirror.None
+    // The door and the other half: where it goes, its turn and its flip.
+    let side: Option<(i32, i32, u64, worldgen.StructureMirror)> = match door * 4u64 + other {
+        6u64 => .Some((1, 0, 0u64, none)),
+        4u64 => .Some((1, 6, 0u64, worldgen.StructureMirror.LeftRight)),
+        12u64 => .Some((7, 6, 2u64, none)),
+        14u64 => .Some((7, 0, 0u64, worldgen.StructureMirror.FrontBack)),
+        9u64 => .Some((1, 0, 1u64, worldgen.StructureMirror.LeftRight)),
+        11u64 => .Some((7, 0, 1u64, none)),
+        3u64 => .Some((7, 6, 1u64, worldgen.StructureMirror.FrontBack)),
+        1u64 => .Some((1, 6, 3u64, none)),
+        _ => .None,
+    }
+    if side is .Some((east, south, turn, flip)) {
+        let name = if lowest { m.one_of("1x2_a", 9u32) } else if stairs { "1x2_c_stairs" } else { m.one_of("1x2_c", 4u32) }
+        m.parts.push((name, along(at, m.turn, east, south), (m.turn + turn) & 3u64, flip))
+        return
+    }
+    let front: Option<(i32, i32, u64)> = match door * 4u64 + other {
+        8u64 => .Some((1, -8, 0u64)),
+        2u64 => .Some((7, 14, 2u64)),
+        13u64 => .Some((15, 0, 1u64)),
+        7u64 => .Some((-7, 6, 3u64)),
+        _ => .None,
+    }
+    if front is .Some((east, south, turn)) {
+        let name = if lowest { m.one_of("1x2_b", 5u32) } else if stairs { "1x2_d_stairs" } else { m.one_of("1x2_d", 5u32) }
+        return m.add(name, along(at, m.turn, east, south), m.turn + turn)
+    }
+    if door != TO_NOWHERE || other != TO_EAST && other != TO_SOUTH { return }
+    let name = if lowest { m.one_of("1x2_s", 2u32) } else { m.one_of("1x2_se", 1u32) }
+    if other == TO_EAST { m.add(name, along(at, m.turn, 15, 0), m.turn + 1u64) } else { m.add(name, along(at, m.turn, 1, 0), m.turn) }
+}
+
+/// Puts a room of four places in.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.addRoom2x2
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.addRoom2x2Secret
+priv fn MansionBuilder.square_room(mut m: MansionBuilder, at: (i32, i32, i32), other: u64, door: u64, lowest: bool) {
+    let none = worldgen.StructureMirror.None
+    if door == TO_NOWHERE { return m.add("2x2_s1", along(at, m.turn, 1, 0), m.turn) }
+    let (east, south, turn, flip): (i32, i32, u64, worldgen.StructureMirror) = match door * 4u64 + other {
+        6u64 => (-7, 0, 0u64, none),
+        4u64 => (-7, 6, 0u64, worldgen.StructureMirror.LeftRight),
+        1u64 => (1, 14, 3u64, none),
+        3u64 => (7, 14, 3u64, worldgen.StructureMirror.LeftRight),
+        11u64 => (7, -8, 1u64, none),
+        9u64 => (1, -8, 1u64, worldgen.StructureMirror.LeftRight),
+        12u64 => (15, 6, 2u64, none),
+        14u64 => (15, 0, 0u64, worldgen.StructureMirror.FrontBack),
+        _ => (0, 0, 0u64, none),
+    }
+    let name = if lowest { m.one_of("2x2_a", 4u32) } else { m.one_of("2x2_b", 5u32) }
+    m.parts.push((name, along(at, m.turn, east, south), (m.turn + turn) & 3u64, flip))
+}
+
+/// Puts the corridors and rooms of a floor in.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.createMansion
+priv fn MansionBuilder.floor(mut m: MansionBuilder, at: (i32, i32, i32), g: Plan, rooms: Plan, floor: i32) {
+    let t: u64 = m.turn
+    let lowest: bool = floor == 0
+    for z in 0..PLAN {
+        for x in 0..PLAN {
+            if g.get(x, z) != PLAN_CORRIDOR { continue }
+            let p = m.corner(at, x, z)
+            m.add("corridor_floor", p, t)
+            if goes_on(g, rooms, x, z - 1) { m.add("carpet_north", higher(along(p, t, 1, 0), 1), t) }
+            if goes_on(g, rooms, x + 1, z) { m.add("carpet_east", higher(along(p, t, 5, 1), 1), t) }
+            if goes_on(g, rooms, x, z + 1) { m.add(if lowest { "carpet_south_1" } else { "carpet_south_2" }, along(p, t, -1, 5), t) }
+            if goes_on(g, rooms, x - 1, z) { m.add(if lowest { "carpet_west_1" } else { "carpet_west_2" }, along(p, t, -1, -1), t) }
+        }
+    }
+    let wall: str = if lowest { "indoors_wall_1" } else { "indoors_wall_2" }
+    let doorway: str = if lowest { "indoors_door_1" } else { "indoors_door_2" }
+    for z in 0..PLAN {
+        for x in 0..PLAN {
+            let stairs: bool = floor == 2 && g.get(x, z) == PLAN_START
+            if g.get(x, z) != PLAN_ROOM && !stairs { continue }
+            let room = rooms.get(x, z)
+            let number: i32 = room & 65535
+            stairs = stairs && (room & ROOM_CORRIDOR) != 0
+            let ways: Vec<u64> = []
+            if (room & ROOM_DOOR) != 0 { for way in 0u64..4u64 { if g.get(x + ROUND[way].0, z + ROUND[way].1) == PLAN_CORRIDOR { ways.push(way) } } }
+            let door: Option<u64> = if ways.len() > 0u64 { .Some(ways[m.r.next_int_bound(ways.len().to_u32()).to_u64()]) } else if (room & ROOM_ORIGIN) != 0 { .Some(TO_NOWHERE) } else { .None }
+            let at_door: u64 = door ?? 9u64
+            let p = along(m.corner(at, x, z), t, -1, 0)
+            if g.house(x - 1, z) && !rooms.is_of(x - 1, z, number) { m.add(if at_door == TO_WEST { doorway } else { wall }, p, t) }
+            if g.get(x + 1, z) == PLAN_CORRIDOR && !stairs { m.add(if at_door == TO_EAST { doorway } else { wall }, along(p, t, 8, 0), t) }
+            if g.house(x, z + 1) && !rooms.is_of(x, z + 1, number) { m.add(if at_door == TO_SOUTH { doorway } else { wall }, along(p, t, 7, 7), t + 1u64) }
+            if g.get(x, z - 1) == PLAN_CORRIDOR && !stairs { m.add(if at_door == TO_NORTH { doorway } else { wall }, along(p, t, 7, -1), t + 1u64) }
+            let size: i32 = room & 983040
+            if size == ROOM_SINGLE { m.single_room(p, door, lowest) } else if door is .Some(way) {
+                if size == ROOM_DOUBLE { m.double_room(p, rooms.other_half(x, z, number) ?? 9u64, way, lowest, (room & ROOM_STAIRS) != 0) } else if size == ROOM_SQUARE {
+                    let other: u64 = (way + 1u64) & 3u64
+                    if way != TO_NOWHERE && !rooms.is_of(x + ROUND[other].0, z + ROUND[other].1, number) { other = other ^ 2u64 }
+                    m.square_room(p, other, way, lowest)
+                }
+            }
+        }
+    }
+}
+
+/// Whether a corridor goes on to a place.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.createMansion
+priv fn goes_on(g: Plan, rooms: Plan, x: i32, z: i32) -> bool { g.get(x, z) == PLAN_CORRIDOR || (rooms.get(x, z) & ROOM_CORRIDOR) != 0 }
+
+/// Puts a mansion together.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.createMansion
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$MansionPiecePlacer.entrance
+priv fn MansionBuilder.build(mut m: MansionBuilder, at: (i32, i32, i32), plan: MansionPlan) {
+    let t: u64 = m.turn
+    m.add("entrance", along(at, t, -9, 0), t)
+    let front = along(at, t, 0, 16)
+    let round = m.walls("wall_flat", front, plan.base, 8, 5, 8, 4)
+    let _ = m.walls("wall_window", higher(front, 8), plan.base, 8, 5, 8, 4)
+    let found: Option<(i32, i32)> = for i in 0i32..PLAN * PLAN {
+        let (x, z): (i32, i32) = (PLAN - 1 - i % PLAN, i / PLAN)
+        if plan.upper.house(x, z) { break .Some((x, z)) }
+    } else { .None }
+    if found is .Some((x, z)) {
+        let p = m.corner(higher(round, 19), x, z)
+        m.add("wall_window", along(p, t, 7, 0), t)
+        let _ = m.walls("wall_window", along(p, t, 0, 8), plan.upper, x, z, x, z)
+    }
+    m.roof(higher(at, 16), plan.base, .Some(Plan { at: plan.upper.at.clone() }))
+    m.roof(higher(at, 27), plan.upper, .None)
+    for floor in 0i32..3 {
+        m.floor(higher(at, 8 * floor + (if floor == 2 { 3 } else { 0 })), if floor == 2 { plan.upper } else { plan.base }, plan.rooms[floor.to_i64().to_u64()], floor)
+    }
+}
+
+/// Lays out a mansion, where the ground is high enough.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionStructure.findGenerationPoint
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces.generateMansion
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$WoodlandMansionPiece.makeSettings
+fn Land.lay_mansion(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
+    let (x, z): (i32, i32) = (cx * 16 + 7, cz * 16 + 7)
+    let r = large_feature_random(l.seed, cx, cz)
+    let turn: u64 = r.next_int_bound(4u32).to_u64()
+    let y = l.lowest_corner(x, z, if turn == 1u64 || turn == 2u64 { -5 } else { 5 }, if turn == 2u64 || turn == 3u64 { -5 } else { 5 })
+    if y < 60 || !l.welcomes(which, x, y, z) { return .None }
+    let plan = mansion_plan(mut r)
+    let m = MansionBuilder { parts: [], turn, r: move r }
+    m.build((x, y, z), plan)
+    let s = Start.new(which, cx, cz, [])
+    for i in 0u64..m.parts.len() {
+        let (name, at, way, flip) = m.parts[i].clone()
+        let own = Setting.of(TURNS[way], (0, 0, 0), 1u8)
+        own.flip = flip
+        l.cast(mut s, "woodland_mansion/$name", Cast { template: 0u64, at, s: own, large: false, setup: 0u64 })
+    }
+    if s.pieces.len() != m.parts.len() { return .None }
+    s.measure()
+    .Some(move s)
+}
+
+/// Does what a marker of a mansion says: a chest, or who is there.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionPieces$WoodlandMansionPiece.handleDataMarker
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.createChest
+fn Land.mansion_marker(mut l: Land, says: str, at: (i32, i32, i32), turn: worldgen.StructureRotation) {
+    if says.starts_with("Chest") {
+        if l.has(at.0, at.1, at.2, SET_CHEST) { return }
+        let way: u64 = match says {
+            "ChestWest" => TO_WEST,
+            "ChestEast" => TO_EAST,
+            "ChestSouth" => TO_SOUTH,
+            "ChestNorth" => TO_NORTH,
+            _ => 9u64,
+        }
+        l.put(at.0, at.1, at.2, if way == 9u64 { CHESTS[0] } else { CHESTS[(way + turn_place(turn)) & 3u64] })
+        return l.fill_chest(at.0, at.1, at.2, LOOT_WOODLAND_MANSION)
+    }
+    let (kind, count): (str, u32) = match says {
+        "Mage" => ("minecraft:evoker", 1u32),
+        "Warrior" => ("minecraft:vindicator", 1u32),
+        "Group of Allays" => ("minecraft:allay", (l.loose_under(3) + 1).to_i64().to_u32()),
+        _ => return,
+    }
+    for _ in 0u32..count { l.house(at, kind) }
+    l.put(at.0, at.1, at.2, 0u16)
+}
+
+/// Stands a mansion on cobblestone down to the ground, in the chunk being decorated.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/WoodlandMansionStructure.afterPlace
+fn Land.found_mansion(mut l: Land, start: u64) {
+    let low: i32 = l.starts[start].box.y0
+    for x in l.cx * 16..l.cx * 16 + 16 {
+        for z in l.cz * 16..l.cz * 16 + 16 {
+            if l.has(x, low, z, SET_AIR) { continue }
+            let here = Box { x0: x, y0: low, z0: z, x1: x, y1: low, z1: z }
+            let inside = false
+            for i in 0u64..l.starts[start].pieces.len() { if l.starts[start].pieces[i].box.meets(here) { inside = true } }
+            if !inside { continue }
+            let y: i32 = low - 1
+            while y > l.low && (l.has(x, y, z, SET_AIR) || l.has(x, y, z, SET_LIQUID)) {
+                l.put(x, y, z, COBBLESTONE)
+                y -= 1
+            }
+        }
+    }
+}
