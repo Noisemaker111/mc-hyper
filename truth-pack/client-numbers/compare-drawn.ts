@@ -6,6 +6,8 @@ import type { Report } from "./report";
 
 const POSITION = 0.004 /* blocks */, COLOUR = 6, LIGHT = 5; // 0..255, 0..240 (16 a level)
 const ACROSS = [0.08, 0.31, 0.69, 0.92]; // as answer.blood samples a quad
+/** How much each corner of a quad gives to each of those sixteen points. */
+const SHARES = ACROSS.flatMap((b) => ACROSS.map((a) => [(1 - a) * (1 - b), a * (1 - b), a * b, (1 - a) * b] as const));
 const MIDDLE = [8.5, 65, 8.5]; // where the asked entity stands
 const PLAIN = /^(standing|on [0-4] layers$|in the main hand$|forked by|thrown to|one's own)/; // how a thing is asked first: what is wrong here is wrong in every other case too
 const UNLIT = /^(text_(background_)?see_through|eyes|energy_swirl|entity_translucent_emissive|beacon_beam|lightning|dragon_|end_portal|end_gateway)/;
@@ -162,18 +164,17 @@ function vanillaQuads(s: Reader, words: string[], jar: Jar, renderer: string): Q
       if (SHADED.test(type)) quad.shade = shade;
       const red = l.ov < 8, keep = red ? 0.698 : 1 - (l.ou / 15) * 0.75, over = red ? [255, 0, 0] : [255, 255, 255];
       for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
-        const a = ACROSS[i]!, b = ACROSS[j]!, w = [(1 - a) * (1 - b), a * (1 - b), a * b, (1 - a) * b];
-        let u = 0, v = 0;
-        const c = [0, 0, 0, 0];
-        for (let k = 0; k < 4; k++) {
-          u += uv[k * 2]! * w[k]!; v += uv[k * 2 + 1]! * w[k]!;
-          for (let m = 0; m < 4; m++) c[m]! += tint[k]![m]! * w[k]!;
-        }
+        const w = SHARES[j * 4 + i]!;
+        let u = 0, v = 0, alpha = 0;
+        for (let k = 0; k < 4; k++) { u += uv[k * 2]! * w[k]!; v += uv[k * 2 + 1]! * w[k]!; alpha += tint[k]![3]! * w[k]!; }
         // A recorded corner is within 1/16384 of its place: a point on the line between two pixels must not fall to either side by that.
         if (picture) { u = Math.round(u * picture.w * 32) / 32 / picture.w; v = Math.round(v * picture.h * 32) / 32 / picture.h; }
-        const t = texel(picture, u, v), at = (j * 4 + i) * 4;
-        for (let m = 0; m < 3; m++) quad.look[at + m] = ((t[m]! * c[m]! * shade) / 255) * keep + over[m]! * (1 - keep);
-        quad.look[at + 3] = (t[3]! * c[3]!) / 255;
+        const from = picture ? texel(picture, u, v) : 0, of = picture ? picture.rgba : WHITE, at = (j * 4 + i) * 4;
+        for (let m = 0; m < 3; m++) {
+          const c = 0 + tint[0]![m]! * w[0] + tint[1]![m]! * w[1] + tint[2]![m]! * w[2] + tint[3]![m]! * w[3];
+          quad.look[at + m] = ((of[from + m]! * c * shade) / 255) * keep + over[m]! * (1 - keep);
+        }
+        quad.look[at + 3] = (of[from + 3]! * alpha) / 255;
       }
       finish(quad, 0.1);
       return quad;
@@ -220,10 +221,11 @@ function repeats(pos: number[], uv: number[]): [number[], number[], [number, num
   return null;
 }
 
-function texel(p: Picture | null, u: number, v: number): ArrayLike<number> {
-  if (!p) return [255, 255, 255, 255];
-  const x = Math.min(p.w - 1, Math.floor((u - Math.floor(u)) * p.w)), y = Math.min(p.h - 1, Math.floor((v - Math.floor(v)) * p.h)), at = (y * p.w + x) * 4;
-  return p.rgba.subarray(at, at + 4);
+const WHITE = new Uint8Array(4).fill(255);
+/** Where in the picture's bytes the pixel there begins. */
+function texel(p: Picture, u: number, v: number): number {
+  const x = Math.min(p.w - 1, Math.floor((u - Math.floor(u)) * p.w)), y = Math.min(p.h - 1, Math.floor((v - Math.floor(v)) * p.h));
+  return (y * p.w + x) * 4;
 }
 
 function* clientQuads(o: Reader): Generator<Quad> {
@@ -234,10 +236,10 @@ function* clientQuads(o: Reader): Generator<Quad> {
     const pass = (meta >> 3) & 3, white = (meta >>> 27) & 7;
     const quad: Quad = { pos, look: new Float32Array(64), sky: levelOf((meta >> 8) & 255), blk: levelOf((meta >> 16) & 255), seen: false, blended: pass === 3, from: "", texture: "", known: true };
     for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
-      const a = ACROSS[i]!, b = ACROSS[j]!, w = [(1 - a) * (1 - b), a * (1 - b), a * b, (1 - a) * b], at = (j * 4 + i) * 4;
-      const c = [0, 0, 0, 0];
-      for (let k = 0; k < 4; k++) for (let m = 0; m < 4; m++) c[m]! += ((colour[k]! >>> (m * 8)) & 255) * w[k]!;
-      for (let m = 0; m < 3; m++) quad.look[at + m] = (o.b[o.at + at + m]! * c[m]! * c[3]!) / 65025;
+      const w = SHARES[j * 4 + i]!, at = (j * 4 + i) * 4;
+      const mixed = (shift: number) => 0 + ((colour[0]! >>> shift) & 255) * w[0] + ((colour[1]! >>> shift) & 255) * w[1] + ((colour[2]! >>> shift) & 255) * w[2] + ((colour[3]! >>> shift) & 255) * w[3];
+      const alpha = mixed(24);
+      for (let m = 0; m < 3; m++) quad.look[at + m] = (o.b[o.at + at + m]! * mixed(m * 8) * alpha) / 65025;
       quad.look[at + 3] = o.b[o.at + at + 3]!;
       if ((meta >>> 25) & 1) { // hurt or dying: the red the client's shader lays over it
         quad.look[at] = (quad.look[at]! * 178) / 255 + 77;
@@ -255,7 +257,8 @@ function* clientQuads(o: Reader): Generator<Quad> {
 function finish(q: Quad, least: number) {
   const p = q.pos;
   // The sides of a wing or a fin with no thickness: corners are written to 1/1024 of a block, so they can come out one step wide.
-  const longest = Math.max(...[[0, 1], [1, 2], [2, 3], [3, 0], [0, 2], [1, 3]].map(([a, b]) => Math.hypot(...sub(p, a!, b!))));
+  const long = (a: number, b: number) => Math.hypot(p[a * 3]! - p[b * 3]!, p[a * 3 + 1]! - p[b * 3 + 1]!, p[a * 3 + 2]! - p[b * 3 + 2]!);
+  const longest = Math.max(long(0, 1), long(1, 2), long(2, 3), long(3, 0), long(0, 2), long(1, 3));
   const flat = Math.hypot(...cross(sub(p, 1, 0), sub(p, 2, 0))) + Math.hypot(...cross(sub(p, 2, 0), sub(p, 3, 0))) < Math.max(1e-6, (2 * 1.8 * longest) / 1024);
   for (let i = 3; i < 64; i += 4) {
     if (!q.blended) q.look[i] = q.look[i]! / 255 < least ? 0 : 255;
@@ -321,7 +324,7 @@ function blots(t: Quad, q: Quad, map: number[]) {
   let n = 0;
   for (let i = 0; i < 16; i++) {
     const a = i * 4, b = place[i]! * 4;
-    if (t.look[a + 3]! < 3 || q.look[b + 3]! < 3 ? t.look[a + 3]! < 3 !== q.look[b + 3]! < 3 : [0, 1, 2].some((m) => Math.abs(t.look[a + m]! - q.look[b + m]!) > 4 * COLOUR)) n++;
+    if (t.look[a + 3]! < 3 || q.look[b + 3]! < 3 ? t.look[a + 3]! < 3 !== q.look[b + 3]! < 3 : Math.abs(t.look[a]! - q.look[b]!) > 4 * COLOUR || Math.abs(t.look[a + 1]! - q.look[b + 1]!) > 4 * COLOUR || Math.abs(t.look[a + 2]! - q.look[b + 2]!) > 4 * COLOUR) n++;
   }
   return n;
 }
@@ -370,9 +373,14 @@ function piled(quads: Quad[]): Quad[] {
 
 /** For each of a quad's sixteen points, the point of the other quad that lies there. */
 function places(map: number[]): number[] {
+  const key = map[0]! * 64 + map[1]! * 16 + map[2]! * 4 + map[3]!;
+  return (PLACES[key] ??= findPlaces(map));
+}
+const PLACES: number[][] = []; // there are only 24 ways to turn a quad
+function findPlaces(map: number[]): number[] {
   const S = [0, 1, 1, 0], T = [0, 0, 1, 1], near = (v: number) => (v < 0.2 ? 0 : v < 0.5 ? 1 : v < 0.8 ? 2 : 3), out: number[] = [];
   for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
-    const a = ACROSS[i]!, b = ACROSS[j]!, w = [(1 - a) * (1 - b), a * (1 - b), a * b, (1 - a) * b];
+    const w = SHARES[j * 4 + i]!;
     let x = 0, y = 0;
     for (let k = 0; k < 4; k++) { x += w[k]! * S[map[k]!]!; y += w[k]! * T[map[k]!]!; }
     out.push(near(y) * 4 + near(x));

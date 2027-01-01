@@ -146,7 +146,7 @@ export async function scoreAllNumbers(exe: string, jar: string, families: string
     todo.push(family);
   }
   // The long ones first, or one of them runs alone at the end.
-  const long = ["uses", "riding", "movement", "ui", "pistons", "entities"];
+  const long = ["particles", "uses", "ui", "pistons", "block-entities", "level-events", "block-sounds", "blocks", "riding", "packs", "movement", "sky", "weather"];
   todo.sort((a, b) => (long.indexOf(b) < 0 ? 0 : long.length - long.indexOf(b)) - (long.indexOf(a) < 0 ? 0 : long.length - long.indexOf(a)));
   if (todo.length > 0) {
     await Promise.all(Array.from({ length: Math.min(os.availableParallelism(), todo.length) }, async () => {

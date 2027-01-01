@@ -9,7 +9,7 @@ import { compileShader } from "./wgsl";
 
 const PLACE = 0.08, SIZE = 0.15, AMOUNT = 0.25, LOOK = 0.08; // blocks, share, share, share
 const LUCK = 3 * Math.SQRT2; // three times what luck does to a number, which it does to theirs and to ours
-const MOST = 1000; // drawn of what was seen at a moment, picked by lot: all of it says the same
+const MOST = 1000; // told of what was seen at a moment: `tell_drawn` in answer/answer_particles.blood picks them by lot
 
 interface Air { count: number; at: number[][]; size: number[]; look: number[] }
 
@@ -52,9 +52,8 @@ export function compareParticles(said: Buffer, answered: Buffer, report: Report,
     if (times !== Math.max(1, ticks.length)) throw new Error(`${thing} was asked ${ticks.length} times and answered ${times}`);
     for (let t = 0; t < times; t++) {
       const theirs: Air = { count: s.f32(), at: [floats(3), floats(3), floats(3)], size: floats(3), look: floats(4) }, luck = [floats(3), floats(3), floats(3), floats(3), floats(4)];
-      const moments = o.u32(), n = o.u32(), start = o.at, kept = Math.min(n, MOST);
-      const all = Array.from({ length: kept }, (_, k) => { o.at = start + (n > MOST ? (k * 2654435761) % 4294967296 % n : k) * 80; return drawn(Array.from({ length: 20 }, () => o.f32())); });
-      o.at = start + n * 80;
+      const moments = o.u32(), n = o.u32(), kept = Math.min(n, MOST);
+      const all = Array.from({ length: kept }, () => drawn(Array.from({ length: 20 }, () => o.f32())));
       const ours: Air = { count: n / moments, at: [0, 1, 2].map((i) => spots(all.map((p) => p.at[i]!))), size: spots(all.map((p) => p.size)), look: [0, 1, 2, 3].map((k) => all.reduce((sum, p) => sum + p.look[k]!, 0) / Math.max(1, kept)) };
       const when = ticks.length ? `after ${ticks[t]} ticks: ` : "", group = thing.startsWith("level event") ? `of a level event (LevelRenderer.levelEvent ${thing.split(" ")[2]})` : thing.startsWith("sent") ? "sent by the server" : thing.startsWith("broken") ? "of a broken block" : /^(the air|under)/.test(thing) ? "of the air itself" : "around a block";
       const wrong = (check: string, what: string, detail: string) => report.wrong(`${thing}/${check}`, `${what}, ${group}${check === "amount" && ours.count === 0 ? ` (${kinds})` : ""}`, thing, `${when}${detail} (${kinds || "none"})`);
