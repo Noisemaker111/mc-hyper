@@ -246,55 +246,10 @@ priv fn climbs_snow(host: WorldHost, mi: u64) -> bool {
     short_name(above) == "powder_snow" || !walk_solid(above)
 }
 
-/// @derived net/minecraft/world/entity/ai/goal/MoveToBlockGoal.findNearestBlock
-priv fn find_turtle_egg(host: WorldHost, mi: u64) -> Option<mc_world.BlockPos> {
-    let at = feet_of(host, mi)
-    let k: i32 = 0
-    while k <= 3 {
-        let l: i32 = 0
-        while l < 24 {
-            let i1: i32 = 0
-            while i1 <= l {
-                let j1: i32 = if i1 < l && i1 > -l { l } else { 0 }
-                while j1 <= l {
-                    let p = mc_world.BlockPos { x: at.x + i1, y: at.y + k - 1, z: at.z + j1 }
-                    if is_block(get_block_or_air(host, p), "turtle_egg")
-                        && mc_world.is_air_state(get_block_or_air(host, step(p, UP)))
-                        && mc_world.is_air_state(get_block_or_air(host, mc_world.BlockPos { x: p.x, y: p.y + 2, z: p.z })) {
-                        return .Some(p)
-                    }
-                    j1 = if j1 > 0 { -j1 } else { 1 - j1 }
-                }
-                i1 = if i1 > 0 { -i1 } else { 1 - i1 }
-            }
-            l += 1
-        }
-        k = if k > 0 { -k } else { 1 - k }
-    }
-    .None
-}
-
 /// @derived net/minecraft/world/entity/ai/goal/RunAroundLikeCrazyGoal.canUse
 /// @derived net/minecraft/world/entity/ai/goal/FollowOwnerGoal.canUse
 /// @derived net/minecraft/world/entity/ai/goal/SitWhenOrderedToGoal.canUse
 priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
-    if g.sort == STOMP_EGG {
-        if g.running {
-            return g.age >= -g.left && g.age <= 1200 && is_block(get_block_or_air(host, g.point), "turtle_egg")
-                && mc_world.is_air_state(get_block_or_air(host, step(g.point, UP)))
-        }
-        if !host.rules.is_on("mobGriefing") { return false }
-        if g.cooldown > 0 { g.cooldown -= 1; return false }
-        if find_turtle_egg(host, mi) is .Some(p) {
-            g.point = p
-            g.cooldown = 10
-            g.age = 0
-            g.left = java_next_int(mut dice, java_next_int(mut dice, 1200) + 1200) + 1200
-            return true
-        }
-        g.cooldown = (200 + java_next_int(mut dice, 200) + 1) / 2
-        return false
-    }
     if g.sort == STALK {
         if g.running {
             let .Some(t) = sighted_again(slots, host, g.seen) else { return false }
@@ -916,17 +871,6 @@ priv fn show_attack(mut host: WorldHost, mi: u64, mut m: Mind, raised: bool) {
 /// @derived net/minecraft/world/entity/ai/goal/ZombieAttackGoal.tick
 priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
     if g.sort == SIT_DOWN { return }
-    if g.sort == STOMP_EGG {
-        let to = [g.point.x.to_f64() + 0.5, (g.point.y + 1).to_f64(), g.point.z.to_f64() + 0.5]
-        let dist2 = far_apart(brain_feet(host, mi), to)
-        if dist2 >= 1.0 {
-            g.age += 1
-            if g.age % 40 == 0 { let _ = walk_to(mut host, mut m.walk, mi, to, 1.0) }
-        } else {
-            g.age -= 1
-        }
-        return
-    }
     if g.sort == STALK {
         let .Some(at) = sighted_again(slots, host, g.seen) else { return }
         look_at(mut m, at.x, at.y + at.eyes, at.z, 30.0f32, 30.0f32)
@@ -1113,6 +1057,7 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
                 }
                 m.walk.wanted = [at.x, at.y, at.z]
                 m.walk.pace = 1.0
+                m.walk.told = .Some(1.0)
                 m.walk.op = MOVE_TO
             } else if d2 < follow * follow {
                 if g.left <= 0 {

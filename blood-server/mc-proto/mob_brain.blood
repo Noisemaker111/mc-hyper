@@ -909,9 +909,13 @@ priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: M
         "Swim" => if !brain_swims(host, mi) { return false },
         "AnimalMakeLove" => {
             if host.mobs.mobs.view_of().in_love[mi] == 0u16 { return false }
-            let .Some((other, _)) = kin(host, mi, true) else { return false }
+            let .Some(other) = brain_mate(slots, host, mi) else { return false }
             let mate = Recollection { entity: host.mobs.mobs.view_of().id[other] }
             m.brain.known.insert("breed_target", mate)
+            while host.mech.minds.len() <= other { host.mech.minds.push(Mind {}) }
+            wake_mind(mut host, other)
+            host.mech.minds[other].brain.known.insert("breed_target", Recollection { entity: host.mobs.mobs.view_of().id[mi] })
+            both_come(mut host, mi, other, mut m.brain, n)
             let dice = mob_dice(host, mi)
             n.delay = 60 + java_next_int(mut dice, 50)
             keep_dice(mut host, mi, dice)
@@ -1203,11 +1207,19 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         "AnimalMakeLove" => {
             let mate = recall(m.brain, "breed_target")
             let .Some(other) = host.mobs.find_index_by_id(mate.entity) else { return false }
-            let mv = host.mobs.mobs.view_of()
-            if mv.in_love[mi] == 0u16 || mv.in_love[other] == 0u16 || n.delay < 0 { return false }
-            m.brain.known.insert("look_target", mate)
-            remember_walk(mut m.brain, mate, behavior_arg(n, 0u64), behavior_arg(n, 1u64).to_i64().to_i32())
-            if n.delay == 0 && far_apart(brain_feet(host, mi), brain_feet(host, other)) < 9.0 { m.due = mate.entity }
+            if !may_mate(slots, host, mi, other) || n.delay < 0 || m.brain.known.contains("is_panicking") || panicking(host, other) { return false }
+            let eyes: f64 = mob_eyes(host, mi)
+            if sighted_mob(host, other) is .Some(s) && (far_apart(brain_feet(host, mi), [s.x, s.y, s.z]) > 256.0 || !aim_sees(host, mi, eyes, s)) { return false }
+            both_come(mut host, mi, other, mut m.brain, n)
+            if n.delay == 0 && far_apart(brain_feet(host, mi), brain_feet(host, other)) < 9.0 {
+                // A frog has no young with it, so there is nothing to wait for.
+                if m.brain.kind == "frog" {
+                    remember_number(mut host, mi, mut m.brain, "is_pregnant", 1i64, 0i64)
+                    m.deeds.push(.Breeds { with: mate.entity })
+                } else { m.due = mate.entity }
+                let _ = m.brain.known.remove("breed_target")
+                let _ = host.mech.minds[other].brain.known.remove("breed_target")
+            }
             n.delay -= 1
         },
         "FollowTemptation" => {
@@ -1368,6 +1380,61 @@ priv fn brain_begins(mut m: Mind, kind: str, luck: JavaRandom) {
     m.brain = brain_of(kind)
     install_behaviors(mut m.brain, "")
     m.brain.luck = .Some(luck)
+}
+
+/// Whether these two, of one kind, would have young together now.
+///
+/// @derived net/minecraft/world/entity/animal/Animal.canMate
+/// @derived net/minecraft/world/entity/animal/camel/Camel.canMate
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.canParent
+/// @derived net/minecraft/world/entity/animal/sniffer/Sniffer.canMate
+priv fn may_mate(slots: [SessionSlot], host: WorldHost, mi: u64, other: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    if mi == other || mv.kind[mi] != mv.kind[other] || mv.alive[other] != mc_tick.MOB_LIVING || mv.in_love[mi] == 0u16 || mv.in_love[other] == 0u16 { return false }
+    let name: str = mc_tick.mob_kind_name(mv.kind[mi])
+    for i in [mi, other] {
+        if name == "camel" {
+            if rider_id(slots, host, mv.id[i]) != 0 || mob_vehicle(host, mv.id[i]) != 0 || mv.age[i] < 0 || mv.health[i].to_f64() < most_health(mob_tags(host, i), name) { return false }
+        }
+        if name == "sniffer" && i < host.mech.minds.len() {
+            let state: str = host.mech.minds[i].brain.pose_change
+            if state == "sniffing" || state == "searching" || state == "digging" || state == "rising" { return false }
+        }
+    }
+    true
+}
+
+/// The nearest a brain would have young with, of those it sees about it.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/AnimalMakeLove.findValidBreedPartner
+/// @derived net/minecraft/world/entity/ai/sensing/NearestLivingEntitySensor.doTick
+priv fn brain_mate(slots: [SessionSlot], host: WorldHost, mi: u64) -> Option<u64> {
+    let here = brain_feet(host, mi)
+    let eyes: f64 = mob_eyes(host, mi)
+    let best: f64 = 256.0
+    let found: Option<u64> = .None
+    for i in 0u64..host.mobs.len() {
+        if !may_mate(slots, host, mi, i) || panicking(host, i) { continue }
+        let .Some(s) = sighted_mob(host, i) else { continue }
+        let far: f64 = far_apart(here, [s.x, s.y, s.z])
+        if far > best || found.is_some() && far == best || !aim_sees(host, mi, eyes, s) { continue }
+        best = far
+        found = .Some(i)
+    }
+    found
+}
+
+/// Two in love look at each other and come to each other, the other one too.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/BehaviorUtils.lockGazeAndWalkToEachOther
+priv fn both_come(mut host: WorldHost, mi: u64, other: u64, mut b: MobBrain, n: Behavior) {
+    let (me, mate): (i32, i32) = { let mv = host.mobs.mobs.view_of(); (mv.id[mi], mv.id[other]) }
+    let (pace, close): (f64, i32) = (behavior_arg(n, 0u64), behavior_arg(n, 1u64).to_i64().to_i32())
+    b.known.insert("look_target", Recollection { entity: mate })
+    remember_walk(mut b, Recollection { entity: mate }, pace, close)
+    if other >= host.mech.minds.len() || host.mech.minds[other].id != mate { return }
+    host.mech.minds[other].brain.known.insert("look_target", Recollection { entity: me })
+    remember_walk(mut host.mech.minds[other].brain, Recollection { entity: me }, pace, close)
 }
 
 /// Gives the mob in slot `mi` the mind it has from birth, where it has not yet begun to think.

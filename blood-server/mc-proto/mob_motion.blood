@@ -190,7 +190,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     let wet: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
     let contact = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi]
     let lava: bool = !wet && contact && host.mech.mob_exposure[mi].lava_depth > 0.0 && name != "strider"
-    let under: u32 = peek(host, DIM_OVERWORLD, falling_place(x, y - 0.500001, z))
+    let under: u32 = if grounded { let by = stands_by(host, mi); walk_block(host, by.x, floor_f64_i32(y - 0.500001), by.z) } else { peek(host, DIM_OVERWORLD, falling_place(x, y - 0.500001, z)) }
     let falling = mv.vy[mi] <= 0.0
     let v: [f64; 3] = [mv.vx[mi], mv.vy[mi], mv.vz[mi]]
     let want: [f64; 3] = push
@@ -388,8 +388,10 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
             if enters && e.sampled {
                 e.splash_pitch = splash_pitch(mut host, mi)
             }
+            // Over nothing at all there is no stroke to hear.
+            let over: u32 = walk_block(host, floor_f64_i32(nx), floor_f64_i32(ny - 0.00001), floor_f64_i32(nz))
             let strokes = host.mobs.mobs.view_of_mut()
-            if strokes.walked[mi] > strokes.next_step[mi] && !lands && (mob_step(kind) != .Some(("", 0.0f32)) || is_fish(name)) {
+            if strokes.walked[mi] > strokes.next_step[mi] && !mc_world.is_air_state(over) && !lands && (mob_step(kind) != .Some(("", 0.0f32)) || is_fish(name)) {
                 // @derived net/minecraft/world/entity/animal/Turtle.nextStep
                 strokes.next_step[mi] = if name == "turtle" { strokes.walked[mi] + 0.15f32 } else { floor_f64_i32(strokes.walked[mi].to_f64()).to_f32() + 1.0f32 }
                 e.stroke_pitch = water_pitch(mut host, mi, 1.0f32)
@@ -504,6 +506,13 @@ pub fn player_shoves(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, 
     }
 }
 
+/// @derived net/minecraft/world/entity/animal/Squid.aiStep
+priv fn is_squid(host: WorldHost, b: Shoved) -> bool {
+    if b.player { return false }
+    let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[b.at])
+    name == "squid" || name == "glow_squid"
+}
+
 /// Bodies that overlap push each other apart; too many in one place hurt.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.pushEntities
@@ -559,8 +568,11 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             let .Some((px, pz)) = shove_apart(dx, dz) else { continue }
             // Every active mob pushes once a tick, so two active mobs push each other twice; a player's own push is `player_shoves`, and a NoAI mob doesn't call pushEntities.
             let times: f64 = if a.player || b.player || a_no_ai || b_no_ai { 1.0 } else { 2.0 }
-            pushed(mut slots, mut host, a, 0.0 - px * times, 0.0 - pz * times)
-            pushed(mut slots, mut host, b, px * times, pz * times)
+            // A squid sets its own speed once it has pushed, and only feels what others give it after that.
+            let a_feels: f64 = times - (if !a_no_ai && is_squid(host, a) { 1.0 } else { 0.0 })
+            let b_feels: f64 = times - (if !b_no_ai && is_squid(host, b) { 1.0 } else { 0.0 })
+            if a_feels > 0.0 { pushed(mut slots, mut host, a, 0.0 - px * a_feels, 0.0 - pz * a_feels) }
+            if b_feels > 0.0 { pushed(mut slots, mut host, b, px * b_feels, pz * b_feels) }
         }
     }
     let most: i32 = host.rules.number("maxEntityCramming").to_i64().to_i32()
@@ -814,11 +826,27 @@ priv fn mob_settles(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let fallen: f32 = host.mech.mob_exposure[mi].landed_distance
     if fallen <= 0.0f32 { return }
     host.mech.mob_exposure[mi].landed_distance = 0.0f32
-    let ground: u16 = state_around(host.books.pack.facts, mob_block(host, mv.x[mi], mv.y[mi] - 0.2, mv.z[mi]))
+    let by = stands_by(host, mi)
+    let ground: u16 = state_around(host.books.pack.facts, walk_block(host, by.x, floor_f64_i32(mv.y[mi] - 0.2), by.z))
     let _ = mob_lands(mut slots, mut host, mi, fallen, ground)
 }
 
+/// What the block a mob comes to stand on makes of it: eggs break, ore glows and magma burns.
+///
+/// @derived net/minecraft/world/entity/Entity.move
+/// @derived net/minecraft/world/level/block/Block.stepOn
+priv fn mob_treads(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if host.mobs.mobs.view_of().on_ground[mi] == 0u8 { return }
+    let .Some(b) = mob_body(host, mi) else { return }
+    let at = stands_by(host, mi)
+    at.y = floor_f64_i32(b.y - 0.2)
+    let state: u32 = walk_block(host, at.x, at.y, at.z)
+    if state_around(host.books.pack.facts, state) & FACT_MAGMA != 0u16 { step_on_magma(mut slots, mut host, b, false) }
+    trodden_on(mut host, b, at, state)
+}
+
 priv fn after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    mob_treads(mut slots, mut host, mi)
     mob_footfall(mut slots, mut host, mi)
     match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
         "slime" | "magma_cube" => slime_landing(mut slots, mut host, mi),

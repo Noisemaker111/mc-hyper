@@ -2,6 +2,11 @@
 /// (`goals_1211`).
 namespace mc_proto
 
+priv const SPARES_RAIDERS: u8 = 1u8
+priv const SPARES_GUARDIANS: u8 = 2u8
+priv const SPARES_DROWNED: u8 = 3u8
+priv const SPARES_SHULKERS: u8 = 4u8
+
 priv const AIM_NEAREST: u8 = 1u8
 priv const AIM_HURT_BY: u8 = 2u8
 priv const AIM_UNIVERSAL_ANGER: u8 = 3u8
@@ -28,8 +33,8 @@ pub struct Aim {
     pub must_see: bool = false
     pub unseen_memory: i32 = 60
     pub alerts: bool = false
-    /// Whether a raider's blow is let pass.
-    pub spares_raiders: bool = false
+    /// Whose blows it lets pass.
+    pub spares: u8 = 0u8
     pub running: bool = false
     pub found: i32 = 0
     pub unseen: i32 = 0
@@ -116,7 +121,7 @@ pub fn aim_of(kind: str, priority: i32, class: str, told: str) -> Option<Aim> {
     let aim = Aim { sort, priority, variant, must_see: words[0u64] == "1", unseen_memory: aim_number(words[2u64]) }
     if sort == AIM_HURT_BY {
         aim.alerts = words[3u64] == "1"
-        aim.spares_raiders = words[4u64] == "Raider"
+        aim.spares = match words[4u64] { "Raider" => SPARES_RAIDERS, "Guardian" => SPARES_GUARDIANS, "Drowned" => SPARES_DROWNED, "Shulker" => SPARES_SHULKERS, _ => 0u8 }
         return .Some(aim)
     }
     aim.whom = match words[3u64] {
@@ -195,7 +200,7 @@ pub fn mob_target(host: WorldHost, mi: u64) -> i32 {
 ///
 /// @derived net/minecraft/world/entity/Mob.setTarget
 pub fn set_mob_target(mut host: WorldHost, mi: u64, eid: i32) {
-    if mi >= host.mech.minds.len() { return }
+    wake_mind(mut host, mi)
     host.mech.minds[mi].target = eid
     if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "enderman" {
         host.mech.minds[mi].creepy = eid != 0
@@ -358,13 +363,27 @@ priv fn aim_begins(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut 
         if when == aim.stamp { return false }
         let player: bool = host.mobs.find_index_by_id(by.id).is_none()
         if player && host.rules.is_on("universalAnger") { return false }
-        if aim.spares_raiders && host.mobs.find_index_by_id(by.id) is .Some(oi) && mc_world.entity_is(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[oi]), "r") { return false }
+        if aim.spares != 0u8 && host.mobs.find_index_by_id(by.id) is .Some(oi) && is_spared(aim.spares, host.mobs.mobs.view_of().kind[oi]) { return false }
         return may_attack(slots, host, by.id)
     }
     // @derived net/minecraft/world/entity/ai/goal/target/ResetUniversalAngerTargetGoal.canUse
     if !host.rules.is_on("universalAnger") { return false }
     let .Some((by, when)) = held_against(slots, host, mi) else { return false }
     host.mobs.find_index_by_id(by.id).is_none() && when > aim.stamp
+}
+
+/// Whether one of this kind is let off for a blow.
+///
+/// @derived net/minecraft/world/entity/ai/goal/target/HurtByTargetGoal.HurtByTargetGoal
+priv fn is_spared(spares: u8, kind: u8) -> bool {
+    let name: str = mc_tick.mob_kind_name(kind)
+    match spares {
+        SPARES_RAIDERS => mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "r"),
+        SPARES_GUARDIANS => name == "guardian" || name == "elder_guardian",
+        SPARES_DROWNED => name == "drowned",
+        SPARES_SHULKERS => name == "shulker",
+        _ => false,
+    }
 }
 
 /// Hands the mob's target to the others of its kind about that have none.
@@ -384,7 +403,8 @@ priv fn alert_others(mut host: WorldHost, mi: u64, on: i32) {
 priv fn aim_goes_on(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut m: Mind, mi: u64) -> bool {
     if aim.sort == AIM_UNIVERSAL_ANGER { return false }
     if aim_is(aim, "Bee$$BeeHurtByOtherGoal") && tag_said(host, mi, "AngerTime") == 0i64 { return false }
-    let on: i32 = if m.target != 0 { m.target } else { aim.found }
+    // Only who turns on whoever hurt it takes them up again once they were let go.
+    let on: i32 = if m.target != 0 { m.target } else if aim.sort == AIM_HURT_BY { aim.found } else { 0 }
     if on == 0 || !may_attack(slots, host, on) { return false }
     let .Some(s) = sighted_again(slots, host, on) else { return false }
     let reach: f64 = mob_attribute(mut host, mi, ATTR_FOLLOW_RANGE)

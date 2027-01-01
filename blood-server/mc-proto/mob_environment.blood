@@ -290,7 +290,8 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         e.was_in_powder_snow = e.in_powder_snow
         e.in_powder_snow = is_block(feet, "powder_snow")
         let head: u32 = mob_block(host, x, y + 1.5, z)
-        let ground: u16 = state_around(host.books.pack.facts, mob_block(host, x, y - 0.2, z))
+        let stood = if grounded { let by = stands_by(host, mi); mc_world.BlockPos { x: by.x, y: floor_f64_i32(y - 0.2), z: by.z } } else { mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y - 0.2), z: floor_f64_i32(z) } }
+        let ground: u16 = state_around(host.books.pack.facts, walk_block(host, stood.x, stood.y, stood.z))
         let facts: u16 = state_around(host.books.pack.facts, feet) | state_around(host.books.pack.facts, head)
         e.fluid_depth = mob_fluid_height(host, mi, FLUID_WATER_KIND)
         let wet: bool = e.fluid_depth > 0.0
@@ -378,7 +379,6 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
             }
         }
         if beat && !lava { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_ON_FIRE) }
-        if grounded && (ground & FACT_MAGMA) != 0u16 && mob_body(host, mi) is .Some(b) { step_on_magma(mut slots, mut host, b, false) }
         let after = host.mobs.mobs.view_of()
         if aged && after.hurt_cooldown[mi] > cooling && after.harm[mi] != DAMAGE_TYPE_IN_WALL { advance_injury(mut host, mi) }
     }
@@ -411,6 +411,37 @@ pub fn set_mob_alight(mut host: WorldHost, mi: u64, ticks: i32) {
     let e: MobExposure = if held.mob_id == eid { held } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: host.mobs.mobs.view_of().y[mi], air: most_air(host.mobs.mobs.view_of().kind[mi]) } }
     e.fire_ticks = std.num.max(e.fire_ticks, ticks)
     host.mech.mob_exposure[mi] = e
+}
+
+/// The block that holds up the mob in slot `mi`, which is on the ground: of those under it the one nearest its middle, which
+/// need not be the one its middle is over.
+///
+/// @derived net/minecraft/world/entity/Entity.getOnPos
+/// @derived net/minecraft/world/level/CollisionGetter.findSupportingBlock
+priv fn stands_by(host: WorldHost, mi: u64) -> mc_world.BlockPos {
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let half: f64 = mob_width(mv.kind[mi]) * age_scale(host, mi) / 2.0
+    let low: i32 = floor_f64_i32(y - 0.000001)
+    let found = mc_world.BlockPos { x: floor_f64_i32(x), y: low, z: floor_f64_i32(z) }
+    let (x0, x1, z0, z1): (i32, i32, i32, i32) = (floor_f64_i32(x - half), floor_f64_i32(x + half), floor_f64_i32(z - half), floor_f64_i32(z + half))
+    if x0 == x1 && z0 == z1 { return found }
+    let under = Box { lo: [x - half, y - 0.000001, z - half], hi: [x + half, y, z + half] }
+    let nearest: f64 = 1.0e9
+    // A fence or a wall reaches into the place above it.
+    for by in (low - 1)..=low { for bz in z0..=z1 { for bx in x0..=x1 {
+        let (dx, dy, dz): (f64, f64, f64) = (bx.to_f64() + 0.5 - x, by.to_f64() + 0.5 - y, bz.to_f64() + 0.5 - z)
+        let off: f64 = dx * dx + dy * dy + dz * dz
+        if off > nearest { continue }
+        for b in walk_boxes(walk_block(host, bx, by, bz)).view_of() {
+            let solid = Box { lo: [b.lo[0u64] + bx.to_f64(), b.lo[1u64] + by.to_f64(), b.lo[2u64] + bz.to_f64()], hi: [b.hi[0u64] + bx.to_f64(), b.hi[1u64] + by.to_f64(), b.hi[2u64] + bz.to_f64()] }
+            if !overlaps(under, solid) { continue }
+            nearest = off
+            found = mc_world.BlockPos { x: bx, y: by, z: bz }
+            break
+        }
+    } } }
+    found
 }
 
 /// @derived net/minecraft/world/entity/Entity.isInWall

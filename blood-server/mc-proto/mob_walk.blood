@@ -19,7 +19,7 @@ pub struct Walk {
     pub speed_factor: f64 = 1.0
     pub avoid_sun: bool = false
     pub swims: bool = false
-    /// The pace the move control was told this tick by the navigation, before a brain thinks better of it.
+    /// The pace the move control was last told, which stands until the navigation tells it another.
     pub told: Option<f64> = .None
     pub pace: f64 = 0.0
     pub ticks: i32 = 0
@@ -232,13 +232,28 @@ priv fn stable_ground(state: u32) -> bool {
         && !name.ends_with("glass") && !name.ends_with("_leaves") && !name.ends_with("ice")
 }
 
+/// The light of the open sky in a place, near enough where nothing has worked out the light of its chunk.
+///
+/// @derived net/minecraft/world/level/BlockAndTintGetter.getBrightness
 priv fn local_sky_light(host: WorldHost, x: i32, y: i32, z: i32) -> i32 {
-    if y >= host.surface_y_at(x, z) { return 15 }
+    // The highest block that is not air.
+    let top: i32 = host.surface_y_at(x, z)
+    if y > top { return 15 }
     if host.lit.get_view((DIM_OVERWORLD, mc_world.BlockPos { x, y, z }.chunk_pos())) is .Some(light) {
         return light.at(x, y, z, true)
     }
-    if walk_block(host, x, y, z) != mc_world.AIR_STATE { return 0 }
-    let best: i32 = 15
+    let own: u32 = walk_block(host, x, y, z)
+    let best: i32 = if own == mc_world.AIR_STATE { 15 } else {
+        if host.light_props.dims(own) >= 15 { return 0 }
+        // What lets light through, like water, takes a little of it from block to block all the way down.
+        let lost: i32 = 0
+        let at: i32 = y
+        while at <= top && lost < 15 {
+            lost += std.num.max(1, host.light_props.dims(walk_block(host, x, at, z)))
+            at += 1
+        }
+        std.num.min(lost, 15)
+    }
     for dx in -6i32..=6i32 {
         let ax: i32 = if dx < 0 { -dx } else { dx }
         if ax >= best { continue }
@@ -246,7 +261,7 @@ priv fn local_sky_light(host: WorldHost, x: i32, y: i32, z: i32) -> i32 {
             let az: i32 = if dz < 0 { -dz } else { dz }
             let d: i32 = ax + az
             if d >= best { continue }
-            if y >= host.surface_y_at(x + dx, z + dz) { best = d }
+            if y > host.surface_y_at(x + dx, z + dz) { best = d }
         }
     }
     std.num.max(0, 15 - best)
@@ -697,7 +712,7 @@ pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
         let turn = host.mobs.mobs.view_of_mut()
         turn.yaw[mi] = turned
         let fly_base: f64 = if grounded { walking_speed(mut host, mi) } else { mob_attribute(mut host, mi, ATTR_FLYING_SPEED) }
-        let fly_speed: f32 = (w.pace * fly_base * w.speed_factor).to_f32()
+        let fly_speed: f32 = ((w.told ?? w.pace) * fly_base * w.speed_factor).to_f32()
         w.forward = fly_speed
         let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
         if std.f64.abs(dy) > 1.0e-5 || std.f64.abs(flat) > 1.0e-5 {

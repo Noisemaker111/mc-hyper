@@ -11,8 +11,6 @@ priv const NEWBORN_AGE: i32 = -24000
 priv const PARENT_AGE: i32 = 6000
 /// @derived net/minecraft/world/entity/animal/Animal.setInLove
 priv const LOVE_TICKS: u16 = 600u16
-/// @derived net/minecraft/world/entity/ai/goal/BreedGoal.tick
-priv const COURTING_TICKS: u8 = 60u8
 /// @derived net/minecraft/world/entity/animal/Animal.handleEntityEvent
 priv const ENTITY_EVENT_HEARTS: u8 = 18u8
 /// `Mob.coat`: the wool's dye in the low four bits, and whether it is shorn.
@@ -432,28 +430,6 @@ pub fn use_on_mob(mut slots: Vec<SessionSlot>, si: u64, eid: i32, offhand: bool,
     true
 }
 
-/// The nearest other of its kind also in love, within eight blocks.
-///
-/// @derived net/minecraft/world/entity/ai/goal/BreedGoal.getFreePartner
-priv fn partner_of(host: WorldHost, mi: u64) -> Option<u64> {
-    let mv = host.mobs.mobs.view_of()
-    let best: f64 = 1.0e9
-    let found: Option<u64> = .None
-    let reach: f64 = 8.0 + mob_width(mv.kind[mi])
-    for i in 0u64..host.mobs.len() {
-        if i == mi || mv.alive[i] != mc_tick.MOB_LIVING || mv.kind[i] != mv.kind[mi] || mv.in_love[i] == 0u16 { continue }
-        let dx: f64 = mv.x[i] - mv.x[mi]
-        let dy: f64 = mv.y[i] - mv.y[mi]
-        let dz: f64 = mv.z[i] - mv.z[mi]
-        if abs_f64(dx) >= reach || abs_f64(dz) >= reach || abs_f64(dy) >= 8.0 + mob_height(mv.kind[mi]) { continue }
-        let far: f64 = dx * dx + dy * dy + dz * dz
-        if far >= best { continue }
-        best = far
-        found = .Some(i)
-    }
-    found
-}
-
 /// A lamb's colour: what its parents' dyes make together, or either one's.
 ///
 /// @derived net/minecraft/world/entity/animal/Sheep.getOffspringColor
@@ -481,7 +457,6 @@ fn breed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pi: u64) {
         for i in [mi, pi] {
             rest.age[i] = PARENT_AGE
             rest.in_love[i] = 0u16
-            rest.courting[i] = 0u8
         }
         count_bred(mut slots, mut host, mi, pi, feeders)
         show_hearts(mut slots, mi, eid)
@@ -505,7 +480,6 @@ fn breed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pi: u64) {
     for i in [mi, pi] {
         mv.age[i] = PARENT_AGE
         mv.in_love[i] = 0u16
-        mv.courting[i] = 0u8
     }
     for who in feeders {
         if slot_of(slots, who) is .Some(si) {
@@ -549,26 +523,6 @@ priv fn age_animals(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
             continue
         }
         mv.in_love[mi] -= 1u16
-        // One whose courting is a goal of its own is left to it.
-        if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].alone { continue }
-        if mv.in_love[mi] == 0u16 || mv.no_ai[mi] & mc_tick.STILL_AT_ALL != 0u8 || mv.roams[mi] & 4u8 != 0u8 { continue }
-        let .Some(pi) = partner_of(host, mi) else {
-            let alone = host.mobs.mobs.view_of_mut()
-            alone.courting[mi] = 0u8
-            continue
-        }
-        let go = host.mobs.mobs.view_of_mut()
-        let dx: f64 = go.x[pi] - go.x[mi]
-        let dy: f64 = go.y[pi] - go.y[mi]
-        let dz: f64 = go.z[pi] - go.z[mi]
-        let far: f64 = std.f64.sqrt(dx * dx + dz * dz)
-        let near: bool = far <= mob_width(go.kind[mi])
-        go.way_x[mi] = if near { 0.0 } else { dx / far }
-        go.way_z[mi] = if near { 0.0 } else { dz / far }
-        go.ai_timer[mi] = 2u16
-        if far > 0.01 { go.yaw[mi] = (std.f64.atan2(-dx, dz) * (180.0 / std.f64.PI)).to_f32() }
-        if go.courting[mi] < COURTING_TICKS { go.courting[mi] += 1u8 }
-        if go.courting[mi] >= COURTING_TICKS && dx * dx + dy * dy + dz * dz < 9.0 { breed(mut slots, mut host, mi, pi) }
     }
 }
 
