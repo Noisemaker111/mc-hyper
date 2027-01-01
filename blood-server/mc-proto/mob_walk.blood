@@ -203,6 +203,15 @@ priv fn local_sky_light(host: WorldHost, x: i32, y: i32, z: i32) -> i32 {
     std.num.max(0, 15 - best)
 }
 
+/// The light at a place as mobs feel it, the sky's share less by what the hour takes.
+///
+/// @derived net/minecraft/world/level/LevelReader.getMaxLocalRawBrightness
+fn light_felt(host: WorldHost, at: mc_world.BlockPos) -> i32 {
+    let sky: i32 = std.num.max(0, local_sky_light(host, at.x, at.y, at.z) - 15 + overworld_sky_light_for_time(host.day_time).to_i32())
+    if sky >= 15 { return sky }
+    std.num.max(sky, compute_block_light_at(host, at).to_i32())
+}
+
 /// How much a mob likes a place: an animal grass, then light; a monster the dark.
 ///
 /// @derived net/minecraft/world/entity/animal/Animal.getWalkTargetValue
@@ -216,10 +225,7 @@ priv fn liked(mut host: WorldHost, kind: u8, x: i32, y: i32, z: i32) -> f32 {
     if !monster && !animal { return 0.0f32 }
     let under: u32 = walk_block(host, x, y - 1, z)
     if animal && (under == mc_world.GRASS_BLOCK_STATE || under + 1u32 == mc_world.GRASS_BLOCK_STATE) { return 10.0f32 }
-    let sky_l: i32 = local_sky_light(host, x, y, z)
-    let sky_now: i32 = std.num.max(0, sky_l - 15 + overworld_sky_light_for_time(host.day_time).to_i32())
-    let block_l: i32 = compute_block_light_at(host, mc_world.BlockPos { x, y, z }).to_i32()
-    let level: i32 = std.num.max(sky_now, block_l)
+    let level: i32 = light_felt(host, mc_world.BlockPos { x, y, z })
     let part: f32 = level.to_f32() / 15.0f32
     let cost: f32 = part / (4.0f32 - 3.0f32 * part) - 0.5f32
     if monster { 0.0f32 - cost } else { cost }

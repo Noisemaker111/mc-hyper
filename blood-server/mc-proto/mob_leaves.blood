@@ -54,17 +54,53 @@ pub fn peace_drives_out(kind: u8) -> bool {
     }
 }
 
+/// Whether the game counts it among its monsters. Ghasts, phantoms, slimes, shulkers, hoglins and the dragon are enemies but
+/// not monsters.
+///
+/// @derived net/minecraft/world/entity/monster/Monster
+priv fn is_monster(kind: u8) -> bool {
+    match mc_tick.mob_kind_name(kind) {
+        "ghast" | "phantom" | "slime" | "magma_cube" | "shulker" | "hoglin" | "ender_dragon" => false,
+        _ => mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "h"),
+    }
+}
+
+/// Another tick in which nothing happened to the mob in slot `mi`: one that has had a hundred of them no longer strolls, and
+/// one that has had six hundred may leave. Monsters tire three times as fast in the light, raiders anywhere.
+///
+/// @derived net/minecraft/world/entity/Mob.serverAiStep
+/// @derived net/minecraft/world/entity/monster/Monster.updateNoActionTime
+/// @derived net/minecraft/world/entity/raid/Raider.updateNoActionTime
+/// @derived net/minecraft/world/entity/monster/Blaze.getLightLevelDependentMagicValue
+/// @derived net/minecraft/world/entity/monster/Vex.getLightLevelDependentMagicValue
+pub fn tires(mut host: WorldHost, mi: u64, acts: bool) {
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z, kind, idle): (f64, f64, f64, u8, u16) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi], mv.idle[mi])
+    if idle >= 60000u16 { return }
+    if acts { idle += 1u16 }
+    if is_monster(kind) {
+        let bright: bool = match mc_tick.mob_kind_name(kind) {
+            "blaze" | "vex" | "witch" | "pillager" | "vindicator" | "evoker" | "illusioner" | "ravager" => true,
+            _ => {
+                let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y + mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)) * age_scale(host, mi)), z: floor_f64_i32(z) }
+                light_felt(host, at) >= 12
+            },
+        }
+        if bright { idle += 2u16 }
+    }
+    let after = host.mobs.mobs.view_of_mut()
+    after.idle[mi] = idle
+}
+
 /// How far from the nearest player each mob is: one far away goes at once, one a little less far now and then when nothing has
-/// happened to it for half a minute. Monsters tire twice as fast in the light.
+/// happened to it for half a minute.
 ///
 /// @derived net/minecraft/world/entity/Mob.checkDespawn
-/// @derived net/minecraft/world/entity/monster/Monster.updateNoActionTime
 pub fn step_leaving(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
     for mi in 0u64..host.mobs.len() {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { continue }
         let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
-        let acts: bool = mv.no_ai[mi] & mc_tick.STILL_TOLD == 0u8
         let near: f64 = -1.0
         for i in 0u64..slots.len() {
             if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != DIM_OVERWORLD || slots[i].conn.game_mode == 3 { continue }
@@ -89,13 +125,8 @@ pub fn step_leaving(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { st
                 }
             }
         }
-        if idle < 60000u16 && acts {
-            idle += 1u16
-            if idle <= 600u16 && peace_drives_out(kind) {
-                let (block, sky) = lit_at(mut host, mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) })
-                if std.num.max(block, sky - 15 + overworld_sky_light_for_time(host.day_time).to_i32()) >= 12 { idle += 2u16 }
-            }
-        }
+        // What lights it is looked up here, where the region files can be read, for its own tick to find (`tires`).
+        if idle <= 600u16 && is_monster(kind) { let _ = lit_at(mut host, mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }) }
         let after = host.mobs.mobs.view_of_mut()
         after.idle[mi] = idle
     }
