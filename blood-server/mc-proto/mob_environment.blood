@@ -35,6 +35,9 @@ pub struct MobExposure {
     pub frozen: i32 = 0
     pub in_powder_snow: bool = false
     pub was_in_powder_snow: bool = false
+    /// Whether something to the side stopped it when it last moved, and how far it got.
+    pub bumped: bool = false
+    pub went: f64 = 0.0
     pub snow_stuck: bool = false
     pub climbs_snow: bool = false
     pub spider_climbing: bool = false
@@ -285,10 +288,23 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         e.fluid_depth = mob_fluid_height(host, mi, FLUID_WATER_KIND)
         let wet: bool = e.fluid_depth > 0.0
         let contact = host.mobs.mobs.view_of_mut()
+        let was_wet: bool = contact.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
         if wet { contact.wall_flags[mi] |= mc_tick.WALL_FLAG_IN_WATER }
         else { contact.wall_flags[mi] &= ~mc_tick.WALL_FLAG_IN_WATER }
+        // @derived net/minecraft/world/entity/Entity.updateInWaterStateAndDoWaterCurrentPushing
+        if wet && !was_wet && e.sampled && e.splash_pitch == 0.0f32 && !dying {
+            e.splash_pitch = splash_pitch(mut host, mi)
+            let m_in = host.mobs.mobs.view_of()
+            e.water_motion = [m_in.vx[mi], m_in.vy[mi], m_in.vz[mi]]
+        }
+        let hisses: bool = wet && !was_wet && e.fire_ticks > 0
         if e.splash_pitch > 0.0f32 || e.stroke_pitch > 0.0f32 {
             water_sounds(mut slots, mut host, mi, mut e)
+        }
+        // @derived net/minecraft/world/entity/LivingEntity.baseTick
+        if hisses {
+            let pitch: f32 = water_pitch(mut host, mi, 1.6f32)
+            if no_ai & mc_tick.STILL_SILENT == 0u8 { play_named(mut slots, DIM_OVERWORLD, "entity.generic.extinguish_fire", mob_sound_source(kind), x, y, z, 0.7f32, pitch, 0) }
         }
         let was_lit: bool = e.flames
 

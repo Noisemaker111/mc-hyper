@@ -1,0 +1,253 @@
+/// The wither: it rises behind its shield, flies over whom it is after, and each of its side heads picks its own prey.
+namespace mc_proto
+
+/// What a wither has in mind and never saves; the first head is the one that leads, and it looks where the body does.
+///
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss
+pub struct WitherMind {
+    /// Whom each head is after, by entity id.
+    pub heads: [i32; 3] = [0; 3]
+    /// The tick each side head looks about again, and how often it has found nothing since it last shot.
+    pub next: [i32; 2] = [0; 2]
+    pub idle: [i32; 2] = [0; 2]
+    /// Ticks until it breaks what is about it, set when it is hurt.
+    pub digs: i32 = 0
+    pub yaw: [f32; 2] = [0.0f32; 2]
+    pub pitch: [f32; 2] = [0.0f32; 2]
+    /// What clients were last told of: the three heads and the shield.
+    pub told: [i32; 4] = [0; 4]
+}
+
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss$WitherDoNothingGoal.canUse
+fn wither_rises(host: WorldHost, mi: u64) -> bool { tag_said(host, mi, "Invul") > 0i64 }
+
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.isPowered
+priv fn wither_is_weak(mut host: WorldHost, mi: u64) -> bool { host.mobs.mobs.view_of().health[mi] <= mob_attribute(mut host, mi, ATTR_MAX_HEALTH).to_f32() / 2.0f32 }
+
+/// Where a head is. The game counts the side heads from one when they look, and from two when they shoot.
+///
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.getHeadX
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.getHeadY
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.getHeadZ
+priv fn wither_head(host: WorldHost, mi: u64, body: f32, head: i32) -> [f64; 3] {
+    let here = brain_feet(host, mi)
+    if head <= 0 { return [here[0u64], here[1u64] + 3.0, here[2u64]] }
+    let round: f32 = (body + (180 * (head - 1)).to_f32()) * (std.f64.PI.to_f32() / 180.0f32)
+    [here[0u64] + game_cos(round).to_f64() * 1.3, here[1u64] + 2.2f32.to_f64(), here[2u64] + game_sin(round).to_f64() * 1.3]
+}
+
+/// It hangs over whom its first head is after, and draws near.
+///
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.aiStep
+fn wither_before(slots: [SessionSlot], mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let here = brain_feet(host, mi)
+    let v: [f64; 3] = [mv.vx[mi], mv.vy[mi] * 0.6, mv.vz[mi]]
+    let whom: i32 = if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] { host.mech.minds[mi].wings.wither.heads[0u64] } else { 0 }
+    if whom > 0 && sighted_again(slots, host, whom) is .Some(at) {
+        if here[1u64] < at.y || here[1u64] < at.y + 5.0 && !wither_is_weak(mut host, mi) {
+            v[1u64] = std.num.max(0.0, v[1u64])
+            v[1u64] += 0.3 - v[1u64] * 0.6f32.to_f64()
+        }
+        let (dx, dz): (f64, f64) = (at.x - here[0u64], at.z - here[2u64])
+        if dx * dx + dz * dz > 9.0 {
+            let far: f64 = std.f64.sqrt(dx * dx + dz * dz)
+            v[0u64] += dx / far * 0.3 - v[0u64] * 0.6
+            v[2u64] += dz / far * 0.3 - v[2u64] * 0.6
+        }
+    }
+    let moved = host.mobs.mobs.view_of_mut()
+    moved.vx[mi] = v[0u64]
+    moved.vy[mi] = v[1u64]
+    moved.vz[mi] = v[2u64]
+    if v[0u64] * v[0u64] + v[2u64] * v[2u64] > 0.05 { moved.yaw[mi] = game_atan2(v[2u64], v[0u64]).to_f32() * 57.295776f32 - 90.0f32 }
+}
+
+/// What a wither's tick does after its goals: the shield wears off and bursts; after that its side heads choose and shoot, it breaks
+/// out of what it is stuck in, and it mends.
+///
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.customServerAiStep
+fn wither_commands(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, lived): (i32, i32) = (mv.id[mi], mv.lived[mi].to_i32())
+    let here = brain_feet(host, mi)
+    let shield: i32 = tag_said(host, mi, "Invul").to_i32()
+    if shield > 0 {
+        if shield == 1 {
+            host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x: here[0u64], y: here[1u64] + m.eyes, z: here[2u64], power: 7.0f32, source: eid })
+            if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_SILENT == 0u8 { note_level_event_everywhere(mut host, DIM_OVERWORLD, 1023, feet_of(host, mi), 0) }
+        }
+        set_mob_tag(mut host, mi, "Invul", anvil.NbtTag.Int { v: shield - 1 })
+        if lived % 10 == 0 { mob_heals(mut host, mi, 10.0f32) }
+        return
+    }
+    for side in 0u64..2u64 {
+        if lived < m.wings.wither.next[side] { continue }
+        m.wings.wither.next[side] = lived + 10 + mob_roll(mut host, mi, 10)
+        let shoots_as: i32 = side.to_i64().to_i32() + 2
+        if host.rules.difficulty >= DIFFICULTY_NORMAL {
+            let idle: i32 = m.wings.wither.idle[side]
+            m.wings.wither.idle[side] += 1
+            if idle > 15 {
+                let dice = mob_dice(host, mi)
+                let x: f64 = next_double(mut dice) * (here[0u64] + 10.0 - (here[0u64] - 10.0)) + (here[0u64] - 10.0)
+                let y: f64 = next_double(mut dice) * (here[1u64] + 5.0 - (here[1u64] - 5.0)) + (here[1u64] - 5.0)
+                let z: f64 = next_double(mut dice) * (here[2u64] + 10.0 - (here[2u64] - 10.0)) + (here[2u64] - 10.0)
+                keep_dice(mut host, mi, dice)
+                wither_shoots(mut host, mi, mut m, shoots_as, [x, y, z], true)
+                m.wings.wither.idle[side] = 0
+            }
+        }
+        let whom: i32 = m.wings.wither.heads[side + 1u64]
+        if whom > 0 {
+            if sighted_again(slots, host, whom) is .Some(at) && may_attack(slots, host, whom) && far_apart(here, [at.x, at.y, at.z]) <= 900.0 && aim_sees(host, mi, m.eyes, at) {
+                wither_shoots(mut host, mi, mut m, shoots_as, [at.x, at.y + at.eyes * 0.5, at.z], false)
+                m.wings.wither.next[side] = lived + 40 + mob_roll(mut host, mi, 20)
+                m.wings.wither.idle[side] = 0
+            } else {
+                m.wings.wither.heads[side + 1u64] = 0
+            }
+            continue
+        }
+        let prey: Vec<i32> = wither_prey(slots, host, mi, m.eyes)
+        if !prey.is_empty() { m.wings.wither.heads[side + 1u64] = prey[mob_roll(mut host, mi, prey.len().to_i32()).to_i64().to_u64()] }
+    }
+    m.wings.wither.heads[0u64] = m.target
+    if m.wings.wither.digs > 0 {
+        m.wings.wither.digs -= 1
+        if m.wings.wither.digs == 0 && host.rules.is_on("mobGriefing") { wither_digs(mut host, mi) }
+    }
+    if lived % 20 == 0 { mob_heals(mut host, mi, 1.0f32) }
+}
+
+/// Whom a side head may pick: anyone alive within twenty blocks and in sight but the undead, in the order they came into the world.
+///
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.TARGETING_CONDITIONS
+/// @derived net/minecraft/world/level/EntityGetter.getNearbyEntities
+priv fn wither_prey(slots: [SessionSlot], host: WorldHost, mi: u64, eyes: f64) -> Vec<i32> {
+    let b: Box = own_body(host, mi, 0.0)
+    let about = Box { lo: [b.lo[0u64] - 20.0, b.lo[1u64] - 8.0, b.lo[2u64] - 20.0], hi: [b.hi[0u64] + 20.0, b.hi[1u64] + 8.0, b.hi[2u64] + 20.0] }
+    let found: Vec<i32> = []
+    for si in 0u64..slots.len() {
+        if sighted_player(slots, si) is .Some(s) && overlaps(about, body_about(host, s)) && may_attack(slots, host, s.id) && aim_reaches(host, mi, eyes, s, 20.0, true) { found.push(s.id) }
+    }
+    let mv = host.mobs.mobs.view_of()
+    for oi in 0u64..host.mobs.len() {
+        if oi == mi || mv.no_ai[oi] & mc_tick.STILL_LIFELESS != 0u8 || mc_world.entity_is(mc_tick.mob_kind_entity_type(mv.kind[oi]), "u") || mc_tick.mob_kind_name(mv.kind[oi]) == "armor_stand" { continue }
+        if sighted_mob(host, oi) is .Some(s) && overlaps(about, own_body(host, oi, 0.0)) && aim_reaches(host, mi, eyes, s, 20.0, true) { found.push(s.id) }
+    }
+    found.sort()
+    found
+}
+
+/// A skull from a head; a blue one, that breaks almost anything, where `dangerous`.
+///
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.performRangedAttack
+fn wither_shoots(mut host: WorldHost, mi: u64, mut m: Mind, head: i32, to: [f64; 3], dangerous: bool) {
+    wing_event(mut host, mi, 1024)
+    let from = wither_head(host, mi, m.body, head)
+    let .Some(shot) = fire_shot(host, mi, "wither_skull", from, [to[0u64] - from[0u64], to[1u64] - from[1u64], to[2u64] - from[2u64]], 1.0f32) else { return }
+    shot.dangerous = dangerous
+    m.wings.deeds.push(Deed.Shoots { shot })
+}
+
+/// @derived net/minecraft/tags/BlockTags.WITHER_IMMUNE
+priv fn withstands_wither(name: str) -> bool {
+    match name {
+        "barrier" | "bedrock" | "end_portal" | "end_portal_frame" | "end_gateway" | "command_block" | "repeating_command_block" | "chain_command_block" | "structure_block" | "jigsaw" | "moving_piston" | "light" | "reinforced_deepslate" => true,
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.customServerAiStep
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.canDestroy
+priv fn wither_digs(mut host: WorldHost, mi: u64) {
+    let at = feet_of(host, mi)
+    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    let wide: i32 = floor_f64_i32(mob_width(kind) / 2.0 + 1.0)
+    let tall: i32 = floor_f64_i32(mob_height(kind))
+    let broke = false
+    for z in (at.z - wide)..=(at.z + wide) { for y in at.y..=(at.y + tall) { for x in (at.x - wide)..=(at.x + wide) {
+        let p = mc_world.BlockPos { x, y, z }
+        let state: u32 = get_block_or_air(host, p)
+        if mc_world.is_air_state(state) || withstands_wither(short_name(state)) { continue }
+        if mc_world.is_fluid_state(state) {
+            // Water and lava splash, and are there again at once.
+            note_level_event(mut host, 2001, p, host.books.pack.blocks.number_sent(state).to_i32())
+            continue
+        }
+        break_block(mut host, p, state, true, true)
+        if get_block_or_air(host, p) != state { broke = true }
+    } } }
+    if broke { note_level_event(mut host, 1022, at, 0) }
+}
+
+/// Its side heads turn to whom they are after, and it smokes, on its own dice even though only clients see it.
+///
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.aiStep
+fn wither_after(slots: [SessionSlot], mut host: WorldHost, mi: u64) {
+    let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
+    for side in 0u64..2u64 {
+        let whom: i32 = m.wings.wither.heads[side + 1u64]
+        if whom > 0 && sighted_again(slots, host, whom) is .Some(at) {
+            let from = wither_head(host, mi, m.body, side.to_i64().to_i32() + 1)
+            let (dx, dy, dz): (f64, f64, f64) = (at.x - from[0u64], at.y + at.eyes - from[1u64], at.z - from[2u64])
+            let deg: f64 = 57.2957763671875
+            m.wings.wither.pitch[side] = turned_towards(m.wings.wither.pitch[side], (0.0 - game_atan2(dy, std.f64.sqrt(dx * dx + dz * dz)) * deg).to_f32(), 40.0f32)
+            m.wings.wither.yaw[side] = turned_towards(m.wings.wither.yaw[side], (game_atan2(dz, dx) * deg).to_f32() - 90.0f32, 10.0f32)
+        } else {
+            m.wings.wither.yaw[side] = turned_towards(m.wings.wither.yaw[side], m.body, 10.0f32)
+        }
+    }
+    let weak: bool = wither_is_weak(mut host, mi)
+    let dice = mob_dice(host, mi)
+    for _ in 0i32..3i32 {
+        for _ in 0i32..3i32 { let _ = mob_normal(mut m, mut dice) }
+        if weak && java_next_int(mut host.dice, 4) == 0 { for _ in 0i32..3i32 { let _ = mob_normal(mut m, mut dice) } }
+    }
+    if wither_rises(host, mi) {
+        for _ in 0i32..3i32 {
+            let _ = mob_normal(mut m, mut dice)
+            let _ = next_float(mut dice)
+            let _ = mob_normal(mut m, mut dice)
+        }
+    }
+    keep_dice(mut host, mi, dice)
+    host.mech.minds[mi] = move m
+}
+
+/// A wither that is hurt breaks free a second later, and its side heads grow restless.
+///
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.hurt
+fn wither_stirs(mut host: WorldHost, mi: u64) {
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { return }
+    if host.mech.minds[mi].wings.wither.digs <= 0 { host.mech.minds[mi].wings.wither.digs = 20 }
+    for side in 0u64..2u64 { host.mech.minds[mi].wings.wither.idle[side] += 3 }
+}
+
+/// What is told of a wither: whom each head is after, then how long its shield holds.
+///
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.DATA_TARGETS
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.DATA_ID_INV
+priv fn wither_tells(host: WorldHost, mi: u64) -> [i32; 4] {
+    let heads: [i32; 3] = host.mech.minds[mi].wings.wither.heads
+    [heads[0u64], heads[1u64], heads[2u64], tag_said(host, mi, "Invul").to_i32()]
+}
+
+fn write_wither_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
+    let now: [i32; 4] = wither_tells(host, mi)
+    for i in 0u64..4u64 { say_int(mut out, 16u8 + i.to_u8(), now[i], 0) }
+}
+
+/// Tells of what has changed of that.
+fn tell_wither(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let now: [i32; 4] = wither_tells(host, mi)
+    let was: [i32; 4] = host.mech.minds[mi].wings.wither.told
+    if now == was { return }
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    write_varint(mut out, host.mobs.mobs.view_of().id[mi])
+    for i in 0u64..4u64 { if now[i] != was[i] { say_int(mut out, 16u8 + i.to_u8(), now[i], now[i] - 1) } }
+    out.push_byte(255u8)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+    host.mech.minds[mi].wings.wither.told = now
+}

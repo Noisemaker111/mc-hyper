@@ -412,7 +412,7 @@ pub fn vehicle_attachment_y(name: str) -> f64 {
 /// @derived net/minecraft/world/entity/ambient/Bat.customServerAiStep
 pub fn mob_custom_server_ai_step(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let mv = host.mobs.mobs.view_of()
-    let (kind, x, y, z): (u8, f64, f64, f64) = (mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    let (kind, x, z): (u8, f64, f64) = (mv.kind[mi], mv.x[mi], mv.z[mi])
     let name: str = mc_tick.mob_kind_name(kind)
     match name {
         "armadillo" | "camel" | "frog" | "sniffer" => step_brain(mut slots, mut host, mi),
@@ -423,35 +423,13 @@ pub fn mob_custom_server_ai_step(mut slots: Vec<SessionSlot>, mut host: WorldHos
                 set_mob_tag(mut host, mi, "TimeInOverworld", anvil.NbtTag.Int { v: n })
             }
         },
-        "bee" => {
-            if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
-                if mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 {
-                    host.mech.mob_exposure[mi].under_water_ticks += 1
-                } else {
-                    host.mech.mob_exposure[mi].under_water_ticks = 0
-                }
-                if host.mech.mob_exposure[mi].under_water_ticks > 20 {
-                    scorch(mut slots, mut host, mi, mv.id[mi], 1.0f32, DAMAGE_TYPE_DROWN)
-                }
-            }
-            let tags = mob_tags(host, mi)
-            let n: i32 = (pd_int(tags, "TicksSincePollination") ?? 0i64).to_i32() + 1
-            set_mob_tag(mut host, mi, "TicksSincePollination", anvil.NbtTag.Int { v: n })
-        },
-        "bat" => {
-            if bat_hangs(host, mi) {
-                let above = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y) + 1, z: floor_f64_i32(z) }
-                if !fact(host, get_block_or_air(host, above), FACT_CONDUCTOR) {
-                    bat_lets_go(mut slots, mut host, mi)
-                    if has_tag(host, mi, "Silent") { return }
-                    let ev = std.bytes.Bytes.with_capacity(17u64)
-                    write_i32_be(mut ev, 1025)
-                    ev.push_u64_be(pack_block_pos_1211(floor_f64_i32(x), floor_f64_i32(y), floor_f64_i32(z)))
-                    write_i32_be(mut ev, 0)
-                    ev.push_byte(0u8)
-                    broadcast_to_all_play(mut slots, S2C_LEVEL_EVENT, ev.view_of())
-                }
-            }
+        "bee" | "bat" | "wither" => {
+            while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+            if host.mech.minds[mi].id != mv.id[mi] { host.mech.minds[mi] = new_mind(mv.id[mi], kind, mv.yaw[mi], x, z) }
+            let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
+            wing_commands(slots.view_of(), mut host, mi, mut m, name)
+            host.mech.minds[mi] = move m
+            finish_wings(mut slots, mut host, mi)
         },
         _ => {},
     }

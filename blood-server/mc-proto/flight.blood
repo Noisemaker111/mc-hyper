@@ -262,11 +262,12 @@ priv fn flies_past(host: WorldHost, w: Walk, node: mc_rules.BlockPos, feet: [f64
 /// Keeps the mob in slot `mi` from falling, or lets it.
 ///
 /// @derived net/minecraft/world/entity/Entity.setNoGravity
-fn hold_up(mut host: WorldHost, mi: u64, on: bool) {
+fn hold_up(mut host: WorldHost, mut w: Walk, mi: u64, on: bool) {
     if has_tag(host, mi, "NoGravity") == on { return }
     let mv = host.mobs.mobs.view_of()
     let (eid, kind): (i32, u8) = (mv.id[mi], mv.kind[mi])
-    set_mob_tag(mut host, mi, "NoGravity", nbt_flag(on))
+    if on { set_mob_tag(mut host, mi, "NoGravity", nbt_flag(true)) } else { forget_tag(mut host, mi, "NoGravity") }
+    w.lift_changed = true
     host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
 }
 
@@ -285,13 +286,13 @@ fn turned_round(from: f32, to: f32, most: f32) -> f32 {
 pub fn fly_steer(mut host: WorldHost, mut w: Walk, mi: u64) {
     let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
     if w.op != MOVE_TO {
-        if !hovers(name) { hold_up(mut host, mi, false) }
+        if !hovers(name) { hold_up(mut host, mut w, mi, false) }
         w.up = 0.0f32
         w.forward = 0.0f32
         return
     }
     w.op = MOVE_WAITS
-    hold_up(mut host, mi, true)
+    hold_up(mut host, mut w, mi, true)
     let mv = host.mobs.mobs.view_of()
     let (dx, dy, dz): (f64, f64, f64) = (w.wanted[0u64] - mv.x[mi], w.wanted[1u64] - mv.y[mi], w.wanted[2u64] - mv.z[mi])
     if dx * dx + dy * dy + dz * dz < 2.5000003e-7f32.to_f64() {

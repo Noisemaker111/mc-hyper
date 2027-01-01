@@ -267,6 +267,9 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
     let data = root.value
     if mc_world.compound_int_or(data, "DataVersion", 0) != DROP_IN_DATA_VERSION { books.held_back = "players' things" }
     conn.bukkit_values = bukkit_values_of(data)
+    for (side, key) in [(0u64, "ShoulderEntityLeft"), (1u64, "ShoulderEntityRight")] {
+        conn.shoulders[side] = if data.get_view(key) is .Some(.Compound { compound: perched }) && !perched.is_empty() { anvil.encode_nbt(anvil.NbtRoot.unnamed(perched.clone())) } else { [] }
+    }
     if data.get_view("RootVehicle") is .Some(t) { conn.saved_vehicle = .Some(t.to_owned()) }
     conn.command_tags = read_command_tags(data)
     load_player_attributes(mut conn, data)
@@ -577,6 +580,10 @@ pub fn player_tags(conn: ConnState, move data: anvil.NbtCompound, mut books: Boo
     let held = merge_slots(conn.menu.ender.view_of(), ender_list(data).view_of(), mut books)
     // Stock writes the list even when it is empty.
     data.set("EnderItems", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move held) })
+    for (side, key) in [(0u64, "ShoulderEntityLeft"), (1u64, "ShoulderEntityRight")] {
+        if data.find_index(key) is .Some(at) { let _ = try data.entries.remove(at) }
+        if !conn.shoulders[side].is_empty() && (try anvil.decode_nbt(conn.shoulders[side].view_of())) is .Ok(root) { data.set(key.clone(), anvil.NbtTag.Compound { compound: root.value.clone() }) }
+    }
     data.set("SelectedItemSlot", anvil.NbtTag.Int { v: conn.held_slot.to_i32() })
     data.set("Health", anvil.NbtTag.Float { v: conn.health })
     data.set("foodLevel", anvil.NbtTag.Int { v: conn.food })

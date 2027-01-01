@@ -183,6 +183,12 @@ priv fn counts_fall(name: str) -> bool {
     }
 }
 
+/// Whether the kind looks for water under it as it moves, not only when its next tick begins: those that take no harm from a fall
+/// have nothing to look for, and one that goes through walls never does.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.checkFallDamage
+priv fn feels_water(name: str) -> bool { counts_fall(name) && name != "vex" }
+
 /// One tick of going for the mob in slot `mi`: `push` is the way it wants to go, at most one long, and
 /// `speed` its pace on the ground. It is stopped by blocks, loses speed to what it goes through and
 /// falls; whether it got anywhere.
@@ -339,7 +345,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
         } else if goes != WALKS {
             v[1u64] * keep
         } else if has_tag(host, mi, "NoGravity") {
-            v[1u64] * (if name == "bee" || name == "parrot" || name == "allay" || name == "wither" { keep } else { 0.9800000190734863 })
+            v[1u64] * (if name == "bee" || name == "parrot" { keep } else { 0.9800000190734863 })
         } else if name == "bee" || name == "parrot" {
             (v[1u64] - 0.08) * keep
         } else {
@@ -358,7 +364,7 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
         }
     }
     let (nx, ny, nz): (f64, f64, f64) = (x + got[0u64], y + got[1u64], z + got[2u64])
-    flags |= water_about(host, nx, ny, nz)
+    flags |= if feels_water(name) { water_about(host, nx, ny, nz) } else { host.mobs.mobs.view_of().wall_flags[mi] & (mc_tick.WALL_FLAG_IN_WATER | mc_tick.WALL_FLAG_FLOATS) }
     let mv_set = host.mobs.mobs.view_of_mut()
     // Through the air counts as well; the step is heard once it is down.
     mv_set.walked[mi] += 0.6f32 * std.f64.sqrt(got[0u64] * got[0u64] + got[2u64] * got[2u64]).to_f32()
@@ -370,10 +376,14 @@ pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> b
     mv_set.vz[mi] = v[2u64]
     if !ghost { mv_set.on_ground[mi] = if lands { 1u8 } else { 0u8 } }
     mv_set.wall_flags[mi] = flags
+    if contact {
+        host.mech.mob_exposure[mi].bumped = bumped
+        host.mech.mob_exposure[mi].went = std.f64.sqrt(got[0u64] * got[0u64] + got[1u64] * got[1u64] + got[2u64] * got[2u64])
+    }
     let moves: bool = got[0u64] != 0.0 || got[1u64] != 0.0 || got[2u64] != 0.0
     mv_set.moved[mi] = if moves { 1u8 } else { 0u8 }
     if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv_set.id[mi] {
-        let enters: bool = !wet && flags & mc_tick.WALL_FLAG_IN_WATER != 0u8 && mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
+        let enters: bool = !wet && feels_water(name) && flags & mc_tick.WALL_FLAG_IN_WATER != 0u8 && mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
         // Entity.checkFallDamage runs after each move. Leave impacts for
         // mob_comes_down but never count this displacement a second time.
         host.mech.mob_exposure[mi].last_y = ny
@@ -756,8 +766,9 @@ priv fn after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         "slime" | "magma_cube" => slime_landing(mut slots, mut host, mi),
         "bat" => bat_after_travel(mut host, mi),
         "dolphin" => dolphin_after_travel(mut slots, mut host, mi),
-        "vex" => vex_after_travel(mut host, mi),
+        "vex" => vex_after_travel(mut slots, mut host, mi),
         "strider" => strider_after_travel(mut host, mi),
+        "bee" | "parrot" | "wither" => after_flight(mut slots, mut host, mi, mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])),
         _ => {},
     }
 }
@@ -779,7 +790,8 @@ priv fn strider_after_travel(mut host: WorldHost, mi: u64) {
 }
 
 /// @derived net/minecraft/world/entity/monster/Vex.tick
-priv fn vex_after_travel(mut host: WorldHost, mi: u64) {
+priv fn vex_after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    vex_wanes(mut slots, mut host, mi)
     if has_tag(host, mi, "NoGravity") { return }
     let mv = host.mobs.mobs.view_of()
     let (eid, kind): (i32, u8) = (mv.id[mi], mv.kind[mi])

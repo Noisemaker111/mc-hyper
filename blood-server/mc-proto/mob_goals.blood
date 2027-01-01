@@ -89,7 +89,6 @@ pub struct Mind {
     pub cat_relax: bool = false
     pub rabbit_jump_delay: i32 = 0
     pub rabbit_was_grounded: bool = true
-    pub blaze_charged: bool = false
     pub guardian_moving: bool = false
     pub guardian_target: i32 = 0
     pub tongue_target: i32 = 0
@@ -104,7 +103,6 @@ pub struct Mind {
     pub rabbit_next_speed: f64 = 0.0
     pub rabbit_jump_pitch: f32 = 0.0f32
     pub breeze_sound_in: i32 = 0
-    pub wither_head_update: [i32; 2] = [0, 0]
     pub spell_cast: u8 = 0u8
     pub spell_id: u8 = 0u8
     pub id: i32 = 0
@@ -133,7 +131,6 @@ pub struct Mind {
     pub creepy: bool = false
     pub crouching: bool = false
     pub changed_crouch: bool = false
-    pub wither_head_next: [i32; 2] = [0, 0]
     pub changed_pose: bool = false
     pub head: f32 = 0.0f32
     pub body: f32 = 0.0f32
@@ -173,6 +170,8 @@ pub struct Mind {
     pub lures: Vec<str> = []
     /// Set when one goal is watched by itself: nothing not built as a goal then moves its head.
     pub alone: bool = false
+    /// What only those on the wing have in mind.
+    pub wings: Wings = Wings {}
 }
 
 /// How far a head turns in a tick, how far it tilts, and how far it may stand off the body.
@@ -652,7 +651,9 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
                 can_raid(slots, mut host, mi, mut m, mut goal, mut dice)
             } else { goes_on(slots, host, mut m, goal, mi) }
             if gives_way || !continues {
+                keep_dice(mut host, mi, dice)
                 ends(mut host, mi, mut m, mut goal)
+                dice = mob_dice(host, mi)
             }
             m.goals[at] = goal
         }
@@ -685,6 +686,8 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
                 m.goals[at] = goal
                 continue
             }
+            // What ends, and what starts, may take a turn at the mob's own dice.
+            keep_dice(mut host, mi, dice)
             for other in 0u64..m.goals.len() {
                 let was: Goal = m.goals[other]
                 if !was.running || goal_holds(was.sort) & goal_holds(goal.sort) == 0u8 { continue }
@@ -692,8 +695,8 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
                 m.goals[other] = was
             }
             goal.running = true
-            // What starts may look for a way, and that may take a turn at the mob's own dice.
-            keep_dice(mut host, mi, dice)
+            if wing_goal(goal.sort) { wing_starts(slots, mut host, mi, mut m, mut goal) }
+            if goal.sort == FOLLOW_OWNER { m.walk.wades = true }
             if goal.sort == EAT_GRASS {
                 walk_stop(mut m.walk)
                 goal.left = 20
@@ -730,7 +733,9 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         keep_dice(mut host, mi, dice)
     }
     for at in 0u64..m.goals.len() {
-        if !m.goals[at].running || goal_has_no_tick(m.goals[at].sort) { continue }
+        if !m.goals[at].running { continue }
+        if m.goals[at].sort == PANIC && full { flees_to_owner(slots, mut host, mut m, mi) }
+        if goal_has_no_tick(m.goals[at].sort) { continue }
         if m.goals[at].sort >= SLIME_FLOAT && m.goals[at].sort <= SLIME_JUMP {
             let g = m.goals[at]
             slime_intent(slots, mut host, mi, mut m, mut g, full)
@@ -754,7 +759,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         }
         if m.goals[at].sort >= MELEE {
             let g = m.goals[at]
-            if full || g.sort == MELEE || g.sort == RANGED || g.sort == CLIMB_SNOW || g.sort == STALK || g.sort == SWELL || g.sort == GHAST_LOOK || g.sort == PHANTOM_CIRCLE || g.sort == ILLUSIONER_MIRROR || g.sort == EVOKER_SUMMON || g.sort == SHULKER_ATTACK || g.sort == CROSSBOW_ATTACK || g.sort == BOW_ATTACK || g.sort == BLAZE_ATTACK || g.sort == DOLPHIN_JUMP || g.sort == GUARDIAN_BEAM { approach_tick(slots, mut host, mi, mut m, mut g) }
+            if full || wing_every_tick(g.sort) || g.sort == MELEE || g.sort == RANGED || g.sort == CLIMB_SNOW || g.sort == STALK || g.sort == SWELL || g.sort == ILLUSIONER_MIRROR || g.sort == EVOKER_SUMMON || g.sort == SHULKER_ATTACK || g.sort == CROSSBOW_ATTACK || g.sort == BOW_ATTACK || g.sort == DOLPHIN_JUMP || g.sort == GUARDIAN_BEAM { approach_tick(slots, mut host, mi, mut m, mut g) }
             m.goals[at] = g
             continue
         }
@@ -782,6 +787,23 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
     }
 }
 
+/// A tame one that panics far from its owner turns up beside them.
+///
+/// @derived net/minecraft/world/entity/TamableAnimal$TamableAnimalPanicGoal.tick
+/// @derived net/minecraft/world/entity/TamableAnimal.shouldTryTeleportToOwner
+/// @derived net/minecraft/world/entity/TamableAnimal.unableToMoveToOwner
+priv fn flees_to_owner(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64) {
+    let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    if name != "wolf" && name != "cat" && name != "parrot" { return }
+    if has_tag(host, mi, "Sitting") || mob_vehicle(host, m.id) != 0 || tied_to(mob_tags(host, mi)).is_some() { return }
+    for s in slots {
+        if !s.active || s.conn.game_mode == 3 || s.conn.uuid.len() != 16u64 || !owns(host, mi, s.conn.uuid.view_of()) { continue }
+        if far_apart(brain_feet(host, mi), [s.conn.x, s.conn.y, s.conn.z]) < 144.0 { return }
+        let _ = turns_up_beside(mut host, mi, mut m.walk, mc_world.BlockPos { x: floor_f64_i32(s.conn.x), y: floor_f64_i32(s.conn.y), z: floor_f64_i32(s.conn.z) })
+        return
+    }
+}
+
 /// These goals do their work on start and leave movement to navigation.
 priv fn goal_has_no_tick(sort: u8) -> bool {
     match sort {
@@ -799,7 +821,7 @@ fn goal_holds(sort: u8) -> u8 {
         SLIME_ATTACK | SLIME_TURN => LOOKS,
         EAT_GRASS => MOVES | LOOKS | JUMPS,
         FLOAT | CLIMB_SNOW => JUMPS,
-        BUCK | GHAST_FLOAT | PHANTOM_CIRCLE => MOVES,
+        BUCK | GHAST_FLOAT | PHANTOM_CIRCLE | PHANTOM_SWEEP | VEX_CHARGE | BEE_POLLINATE | BEE_HIVE_GO => MOVES,
         SIT_DOWN => MOVES | JUMPS,
         FLOCK | SQUID_SWIM | SQUID_FLEE => 0u8,
         STOMP_EGG => MOVES | JUMPS,
@@ -808,6 +830,7 @@ fn goal_holds(sort: u8) -> u8 {
         OFFER_FLOWER | PANDA_BREED | TRIDENT | CAST_SPELL | SWIM_PLAYER | FOX_STALK => MOVES | LOOKS,
         BREATH_AIR | WITHER_IDLE | TRADE_PLAYER | FOX_FACEPLANT | FOX_POUNCE | FOX_SLEEP => MOVES | LOOKS | JUMPS,
         BEG | LOOK_TRADER | GHAST_LOOK => LOOKS,
+        BEE_LOCATE_HIVE | BEE_CROP | GHAST_FIREBALL | PHANTOM_ATTACK => 0u8,
         SHOULDER | CAT_RELAX | FIND_WATER | PANDA_LIE | PANDA_SNEEZE | BEE_HIVE | WOLOLO | BLINDNESS_SPELL | ENDERMAN_LEAVE | ENDERMAN_TAKE | SILVERFISH_WAKE | USE_ITEM => 0u8,
         STROLL | PANIC | AVOID | RETURN_HOME | FLEE_SUN | PATROL | TAKE_BANNER | RAID_MARCH | RAID_HOMES | CELEBRATE => MOVES,
         LEAP | DOLPHIN_JUMP => MOVES | JUMPS,
@@ -831,7 +854,8 @@ priv fn ends(mut host: WorldHost, mi: u64, mut m: Mind, mut goal: Goal) {
         host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
         m.spell_cast = 6u8
     }
-    if goal.sort == BLAZE_ATTACK { m.blaze_charged = false }
+    if wing_goal(goal.sort) { wing_ends(mut host, mi, mut m, mut goal) }
+    if goal.sort == FOLLOW_OWNER { m.walk.wades = false }
     if goal.sort == GUARDIAN_BEAM { m.guardian_target = 0 }
     if goal.sort == SIT_DOWN { m.sitting = false; m.relook = true }
     if goal.sort == SHULKER_PEEK { nz_shulker_peek_stop(mut host, mi, m) }
@@ -1028,10 +1052,10 @@ priv fn jump(mut host: WorldHost, mut m: Mind, mi: u64) {
 /// The head turns to what is wanted, or back in line with the body; the new tilt.
 ///
 /// @derived net/minecraft/world/entity/ai/control/LookControl.tick
-priv fn turn_head(mut m: Mind, x: f64, y: f64, z: f64, walks: bool) -> f32 {
-    let pitch: f32 = 0.0f32
+priv fn turn_head(mut m: Mind, x: f64, y: f64, z: f64, walks: bool, from: f32) -> f32 {
+    let pitch: f32 = from
     // @derived net/minecraft/world/entity/ai/control/SmoothSwimmingLookControl.tick
-    let last_pitch = if m.swimming_look { m.swimming_pitch } else { 0.0f32 }
+    let last_pitch = if m.swimming_look { m.swimming_pitch } else { from }
     let yaw_offset = if m.swimming_look { 20.0f32 } else { 0.0f32 }
     let pitch_offset = if m.swimming_look { 10.0f32 } else { 0.0f32 }
     if m.wait > 0 {
@@ -1088,11 +1112,16 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         let engaged: bool = mv.engaged[mi] >= mc_tick.MOB_HUNTING
         let yaw: f32 = mv.yaw[mi]
         let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
-        if m.id != id { m = new_mind(id, mv.kind[mi], yaw, x, z) }
+        let kind_now: str = mc_tick.mob_kind_name(mv.kind[mi])
+        let winged: bool = on_wings(kind_now)
+        if m.id != id {
+            m = new_mind(id, mv.kind[mi], yaw, x, z)
+            if kind_now == "bee" { m.wings.bee = new_bee(host, mi) }
+        }
         m.mounted = rider_id(slots, host, id) != 0
         let fleeing = false
         for goal in m.goals.view_of() { if goal.sort == PANIC && goal.running { fleeing = true } }
-        let hunts: bool = engaged && !m.alone && !fleeing
+        let hunts: bool = engaged && !m.alone && !fleeing && !winged
         if hunts {
             // What hunts looks at whom it hunts, ahead of any glance.
             // @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.tick
@@ -1119,7 +1148,10 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
             m.walk.forward = 0.0f32
         } else {
             species_controls(slots, mut host, mut m, mi)
-            walk_tick(host, mut m.walk, mi)
+            // A bee at a flower goes nowhere else.
+            // @derived net/minecraft/world/entity/animal/Bee.createNavigation
+            if !m.wings.bee.pollinating { walk_tick(host, mut m.walk, mi) }
+            if winged { wing_commands(slots, mut host, mi, mut m, kind_now) }
             let name = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
             if name == "slime" || name == "magma_cube" { slime_control(mut host, mi, mut m, name == "magma_cube") }
             else if name == "guardian" || name == "elder_guardian" { guardian_control(mut host, mi, mut m) }
@@ -1132,6 +1164,9 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
                 }
                 rabbit_control(mut host, mi, mut m)
             }
+            else if kind_now == "vex" { vex_steer(slots, mut host, mi, mut m) }
+            else if kind_now == "ghast" { ghast_steer(mut host, mi, mut m.walk) }
+            else if kind_now == "phantom" { phantom_steer(mut host, mi, mut m) }
             else if walk_steer(mut host, mut m.walk, mi) || m.swim_jump {
                 if m.swim_jump {
                     let eid_j: i32 = host.mobs.mobs.view_of().id[mi]
@@ -1151,11 +1186,15 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         }
         // What the older passes then leave to the goals.
         for goal in m.goals.view_of() {
-            let bit: u8 = match goal.sort { STROLL | VEX_RANDOM => 1u8, PANIC => 2u8, BREED => 4u8, _ => 0u8 }
+            let bit: u8 = match goal.sort { STROLL => 1u8, PANIC => 2u8, BREED => 4u8, _ => 0u8 }
             let mv_roams = host.mobs.mobs.view_of_mut()
             mv_roams.roams[mi] |= bit
         }
-        if hunts_by_goals(m) { hunt_as_aimed(slots, mut host, m, mi) }
+        if winged {
+            let mv_own = host.mobs.mobs.view_of_mut()
+            mv_own.aimed[mi] = 1u8
+            mv_own.engaged[mi] = 0u8
+        } else if hunts_by_goals(m) { hunt_as_aimed(slots, mut host, m, mi) }
         if m.jump_wait > 0 { m.jump_wait -= 1 }
         for goal in m.goals.view_of() {
             if goal.sort != FLOAT { continue }
@@ -1163,14 +1202,13 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
             mv_floats.buoyed[mi] = 1u8
         }
         let mname_h: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
-        let is_phantom: bool = mname_h == "phantom"
-        if is_phantom {
-            let pyaw: f32 = host.mobs.mobs.view_of().yaw[mi]
-            m.head = pyaw
-            m.body = pyaw
-        }
+        // A phantom's head is its body's, and a bee in anger keeps its head as it flies.
+        // @derived net/minecraft/world/entity/monster/Phantom$PhantomLookControl.tick
+        // @derived net/minecraft/world/entity/animal/Bee$BeeLookControl.tick
+        let held: bool = mname_h == "phantom" || mname_h == "bee" && tag_said(host, mi, "AngerTime") > 0i64
         let prev_head: f32 = m.head
-        let pitch: f32 = if grazes || is_phantom { host.mobs.mobs.view_of().pitch[mi] } else { turn_head(mut m, x, y, z, walks || hunts || !walk_done(m.walk)) }
+        let tipped: f32 = host.mobs.mobs.view_of().pitch[mi]
+        let pitch: f32 = if grazes || held { tipped } else { turn_head(mut m, x, y, z, walks || hunts || !walk_done(m.walk), if m.wings.bee.pollinating { tipped } else { 0.0f32 }) }
         if mname_h == "armadillo" && pd_str(mob_tags(host, mi), "state") != "idle" { m.head = prev_head }
         host.mech.minds[mi] = m
         let mv_set = host.mobs.mobs.view_of_mut()
@@ -1318,7 +1356,11 @@ priv fn turn_mobs(mut host: WorldHost, first: u64, stop: u64) {
         m.from_x = x
         m.from_z = z
         let mkind: str = mc_tick.mob_kind_name(mv.kind[mi])
-        if mkind == "endermite" {
+        if mkind == "phantom" {
+            // @derived net/minecraft/world/entity/monster/Phantom$PhantomBodyRotationControl.clientTick
+            m.head = m.body
+            m.body = yaw
+        } else if mkind == "endermite" {
             m.body = yaw
             if goes { m.head = kept_within(m.head, m.body, m.max_yaw) }
         } else if mkind != "shulker" {
