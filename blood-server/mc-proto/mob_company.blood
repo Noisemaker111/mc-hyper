@@ -97,6 +97,8 @@ fn seeks_company(slots: [SessionSlot], host: WorldHost, mut m: Mind, mut goal: G
     let mate: bool = goal.sort == BREED
     if mate && mv.in_love[mi] == 0u16 || !mate && mv.age[mi] >= 0 { return false }
     let .Some((i, far)) = kin(host, mi, mate) else { return false }
+    // @derived net/minecraft/world/entity/animal/Turtle$TurtleBreedGoal.canUse
+    if mate && mc_tick.mob_kind_name(mv.kind[mi]) == "turtle" && has_tag(host, mi, "HasEgg") { return false }
     if !mate && far < 9.0 { return false }
     goal.seen = mv.id[i]
     // Counts the ticks of courting, and of waiting to look for the way again.
@@ -155,7 +157,9 @@ fn company_tick(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut goal
         look_at(mut m, at[0u64], at[1u64] + at[3u64], at[2u64], 10.0f32, m.max_pitch)
         let _ = walk_to(mut host, mut m.walk, mi, to, goal.reach)
         goal.left += 1
-        if goal.left >= 30 && far < 9.0 { m.due = goal.seen }
+        if goal.left >= 30 && far < 9.0 {
+            if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "turtle" { m.deeds.push(.Breeds { with: goal.seen }) } else { m.due = goal.seen }
+        }
     } else {
         goal.left -= 1
         if goal.left <= 0 {
@@ -177,6 +181,8 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
     for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
         if host.mech.minds[mi].id != mv.id[mi] { continue }
+        tell_brain(mut slots, mut host, mi)
+        let mv = host.mobs.mobs.view_of()
         let (eid, x, y, z, kind): (i32, f64, f64, f64, u8) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
         if host.mech.minds[mi].slime.sound > 0.0f32 {
             slime_voice(mut slots, host, mi, "jump", host.mech.minds[mi].slime.sound)
@@ -198,6 +204,8 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             host.mech.minds[mi].arms_changed = false
             show_aggressive(mut slots, host, mi, eid, host.mobs.mobs.view_of().aggressive[mi] != 0u8)
         }
+        do_sea_deeds(mut slots, mut host, mi)
+        if mi >= host.mobs.len() || host.mobs.mobs.view_of().id[mi] != eid { continue }
         let target = host.mech.minds[mi].fire_at
         if target != 0 {
             let power = host.mech.minds[mi].fire_power
@@ -336,10 +344,6 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             host.mech.minds[mi].stand_sound = false
             let sound: str = mob_idle_voice(mut host, mi)
             mob_says(mut slots, mut host, mi, sound)
-        }
-        if host.mech.minds[mi].puff_sound {
-            host.mech.minds[mi].puff_sound = false
-            mob_says(mut slots, mut host, mi, "entity.puffer_fish.blow_up")
         }
         if host.mech.minds[mi].anger_sound {
             host.mech.minds[mi].anger_sound = false
