@@ -220,19 +220,13 @@ pub fn nz_write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) 
         let pose_tick: i64 = pd_int(mob_tags(host, mi), "LastPoseTick") ?? 0i64
         if pose_tick != 0i64 {
             out.push_byte(19u8)
-            write_varint(mut out, 1)
-            write_varint(mut out, pose_tick.to_i32())
+            write_varint(mut out, 2)
+            write_varlong(mut out, pose_tick)
         }
     } else if kname == "axolotl" {
         if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.now > 0i64 && host.mech.minds[mi].brain.known.contains("play_dead_ticks") {
             say_yes(mut out, 18u8)
         }
-    }
-    if mv.lived[mi] > 0u32 && mob_effect_level(host.mech.mob_effects.view_of(), mv.id[mi], EFFECT_INVISIBILITY) > 0 {
-        let burning: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].fire_ticks > 0
-        out.push_byte(0u8)
-        write_varint(mut out, 0)
-        out.push_byte(32u8 | (if burning { 1u8 } else { 0u8 }))
     }
     if (kname == "guardian" || kname == "elder_guardian") && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
         for g in host.mech.minds[mi].goals.view_of() {
@@ -265,11 +259,6 @@ pub fn nz_write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) 
         }
     }
     if mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
-        if host.mech.minds[mi].crouching {
-            out.push_byte(6u8)
-            write_varint(mut out, 21)
-            write_varint(mut out, 5)
-        }
         for g in host.mech.minds[mi].goals.view_of() {
             if g.sort == USE_ITEM && g.running {
                 out.push_byte(8u8)
@@ -327,29 +316,19 @@ pub fn nz_warden_touch_check(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
     let px: f64 = slots[si].conn.x
     let py: f64 = slots[si].conn.y
     let pz: f64 = slots[si].conn.z
+    let best: i32 = warden_add_anger(mut host, mi, words, 35)
     remember_number(mut host, mi, mut m.brain, "touch_cooldown", 1i64, 21i64)
-    if !m.brain.known.contains("attack_target") {
+    if best < 80 && !m.brain.known.contains("attack_target") {
         m.brain.known.insert("sniff_cooldown", Recollection { value: 1i64, until: m.brain.now + 101i64 })
         brain_remember(mut host, mi, "minecraft:sniff_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 100i64)
     }
     m.brain.known.insert("disturbance_location", Recollection { at: [std.f64.floor(px), std.f64.floor(py), std.f64.floor(pz)] })
-    warden_add_anger(mut host, mi, words, 35)
-    let tags = mob_tags(host, mi)
-    let best: i32 = 0
-    if tags.get_view("anger") is .Some(.Compound { compound }) {
-        if compound.get_view("suspects") is .Some(.List { list }) {
-            for item in list.items.view_of() {
-                if item is .Compound { compound: sc } {
-                    let a: i32 = (pd_int(sc, "anger") ?? 0i64).to_i32()
-                    if a > best { best = a }
-                }
-            }
-        }
+    if m.brain.pose_change != "roaring" {
+        let snd: str = if best >= 40 { "entity.warden.listening_angry" } else { "entity.warden.listening" }
+        let (_, pitch): (f32, f32) = mob_pitch(mut host, mi)
+        let eid = host.mobs.mobs.view_of().id[mi]
+        play_named_on(mut slots, DIM_OVERWORLD, eid, snd, SOURCE_HOSTILE, wx, wy, wz, 10.0f32, pitch, 0)
     }
-    let snd: str = if best >= 40 { "entity.warden.listening_angry" } else { "entity.warden.listening" }
-    let (_, pitch): (f32, f32) = mob_pitch(mut host, mi)
-    let eid = host.mobs.mobs.view_of().id[mi]
-    play_named_on(mut slots, DIM_OVERWORLD, eid, snd, SOURCE_HOSTILE, wx, wy, wz, 10.0f32, pitch, 0)
 }
 
 /// @derived net/minecraft/world/entity/raid/Raider$RaiderCelebration.tick
@@ -409,7 +388,7 @@ pub fn nz_shulker_shoot(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
         if g.sort == SHULKER_ATTACK && g.reach > 0.0 { pitch = g.reach.to_f32(); break }
     }
     if mc_world.entity_number("shulker_bullet") is .Some(sb) {
-        let shot = ArrowEntity { entity_id: 0, owner: eid, x: sx, y: sy + 0.5, z: sz,
+        let shot = ArrowEntity { entity_id: 0, owner: eid, x: sx, y: sy + 0.9969, z: sz,
             vx: 0.0, vy: 0.0, vz: 0.0, age_ticks: 0u16, active: true, pickup: ARROW_PICKUP_NONE, thrown: sb }
         shoot_arrow(mut slots, mut host, shot)
     }
@@ -650,9 +629,13 @@ pub fn nz_warden_action(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
         if target.entity != 0 {
             let words: Vec<i32> = []
             if slot_of(slots, target.entity) is .Some(si) {
-                words = uuid_ints(slots[si].conn.uuid.view_of())
+                if slots[si].conn.game_mode != 1 && slots[si].conn.game_mode != 3 {
+                    words = uuid_ints(slots[si].conn.uuid.view_of())
+                }
             } else if host.mobs.find_index_by_id(target.entity) is .Some(ti) {
-                words = mob_uuid_words(host, target.entity)
+                if mc_tick.mob_kind_name(mv.kind[ti]) != "warden" {
+                    words = mob_uuid_words(host, target.entity)
+                }
             }
             if !words.is_empty() { let _ = warden_add_anger(mut host, mi, words, 20) }
         }
