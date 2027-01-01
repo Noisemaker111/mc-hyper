@@ -1,0 +1,469 @@
+/// How what lives in water gets about: the move and look controls of fish, dolphins, turtles, guardians, drowned, frogs and
+/// axolotls, and the swimming of a squid.
+namespace mc_proto
+
+/// What one of them keeps besides its goals, its walk and its tags.
+///
+/// @derived net/minecraft/world/entity/animal/Turtle
+/// @derived net/minecraft/world/entity/monster/Drowned
+/// @derived net/minecraft/world/entity/animal/AbstractSchoolingFish
+/// @derived net/minecraft/world/entity/animal/Pufferfish
+/// @derived net/minecraft/world/entity/animal/Squid
+@derive(Copy)
+pub struct Sea {
+    /// A turtle on its way home, or far away, or laying, and for how long it has been at that.
+    pub homing: bool = false
+    pub travels: bool = false
+    pub lays: bool = false
+    pub laid_for: i32 = 0
+    /// A drowned that looks for land, whether it would rather swim than walk, and whether it finds its way as swimmers do.
+    pub seeks_land: bool = false
+    pub wants_swim: bool = false
+    pub swims: bool = false
+    pub shows_swim: bool = false
+    /// Whom a fish follows, and how many are in the school it leads.
+    pub leader: i32 = 0
+    pub school: i32 = 1
+    /// How long a puffer fish has been scared, and calm again.
+    pub swells: i32 = 0
+    pub calms: i32 = 0
+    /// Where a squid makes for, and the beat of its arms.
+    pub way: [f32; 3] = [0.0f32; 3]
+    pub beat: f32 = 0.0f32
+    pub beat_step: f32 = 0.0f32
+    pub thrust: f32 = 0.0f32
+    pub spin: f32 = 0.0f32
+    pub roll: f32 = 0.0f32
+    pub lean: f32 = 0.0f32
+    /// How it lay and which way it faced the tick before, by which its ink flies.
+    pub lean_was: f32 = 0.0f32
+    pub body_was: f32 = 0.0f32
+}
+
+/// What the mob in slot `mi` keeps.
+priv fn sea_of(host: WorldHost, mi: u64) -> Sea { if mi < host.mech.minds.len() { host.mech.minds[mi].sea } else { Sea {} } }
+
+/// Changes it while the mob thinks: its mind is then out of its place, and who looks for a way asks there.
+priv fn keep_sea(mut host: WorldHost, mut m: Mind, mi: u64, sea: Sea) {
+    m.sea = sea
+    host.mech.minds[mi].sea = sea
+}
+
+/// @derived net/minecraft/world/entity/ai/navigation/AmphibiousPathNavigation
+priv fn is_amphibian(name: str) -> bool { name == "frog" || name == "axolotl" || name == "turtle" }
+
+/// Whether a kind has a move control of its own in this file.
+priv fn is_seafaring(name: str) -> bool {
+    match name {
+        "dolphin" | "turtle" | "drowned" | "guardian" | "elder_guardian" | "frog" | "axolotl" | "squid" | "glow_squid" => true,
+        _ => is_fish(name),
+    }
+}
+
+/// @derived net/minecraft/world/entity/Entity.isInWater
+priv fn wet_by(host: WorldHost, mi: u64) -> bool { host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 }
+
+/// @derived net/minecraft/world/entity/Entity.isInLiquid
+priv fn in_liquid(host: WorldHost, mi: u64) -> bool {
+    wet_by(host, mi) || mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == host.mobs.mobs.view_of().id[mi] && host.mech.mob_exposure[mi].lava_depth > 0.0
+}
+
+/// Whether someone, mob or player, is in water.
+///
+/// @derived net/minecraft/world/entity/Entity.isInWater
+priv fn someone_wet(slots: [SessionSlot], host: WorldHost, id: i32) -> bool {
+    for s in slots { if s.active && s.conn.entity_id == id { return inside(host, s.conn) & FACT_WATER != 0u16 } }
+    let .Some(oi) = host.mobs.find_index_by_id(id) else { return false }
+    mob_fluid_height(host, oi, FLUID_WATER_KIND) > 0.0
+}
+
+/// @derived net/minecraft/world/level/Level.isDay
+/// @derived net/minecraft/world/level/Level.updateSkyBrightness
+priv fn is_day(host: WorldHost) -> bool { sky_darkened(host) < 4 }
+
+/// A turn from one angle to another, by `most` degrees at the most, kept between 0 and 360.
+///
+/// @derived net/minecraft/world/entity/ai/control/MoveControl.rotlerp
+priv fn steered(from: f32, to: f32, most: f32) -> f32 {
+    let turned: f32 = from + std.num.clamp(wrap_degrees(to - from), 0.0f32 - most, most)
+    if turned < 0.0f32 { turned + 360.0f32 } else if turned > 360.0f32 { turned - 360.0f32 } else { turned }
+}
+
+/// The angle a move along `x`, `z` faces.
+///
+/// @derived net/minecraft/world/entity/ai/control/MoveControl.tick
+priv fn faces(x: f64, z: f64) -> f32 { (game_atan2(z, x) * 57.2957763671875).to_f32() - 90.0f32 }
+
+/// @derived net/minecraft/util/Mth.lerp
+priv fn eased(part: f32, from: f32, to: f32) -> f32 { from + part * (to - from) }
+
+/// Comes to a halt.
+///
+/// @derived net/minecraft/world/entity/Mob.setSpeed
+priv fn sea_halts(mut w: Walk) {
+    w.forward = 0.0f32
+    w.ahead = .Some(0.0f32)
+    w.up = 0.0f32
+}
+
+/// Goes at `speed`, which a mob always pushes ahead with.
+///
+/// @derived net/minecraft/world/entity/Mob.setSpeed
+priv fn sea_goes(mut w: Walk, speed: f32) {
+    w.forward = speed
+    w.ahead = .Some(speed)
+}
+
+/// One tick of the move control of what lives in water; whether it has to jump to get on.
+///
+/// @derived net/minecraft/world/entity/ai/control/MoveControl.tick
+priv fn sea_steer(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64, name: str) -> bool {
+    match name {
+        "dolphin" | "frog" | "tadpole" => smooth_steer(mut host, mut m, mi, 0.02f32, 0.1f32, true),
+        // @derived net/minecraft/world/entity/animal/axolotl/Axolotl$AxolotlMoveControl.tick
+        "axolotl" => if !m.playing_dead { smooth_steer(mut host, mut m, mi, 0.1f32, 0.5f32, false) },
+        "turtle" => turtle_steer(mut host, mut m, mi),
+        "guardian" | "elder_guardian" => guardian_steer(mut host, mut m, mi),
+        "drowned" => return drowned_steer(slots, mut host, mut m, mi),
+        // A squid is carried by its own beat (`squid_beats`); its plain move control has nothing to do.
+        "squid" | "glow_squid" => m.walk.ahead = .Some(0.0f32),
+        _ => fish_steer(mut host, mut m, mi),
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/ai/control/SmoothSwimmingMoveControl.tick
+priv fn smooth_steer(mut host: WorldHost, mut m: Mind, mi: u64, in_water: f32, on_land: f32, rises: bool) {
+    let wet: bool = wet_by(host, mi)
+    if rises && wet {
+        let lifted = host.mobs.mobs.view_of_mut()
+        lifted.vy[mi] += 0.005
+    }
+    if m.walk.op != MOVE_TO || walk_done(m.walk) { sea_halts(mut m.walk); return }
+    let speed: f32 = ((m.walk.told ?? m.walk.pace) * walking_speed(mut host, mi)).to_f32()
+    let mv = host.mobs.mobs.view_of_mut()
+    let (dx, dy, dz): (f64, f64, f64) = (m.walk.wanted[0u64] - mv.x[mi], m.walk.wanted[1u64] - mv.y[mi], m.walk.wanted[2u64] - mv.z[mi])
+    if dx * dx + dy * dy + dz * dz < 2.500000277905201e-7 { m.walk.ahead = .Some(0.0f32); return }
+    let wanted: f32 = faces(dx, dz)
+    mv.yaw[mi] = steered(mv.yaw[mi], wanted, 10.0f32)
+    m.body = mv.yaw[mi]
+    m.head = mv.yaw[mi]
+    if wet {
+        m.walk.forward = speed * in_water
+        let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        if std.f64.abs(dy) > 9.999999747378752e-6 || flat > 9.999999747378752e-6 {
+            let tilt: f32 = 0.0f32 - (game_atan2(dy, flat) * 57.2957763671875).to_f32()
+            mv.pitch[mi] = steered(mv.pitch[mi], std.num.clamp(wrap_degrees(tilt), -85.0f32, 85.0f32), 5.0f32)
+        }
+        let angle: f32 = mv.pitch[mi] * 0.017453292f32
+        m.walk.ahead = .Some(game_cos(angle) * speed)
+        m.walk.up = (0.0f32 - game_sin(angle)) * speed
+    } else {
+        let off: f32 = std.f32.abs(wrap_degrees(mv.yaw[mi] - wanted))
+        sea_goes(mut m.walk, speed * on_land * (1.0f32 - std.num.clamp((off - 10.0f32) / 50.0f32, 0.0f32, 1.0f32)))
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/AbstractFish$FishMoveControl.tick
+priv fn fish_steer(mut host: WorldHost, mut m: Mind, mi: u64) {
+    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].eyes_wet {
+        let lifted = host.mobs.mobs.view_of_mut()
+        lifted.vy[mi] += 0.005
+    }
+    if m.walk.op != MOVE_TO || walk_done(m.walk) { sea_halts(mut m.walk); return }
+    let speed: f32 = ((m.walk.told ?? m.walk.pace) * walking_speed(mut host, mi)).to_f32()
+    let now: f32 = eased(0.125f32, m.walk.forward, speed)
+    sea_goes(mut m.walk, now)
+    let mv = host.mobs.mobs.view_of_mut()
+    let (dx, dy, dz): (f64, f64, f64) = (m.walk.wanted[0u64] - mv.x[mi], m.walk.wanted[1u64] - mv.y[mi], m.walk.wanted[2u64] - mv.z[mi])
+    if dy != 0.0 { mv.vy[mi] += m.walk.forward.to_f64() * (dy / std.f64.sqrt(dx * dx + dy * dy + dz * dz)) * 0.1 }
+    if dx != 0.0 || dz != 0.0 {
+        mv.yaw[mi] = steered(mv.yaw[mi], faces(dx, dz), 90.0f32)
+        m.body = mv.yaw[mi]
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Turtle$TurtleMoveControl.updateSpeed
+/// @derived net/minecraft/world/entity/animal/Turtle$TurtleMoveControl.tick
+priv fn turtle_steer(mut host: WorldHost, mut m: Mind, mi: u64) {
+    let at: [f64; 3] = brain_feet(host, mi)
+    if wet_by(host, mi) {
+        let lifted = host.mobs.mobs.view_of_mut()
+        lifted.vy[mi] += 0.005
+        let young: bool = lifted.age[mi] < 0
+        if !near_middle(turtle_home(host, mi), at, 16.0) { sea_goes(mut m.walk, std.f32.max(m.walk.forward / 2.0f32, 0.08f32)) }
+        if young { sea_goes(mut m.walk, std.f32.max(m.walk.forward / 3.0f32, 0.06f32)) }
+    } else if host.mobs.mobs.view_of().on_ground[mi] != 0u8 {
+        sea_goes(mut m.walk, std.f32.max(m.walk.forward / 2.0f32, 0.06f32))
+    }
+    if m.walk.op != MOVE_TO || walk_done(m.walk) { sea_halts(mut m.walk); return }
+    let speed: f32 = ((m.walk.told ?? m.walk.pace) * walking_speed(mut host, mi)).to_f32()
+    let (dx, dy, dz): (f64, f64, f64) = (m.walk.wanted[0u64] - at[0u64], m.walk.wanted[1u64] - at[1u64], m.walk.wanted[2u64] - at[2u64])
+    let far: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if far < 9.999999747378752e-6 { sea_halts(mut m.walk); return }
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.yaw[mi] = steered(mv.yaw[mi], faces(dx, dz), 90.0f32)
+    m.body = mv.yaw[mi]
+    sea_goes(mut m.walk, eased(0.125f32, m.walk.forward, speed))
+    mv.vy[mi] += m.walk.forward.to_f64() * (dy / far) * 0.1
+}
+
+/// @derived net/minecraft/world/entity/monster/Guardian$GuardianMoveControl.tick
+priv fn guardian_steer(mut host: WorldHost, mut m: Mind, mi: u64) {
+    if m.walk.op != MOVE_TO || walk_done(m.walk) {
+        sea_halts(mut m.walk)
+        m.guardian_moving = false
+        return
+    }
+    let speed: f32 = ((m.walk.told ?? m.walk.pace) * walking_speed(mut host, mi)).to_f32()
+    let mv = host.mobs.mobs.view_of_mut()
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let (dx, dy, dz): (f64, f64, f64) = (m.walk.wanted[0u64] - x, m.walk.wanted[1u64] - y, m.walk.wanted[2u64] - z)
+    let far: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let (nx, ny, nz): (f64, f64, f64) = (dx / far, dy / far, dz / far)
+    mv.yaw[mi] = steered(mv.yaw[mi], faces(dx, dz), 90.0f32)
+    m.body = mv.yaw[mi]
+    sea_goes(mut m.walk, eased(0.125f32, m.walk.forward, speed))
+    let clock: f64 = (mv.lived[mi].to_i64() + mv.id[mi].to_i64()).to_f64()
+    let sway: f64 = std.f64.sin(clock * 0.5) * 0.05
+    let angle: f64 = (mv.yaw[mi] * 0.017453292f32).to_f64()
+    let (east, south): (f64, f64) = (std.f64.cos(angle), std.f64.sin(angle))
+    let bob: f64 = std.f64.sin(clock * 0.75) * 0.05
+    mv.vx[mi] += sway * east
+    mv.vy[mi] += bob * (south + east) * 0.25 + m.walk.forward.to_f64() * ny * 0.1
+    mv.vz[mi] += sway * south
+    let ahead: [f64; 3] = [x + nx * 2.0, y + m.eyes + ny / far, z + nz * 2.0]
+    let from: [f64; 3] = if m.wait > 0 { m.wanted } else { ahead }
+    look_at(mut m, from[0u64] + 0.125 * (ahead[0u64] - from[0u64]), from[1u64] + 0.125 * (ahead[1u64] - from[1u64]), from[2u64] + 0.125 * (ahead[2u64] - from[2u64]), 10.0f32, 40.0f32)
+    m.guardian_moving = true
+}
+
+/// @derived net/minecraft/world/entity/monster/Drowned.wantsToSwim
+priv fn drowned_wants_swim(slots: [SessionSlot], host: WorldHost, m: Mind) -> bool {
+    m.sea.seeks_land || m.target != 0 && someone_wet(slots, host, m.target)
+}
+
+/// @derived net/minecraft/world/entity/monster/Drowned$DrownedMoveControl.tick
+priv fn drowned_steer(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64) -> bool {
+    let sea: Sea = m.sea
+    sea.wants_swim = drowned_wants_swim(slots, host, m)
+    keep_sea(mut host, mut m, mi, sea)
+    if !sea.wants_swim || !wet_by(host, mi) {
+        m.walk.ahead = .None
+        let mv = host.mobs.mobs.view_of_mut()
+        if mv.on_ground[mi] == 0u8 { mv.vy[mi] -= 0.008 }
+        return walk_steer(mut host, mut m.walk, mi)
+    }
+    let speed: f32 = ((m.walk.told ?? m.walk.pace) * walking_speed(mut host, mi)).to_f32()
+    let higher: bool = m.target != 0 && sighted_again(slots, host, m.target) is .Some(at) && at.y > host.mobs.mobs.view_of().y[mi]
+    let mv = host.mobs.mobs.view_of_mut()
+    if higher || sea.seeks_land { mv.vy[mi] += 0.002 }
+    if m.walk.op != MOVE_TO || walk_done(m.walk) { sea_halts(mut m.walk); return false }
+    let (dx, dy, dz): (f64, f64, f64) = (m.walk.wanted[0u64] - mv.x[mi], m.walk.wanted[1u64] - mv.y[mi], m.walk.wanted[2u64] - mv.z[mi])
+    let far: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    mv.yaw[mi] = steered(mv.yaw[mi], faces(dx, dz), 90.0f32)
+    m.body = mv.yaw[mi]
+    sea_goes(mut m.walk, eased(0.125f32, m.walk.forward, speed))
+    let now: f64 = m.walk.forward.to_f64()
+    mv.vx[mi] += now * dx * 0.005
+    mv.vy[mi] += now * (dy / far) * 0.1
+    mv.vz[mi] += now * dz * 0.005
+    false
+}
+
+/// What is a way's own of a walk, the rest being the legs': a drowned has one way through water and another over land.
+///
+/// @derived net/minecraft/world/entity/monster/Drowned.updateSwimming
+priv fn drowned_changes_way(mut host: WorldHost, mut m: Mind, mi: u64, swims: bool) {
+    if m.sea.swims == swims { return }
+    let sea: Sea = m.sea
+    sea.swims = swims
+    keep_sea(mut host, mut m, mi, sea)
+    let other: Walk = std.mem.replace(mut m.other_way, Walk {})
+    let legs: Walk = std.mem.replace(mut m.walk, Walk {})
+    other.op = legs.op
+    other.wanted = legs.wanted
+    other.forward = legs.forward
+    other.ahead = legs.ahead
+    other.up = legs.up
+    other.speed_factor = legs.speed_factor
+    other.pace = legs.pace
+    m.other_way = move legs
+    m.walk = move other
+}
+
+/// Where the head turns and how far it tilts: what swims smoothly looks a little beside and below what it looks at, keeps its
+/// tilt from tick to tick and turns its body after its head.
+///
+/// @derived net/minecraft/world/entity/ai/control/SmoothSwimmingLookControl.tick
+priv fn smooth_look(mut host: WorldHost, mut m: Mind, mi: u64, off_body: f32) {
+    let mv = host.mobs.mobs.view_of_mut()
+    if m.wait > 0 {
+        m.wait -= 1
+        let (dx, dy, dz): (f64, f64, f64) = (m.wanted[0u64] - mv.x[mi], m.wanted[1u64] - (mv.y[mi] + m.eyes), m.wanted[2u64] - mv.z[mi])
+        if std.f64.abs(dz) > 9.999999747378752e-6 || std.f64.abs(dx) > 9.999999747378752e-6 { m.head = turned_towards(m.head, faces(dx, dz) + 20.0f32, m.turn) }
+        let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        if std.f64.abs(dy) > 9.999999747378752e-6 || flat > 9.999999747378752e-6 {
+            mv.pitch[mi] = turned_towards(mv.pitch[mi], (0.0 - game_atan2(dy, flat) * 57.2957763671875).to_f32() + 10.0f32, m.tilt)
+        }
+    } else {
+        if walk_done(m.walk) { mv.pitch[mi] = turned_towards(mv.pitch[mi], 0.0f32, 5.0f32) }
+        m.head = turned_towards(m.head, m.body, m.turn)
+    }
+    let off: f32 = wrap_degrees(m.head - m.body)
+    if off < 0.0f32 - off_body { m.body -= 4.0f32 } else if off > off_body { m.body += 4.0f32 }
+}
+
+/// Looks where one that swims smoothly looks, which a dead-playing axolotl does not; false for every other kind.
+///
+/// @derived net/minecraft/world/entity/animal/axolotl/Axolotl$AxolotlLookControl.tick
+priv fn looks_as_it_swims(mut host: WorldHost, mut m: Mind, mi: u64, name: str) -> bool {
+    match name {
+        "dolphin" | "tadpole" => smooth_look(mut host, mut m, mi, 10.0f32),
+        "axolotl" => if !m.playing_dead { smooth_look(mut host, mut m, mi, 20.0f32) },
+        _ => return false,
+    }
+    true
+}
+
+/// @derived net/minecraft/tags/BlockTags.SAND
+priv fn is_sand(state: u32) -> bool { is_block(state, "sand") || is_block(state, "red_sand") || is_block(state, "suspicious_sand") }
+
+/// Where the turtle in slot `mi` hatched.
+///
+/// @derived net/minecraft/world/entity/animal/Turtle.getHomePos
+priv fn turtle_home(host: WorldHost, mi: u64) -> mc_world.BlockPos { tagged_place(mob_tags(host, mi), "HomePos") }
+
+/// A place kept in three tags.
+priv fn tagged_place(tags: anvil.NbtCompound, key: str) -> mc_world.BlockPos {
+    mc_world.BlockPos { x: mc_world.compound_int_or(tags, "${key}X", 0), y: mc_world.compound_int_or(tags, "${key}Y", 0), z: mc_world.compound_int_or(tags, "${key}Z", 0) }
+}
+
+/// @derived net/minecraft/core/Vec3i.closerToCenterThan
+priv fn near_middle(pos: mc_world.BlockPos, at: [f64; 3], reach: f64) -> bool {
+    far_apart([pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5], at) < reach * reach
+}
+
+/// Moves a mob by what speed it has, outside its turn to travel: blocks stop it and it lands, and nothing slows it.
+///
+/// @derived net/minecraft/world/entity/Entity.move
+/// @derived net/minecraft/world/entity/Entity.moveRelative
+priv fn sea_shoves(mut host: WorldHost, mut w: Walk, mi: u64, grip: f32) {
+    let mv = host.mobs.mobs.view_of()
+    let ahead: f64 = ((w.ahead ?? w.forward) * 0.98f32).to_f64()
+    let up: f64 = w.up.to_f64()
+    let turn: f32 = mv.yaw[mi] * 0.017453292f32
+    let way: [f64; 3] = [mv.vx[mi], mv.vy[mi], mv.vz[mi]]
+    let long: f64 = ahead * ahead + up * up
+    if long >= 1.0e-7 {
+        let shrink: f64 = (if long > 1.0 { 1.0 / std.f64.sqrt(long) } else { 1.0 }) * grip.to_f64()
+        way[0u64] -= ahead * shrink * game_sin(turn).to_f64()
+        way[1u64] += up * shrink
+        way[2u64] += ahead * shrink * game_cos(turn).to_f64()
+    }
+    let scale: f64 = age_scale(host, mi)
+    let body: Box = box_at(mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]) * scale / 2.0, mob_height(mv.kind[mi]) * scale)
+    let step_up: f64 = mc_world.kind_attribute(mc_tick.mob_kind_entity_type(mv.kind[mi]), ATTR_STEP_HEIGHT) ?? 0.6
+    let got: [f64; 3] = moved_among(host, DIM_OVERWORLD, body, way, mv.on_ground[mi] != 0u8, step_up)
+    let lands: bool = got[1u64] != way[1u64] && way[1u64] < 0.0
+    let set = host.mobs.mobs.view_of_mut()
+    set.x[mi] += got[0u64]
+    set.y[mi] += got[1u64]
+    set.z[mi] += got[2u64]
+    set.vx[mi] = if std.f64.abs(got[0u64] - way[0u64]) > 1.0e-5 { 0.0 } else { way[0u64] }
+    set.vy[mi] = if got[1u64] != way[1u64] { 0.0 } else { way[1u64] }
+    set.vz[mi] = if std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5 { 0.0 } else { way[2u64] }
+    set.on_ground[mi] = if lands { 1u8 } else { 0u8 }
+    set.walked[mi] += 0.6f32 * std.f64.sqrt(got[0u64] * got[0u64] + got[2u64] * got[2u64]).to_f32()
+}
+
+/// Tells those who see it a number that says how it looks.
+///
+/// @derived net/minecraft/network/syncher/SynchedEntityData.set
+priv fn tell_number(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, index: u8, value: i32) {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_varint(mut out, host.mobs.mobs.view_of().id[mi])
+    say_int(mut out, index, value, value + 1)
+    out.push_byte(0xffu8)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
+/// What a squid does once it has gone where its last beat took it, told to have no mind or not.
+///
+/// @derived net/minecraft/world/entity/animal/Squid.aiStep
+/// @derived net/minecraft/world/entity/GlowSquid.aiStep
+priv fn squid_turn(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: str) {
+    if name != "squid" && name != "glow_squid" { return }
+    while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+    let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
+    let mv = host.mobs.mobs.view_of()
+    if m.id != mv.id[mi] { m = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi]) }
+    squid_beats(mut slots, mut host, mut m, mi)
+    host.mech.minds[mi] = m
+    if name != "glow_squid" { return }
+    let (eid, kind): (i32, u8) = { let now = host.mobs.mobs.view_of(); (now.id[mi], now.kind[mi]) }
+    let dark: i32 = (pd_int(mob_tags(host, mi), "DarkTicksRemaining") ?? 0i64).to_i32()
+    if dark > 0 {
+        set_mob_tag(mut host, mi, "DarkTicksRemaining", anvil.NbtTag.Int { v: dark - 1 })
+        host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
+        tell_number(mut slots, host, mi, 16u8, dark - 1)
+    }
+    // Where its glow drifts off is for clients, but it is picked by the squid's own dice.
+    let dice = mob_dice(host, mi)
+    for _ in 0i32..3i32 { let _ = next_double(mut dice) }
+    keep_dice(mut host, mi, dice)
+}
+
+/// One beat of a squid's arms, after it has gone where the last one took it: it shoots off while they open, drifts while they
+/// close, and sinks on land.
+///
+/// @derived net/minecraft/world/entity/animal/Squid.aiStep
+priv fn squid_beats(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut m: Mind, mi: u64) {
+    let sea: Sea = m.sea
+    sea.body_was = m.body
+    sea.lean_was = sea.lean
+    // @derived net/minecraft/world/entity/animal/Squid.Squid
+    if sea.beat_step == 0.0f32 {
+        let dice = JavaRandom.from_long(m.id.to_i64())
+        sea.beat_step = 1.0f32 / (next_float(mut dice) + 1.0f32) * 0.2f32
+    }
+    let pi: f32 = std.f64.PI.to_f32()
+    sea.beat += sea.beat_step
+    if sea.beat.to_f64() > std.f64.PI * 2.0 {
+        sea.beat -= pi * 2.0f32
+        let dice = mob_dice(host, mi)
+        if java_next_int(mut dice, 10) == 0 { sea.beat_step = 1.0f32 / (next_float(mut dice) + 1.0f32) * 0.2f32 }
+        keep_dice(mut host, mi, dice)
+        send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(m.id, 19u8).view_of())
+    }
+    let lifted: i32 = mob_effect_level(host.mech.mob_effects.view_of(), m.id, EFFECT_LEVITATION)
+    let wet: bool = wet_by(host, mi)
+    let mv = host.mobs.mobs.view_of_mut()
+    if wet {
+        if sea.beat < pi {
+            let part: f32 = sea.beat / pi
+            if part.to_f64() > 0.75 {
+                sea.thrust = 1.0f32
+                sea.spin = 1.0f32
+            } else { sea.spin *= 0.8f32 }
+        } else {
+            sea.thrust *= 0.9f32
+            sea.spin *= 0.99f32
+        }
+        mv.vx[mi] = (sea.way[0u64] * sea.thrust).to_f64()
+        mv.vy[mi] = (sea.way[1u64] * sea.thrust).to_f64()
+        mv.vz[mi] = (sea.way[2u64] * sea.thrust).to_f64()
+        let flat: f64 = std.f64.sqrt(mv.vx[mi] * mv.vx[mi] + mv.vz[mi] * mv.vz[mi])
+        m.body += (0.0f32 - game_atan2(mv.vx[mi], mv.vz[mi]).to_f32() * (180.0f32 / pi) - m.body) * 0.1f32
+        mv.yaw[mi] = m.body
+        sea.roll += pi * sea.spin * 1.5f32
+        sea.lean += (0.0f32 - game_atan2(flat, mv.vy[mi]).to_f32() * (180.0f32 / pi) - sea.lean) * 0.1f32
+    } else {
+        let fall: f64 = if lifted > 0 { 0.05 * lifted.to_f64() } else { mv.vy[mi] - 0.08 }
+        mv.vx[mi] = 0.0
+        mv.vy[mi] = fall * 0.9800000190734863
+        mv.vz[mi] = 0.0
+        sea.lean += (-90.0f32 - sea.lean) * 0.02f32
+    }
+    m.sea = sea
+}

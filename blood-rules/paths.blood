@@ -61,6 +61,10 @@ pub struct Walker {
     pub floats: bool = false
     pub opens_doors: bool = false
     pub passes_doors: bool = true
+    /// At home on land and in water (`AmphibiousNodeEvaluator`), in no haste to dive, and a frog.
+    pub amphibious: bool = false
+    pub shallow: bool = false
+    pub frog: bool = false
     pub lowest: i32 = -64
     pub costs: [f32; 26]
 }
@@ -153,6 +157,28 @@ pub fn path_kind_at<W: ?Discard + BlockAccess>(world: W, dim: u8, x: i32, y: i32
     PATH_WALKABLE
 }
 
+/// What a place is to the walker's own way of looking: one at home in water shies from its edges, and a frog leaps over what it
+/// likes to leap to.
+///
+/// @derived net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.getPathType
+/// @derived net/minecraft/world/entity/animal/frog/Frog$FrogNodeEvaluator.getPathType
+priv fn kind_here<W: ?Discard + BlockAccess>(world: W, s: Search, x: i32, y: i32, z: i32) -> u8 {
+    if s.who.frog {
+        let under: u32 = path_cell(world, s.dim, x, y - 1, z)
+        if under != AIR_STATE {
+            let name: str = state_name(under)
+            if name == "minecraft:lily_pad" || name == "minecraft:big_dripleaf" { return PATH_OPEN }
+        }
+    }
+    if s.who.amphibious && path_kind_of(path_cell(world, s.dim, x, y, z)) == PATH_WATER {
+        for (dx, dy, dz) in [(0i32, -1i32, 0i32), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)] {
+            if path_kind_of(path_cell(world, s.dim, x + dx, y + dy, z + dz)) == PATH_BLOCKED { return PATH_WATER_BORDER }
+        }
+        return PATH_WATER
+    }
+    path_kind_at(world, s.dim, x, y, z, s.who.lowest)
+}
+
 priv fn cost_of(s: Search, kind: u8) -> f32 { s.who.costs[kind.to_u64()] }
 
 /// What the whole body finds at a place: the worst of what each block of it would be in.
@@ -173,12 +199,12 @@ priv fn kind_of_body<W: ?Discard + BlockAccess>(world: W, s: Search, x: i32, y: 
     for i in 0..wide {
         for j in 0..tall {
             for k in 0..wide {
-                let kind: u8 = path_kind_at(world, s.dim, x + i, y + j, z + k, s.who.lowest)
+                let kind: u8 = kind_here(world, s, x + i, y + j, z + k)
                 if kind == PATH_DOOR_WOOD_CLOSED && s.who.opens_doors && s.who.passes_doors { kind = PATH_WALKABLE_DOOR }
                 if kind == PATH_DOOR_OPEN && !s.who.passes_doors { kind = PATH_BLOCKED }
                 if kind == PATH_RAIL {
                     let (mx, my, mz): (i32, i32, i32) = (floor_to_i32(s.who.x), floor_to_i32(s.who.y), floor_to_i32(s.who.z))
-                    if path_kind_at(world, s.dim, mx, my, mz, s.who.lowest) != PATH_RAIL && path_kind_at(world, s.dim, mx, my - 1, mz, s.who.lowest) != PATH_RAIL { kind = PATH_UNPASSABLE_RAIL }
+                    if kind_here(world, s, mx, my, mz) != PATH_RAIL && kind_here(world, s, mx, my - 1, mz) != PATH_RAIL { kind = PATH_UNPASSABLE_RAIL }
                 }
                 seen |= 1u32 << kind.to_u32()
             }
@@ -192,7 +218,7 @@ priv fn kind_of_body<W: ?Discard + BlockAccess>(world: W, s: Search, x: i32, y: 
         if s.who.costs[n] < 0.0f32 { return n.to_u32().to_u8() }
         if s.who.costs[n] >= cost_of(s, worst) { worst = n.to_u32().to_u8() }
     }
-    if wide <= 1 && worst != PATH_OPEN && cost_of(s, worst) == 0.0f32 && path_kind_at(world, s.dim, x, y, z, s.who.lowest) == PATH_OPEN { PATH_OPEN } else { worst }
+    if wide <= 1 && worst != PATH_OPEN && cost_of(s, worst) == 0.0f32 && kind_here(world, s, x, y, z) == PATH_OPEN { PATH_OPEN } else { worst }
 }
 
 priv fn floor_to_i32(v: f64) -> i32 { std.f64.floor(v).to_i64().to_i32() }
@@ -220,7 +246,7 @@ priv fn blocked<W: ?Discard + BlockAccess>(world: W, dim: u8, lo: [f64; 3], hi: 
 ///
 /// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getFloorLevel
 priv fn floor_at<W: ?Discard + BlockAccess>(world: W, s: Search, x: i32, y: i32, z: i32) -> f64 {
-    if s.who.floats {
+    if s.who.floats || s.who.amphibious {
         let own: u32 = path_cell(world, s.dim, x, y, z)
         if own != AIR_STATE && walk_water(own, state_name(own).replace("minecraft:", "")) { return y.to_f64() + 0.5 }
     }
@@ -303,11 +329,11 @@ priv fn accepted<W: ?Discard + BlockAccess>(world: W, mut s: Search, x: i32, y: 
     let cost: f32 = cost_of(s, kind)
     let found: i32 = if cost >= 0.0f32 { node_costing(mut s, x, y, z, kind, cost) } else { -1 }
     if partly_solid(from_kind) && found >= 0 && node(s, found).cost >= 0.0f32 && !swept_clear(world, s, node(s, found)) { found = -1 }
-    if kind == PATH_WALKABLE { return found }
+    if kind == PATH_WALKABLE || s.who.amphibious && kind == PATH_WATER { return found }
     if (found < 0 || node(s, found).cost < 0.0f32) && steps > 0 && kind != PATH_FENCE && kind != PATH_UNPASSABLE_RAIL && kind != PATH_TRAPDOOR && kind != PATH_POWDER_SNOW {
         return jumped(world, mut s, x, y, z, steps, floor, dx, dz, from_kind)
     }
-    if kind == PATH_WATER && !s.who.floats {
+    if kind == PATH_WATER && !s.who.floats && !s.who.amphibious {
         // @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.tryFindFirstNonWaterBelow
         for below in 1..(y - s.who.lowest) {
             let under: u8 = kind_for(world, mut s, x, y - below, z)
@@ -361,29 +387,50 @@ priv fn open_to(s: Search, n: i32, from: PathNode) -> bool {
     !to.closed && (to.cost >= 0.0f32 || from.cost < 0.0f32)
 }
 
-/// Water nodes fit the entire body. Only dolphins can use a breach.
+/// What the whole body finds at a place in the water: water, a way up into the air, or something else.
 ///
-/// @derived net/minecraft/world/level/pathfinder/SwimNodeEvaluator.getPathType
-priv fn swim_node<W: ?Discard + BlockAccess>(world: W, mut s: Search, x: i32, y: i32, z: i32) -> i32 {
-    let width = floor_to_i32((s.who.width + 1.0f32).to_f64())
-    let height = floor_to_i32((s.who.height + 1.0f32).to_f64())
-    let state = AIR_STATE
-    for a in x..x + width {
-        for b in y..y + height {
-            for c in z..z + width {
-                state = path_cell(world, s.dim, a, b, c)
-                if state == AIR_STATE && s.who.breaches && path_modes(vanilla_state(state)) & 2u8 != 0u8 {
-                    let cost = cost_of(s, PATH_BREACH)
-                    if cost < 0.0f32 { return -1 }
-                    return node_costing(mut s, x, y, z, PATH_BREACH, cost + 8.0f32)
-                }
-                if !walk_water(state, state_name(state).replace("minecraft:", "")) { return -1 }
+/// @derived net/minecraft/world/level/pathfinder/SwimNodeEvaluator.getPathTypeOfMob
+priv fn swim_kind<W: ?Discard + BlockAccess>(world: W, mut s: Search, x: i32, y: i32, z: i32) -> u8 {
+    let at = BlockPos { x, y, z }
+    if s.kinds.lookup(at) is .Some(kind) { return kind }
+    let wide: i32 = floor_to_i32((s.who.width + 1.0f32).to_f64())
+    let tall: i32 = floor_to_i32((s.who.height + 1.0f32).to_f64())
+    let last: u32 = AIR_STATE
+    let found: u8 = PATH_WATER
+    for a in x..x + wide {
+        for b in y..y + tall {
+            for c in z..z + wide {
+                if found != PATH_WATER { continue }
+                last = path_cell(world, s.dim, a, b, c)
+                let name: str = state_name(last).replace("minecraft:", "")
+                let air: bool = last == AIR_STATE || name == "air" || name == "cave_air" || name == "void_air"
+                if air && path_modes(vanilla_state(last)) & 2u8 != 0u8 { found = PATH_BREACH }
+                else if !walk_water(last, name) { found = PATH_BLOCKED }
             }
         }
     }
-    let cost = cost_of(s, PATH_WATER)
-    if cost < 0.0f32 || path_modes(vanilla_state(state)) & 2u8 == 0u8 { return -1 }
-    node_costing(mut s, x, y, z, PATH_WATER, cost)
+    if found == PATH_WATER && path_modes(vanilla_state(last)) & 2u8 == 0u8 { found = PATH_BLOCKED }
+    s.kinds.insert(at, found)
+    found
+}
+
+/// A place a swimmer may go on to. Only dolphins may breach, and a place out of the water costs more each time it is looked at.
+///
+/// @derived net/minecraft/world/level/pathfinder/SwimNodeEvaluator.findAcceptedNode
+priv fn swim_node<W: ?Discard + BlockAccess>(world: W, mut s: Search, x: i32, y: i32, z: i32) -> i32 {
+    let kind: u8 = swim_kind(world, mut s, x, y, z)
+    if kind != PATH_WATER && !(s.who.breaches && kind == PATH_BREACH) { return -1 }
+    let cost: f32 = cost_of(s, kind)
+    if cost < 0.0f32 { return -1 }
+    let i: i32 = node_costing(mut s, x, y, z, kind, cost)
+    let own: u32 = path_cell(world, s.dim, x, y, z)
+    let name: str = if own == AIR_STATE { "air" } else { state_name(own).replace("minecraft:", "") }
+    if name != "lava" && !walk_water(own, name) {
+        let n: PathNode = node(s, i)
+        n.cost += 8.0f32
+        keep(mut s, i, n)
+    }
+    i
 }
 
 /// @derived net/minecraft/world/level/pathfinder/SwimNodeEvaluator.getNeighbors
@@ -402,7 +449,7 @@ priv fn swim_neighbors<W: ?Discard + BlockAccess>(world: W, mut s: Search, at: P
     for d in 0u64..4u64 {
         let a = ring[d]
         let b = ring[d + 1u64]
-        if beside[a] < 0 || beside[b] < 0 { continue }
+        if beside[a] < 0 || beside[b] < 0 || node(s, beside[a]).cost < 0.0f32 || node(s, beside[b]).cost < 0.0f32 { continue }
         let i = swim_node(world, mut s, at.x + dx[a] + dx[b], at.y, at.z + dz[a] + dz[b])
         if i >= 0 && !node(s, i).closed { out.push(i) }
     }
@@ -439,7 +486,23 @@ priv fn neighbors<W: ?Discard + BlockAccess>(world: W, mut s: Search, i: i32, mu
         let n: PathNode = node(s, corner)
         if !n.closed && n.kind != PATH_WALKABLE_DOOR && n.cost >= 0.0f32 { out.push(corner) }
     }
+    if !s.who.amphibious { return }
+    // One at home in water goes straight up and down in it as well, and would rather not go deep.
+    // @derived net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.getNeighbors
+    let up: i32 = accepted(world, mut s, at.x, at.y + 1, at.z, std.num.max(0, steps - 1), floor, 0, 0, here)
+    let down: i32 = accepted(world, mut s, at.x, at.y - 1, at.z, steps, floor, 0, 0, here)
+    if open_to(s, up, at) && node(s, up).kind == PATH_WATER { out.push(up) }
+    if open_to(s, down, at) && node(s, down).kind == PATH_WATER && here != PATH_TRAPDOOR { out.push(down) }
+    for to in out.view_of() {
+        let n: PathNode = node(s, to)
+        if !s.who.shallow || n.kind != PATH_WATER || n.y >= SEA_LEVEL - 10 { continue }
+        n.cost += 1.0f32
+        keep(mut s, to, n)
+    }
 }
+
+/// @derived net/minecraft/world/level/Level.getSeaLevel
+priv const SEA_LEVEL: i32 = 63
 
 // @derived net/minecraft/world/level/pathfinder/BinaryHeap.upHeap
 priv fn sift_up(mut s: Search, from: u64) {
@@ -507,6 +570,8 @@ priv fn node_gap(a: PathNode, b: PathNode) -> f32 {
 /// @derived net/minecraft/world/level/pathfinder/Path
 pub struct Path {
     pub nodes: Vec<BlockPos>
+    /// What each of those places is (`PATH_WATER` and the like).
+    pub kinds: Vec<u8> = []
     pub target: BlockPos
     pub reached: bool
 }
@@ -519,6 +584,12 @@ priv fn start_of<W: ?Discard + BlockAccess>(world: W, mut s: Search) -> i32 {
     if who.swims {
         let radius = who.width.to_f64() * 0.5
         return node_at(mut s, floor_to_i32(who.x - radius), floor_to_i32(who.y + 0.5), floor_to_i32(who.z - radius))
+    }
+    // @derived net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.getStart
+    // @derived net/minecraft/world/entity/animal/frog/Frog$FrogNodeEvaluator.getStart
+    if who.amphibious && who.in_water {
+        let radius: f64 = who.width.to_f64() * 0.5
+        return start_node(world, mut s, floor_to_i32(who.x - radius), floor_to_i32(if who.frog { who.y } else { who.y + 0.5 }), floor_to_i32(who.z - radius))
     }
     let bx: i32 = floor_to_i32(who.x)
     let bz: i32 = floor_to_i32(who.z)
@@ -560,9 +631,14 @@ priv fn start_of<W: ?Discard + BlockAccess>(world: W, mut s: Search) -> i32 {
             }
         }
     }
-    let i: i32 = node_at(mut s, sx, sy, sz)
+    start_node(world, mut s, sx, sy, sz)
+}
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getStartNode
+priv fn start_node<W: ?Discard + BlockAccess>(world: W, mut s: Search, x: i32, y: i32, z: i32) -> i32 {
+    let i: i32 = node_at(mut s, x, y, z)
     let n: PathNode = node(s, i)
-    n.kind = kind_for(world, mut s, sx, sy, sz)
+    n.kind = kind_for(world, mut s, x, y, z)
     n.cost = cost_of(s, n.kind)
     keep(mut s, i, n)
     i
@@ -572,7 +648,14 @@ priv fn start_of<W: ?Discard + BlockAccess>(world: W, mut s: Search) -> i32 {
 /// further than `range` and at sixteen places for each block of it.
 ///
 /// @derived net/minecraft/world/level/pathfinder/PathFinder.findPath
-pub fn find_path<W: ?Discard + BlockAccess>(world: W, dim: u8, who: Walker, target: BlockPos, within: i32, range: f32) -> Path {
+pub fn find_path<W: ?Discard + BlockAccess>(world: W, dim: u8, walker: Walker, target: BlockPos, within: i32, range: f32) -> Path {
+    let who: Walker = walker
+    // @derived net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.prepare
+    if who.amphibious {
+        who.costs[PATH_WATER.to_u64()] = 0.0f32
+        who.costs[PATH_WALKABLE.to_u64()] = 6.0f32
+        who.costs[PATH_WATER_BORDER.to_u64()] = 4.0f32
+    }
     let s = Search { dim, who, known: Map.new<i64, i32>(), kinds: Map.new<BlockPos, u8>() }
     let start: i32 = start_of(world, mut s)
     let goal = PathNode { x: target.x, y: target.y, z: target.z }
@@ -640,13 +723,15 @@ pub fn find_path<W: ?Discard + BlockAccess>(world: W, dim: u8, who: Walker, targ
         }
     }
     let nodes: Vec<BlockPos> = []
+    let kinds: Vec<u8> = []
     let back: i32 = best
     while back >= 0 {
         let n: PathNode = node(s, back)
         nodes.push(BlockPos { x: n.x, y: n.y, z: n.z })
+        kinds.push(n.kind)
         back = n.from
     }
-    let ordered: Vec<BlockPos> = []
-    for i in 0u64..nodes.len() { ordered.push(nodes[nodes.len() - 1u64 - i]) }
-    Path { nodes: move ordered, target, reached }
+    nodes.reverse()
+    kinds.reverse()
+    Path { nodes: move nodes, kinds: move kinds, target, reached }
 }

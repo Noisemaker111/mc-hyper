@@ -278,31 +278,6 @@ priv fn find_turtle_egg(host: WorldHost, mi: u64) -> Option<mc_world.BlockPos> {
 /// @derived net/minecraft/world/entity/ai/goal/FollowOwnerGoal.canUse
 /// @derived net/minecraft/world/entity/ai/goal/SitWhenOrderedToGoal.canUse
 priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
-    if g.sort == FLOCK {
-        let mv = host.mobs.mobs.view_of()
-        if g.running {
-            if g.seen == 0 { return false }
-            let .Some(li) = host.mobs.find_index_by_id(g.seen) else { return false }
-            if mv.alive[li] != mc_tick.MOB_LIVING { return false }
-            let d2 = far_apart(brain_feet(host, mi), brain_feet(host, li))
-            return d2 >= 1.0 && d2 <= 121.0
-        }
-        if g.cooldown > 0 { g.cooldown -= 1; return false }
-        let best: f64 = 64.0
-        let found: i32 = 0
-        for oi in 0u64..host.mobs.len() {
-            if oi == mi || mv.alive[oi] != mc_tick.MOB_LIVING || mv.kind[oi] != mv.kind[mi] { continue }
-            let d2 = far_apart(brain_feet(host, mi), brain_feet(host, oi))
-            if d2 <= best { best = d2; found = mv.id[oi] }
-        }
-        if found == 0 {
-            g.cooldown = 100
-            return false
-        }
-        g.seen = found
-        g.left = 0
-        return true
-    }
     if g.sort == STOMP_EGG {
         if g.running {
             return g.age >= -g.left && g.age <= 1200 && is_block(get_block_or_air(host, g.point), "turtle_egg")
@@ -339,17 +314,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         let .Some(at) = sighted_again(slots, host, m.target) else { return false }
         if far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 9.0 {
             g.seen = m.target
-            return true
-        }
-        return false
-    }
-    if g.sort == SQUID_SWIM { return true }
-    if g.sort == SQUID_FLEE {
-        let hurter: i32 = host.mobs.mobs.view_of().hurt_by[mi]
-        if hurter == 0 { return false }
-        let .Some(at) = sighted_again(slots, host, hurter) else { return false }
-        if far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 100.0 {
-            if !g.running { g.age = 0; g.seen = hurter }
             return true
         }
         return false
@@ -442,28 +406,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     if g.sort == CAT_RELAX {
         return nz_cat_relax_can_use(slots, host, mi, mut g)
     }
-    if g.sort == BREATH_AIR {
-        let air: i32 = if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == host.mobs.mobs.view_of().id[mi] { host.mech.mob_exposure[mi].air } else { most_air(host.mobs.mobs.view_of().kind[mi]) }
-        return air < 140
-    }
-    if g.sort == FIND_WATER {
-        let mv = host.mobs.mobs.view_of()
-        return mv.on_ground[mi] != 0u8 && !mc_world.is_water_state(get_block_or_air(host, feet_of(host, mi)))
-    }
-    if g.sort == FOLLOW_BOAT {
-        let mv = host.mobs.mobs.view_of()
-        let me = [mv.x[mi], mv.y[mi], mv.z[mi]]
-        for oi in 0u64..host.mobs.len() {
-            if oi == mi || mv.alive[oi] != mc_tick.MOB_LIVING { continue }
-            let oname = mc_tick.mob_kind_name(mv.kind[oi])
-            if oname != "boat" && oname != "chest_boat" { continue }
-            if far_apart(me, [mv.x[oi], mv.y[oi], mv.z[oi]]) <= 25.0 && rider_id(slots, host, mv.id[oi]) != 0 {
-                g.seen = mv.id[oi]
-                return true
-            }
-        }
-        return false
-    }
     if g.sort == PANDA_BREED {
         if host.mobs.mobs.view_of().in_love[mi] == 0u16 { return false }
         return false
@@ -508,23 +450,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         m.wolf_begging = false
         return false
     }
-    if g.sort == TRIDENT {
-        let main = read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books)
-        let off = read_slot(mob_gear_in(mob_tags(host, mi), 1u64), mut host.books)
-        let has_trident: bool = (!main.is_empty() && host.books.pack.item_name(main.item_id) == "minecraft:trident") || (!off.is_empty() && host.books.pack.item_name(off.item_id) == "minecraft:trident")
-        if !has_trident || m.target == 0 { return false }
-        return sighted_again(slots, host, m.target).is_some()
-    }
-    if g.sort == DROWNED_BEACH {
-        if g.next_try > 0i64 { g.next_try -= 1i64; return false }
-        g.next_try = ((200 + java_next_int(mut dice, 200)) / 2).to_i64()
-        if m.target == 0 || host.day_time % 24000i64 < 12000i64 { return false }
-        return false
-    }
-    if g.sort == DROWNED_SWIM_UP {
-        let mv = host.mobs.mobs.view_of()
-        return host.day_time % 24000i64 >= 12000i64 && (mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8) && mv.y[mi] < 61.0
-    }
     if g.sort == CAST_SPELL {
         return (pd_int(mob_tags(host, mi), "SpellTicks") ?? 0i64) > 0i64
     }
@@ -550,17 +475,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         for si in 0u64..slots.len() {
             if slots[si].active && slots[si].conn.open_container_kind == CONTAINER_MERCHANT && slots[si].conn.open_merchant_eid == eid {
                 g.seen = slots[si].conn.entity_id
-                return true
-            }
-        }
-        return false
-    }
-    if g.sort == SWIM_PLAYER {
-        let me = brain_feet(host, mi)
-        for si in 0u64..slots.len() {
-            let .Some(s) = sighted_player(slots, si) else { continue }
-            if far_apart(me, [s.x, s.y, s.z]) <= 100.0 && is_swimming(host, slots[si].conn) {
-                g.seen = s.id
                 return true
             }
         }
@@ -626,23 +540,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         set_mob_tag(mut host, mi, "SpellTicks", anvil.NbtTag.Int { v: 100 })
         return true
     }
-    if g.sort == GUARDIAN_BEAM {
-        if m.target == 0 { return false }
-        let .Some(at) = sighted_again(slots, host, m.target) else { return false }
-        if g.running {
-            let elder: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "elder_guardian"
-            if !elder && far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) <= 9.0 {
-                m.target = 0
-                return false
-            }
-        } else {
-            g.left = -10
-            g.seen = 0
-            walk_stop(mut m.walk)
-            look_at(mut m, at.x, at.y + at.eyes, at.z, 90.0f32, 90.0f32)
-        }
-        return true
-    }
     if g.sort == BLAZE_ATTACK {
         if m.target == 0 || sighted_again(slots, host, m.target).is_none() { return false }
         if !g.running { g.age = 0; g.left = 0 }
@@ -658,12 +555,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     }
     if g.sort == ENDERMAN_FREEZE {
         return m.target != 0 && sighted_again(slots, host, m.target).is_some()
-    }
-    if g.sort == DOLPHIN_TREASURE {
-        return has_tag(host, mi, "GotFish") && (mi >= host.mech.mob_exposure.len() || host.mech.mob_exposure[mi].air >= 100)
-    }
-    if g.sort == DOLPHIN_PLAY {
-        return !host.drops.items.is_empty()
     }
     if g.sort == BEE_POLLINATE {
         if g.next_try > 0i64 { g.next_try -= 1i64; return false }
@@ -788,26 +679,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         }
         return true
     }
-    if g.sort == TURTLE_EGG {
-        return has_tag(host, mi, "HasEgg")
-    }
-    if g.sort == TURTLE_WATER {
-        if host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || has_tag(host, mi, "HasEgg") { return false }
-        if g.running { return g.age <= 1200 && mc_world.is_water_state(get_block_or_air(host, g.point)) }
-        if g.next_try > 0i64 { g.next_try -= 1i64; return false }
-        g.next_try = ((200 + java_next_int(mut dice, 200)) / 2).to_i64()
-        if water_near(host, mi, 5) is .Some(to) {
-            g.point = mc_world.BlockPos { x: floor_f64_i32(to[0u64]), y: floor_f64_i32(to[1u64]), z: floor_f64_i32(to[2u64]) }
-            g.age = 0
-            let _ = java_next_int(mut dice, java_next_int(mut dice, 1200) + 1200)
-            let _ = walk_to(mut host, mut m.walk, mi, [g.point.x.to_f64() + 0.5, (g.point.y + 1).to_f64(), g.point.z.to_f64() + 0.5], 1.0)
-            return true
-        }
-        return false
-    }
-    if g.sort == TURTLE_HOME || g.sort == TURTLE_TRAVEL {
-        return false
-    }
     if g.sort == RABBIT_GARDEN {
         if g.running { return false }
         if g.next_try > 0i64 { g.next_try -= 1i64; return false }
@@ -840,9 +711,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     if g.sort == STRIDER_LAVA {
         return nz_strider_lava_approaches(mut host, mi, mut m, mut g, mut dice)
     }
-    if g.sort == PUFFER_PUFF {
-        return nz_puffer_puff_approaches(slots, mut host, mi, mut m, mut g)
-    }
     if g.sort == FOX_PERCH {
         let mv = host.mobs.mobs.view_of()
         if mv.hurt_by[mi] != 0 || m.target != 0 || has_tag(host, mi, "Sleeping") { return false }
@@ -873,23 +741,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         if ok { g.left = 32 }
         return ok
     }
-    if g.sort == DROWNED_WATER {
-        if g.running { return !walk_done(m.walk) }
-        let tod: i64 = host.day_time % 24000i64
-        if tod >= 13000i64 && tod < 23000i64 { return false }
-        if mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 { return false }
-        let p = feet_of(host, mi)
-        for _ in 0i32..10i32 {
-            let tx: i32 = p.x + java_next_int(mut dice, 20) - 10
-            let ty: i32 = p.y + 2 - java_next_int(mut dice, 8)
-            let tz: i32 = p.z + java_next_int(mut dice, 20) - 10
-            if fluid_of(get_block_or_air(host, mc_world.BlockPos { x: tx, y: ty, z: tz })).kind == FLUID_WATER {
-                let _ = walk_to(mut host, mut m.walk, mi, [tx.to_f64() + 0.5, ty.to_f64(), tz.to_f64() + 0.5], 1.0)
-                return true
-            }
-        }
-        return false
-    }
     if g.sort == SILVERFISH_MERGE {
         if g.running { return g.seen == 0 && !walk_done(m.walk) }
         if m.target != 0 || !walk_done(m.walk) { return false }
@@ -916,33 +767,6 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         let .Some(who) = walker_of(mut host, mi) else { return false }
         let .Some(to) = random_place(mut host, mut dice, mi, who, 10, 7, false) else { return false }
         let _ = walk_to(mut host, mut m.walk, mi, to, 1.0)
-        return true
-    }
-    if g.sort == DOLPHIN_JUMP {
-        if g.running {
-            let mv = host.mobs.mobs.view_of()
-            let vy: f64 = mv.vy[mi]
-            let wet: bool = mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
-            return (vy * vy >= 0.03 || g.way == 0.0 || std.f64.abs(g.way) >= 10.0 || !wet) && mv.on_ground[mi] == 0u8
-        }
-        if java_next_int(mut dice, 5) != 0 { return false }
-        let p = feet_of(host, mi)
-        let mv = host.mobs.mobs.view_of()
-        let yaw: f32 = wrap_degrees(mv.yaw[mi])
-        let (dx, dz): (i32, i32) = if yaw >= -45.0f32 && yaw < 45.0f32 { (0, 1) } else if yaw >= 45.0f32 && yaw < 135.0f32 { (-1, 0) } else if yaw >= -135.0f32 && yaw < -45.0f32 { (1, 0) } else { (0, -1) }
-        for k in 1i32..=2i32 {
-            let wpos = mc_world.BlockPos { x: p.x + dx * k, y: p.y, z: p.z + dz * k }
-            if fluid_of(get_block_or_air(host, wpos)).kind != FLUID_WATER { return false }
-            let apos = mc_world.BlockPos { x: p.x + dx * k, y: p.y + 1, z: p.z + dz * k }
-            if !mc_world.is_air_state(get_block_or_air(host, apos)) { return false }
-        }
-        let mv_m = host.mobs.mobs.view_of_mut()
-        mv_m.vx[mi] += dx.to_f64() * 0.6
-        mv_m.vy[mi] += 0.7
-        mv_m.vz[mi] += dz.to_f64() * 0.6
-        walk_stop(mut m.walk)
-        g.seen = 0
-        g.way = 0.0
         return true
     }
     if g.sort == FOLLOW_MOB {
@@ -1051,7 +875,7 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     // The hostile pursuit pass owns the entire chase, including the targeting
     // interval before it starts walking. Starting a second path here lets the
     // mob strike twice when the chase resets its attack cooldown.
-    if host.mobs.mobs.view_of().hostile[mi] != 0u8 && hunts_by_goals(m) {
+    if host.mobs.mobs.view_of().hostile[mi] != 0u8 && hunts_by_goals(m) && !is_seafaring(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])) {
         for slot in slots { if slot.active && slot.conn.entity_id == m.target { return false } }
     }
     let .Some(t) = sighted_again(slots, host, m.target) else { return false }
@@ -1092,16 +916,6 @@ priv fn show_attack(mut host: WorldHost, mi: u64, mut m: Mind, raised: bool) {
 /// @derived net/minecraft/world/entity/ai/goal/ZombieAttackGoal.tick
 priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
     if g.sort == SIT_DOWN { return }
-    if g.sort == FLOCK {
-        g.left -= 1
-        if g.left <= 0 {
-            g.left = 10
-            if host.mobs.find_index_by_id(g.seen) is .Some(li) {
-                let _ = walk_to(mut host, mut m.walk, mi, brain_feet(host, li), 1.1)
-            }
-        }
-        return
-    }
     if g.sort == STOMP_EGG {
         let to = [g.point.x.to_f64() + 0.5, (g.point.y + 1).to_f64(), g.point.z.to_f64() + 0.5]
         let dist2 = far_apart(brain_feet(host, mi), to)
@@ -1153,41 +967,6 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         }
         return
     }
-    if g.sort == SQUID_SWIM {
-        let wet: bool = host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
-        if mob_roll(mut host, mi, 25) == 0 || !wet {
-            let dice = mob_dice(host, mi)
-            let ang: f64 = next_float(mut dice).to_f64() * 6.283185307179586
-            let ty: f64 = -0.1 + next_float(mut dice).to_f64() * 0.2
-            keep_dice(mut host, mi, dice)
-            if wet {
-                let mv_set = host.mobs.mobs.view_of_mut()
-                mv_set.vx[mi] = std.f64.cos(ang) * 0.2
-                mv_set.vy[mi] = ty
-                mv_set.vz[mi] = std.f64.sin(ang) * 0.2
-            }
-        }
-        return
-    }
-    if g.sort == SQUID_FLEE {
-        g.age += 1
-        let wet: bool = host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
-        if !wet || g.age > 100 { return }
-        if g.age % 10 == 0 {
-            if sighted_again(slots, host, g.seen) is .Some(at) {
-                let p = brain_feet(host, mi)
-                let (dx, dy, dz): (f64, f64, f64) = (p[0] - at.x, p[1] - at.y, p[2] - at.z)
-                let d: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
-                if d > 0.0001 {
-                    let mv_set = host.mobs.mobs.view_of_mut()
-                    mv_set.vx[mi] = dx / d * 0.2
-                    mv_set.vy[mi] = dy / d * 0.2
-                    mv_set.vz[mi] = dz / d * 0.2
-                }
-            }
-        }
-        return
-    }
     if g.sort == CARAVAN {
         if sighted_again(slots, host, g.seen) is .Some(at) {
             let me = brain_feet(host, mi)
@@ -1212,22 +991,6 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         g.age += 1
         let to = [g.point.x.to_f64() + 0.5, (g.point.y + 1).to_f64(), g.point.z.to_f64() + 0.5]
         if g.age % 40 == 1 { let _ = walk_to(mut host, mut m.walk, mi, to, if g.sort == CAT_SIT { 0.8 } else { 1.1 }) }
-        return
-    }
-    if g.sort == FIND_WATER {
-        let p = feet_of(host, mi)
-        for dx in -2i32..3i32 {
-            for dy in -2i32..1i32 {
-                for dz in -2i32..3i32 {
-                    let q = mc_world.BlockPos { x: p.x + dx, y: p.y + dy, z: p.z + dz }
-                    if mc_world.is_water_state(get_block_or_air(host, q)) {
-                        let to = [q.x.to_f64() + 0.5, q.y.to_f64(), q.z.to_f64() + 0.5]
-                        let _ = walk_to(mut host, mut m.walk, mi, to, 1.0)
-                        return
-                    }
-                }
-            }
-        }
         return
     }
     if g.sort == BEG {
@@ -1290,34 +1053,6 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         }
         return
     }
-    if g.sort == DROWNED_WATER { return }
-    if g.sort == DOLPHIN_JUMP {
-        let was_breached: bool = g.seen != 0
-        if !was_breached {
-            let p = feet_of(host, mi)
-            if fluid_of(get_block_or_air(host, p)).kind == FLUID_WATER {
-                g.seen = 1
-                m.spell_cast = 9u8
-            }
-        }
-        let mv = host.mobs.mobs.view_of()
-        let (vx, vy, vz): (f64, f64, f64) = (mv.vx[mi], mv.vy[mi], mv.vz[mi])
-        if vy * vy < 0.03 && g.way != 0.0 {
-            g.way = g.way * 0.8
-            let mv_p = host.mobs.mobs.view_of_mut()
-            mv_p.pitch[mi] = g.way.to_f32()
-        } else {
-            let spd: f64 = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
-            if spd > 1.0e-5 {
-                let flat: f64 = std.f64.sqrt(vx * vx + vz * vz)
-                let deg: f64 = std.num.clamp(game_atan2(0.0 - vy, flat) * 57.29577951308232, -40.0, 40.0)
-                g.way = deg
-                let mv_p = host.mobs.mobs.view_of_mut()
-                mv_p.pitch[mi] = deg.to_f32()
-            }
-        }
-        return
-    }
     if g.sort == PHANTOM_ATTACK {
         if g.age == 0 {
             g.left -= 1
@@ -1364,22 +1099,6 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         let mv = host.mobs.mobs.view_of()
         let to = [mv.home_x[mi].to_f64() + 0.5, mv.home_y[mi].to_f64(), mv.home_z[mi].to_f64() + 0.5]
         let _ = walk_to(mut host, mut m.walk, mi, to, 0.35)
-        return
-    }
-    if g.sort == GUARDIAN_BEAM {
-        if m.target != 0 && sighted_again(slots, host, m.target) is .Some(at) {
-            walk_stop(mut m.walk)
-            look_at(mut m, at.x, at.y + at.eyes, at.z, 90.0f32, 90.0f32)
-            g.left += 1
-            if g.left == 0 { g.seen = m.target }
-        }
-        return
-    }
-    if g.sort == TRIDENT {
-        if m.target != 0 && sighted_again(slots, host, m.target) is .Some(at) {
-            look_at(mut m, at.x, at.y + at.eyes, at.z, 30.0f32, 30.0f32)
-            show_attack(mut host, mi, mut m, true)
-        }
         return
     }
     if g.sort == BLAZE_ATTACK {
@@ -1444,7 +1163,7 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         nz_cat_relax_tick(slots, mut host, mi, mut m, mut g)
         return
     }
-    if g.sort == MOVE_VILLAGE || g.sort == SHOULDER || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT || g.sort == PANDA_BREED || g.sort == PANDA_AVOID || g.sort == PANDA_LIE || g.sort == PANDA_SNEEZE || g.sort == BEE_HIVE || g.sort == BEE_FLOWER || g.sort == WITHER_IDLE || g.sort == TRIDENT || g.sort == DROWNED_BEACH || g.sort == DROWNED_SWIM_UP || g.sort == CAST_SPELL || g.sort == WOLOLO || g.sort == BLINDNESS_SPELL || g.sort == TRADE_PLAYER || g.sort == SWIM_PLAYER || g.sort == ENDERMAN_LEAVE || g.sort == FOX_FACEPLANT || g.sort == FOX_STALK || g.sort == FOX_POUNCE || g.sort == FOX_SLEEP || g.sort == SILVERFISH_WAKE || g.sort == BREAK_DOOR || g.sort == OPEN_DOOR || g.sort == MOVE_TARGET || g.sort == EVOKER_SPELL || g.sort == GHAST_FIREBALL || g.sort == DOLPHIN_TREASURE || g.sort == DOLPHIN_PLAY || g.sort == BEE_POLLINATE || g.sort == BEE_LOCATE_HIVE || g.sort == BEE_WANDER || g.sort == BEE_HIVE_GO || g.sort == BEE_CROP || g.sort == PANDA_ROLL || g.sort == FOX_ITEMS || g.sort == FOX_BERRIES || g.sort == VEX_CHARGE || g.sort == PHANTOM_ATTACK || g.sort == TURTLE_EGG || g.sort == TURTLE_WATER || g.sort == TURTLE_HOME || g.sort == TURTLE_TRAVEL || g.sort == RABBIT_GARDEN || g.sort == PUFFER_PUFF { return }
+    if g.sort == MOVE_VILLAGE || g.sort == SHOULDER || g.sort == PANDA_BREED || g.sort == PANDA_AVOID || g.sort == PANDA_LIE || g.sort == PANDA_SNEEZE || g.sort == BEE_HIVE || g.sort == BEE_FLOWER || g.sort == WITHER_IDLE || g.sort == CAST_SPELL || g.sort == WOLOLO || g.sort == BLINDNESS_SPELL || g.sort == TRADE_PLAYER || g.sort == ENDERMAN_LEAVE || g.sort == FOX_FACEPLANT || g.sort == FOX_STALK || g.sort == FOX_POUNCE || g.sort == FOX_SLEEP || g.sort == SILVERFISH_WAKE || g.sort == BREAK_DOOR || g.sort == OPEN_DOOR || g.sort == MOVE_TARGET || g.sort == EVOKER_SPELL || g.sort == GHAST_FIREBALL || g.sort == BEE_POLLINATE || g.sort == BEE_LOCATE_HIVE || g.sort == BEE_WANDER || g.sort == BEE_HIVE_GO || g.sort == BEE_CROP || g.sort == PANDA_ROLL || g.sort == FOX_ITEMS || g.sort == FOX_BERRIES || g.sort == VEX_CHARGE || g.sort == PHANTOM_ATTACK || g.sort == RABBIT_GARDEN { return }
     if g.sort == GHAST_LOOK {
         let yaw_deg: f32 = if m.target != 0 && sighted_again(slots, host, m.target) is .Some(at) && far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 4096.0 {
             let mv_l = host.mobs.mobs.view_of()

@@ -149,10 +149,26 @@ priv fn trader_llama_wait(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: 
     else { set_mob_tag(mut host, mi, "DespawnDelay", anvil.NbtTag.Int { v: delay - 1 }) }
 }
 
+/// A monster in the light grows idle three times as fast.
+///
+/// @derived net/minecraft/world/entity/monster/Monster.updateNoActionTime
+priv fn bides_time(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.idle[mi] > 600u16 || !peace_drives_out(mv.kind[mi]) { return }
+    let eyes: f64 = mv.y[mi] + mob_eyes(host, mi)
+    let (bx, by, bz): (i32, i32, i32) = (floor_f64_i32(mv.x[mi]), floor_f64_i32(eyes), floor_f64_i32(mv.z[mi]))
+    let sky: i32 = local_sky_light(host, bx, by, bz)
+    let block: i32 = compute_block_light_at(host, mc_world.BlockPos { x: bx, y: by, z: bz }).to_i32()
+    if std.num.max(block, sky - 15 + overworld_sky_light_for_time(host.day_time).to_i32()) < 12 { return }
+    let idles = host.mobs.mobs.view_of_mut()
+    idles.idle[mi] += 2u16
+}
+
 /// @derived net/minecraft/world/entity/animal/AbstractFish.aiStep
 /// @derived net/minecraft/world/entity/monster/Blaze.aiStep
 fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     swishes(mut host, mi)
+    bides_time(mut host, mi)
     let name0: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
     mob_sunburns(mut slots, mut host, mi)
     if name0 == "wither" {
@@ -181,10 +197,8 @@ fn before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
             flop(mut host, mi, 0.4f32, 0.5, true)
         }
         if mi < host.mech.minds.len() && host.mech.minds[mi].id == eid_g {
-            let head: Option<f32> = for g in host.mech.minds[mi].goals.view_of() {
-                if g.sort == GUARDIAN_BEAM && g.running && g.seen != 0 { break .Some(host.mech.minds[mi].head) }
-            } else { .None }
-            if head is .Some(h) {
+            if host.mech.minds[mi].guardian_target != 0 {
+                let h: f32 = host.mech.minds[mi].head
                 let turn = host.mobs.mobs.view_of_mut()
                 turn.yaw[mi] = h
             }
@@ -229,25 +243,7 @@ fn species_controls(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: 
     let mv = host.mobs.mobs.view_of()
     let kind: u8 = mv.kind[mi]
     let name: str = mc_tick.mob_kind_name(kind)
-    // @derived net/minecraft/world/entity/ai/control/SmoothSwimmingMoveControl.tick
-    let wet_now: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
-    if name == "frog" || name == "tadpole" || name == "dolphin" {
-        m.walk.speed_factor = if wet_now { 0.020000000298023224 } else { 0.10000000149011612 }
-    } else if name == "axolotl" {
-        m.walk.speed_factor = if wet_now { 0.10000000149011612 } else { 0.5 }
-    }
-    let swims = name == "frog" || name == "tadpole" || name == "dolphin"
-    let eyes = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].eyes_wet
-    if swims && wet_now || !swims && is_fish(name) && eyes {
-        let up = host.mobs.mobs.view_of_mut()
-        up.vy[mi] += 0.005
-        return
-    }
-    if name == "drowned" && mv.on_ground[mi] == 0u8 && walk_done(m.walk) {
-        let dn = host.mobs.mobs.view_of_mut()
-        dn.vy[mi] -= 0.008
-        return
-    }
+    if name == "elder_guardian" { elder_minds(mut host, mut m, mi); return }
     if name == "strider" {
         m.walk.speed_factor = if m.cold { 1.0 - 0.3400000035762787 } else { 1.0 }
     }

@@ -41,6 +41,9 @@ pub struct MobBrain {
     now: i64 = 0i64
     sensed: i64 = -20i64
     ran: bool = false
+    /// Set while what its behaviours did this tick is still to be told, and whether it was roused already before them.
+    untold: bool = false
+    roused: bool = false
     deliver: bool = false
     pair_event: u8 = 0u8
     bed_change: i32 = 0
@@ -1395,20 +1398,30 @@ priv fn tick_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
 /// phases. A second call in the same tick keeps the first sample.
 /// @derived net/minecraft/world/entity/ai/Brain.tickSensors
 pub fn step_brain_sensors(slots: [SessionSlot], mut host: WorldHost, mi: u64) {
-    let .Some(m) = prepare_brain(slots, mut host, mi) else { return }
+    if !has_brain(host, mi) { return }
+    while host.mech.minds.len() < host.mobs.len() { host.mech.minds.push(Mind {}) }
+    let m = std.mem.replace(mut host.mech.minds[mi], Mind {})
+    prepare_brain(slots, mut host, mi, mut m)
     host.mech.minds[mi] = m
 }
 
-priv fn prepare_brain(slots: [SessionSlot], mut host: WorldHost, mi: u64) -> Option<Mind> {
-    if mi >= host.mobs.len() { return .None }
+/// Whether the mob in slot `mi` is one that thinks with a brain, and may.
+priv fn has_brain(host: WorldHost, mi: u64) -> bool {
+    if mi >= host.mobs.len() { return false }
     let mv = host.mobs.mobs.view_of()
-    if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED | mc_tick.STILL_LIFELESS) != 0u8 { return .None }
+    if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED | mc_tick.STILL_LIFELESS) != 0u8 { return false }
     let kind = mc_tick.mob_kind_name(mv.kind[mi])
-    if !BRAIN_KINDS.starts_with("${kind}|") && !BRAIN_KINDS.contains(";${kind}|") { return .None }
-    while host.mech.minds.len() < host.mobs.len() { host.mech.minds.push(Mind {}) }
-    let m = std.mem.replace(mut host.mech.minds[mi], Mind {})
+    BRAIN_KINDS.starts_with("${kind}|") || BRAIN_KINDS.contains(";${kind}|")
+}
+
+/// Whether one behaviour of its brain is all it has (`keep_one_behavior`).
+priv fn one_behavior(m: Mind) -> bool { m.alone && m.goals.is_empty() && m.aims.is_empty() }
+
+priv fn prepare_brain(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    let mv = host.mobs.mobs.view_of()
+    let kind = mc_tick.mob_kind_name(mv.kind[mi])
     if m.id != mv.id[mi] { m = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi]) }
-    if m.brain.kind.is_empty() && !m.alone {
+    if m.brain.kind.is_empty() && !one_behavior(m) {
         m.brain = brain_of(kind)
         install_behaviors(mut m.brain, "")
     }
@@ -1425,33 +1438,56 @@ priv fn prepare_brain(slots: [SessionSlot], mut host: WorldHost, mi: u64) -> Opt
         sense_loot(mut host, mi, mut m.brain)
         m.brain.now -= 1i64
     }
-    .Some(m)
 }
 
 /// Try all the eligible starts before ticking any running behavior. A one-shot can therefore
 /// supply a memory to a later behavior in this same tick.
 /// @derived net/minecraft/world/entity/ai/Brain.tick
 pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
-    let .Some(m) = prepare_brain(slots.view_of(), mut host, mi) else { return }
+    if !has_brain(host, mi) { return }
+    while host.mech.minds.len() < host.mobs.len() { host.mech.minds.push(Mind {}) }
+    let m = std.mem.replace(mut host.mech.minds[mi], Mind {})
+    run_brain(slots.view_of(), mut host, mi, mut m)
+    host.mech.minds[mi] = m
+    tell_brain(mut slots, mut host, mi)
+}
+
+/// What the brain does in a mob's own turn: between its navigation and its controls.
+///
+/// @derived net/minecraft/world/entity/ai/Brain.tick
+/// @derived net/minecraft/world/entity/Mob.serverAiStep
+priv fn run_brain(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    prepare_brain(slots, mut host, mi, mut m)
     let kind = m.brain.kind.clone()
+    m.brain.untold = true
     m.brain.ran = false
     m.brain.now += 1i64
     if kind == "armadillo" {
         m.brain.pose_ticks += 1
-        if m.brain.now % 5i64 == 0i64 { armadillo_danger(slots.view_of(), mut host, mi, mut m) }
+        if m.brain.now % 5i64 == 0i64 { armadillo_danger(slots, mut host, mi, mut m) }
     }
-    let piglin_was_non_idle: bool = kind == "piglin" && (m.brain.active.contains("avoid") || m.brain.active.contains("admire_item") || m.brain.active.contains("celebrate") || m.brain.active.contains("ride") || m.brain.active.contains("fight"))
-    let hoglin_was_avoid: bool = kind == "hoglin" && m.brain.active.contains("avoid")
+    m.brain.roused = kind == "piglin" && (m.brain.active.contains("avoid") || m.brain.active.contains("admire_item") || m.brain.active.contains("celebrate") || m.brain.active.contains("ride") || m.brain.active.contains("fight"))
+        || kind == "hoglin" && m.brain.active.contains("avoid")
     let piglin_roll: bool = kind == "piglin" && next_float(mut host.dice).to_f64() < 0.0125
     for i in 0u64..m.brain.roots.len() {
         let at = m.brain.roots[i]
-        if !m.alone && !m.brain.active.contains(m.brain.nodes[at].activity) { continue }
-        if try_behavior(slots.view_of(), mut host, mi, mut m, at) { m.brain.ran = true }
+        if !one_behavior(m) && !m.brain.active.contains(m.brain.nodes[at].activity) { continue }
+        if try_behavior(slots, mut host, mi, mut m, at) { m.brain.ran = true }
     }
     for i in 0u64..m.brain.roots.len() {
         let at = m.brain.roots[i]
-        let _ = tick_behavior(slots.view_of(), mut host, mi, mut m, at)
+        let _ = tick_behavior(slots, mut host, mi, mut m, at)
     }
+}
+
+/// What came of the brain's tick is told and done, and the next activity chosen.
+///
+/// @derived net/minecraft/world/entity/Mob.customServerAiStep
+priv fn tell_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if mi >= host.mech.minds.len() || !host.mech.minds[mi].brain.untold { return }
+    let m = std.mem.replace(mut host.mech.minds[mi], Mind {})
+    m.brain.untold = false
+    let kind = m.brain.kind.clone()
     // @derived net/minecraft/world/entity/monster/breeze/Breeze.tick
     // The particle count and local whirl consume the breeze's own random stream before baseTick.
     if kind == "breeze" {
@@ -1593,9 +1629,9 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     choose_activity(mut host, mi, mut m.brain)
     if kind == "piglin" {
         let now_non_idle: bool = m.brain.active.contains("avoid") || m.brain.active.contains("admire_item") || m.brain.active.contains("celebrate") || m.brain.active.contains("ride")
-        if now_non_idle && !piglin_was_non_idle { m.piglin_voice = true }
+        if now_non_idle && !m.brain.roused { m.piglin_voice = true }
     }
-    if kind == "hoglin" && !hoglin_was_avoid && m.brain.active.contains("avoid") {
+    if kind == "hoglin" && !m.brain.roused && m.brain.active.contains("avoid") {
         m.fight_voice = true
     }
     expire_memories(mut host, mi, mut m.brain)
