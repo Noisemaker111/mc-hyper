@@ -122,7 +122,7 @@ public class AskUses {
             @Override public void openStructureBlock(net.minecraft.world.level.block.entity.StructureBlockEntity b) { opened = true; }
             @Override public void openJigsawBlock(net.minecraft.world.level.block.entity.JigsawBlockEntity b) { opened = true; }
             @Override public boolean isFallFlying() { return (lent & GLIDES) != 0; }
-            @Override public void openItemGui(ItemStack stack, InteractionHand hand) { opened = true; }
+            @Override public void openItemGui(ItemStack stack, InteractionHand hand) { opened = stack.is(Items.WRITABLE_BOOK); }
         };
         me.input = new net.minecraft.client.player.Input();
         mode = Vanilla.blank(MultiPlayerGameMode.class);
