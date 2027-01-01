@@ -1,0 +1,122 @@
+/// How a rabbit gets about: by hops only, each a little push from standing still, with a rest between them.
+namespace mc_proto
+
+/// A hop begins: it is heard, and lasts ten ticks.
+///
+/// @derived net/minecraft/world/entity/animal/Rabbit.startJumping
+/// @derived net/minecraft/world/entity/animal/Rabbit.setJumping
+priv fn rabbit_springs(mut host: WorldHost, mi: u64, mut m: Mind) {
+    let dice = mob_dice(host, mi)
+    let pitch: f32 = ((next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32) * 0.8f32
+    keep_dice(mut host, mi, dice)
+    m.jumps = true
+    m.hop_lasts = 10
+    m.hop_ticks = 0
+    m.temper.deeds.push(.Says { sound: "entity.rabbit.jump", loud: 1.0f32, pitch })
+}
+
+/// @derived net/minecraft/world/entity/animal/Rabbit.facePoint
+priv fn rabbit_faces(mut host: WorldHost, mi: u64, x: f64, z: f64) {
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.yaw[mi] = (game_atan2(z - mv.z[mi], x - mv.x[mi]) * 57.2957763671875).to_f32() - 90.0f32
+}
+
+/// What the legs are wanted to do: in water at a pace of its own. The pace of the next hop is the last that was not nothing.
+///
+/// @derived net/minecraft/world/entity/animal/Rabbit$RabbitMoveControl.setWantedPosition
+priv fn rabbit_wants(host: WorldHost, mi: u64, mut m: Mind, to: [f64; 3], pace: f64) {
+    m.walk.wanted = to
+    m.leg_pace = if in_water_now(host, mi) { 1.5 } else { pace }
+    if m.walk.op != MOVE_JUMPS { m.walk.op = MOVE_TO }
+    if m.leg_pace > 0.0 { m.hop_pace = m.leg_pace }
+}
+
+/// @derived net/minecraft/world/entity/animal/Rabbit.setSpeedModifier
+fn rabbit_paces(host: WorldHost, mi: u64, mut m: Mind, pace: f64) {
+    m.walk.pace = pace
+    let to: [f64; 3] = m.walk.wanted
+    rabbit_wants(host, mi, mut m, to, pace)
+}
+
+/// What a rabbit does between its navigation and its legs: it rests where it has landed, digests, and springs for where it is going.
+///
+/// @derived net/minecraft/world/entity/animal/Rabbit.customServerAiStep
+priv fn rabbit_thinks(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    // The navigation has just told the legs where to go.
+    if !walk_done(m.walk) {
+        let (to, pace): ([f64; 3], f64) = (m.walk.wanted, m.walk.pace)
+        rabbit_wants(host, mi, mut m, to, pace)
+    }
+    if m.hop_rest > 0 { m.hop_rest -= 1 }
+    let full: i32 = tag_said(host, mi, "MoreCarrotTicks").to_i32()
+    if full > 0 { set_mob_tag(mut host, mi, "MoreCarrotTicks", anvil.NbtTag.Int { v: std.num.max(full - mob_roll(mut host, mi, 3), 0i32) }) }
+    let grounded: bool = host.mobs.mobs.view_of().on_ground[mi] != 0u8
+    if grounded {
+        if !m.hop_landed {
+            m.jumps = false
+            // @derived net/minecraft/world/entity/animal/Rabbit.setLandingDelay
+            m.hop_rest = if m.leg_pace < 2.2 { 10 } else { 1 }
+        }
+        if m.hop_rest == 0 && tag_said(host, mi, "RabbitType") == 99i64 && sighted_again(slots, host, m.target) is .Some(at) && far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 16.0 {
+            rabbit_faces(mut host, mi, at.x, at.z)
+            let pace: f64 = m.leg_pace
+            rabbit_wants(host, mi, mut m, [at.x, at.y, at.z], pace)
+            rabbit_springs(mut host, mi, mut m)
+        }
+        if !m.swim_jump && m.walk.op == MOVE_TO && m.hop_rest == 0 {
+            let to: [f64; 3] = if walk_done(m.walk) { m.walk.wanted } else { node_point(m.walk.path[m.walk.next], (mob_width(host.mobs.mobs.view_of().kind[mi]) * age_scale(host, mi)).to_f32()) }
+            rabbit_faces(mut host, mi, to[0u64], to[2u64])
+            rabbit_springs(mut host, mi, mut m)
+        }
+    }
+    m.hop_landed = grounded
+}
+
+/// The legs of a rabbit stand still on the ground and go on in the air.
+///
+/// @derived net/minecraft/world/entity/animal/Rabbit$RabbitMoveControl.tick
+priv fn rabbit_steers(mut host: WorldHost, mi: u64, mut m: Mind) {
+    if host.mobs.mobs.view_of().on_ground[mi] != 0u8 && !m.jumps && !m.swim_jump { rabbit_paces(host, mi, mut m, 0.0) } else if m.walk.op == MOVE_TO { rabbit_paces(host, mi, mut m, m.hop_pace) }
+    let pace: f64 = m.walk.pace
+    m.walk.pace = m.leg_pace
+    if walk_steer(mut host, mut m.walk, mi) { m.swim_jump = true }
+    m.walk.pace = pace
+}
+
+/// How hard it pushes off, as part of what others do.
+///
+/// @derived net/minecraft/world/entity/animal/Rabbit.getJumpPower
+priv fn rabbit_push(host: WorldHost, mi: u64, m: Mind) -> f32 {
+    let mv = host.mobs.mobs.view_of()
+    let over: f64 = mv.y[mi] + 0.5
+    let bumped: bool = host.mech.mob_exposure[mi].bumped
+    let push: f32 = if bumped || m.walk.op == MOVE_TO && m.walk.wanted[1u64] > over || !walk_done(m.walk) && m.walk.path[m.walk.next].y.to_f64() > over { 0.5f32 } else { 0.3f32 }
+    (if m.leg_pace <= 0.6 { 0.2f32 } else { push }) / 0.42f32
+}
+
+/// From standing still it goes a little forward as well, and clients are told that it hops.
+///
+/// @derived net/minecraft/world/entity/animal/Rabbit.jumpFromGround
+priv fn rabbit_leaves_ground(mut host: WorldHost, mi: u64, mut m: Mind) {
+    let mv = host.mobs.mobs.view_of_mut()
+    if m.leg_pace > 0.0 && mv.vx[mi] * mv.vx[mi] + mv.vz[mi] * mv.vz[mi] < 0.01 {
+        let turn: f32 = mv.yaw[mi] * (std.f64.PI.to_f32() / 180.0f32)
+        mv.vx[mi] -= 0.1f32.to_f64() * game_sin(turn).to_f64()
+        mv.vz[mi] += 0.1f32.to_f64() * game_cos(turn).to_f64()
+    }
+    m.temper.deeds.push(.Tells { event: 1u8 })
+}
+
+/// A hop runs its time.
+///
+/// @derived net/minecraft/world/entity/animal/Rabbit.aiStep
+priv fn rabbit_after_travel(mut host: WorldHost, mi: u64) {
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { return }
+    if host.mech.minds[mi].hop_ticks != host.mech.minds[mi].hop_lasts {
+        host.mech.minds[mi].hop_ticks += 1
+    } else if host.mech.minds[mi].hop_lasts != 0 {
+        host.mech.minds[mi].hop_ticks = 0
+        host.mech.minds[mi].hop_lasts = 0
+        host.mech.minds[mi].jumps = false
+    }
+}

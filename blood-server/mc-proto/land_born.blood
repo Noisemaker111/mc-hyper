@@ -1,0 +1,68 @@
+/// The mind a mob starts out with: what its kind registers, and what this one is besides.
+namespace mc_proto
+
+/// The mind of the mob in slot `mi` before it has had a thought.
+///
+/// @derived net/minecraft/world/entity/Mob.registerGoals
+/// @derived net/minecraft/world/entity/Mob.readAdditionalSaveData
+fn fresh_mind(host: WorldHost, mi: u64) -> Mind {
+    let mv = host.mobs.mobs.view_of()
+    let m: Mind = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
+    comes_as_saved(host, mi, mut m)
+    match mc_tick.mob_kind_name(mv.kind[mi]) {
+        "fox" => fox_prefers(host, mi, mut m),
+        "rabbit" => if tag_said(host, mi, "RabbitType") == 99i64 { turns_evil(mut m) },
+        "skeleton" | "stray" | "bogged" | "wither_skeleton" => chooses_weapon(host, mi, mut m),
+        "zombie" | "husk" | "zombie_villager" | "zombified_piglin" => if has_tag(host, mi, "CanBreakDoors") { m.goals.push(land_goal_made("zombie", "BreakDoorGoal", BREAKS_DOOR, 1)) },
+        _ => {},
+    }
+    m
+}
+
+/// How it held itself when it was saved.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.readAdditionalSaveData
+priv fn comes_as_saved(host: WorldHost, mi: u64, mut m: Mind) {
+    match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
+        "fox" => fox_wakes_up(host, mi, mut m),
+        // A rabbit is made with its legs told to stand.
+        // @derived net/minecraft/world/entity/animal/Rabbit.setSpeedModifier
+        "rabbit" => m.walk.op = MOVE_TO,
+        _ => {},
+    }
+}
+
+/// The killer rabbit fights and hunts.
+///
+/// @derived net/minecraft/world/entity/animal/Rabbit.setVariant
+priv fn turns_evil(mut m: Mind) {
+    m.goals.push(Goal { sort: MELEE, priority: 4, reach: 1.4, way: 1.0, level: true, chance: 1.0f32 })
+    m.aims.push(Aim { sort: AIM_HURT_BY, priority: 1, variant: 1u8, must_see: true, alerts: true })
+    m.aims.push(Aim { sort: AIM_NEAREST, priority: 2, variant: 1u8, must_see: true, whom: WHOM_PLAYER, interval: 5 })
+    m.aims.push(Aim { sort: AIM_NEAREST, priority: 2, variant: 1u8, must_see: true, whom: WHOM_WOLF, interval: 5 })
+}
+
+/// A skeleton with a bow in its hand shoots, and any other goes up to whom it is after.
+///
+/// @derived net/minecraft/world/entity/monster/AbstractSkeleton.reassessWeaponGoal
+fn chooses_weapon(host: WorldHost, mi: u64, mut m: Mind) {
+    let shoots: bool = gear_named(host, mi, 0u64, "bow") || gear_named(host, mi, 1u64, "bow")
+    let hard: bool = host.rules.difficulty == DIFFICULTY_HARD
+    let bogged: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "bogged"
+    // @derived net/minecraft/world/entity/monster/Bogged.getHardAttackInterval
+    let wait: i32 = if bogged { if hard { 50 } else { 70 } } else { if hard { 20 } else { 40 } }
+    for at in 0u64..m.goals.len() {
+        let g: Goal = m.goals[at]
+        if g.sort != MELEE && g.sort != BOW || g.running { continue }
+        m.goals[at] = if shoots {
+            Goal { sort: BOW, priority: 4, reach: 1.0, interval_min: wait, way: 15.0, cooldown: -1, left: -1 }
+        } else {
+            Goal { sort: MELEE, priority: 4, reach: 1.2, way: 0.0 }
+        }
+    }
+}
+
+/// Whether what the mob has in this place of its gear is called so.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.isHolding
+priv fn gear_named(host: WorldHost, mi: u64, at: u64, name: str) -> bool { pd_str(mob_gear_in(mob_tags(host, mi), at), "id") == "minecraft:${name}" }

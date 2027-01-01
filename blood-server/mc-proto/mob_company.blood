@@ -89,6 +89,8 @@ fn seeks_company(slots: [SessionSlot], host: WorldHost, mut m: Mind, mut goal: G
             return false
         }
         let .Some(id) = tempter(slots, host, m.lures[goal.whom.to_u64()], mi) else { return false }
+        // @derived net/minecraft/world/entity/animal/Cat$CatTemptGoal.canUse
+        if mc_tick.mob_kind_name(mv.kind[mi]) == "cat" && is_tame(host, mi) { return false }
         goal.seen = id
         // Where they stood is kept; how they looked is left from before.
         if company_at(slots, host, id) is .Some(at) { m.scare_from = [at[0u64], at[1u64], at[2u64], m.scare_from[3u64], m.scare_from[4u64]] }
@@ -131,7 +133,7 @@ priv fn startles(slots: [SessionSlot], host: WorldHost, mut m: Mind, id: i32, mi
 fn keeps_company(slots: [SessionSlot], host: WorldHost, mut m: Mind, goal: Goal, mi: u64) -> bool {
     let mv = host.mobs.mobs.view_of()
     if goal.sort == TEMPT {
-        if goal.level && startles(slots, host, mut m, goal.seen, mi) { return false }
+        if shies_from_food(host, mi, goal) && startles(slots, host, mut m, goal.seen, mi) { return false }
         return tempter(slots, host, m.lures[goal.whom.to_u64()], mi).is_some()
     }
     let .Some(i) = host.mobs.find_index_by_id(goal.seen) else { return false }
@@ -151,6 +153,7 @@ fn company_tick(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut goal
     if goal.sort == TEMPT {
         look_at(mut m, at[0u64], at[1u64] + at[3u64], at[2u64], m.max_yaw + 20.0f32, m.max_pitch)
         if far < 6.25 { walk_stop(mut m.walk) } else { let _ = walk_to(mut host, mut m.walk, mi, to, goal.reach) }
+        minds_tempter(mut host, mi, mut goal)
     } else if goal.sort == BREED {
         look_at(mut m, at[0u64], at[1u64] + at[3u64], at[2u64], 10.0f32, m.max_pitch)
         let _ = walk_to(mut host, mut m.walk, mi, to, goal.reach)
@@ -182,10 +185,6 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             slime_voice(mut slots, host, mi, "jump", host.mech.minds[mi].slime.sound)
             host.mech.minds[mi].slime.sound = 0.0f32
         }
-        if host.mech.minds[mi].rabbit_jump_pitch > 0.0f32 {
-            play_named(mut slots, DIM_OVERWORLD, "entity.rabbit.jump", mob_sound_source(kind), x, y, z, 1.0f32, host.mech.minds[mi].rabbit_jump_pitch, 0)
-            host.mech.minds[mi].rabbit_jump_pitch = 0.0f32
-        }
         if host.mech.minds[mi].eat_start {
             host.mech.minds[mi].eat_start = false
             send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(eid, 10u8).view_of())
@@ -211,7 +210,6 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             if host.mobs.find_index_by_id(victim) is .Some(ti) {
                 mob_swings(mut slots, mi, eid)
                 let _ = mob_hurts(mut slots, mut host, mi, ti)
-                if host.mobs.find_index_by_id(eid) is .Some(now) { fox_snaps(mut slots, host, now) }
             } else if slot_of(slots, victim) is .Some(si) && kind != mc_tick.MOB_KIND_CREEPER {
                 strike_player_in_reach(mut slots, mut host, mi, si)
             }
@@ -237,41 +235,7 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             let mv_sc = host.mobs.mobs.view_of()
             let (sx, sy, sz): (f64, f64, f64) = (mv_sc.x[mi], mv_sc.y[mi], mv_sc.z[mi])
             let quiet: bool = mv_sc.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
-            if sc == 1u8 {
-                if !quiet { play_named(mut slots, DIM_OVERWORLD, "entity.illusioner.prepare_mirror", SOURCE_HOSTILE, sx, sy, sz, 1.0f32, 1.0f32, 0) }
-            } else if sc == 2u8 {
-                if !quiet { play_named(mut slots, DIM_OVERWORLD, "entity.illusioner.cast_spell", SOURCE_HOSTILE, sx, sy, sz, 1.0f32, 1.0f32, 0) }
-                host.mech.mob_effects.push(MobEffect { mob_id: eid, e: ActiveEffect { id: EFFECT_INVISIBILITY, amplifier: 0, ticks: 1199 } })
-            } else if sc == 3u8 {
-                if !quiet { play_named(mut slots, DIM_OVERWORLD, "entity.evoker.prepare_summon", SOURCE_HOSTILE, sx, sy, sz, 1.0f32, 1.0f32, 0) }
-                show_animal(mut slots, host, mi, 17u8, 0, 1u8)
-            } else if sc == 4u8 {
-                if !quiet { play_named(mut slots, DIM_OVERWORLD, "entity.evoker.cast_spell", SOURCE_HOSTILE, sx, sy, sz, 1.0f32, 1.0f32, 0) }
-                let base = feet_of(host, mi)
-                let dice = mob_dice(host, mi)
-                let vx_kind = mc_tick.parse_mob_kind("vex") ?? 0u8
-                for _ in 0i32..3i32 {
-                    let ox: i32 = -2 + java_next_int(mut dice, 5)
-                    let oz: i32 = -2 + java_next_int(mut dice, 5)
-                    let life: i32 = 20 * (30 + java_next_int(mut dice, 90))
-                    let bx: i32 = base.x + ox
-                    let by: i32 = base.y + 1
-                    let bz: i32 = base.z + oz
-                    let nid = host.mobs.spawn(vx_kind, bx.to_f64() + 0.5, by.to_f64(), bz.to_f64() + 0.5)
-                    if host.mobs.find_index_by_id(nid) is .Some(nmi) {
-                        make_new(mut host, nmi)
-                        let mv_vx = host.mobs.mobs.view_of_mut()
-                        mv_vx.roams[nmi] = 1u8
-                        set_mob_tag(mut host, nmi, "NoGravity", nbt_flag(true))
-                        set_mob_tag(mut host, nmi, "BoundX", anvil.NbtTag.Int { v: bx })
-                        set_mob_tag(mut host, nmi, "BoundY", anvil.NbtTag.Int { v: by })
-                        set_mob_tag(mut host, nmi, "BoundZ", anvil.NbtTag.Int { v: bz })
-                        set_mob_tag(mut host, nmi, "LifeTicks", anvil.NbtTag.Int { v: life })
-                        host.mech.looks.insert(nid, look_from_tags(vx_kind, mob_tags(host, nmi), mut host.books))
-                    }
-                }
-                keep_dice(mut host, mi, dice)
-            } else if sc == 8u8 {
+            if sc == 8u8 {
                 if !quiet {
                     let dice = mob_dice(host, mi)
                     let pitch: f32 = 0.95f32 + next_float(mut dice) * 0.1f32
@@ -291,10 +255,6 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             } else if sc >= 14u8 && sc <= 16u8 {
                 nz_crossbow_sound(mut slots, mut host, mi, sc)
             }
-        }
-        let st_ticks: i64 = pd_int(mob_tags(host, mi), "SpellTicks") ?? 0i64
-        if st_ticks > 0i64 {
-            set_mob_tag(mut host, mi, "SpellTicks", anvil.NbtTag.Int { v: (st_ticks - 1i64).to_i32() })
         }
         if host.mech.minds[mi].bucking != 0 {
             let rider = host.mech.minds[mi].bucking
@@ -345,13 +305,6 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             host.mech.minds[mi].anger_sound = false
             let (vol, pitch) = mob_pitch(mut host, mi)
             play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.zombified_piglin.angry", mob_sound_source(kind), x, y, z, vol * 2.0f32, pitch * 1.8f32, 0)
-        }
-        if host.mech.minds[mi].rabbit_jump_sound {
-            host.mech.minds[mi].rabbit_jump_sound = false
-            let dice = mob_dice(host, mi)
-            let pitch: f32 = ((next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32) * 0.8f32
-            keep_dice(mut host, mi, dice)
-            play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.rabbit.jump", mob_sound_source(kind), x, y, z, 1.0f32, pitch, 0)
         }
         if host.mech.minds[mi].swell_dir_changed {
             host.mech.minds[mi].swell_dir_changed = false

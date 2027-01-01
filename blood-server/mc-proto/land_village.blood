@@ -1,0 +1,361 @@
+/// Goals that have to do with a village: walking through one by night, a golem that keeps to it and holds out a flower, and doors.
+namespace mc_proto
+
+/// The sections from the one this is in to the nearest with a bed, a bell or a place of work somebody holds; 7 when none is near.
+///
+/// @derived net/minecraft/server/level/ServerLevel.sectionsToVillage
+priv fn sections_off(taken: [mc_world.BlockPos], at: mc_world.BlockPos) -> i32 {
+    let least: i32 = 7
+    for c in taken {
+        let far: i32 = std.num.max(std.num.max(abs_i32((c.x >> 4) - (at.x >> 4)), abs_i32((c.y >> 4) - (at.y >> 4))), abs_i32((c.z >> 4) - (at.z >> 4)))
+        least = std.num.min(least, far)
+    }
+    least
+}
+
+/// Every bed, bell and place of work a villager holds.
+///
+/// @derived net/minecraft/world/entity/ai/village/poi/PoiManager.Occupancy
+priv fn taken_places(host: WorldHost) -> Vec<mc_world.BlockPos> {
+    let out: Vec<mc_world.BlockPos> = []
+    for what in ["minecraft:job_site", "minecraft:home", "minecraft:meeting_point"] { for at in claims(host, what).view_of() { out.push(at) } }
+    out
+}
+
+// ---- a stroll through the village ----
+
+/// @derived net/minecraft/world/entity/ai/goal/StrollThroughVillageGoal.canUse
+priv fn strolls_in_village(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    g.reached = false
+    if m.mounted || is_daytime(host) || java_next_int(mut dice, 100) != 0 { return false }
+    let taken = taken_places(host)
+    if sections_off(taken.view_of(), feet_of(host, mi)) > 6 { return false }
+    let .Some(who) = walker_of(mut host, mi) else { return false }
+    let best: i32 = 0
+    let found: Option<mc_world.BlockPos> = .None
+    for _ in 0i32..10i32 {
+        let .Some(at) = draws_place(host, mut dice, mi, who, 15, 7, true, .None) else { continue }
+        let off: i32 = sections_off(taken.view_of(), at)
+        if found is .Some(_) && off >= best { continue }
+        best = off
+        found = .Some(at)
+    }
+    let .Some(to) = found else { return false }
+    g.point = to
+    g.reached = true
+    true
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/StrollThroughVillageGoal.canContinueToUse
+priv fn keeps_strolling(m: Mind, g: Goal) -> bool {
+    g.reached && !walk_done(m.walk) && m.walk.target[0u64] == g.point.x && m.walk.target[1u64] == g.point.y && m.walk.target[2u64] == g.point.z
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/StrollThroughVillageGoal.tick
+/// @derived net/minecraft/world/entity/ai/goal/StrollThroughVillageGoal.moveRandomly
+priv fn village_stroll_tick(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    let here = brain_feet(host, mi)
+    if !g.reached || !walk_done(m.walk) || far_apart(here, [g.point.x.to_f64() + 0.5, g.point.y.to_f64() + 0.5, g.point.z.to_f64() + 0.5]) < 100.0 { return }
+    let goal: [f64; 3] = [g.point.x.to_f64() + 0.5, g.point.y.to_f64(), g.point.z.to_f64() + 0.5]
+    let way: [f64; 3] = [0.0; 3]
+    let long: f64 = 0.0
+    for axis in 0u64..3u64 {
+        way[axis] = (here[axis] - goal[axis]) * 0.4 + goal[axis] - here[axis]
+        long += way[axis] * way[axis]
+    }
+    long = std.f64.sqrt(long)
+    let scale: f64 = if long < 1.0e-4 { 0.0 } else { 10.0 / long }
+    let (x, z): (i32, i32) = (floor_f64_i32(way[0u64] * scale + here[0u64]), floor_f64_i32(way[2u64] * scale + here[2u64]))
+    if walk_to(mut host, mut m.walk, mi, [x.to_f64(), top_without_leaves(host, x, z).to_f64(), z.to_f64()], 1.0) { return }
+    let dice = mob_dice(host, mi)
+    let feet = feet_of(host, mi)
+    let rx: i32 = feet.x - 8 + java_next_int(mut dice, 16)
+    let rz: i32 = feet.z - 8 + java_next_int(mut dice, 16)
+    keep_dice(mut host, mi, dice)
+    let _ = walk_to(mut host, mut m.walk, mi, [rx.to_f64(), top_without_leaves(host, rx, rz).to_f64(), rz.to_f64()], 1.0)
+}
+
+/// The first free place over the ground there, leaves not counted as ground.
+///
+/// @derived net/minecraft/world/level/levelgen/Heightmap$Types.MOTION_BLOCKING_NO_LEAVES
+priv fn top_without_leaves(host: WorldHost, x: i32, z: i32) -> i32 {
+    let y: i32 = host.surface_y_at(x, z)
+    while y > WORLD_FLOOR {
+        let state: u32 = get_block_or_air(host, mc_world.BlockPos { x, y, z })
+        if (mc_world.blocks_motion(state) || fluid_of(state).kind != 0u8) && !short_name(state).ends_with("_leaves") { return y + 1 }
+        y -= 1
+    }
+    WORLD_FLOOR
+}
+
+// ---- zombies go from door to door ----
+
+/// The nearest place of a village within ten blocks that somebody holds and the mob has not been to.
+///
+/// @derived net/minecraft/world/entity/ai/village/poi/PoiManager.find
+priv fn unvisited_by(taken: [mc_world.BlockPos], visited: [mc_world.BlockPos], at: mc_world.BlockPos) -> Option<mc_world.BlockPos> {
+    for p in taken {
+        let (dx, dy, dz): (i32, i32, i32) = (p.x - at.x, p.y - at.y, p.z - at.z)
+        if dx * dx + dy * dy + dz * dz > 100 { continue }
+        let been: bool = for v in visited { if v == p { break true } } else { false }
+        if !been { return .Some(p) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/MoveThroughVillageGoal.canUse
+priv fn goes_through_village(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    if m.visited.len() > 15u64 { let _ = try m.visited.remove(0u64) }
+    if is_daytime(host) { return false }
+    let taken = taken_places(host)
+    let here = feet_of(host, mi)
+    if sections_off(taken.view_of(), here) > 6 { return false }
+    let .Some(who) = walker_of(mut host, mi) else { return false }
+    let best: i32 = 0
+    let found: Option<mc_world.BlockPos> = .None
+    for _ in 0i32..10i32 {
+        let .Some(at) = draws_place(host, mut dice, mi, who, 15, 7, true, .None) else { continue }
+        if sections_off(taken.view_of(), at) > 1 { continue }
+        let .Some(p) = unvisited_by(taken.view_of(), m.visited.view_of(), at) else { continue }
+        let off: i32 = (p.x - here.x) * (p.x - here.x) + (p.y - here.y) * (p.y - here.y) + (p.z - here.z) * (p.z - here.z)
+        if found is .Some(_) && off >= best { continue }
+        best = off
+        found = .Some(at)
+    }
+    let .Some(spot) = found else { return false }
+    let .Some(door) = unvisited_by(taken.view_of(), m.visited.view_of(), spot) else { return false }
+    g.point = door
+    let w = Walk {}
+    if !walk_within(mut host, mut w, mi, [door.x.to_f64(), door.y.to_f64(), door.z.to_f64()], g.reach, 0) {
+        let .Some(to) = place_towards(mut host, mut dice, mi, who, 10, 7, false, .Some((door.x.to_f64() + 0.5 - who.x, door.z.to_f64() + 0.5 - who.z))) else { return false }
+        if !walk_within(mut host, mut w, mi, to, g.reach, 0) { return false }
+    }
+    // As far as the first wooden door on the way.
+    for node in w.path.clone().view_of() {
+        if !is_wooden_door(get_block_or_air(host, mc_world.BlockPos { x: node.x, y: node.y + 1, z: node.z })) { continue }
+        w = Walk {}
+        if !walk_within(mut host, mut w, mi, [node.x.to_f64(), node.y.to_f64(), node.z.to_f64()], g.reach, 0) { return false }
+        break
+    }
+    m.pending_walk = move w
+    true
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/MoveThroughVillageGoal.canContinueToUse
+priv fn keeps_to_door(host: WorldHost, mi: u64, m: Mind, g: Goal) -> bool {
+    if walk_done(m.walk) { return false }
+    let near: f64 = ((mob_width(host.mobs.mobs.view_of().kind[mi]) * age_scale(host, mi)).to_f32() + 4.0f32).to_f64()
+    !at_point(host, mi, g.point, near)
+}
+
+priv fn at_point(host: WorldHost, mi: u64, p: mc_world.BlockPos, near: f64) -> bool {
+    far_apart(brain_feet(host, mi), [p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5]) < near * near
+}
+
+// ---- golems ----
+
+/// A golem out of its village goes back to it.
+///
+/// @derived net/minecraft/world/entity/ai/goal/MoveBackToVillageGoal.canUse
+/// @derived net/minecraft/world/entity/ai/behavior/BehaviorUtils.findSectionClosestToVillage
+priv fn heads_for_village(mut host: WorldHost, mi: u64, mut m: Mind, mut dice: JavaRandom) -> bool {
+    let taken = taken_places(host)
+    let here = feet_of(host, mi)
+    let off: i32 = sections_off(taken.view_of(), here)
+    if off <= 1 || m.mounted || java_next_int(mut dice, 5) != 0 { return false }
+    // The sections about, from the lowest corner up; the nearest to a village is the first of its kind.
+    let best: Option<mc_world.BlockPos> = .None
+    let least: i32 = off
+    for dx in -2i32..3i32 {
+        for dy in -2i32..3i32 {
+            for dz in -2i32..3i32 {
+                let at = mc_world.BlockPos { x: ((here.x >> 4) + dx) * 16 + 8, y: ((here.y >> 4) + dy) * 16 + 8, z: ((here.z >> 4) + dz) * 16 + 8 }
+                let far: i32 = sections_off(taken.view_of(), at)
+                if far < least {
+                    least = far
+                    best = .Some(at)
+                }
+            }
+        }
+    }
+    let .Some(to) = best else { return false }
+    let .Some(who) = walker_of(mut host, mi) else { return false }
+    let .Some(spot) = place_towards(mut host, mut dice, mi, who, 10, 7, false, .Some((to.x.to_f64() + 0.5 - who.x, to.z.to_f64() + 0.5 - who.z))) else { return false }
+    m.stroll_to = spot
+    true
+}
+
+/// Where a golem strolls to: up to a villager who wants one about, to a place they hold, or anywhere.
+///
+/// @derived net/minecraft/world/entity/ai/goal/GolemRandomStrollInVillageGoal.getPosition
+priv fn golem_strolls(mut host: WorldHost, mi: u64, who: mc_rules.Walker, mut dice: JavaRandom) -> Option<[f64; 3]> {
+    let first: f32 = next_float(mut host.dice)
+    if next_float(mut host.dice) >= 0.3f32 {
+        for turn in 0i32..2i32 {
+            let found: Option<[f64; 3]> = if (first < 0.7f32) == (turn == 0) { to_a_villager(mut host, mi, who, mut dice) } else { to_a_place(mut host, mi, who, mut dice) }
+            if found.is_some() { return found }
+        }
+    }
+    random_place(mut host, mut dice, mi, who, 10, 7, true)
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/GolemRandomStrollInVillageGoal.getPositionTowardsVillagerWhoWantsGolem
+priv fn to_a_villager(mut host: WorldHost, mi: u64, who: mc_rules.Walker, mut dice: JavaRandom) -> Option<[f64; 3]> {
+    let body: Box = own_box(host, mi)
+    let about = Box { lo: [body.lo[0u64] - 32.0, body.lo[1u64] - 32.0, body.lo[2u64] - 32.0], hi: [body.hi[0u64] + 32.0, body.hi[1u64] + 32.0, body.hi[2u64] + 32.0] }
+    let mv = host.mobs.mobs.view_of()
+    let them: Vec<u64> = []
+    for other in 0u64..host.mobs.len() {
+        if mv.alive[other] == mc_tick.MOB_GONE || mc_tick.mob_kind_name(mv.kind[other]) != "villager" || !overlaps(about, own_box(host, other)) { continue }
+        if villager_wants_golem(host, other, host.world_age) { them.push(other) }
+    }
+    if them.is_empty() { return .None }
+    let to = brain_feet(host, them[java_next_int(mut host.dice, them.len().to_i64().to_i32()).to_u64()])
+    place_towards(mut host, mut dice, mi, who, 10, 7, true, .Some((to[0u64] - who.x, to[2u64] - who.z)))
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/GolemRandomStrollInVillageGoal.getPositionTowardsPoi
+priv fn to_a_place(mut host: WorldHost, mi: u64, who: mc_rules.Walker, mut dice: JavaRandom) -> Option<[f64; 3]> {
+    let taken = taken_places(host)
+    if taken.is_empty() { return .None }
+    let here = feet_of(host, mi)
+    let middles: Vec<mc_world.BlockPos> = []
+    for dz in -2i32..3i32 {
+        for dy in -2i32..3i32 {
+            for dx in -2i32..3i32 {
+                let at = mc_world.BlockPos { x: ((here.x >> 4) + dx) * 16 + 8, y: ((here.y >> 4) + dy) * 16 + 8, z: ((here.z >> 4) + dz) * 16 + 8 }
+                if sections_off(taken.view_of(), at) == 0 { middles.push(at) }
+            }
+        }
+    }
+    if middles.is_empty() { return .None }
+    let middle = middles[java_next_int(mut host.dice, middles.len().to_i64().to_i32()).to_u64()]
+    let near: Vec<mc_world.BlockPos> = []
+    for p in taken.view_of() {
+        let (dx, dy, dz): (i32, i32, i32) = (p.x - middle.x, p.y - middle.y, p.z - middle.z)
+        if dx * dx + dy * dy + dz * dz <= 64 { near.push(p) }
+    }
+    if near.is_empty() { return .None }
+    let to = near[java_next_int(mut host.dice, near.len().to_i64().to_i32()).to_u64()]
+    place_towards(mut host, mut dice, mi, who, 10, 7, true, .Some((to.x.to_f64() + 0.5 - who.x, to.z.to_f64() + 0.5 - who.z)))
+}
+
+/// Whether a golem takes it into its head to hold out a flower, and to whom.
+///
+/// @derived net/minecraft/world/entity/ai/goal/OfferFlowerGoal.canUse
+priv fn offers_flower(slots: [SessionSlot], host: WorldHost, mi: u64, mut g: Goal, mut dice: JavaRandom, eyes: f64) -> bool {
+    if !is_daytime(host) || java_next_int(mut dice, 8000) != 0 { return false }
+    let body: Box = own_box(host, mi)
+    let about = Box { lo: [body.lo[0u64] - 6.0, body.lo[1u64] - 2.0, body.lo[2u64] - 6.0], hi: [body.hi[0u64] + 6.0, body.hi[1u64] + 2.0, body.hi[2u64] + 6.0] }
+    let mv = host.mobs.mobs.view_of()
+    let least: f64 = -1.0
+    g.seen = 0
+    for other in 0u64..host.mobs.len() {
+        if mc_tick.mob_kind_name(mv.kind[other]) != "villager" || !overlaps(about, own_box(host, other)) { continue }
+        let .Some(s) = sighted_mob(host, other) else { continue }
+        let far: f64 = far_apart(brain_feet(host, mi), [s.x, s.y, s.z])
+        if least >= 0.0 && far >= least || !aim_reaches(host, mi, eyes, s, 6.0, true) { continue }
+        least = far
+        g.seen = s.id
+    }
+    g.seen != 0
+}
+
+// ---- doors ----
+
+/// @derived net/minecraft/world/level/block/DoorBlock.isWoodenDoor
+priv fn is_wooden_door(state: u32) -> bool {
+    let name: str = short_name(state)
+    name.ends_with("_door") && name != "iron_door"
+}
+
+/// Whether the mob runs into a door on its way, and which.
+///
+/// @derived net/minecraft/world/entity/ai/goal/DoorInteractGoal.canUse
+priv fn meets_door(mut host: WorldHost, mi: u64, m: Mind, mut g: Goal) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    if mi >= host.mech.mob_exposure.len() || host.mech.mob_exposure[mi].mob_id != mv.id[mi] || !host.mech.mob_exposure[mi].bumped || walk_done(m.walk) { return false }
+    let .Some(who) = walker_of(mut host, mi) else { return false }
+    if !who.opens_doors { return false }
+    for i in 0u64..std.num.min(m.walk.next + 2u64, m.walk.path.len()) {
+        let node = m.walk.path[i]
+        let p = mc_world.BlockPos { x: node.x, y: node.y + 1, z: node.z }
+        let (dx, dz): (f64, f64) = (who.x - p.x.to_f64(), who.z - p.z.to_f64())
+        if dx * dx + dz * dz > 2.25 { continue }
+        g.point = p
+        g.reached = is_wooden_door(get_block_or_air(host, p))
+        if g.reached { return true }
+    }
+    g.point = step(feet_of(host, mi), UP)
+    g.reached = is_wooden_door(get_block_or_air(host, g.point))
+    g.reached
+}
+
+/// Which side of the door it starts from.
+///
+/// @derived net/minecraft/world/entity/ai/goal/DoorInteractGoal.start
+priv fn faces_door(host: WorldHost, mi: u64, mut g: Goal) {
+    let here = brain_feet(host, mi)
+    g.back = false
+    g.pathed = [(g.point.x.to_f64() + 0.5 - here[0u64]).to_f32().to_f64(), 0.0, (g.point.z.to_f64() + 0.5 - here[2u64]).to_f32().to_f64()]
+}
+
+/// Whether it is through: the door is then behind it.
+///
+/// @derived net/minecraft/world/entity/ai/goal/DoorInteractGoal.tick
+priv fn passes_door(host: WorldHost, mi: u64, mut g: Goal) {
+    let here = brain_feet(host, mi)
+    let (dx, dz): (f32, f32) = ((g.point.x.to_f64() + 0.5 - here[0u64]).to_f32(), (g.point.z.to_f64() + 0.5 - here[2u64]).to_f32())
+    if g.pathed[0u64].to_f32() * dx + g.pathed[2u64].to_f32() * dz < 0.0f32 { g.back = true }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/DoorInteractGoal.isOpen
+priv fn door_is_open(host: WorldHost, mut g: Goal) -> bool {
+    if !g.reached { return false }
+    let state: u32 = get_block_or_air(host, g.point)
+    if !short_name(state).ends_with("_door") {
+        g.reached = false
+        return false
+    }
+    is_on(state, "open")
+}
+
+/// The mob opens the door, or shuts it behind it.
+///
+/// @derived net/minecraft/world/level/block/DoorBlock.setOpen
+priv fn swings_door(mut host: WorldHost, g: Goal, open: bool) {
+    if !g.reached { return }
+    let state: u32 = get_block_or_air(host, g.point)
+    if !short_name(state).ends_with("_door") || is_on(state, "open") == open { return }
+    let _ = put_state(mut host, g.point, with_flag(state, "open", open), 10u32)
+    if click_sounds(state) is .Some((opens, shuts)) {
+        let pitch: f32 = next_float(mut host.dice) * 0.1f32 + 0.9f32
+        block_sound(mut host, g.point, if open { opens } else { shuts }, 1.0f32, pitch, 0)
+    }
+}
+
+/// Whether the game is hard enough for the kind to break doors: hard for a zombie, normal too for a vindicator in a raid.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.DOOR_BREAKING_PREDICATE
+/// @derived net/minecraft/world/entity/monster/Vindicator.DOOR_BREAKING_PREDICATE
+priv fn hard_on_doors(host: WorldHost, g: Goal) -> bool { host.rules.difficulty == DIFFICULTY_HARD || g.right && host.rules.difficulty == DIFFICULTY_NORMAL }
+
+/// @derived net/minecraft/world/entity/ai/goal/BreakDoorGoal.tick
+priv fn breaks_door(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    passes_door(host, mi, mut g)
+    if mob_roll(mut host, mi, 20) == 0 {
+        note_level_event(mut host, 1019, g.point, 0)
+        m.temper.deeds.push(.Swings)
+    }
+    g.age += 1
+    let cracks: i32 = (g.age.to_f32() / 240.0f32 * 10.0f32).to_i32()
+    if cracks != g.left {
+        m.temper.deeds.push(.Cracks { at: g.point, stage: cracks })
+        g.left = cracks
+    }
+    if g.age == 240 && hard_on_doors(host, g) {
+        let _ = put_state(mut host, g.point, mc_world.AIR_STATE, 3u32)
+        note_level_event(mut host, 1021, g.point, 0)
+        note_level_event(mut host, 2001, g.point, host.books.pack.blocks.number_sent(get_block_or_air(host, g.point)).to_i32())
+    }
+}

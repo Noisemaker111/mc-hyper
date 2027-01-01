@@ -16,31 +16,6 @@ pub fn nz_witch_heal_can_use(host: WorldHost, mi: u64, mut aim: Aim, mut dice: J
     raid_of(host, mi).is_some()
 }
 
-/// @derived net/minecraft/world/entity/monster/Spider$SpiderAttackGoal.canContinueToUse
-pub fn nz_spider_attack_continues(host: WorldHost, mi: u64, mut m: Mind, mut dice: JavaRandom) -> bool {
-    let sky_base: i32 = overworld_sky_light_for_time(host.day_time).to_i32()
-    if sky_base >= 12 {
-        let mv = host.mobs.mobs.view_of()
-        let bx: i32 = floor_f64_i32(mv.x[mi])
-        let bz: i32 = floor_f64_i32(mv.z[mi])
-        let eye_y: i32 = floor_f64_i32(mv.y[mi] + m.eyes)
-        let top_y: i32 = std.num.max(host.surface_y_at(bx, bz), eye_y + 16)
-        let sky: i32 = sky_base
-        let cur_y: i32 = eye_y
-        while cur_y < top_y && sky >= 12 {
-            let st: u32 = get_block_or_air(host, mc_world.BlockPos { x: bx, y: cur_y, z: bz })
-            if mc_world.is_water_state(st) { sky -= 1 }
-            else if !mc_world.is_air_state(st) && !mc_world.is_fluid_state(st) { sky = 0 }
-            cur_y += 1
-        }
-        if sky >= 12 && java_next_int(mut dice, 100) == 0 {
-            m.target = 0
-            return false
-        }
-    }
-    true
-}
-
 /// @derived net/minecraft/world/level/block/InfestedBlock.isCompatibleHostBlock
 priv fn nz_infested_host_replacement(bname: str) -> Option<str> {
     match bname {
@@ -94,63 +69,6 @@ pub fn nz_silverfish_merge_start(mut host: WorldHost, mut m: Mind, goal: Goal, m
         let _ = try host.set_block(goal.point, block_named(infested))
         let mv = host.mobs.mobs.view_of_mut()
         mv.alive[mi] = mc_tick.MOB_GONE
-    }
-}
-
-/// @derived net/minecraft/world/entity/monster/Strider$StriderGoToLavaGoal
-pub fn nz_strider_lava_approaches(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
-    let mv = host.mobs.mobs.view_of()
-    let in_lava: bool = mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0
-    if g.running {
-        if in_lava { return false }
-        if g.age < -g.left || g.age > 1200 { return false }
-        let st = get_block_or_air(host, g.point)
-        let above = get_block_or_air(host, step(g.point, UP))
-        return mc_world.is_lava_state(st) && mc_world.is_air_state(above)
-    }
-    if in_lava { return false }
-    if g.cooldown > 0 { g.cooldown -= 1; return false }
-    // MoveToBlockGoal.findNearestBlock: searchRange = 8, verticalSearchRange = 2
-    let origin = feet_of(host, mi)
-    let k: i32 = 0
-    while k <= 2 {
-        let l: i32 = 0
-        while l < 8 {
-            let i1: i32 = 0
-            while i1 <= l {
-                let j1: i32 = if i1 < l && i1 > -l { l } else { 0 }
-                while j1 <= l {
-                    let p = mc_world.BlockPos { x: origin.x + i1, y: origin.y + k - 1, z: origin.z + j1 }
-                    if mc_world.is_lava_state(get_block_or_air(host, p)) && mc_world.is_air_state(get_block_or_air(host, step(p, UP))) {
-                        g.point = p
-                        g.cooldown = 0
-                        g.age = 0
-                        g.left = java_next_int(mut dice, java_next_int(mut dice, 1200) + 1200) + 1200
-                        let to = [p.x.to_f64() + 0.5, (p.y + 1).to_f64(), p.z.to_f64() + 0.5]
-                        let _ = walk_to(mut host, mut m.walk, mi, to, 1.0)
-                        return true
-                    }
-                    j1 = if j1 > 0 { -j1 } else { 1 - j1 }
-                }
-                i1 = if i1 > 0 { -i1 } else { 1 - i1 }
-            }
-            l += 1
-        }
-        k = if k > 0 { -k } else { 1 - k }
-    }
-    g.cooldown = (200 + java_next_int(mut dice, 200) + 1) / 2
-    false
-}
-
-/// @derived net/minecraft/world/entity/monster/Strider$StriderGoToLavaGoal.tick
-pub fn nz_strider_lava_tick(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
-    let to = [g.point.x.to_f64() + 0.5, (g.point.y + 1).to_f64(), g.point.z.to_f64() + 0.5]
-    let d2 = far_apart(brain_feet(host, mi), to)
-    if d2 >= 1.0 {
-        g.age += 1
-        if g.age % 40 == 0 { let _ = walk_to(mut host, mut m.walk, mi, to, 1.0) }
-    } else {
-        g.age -= 1
     }
 }
 
@@ -244,16 +162,6 @@ pub fn nz_write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) 
                 out.push_byte(17u8)
                 write_varint(mut out, 8)
                 out.push_byte(1u8)
-                break
-            }
-        }
-    }
-    if kname == "panda" && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] {
-        for g in host.mech.minds[mi].goals.view_of() {
-            if g.sort == PANDA_SIT && g.running && g.level {
-                out.push_byte(22u8)
-                write_varint(mut out, 0)
-                out.push_byte(8u8)
                 break
             }
         }
@@ -478,37 +386,6 @@ pub fn nz_use_item_sound(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u
     }
 }
 
-/// @derived net/minecraft/world/entity/animal/Panda$PandaSitGoal.tick
-pub fn nz_panda_sit_tick(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
-    if g.level { return }
-    let me = brain_feet(host, mi)
-    let best: Option<u64> = .None
-    let best_d2: f64 = 64.0
-    for i in 0u64..host.drops.items.len() {
-        let d = host.drops.items[i]
-        let iname = item_name_1211(d.item_id)
-        if iname != "bamboo" && iname != "cake" { continue }
-        let d2 = far_apart(me, [d.x, d.y, d.z])
-        if d2 < best_d2 { best_d2 = d2; best = .Some(i) }
-    }
-    let .Some(idx) = best else { return }
-    let d = host.drops.items[idx]
-    if best_d2 < 3.5 {
-        let tags = mob_tags(host, mi)
-        let item = anvil.NbtCompound.new()
-        item.set("id", anvil.NbtTag.String { v: "minecraft:${item_name_1211(d.item_id)}" })
-        item.set("count", anvil.NbtTag.Int { v: d.count })
-        set_gear(mut tags, MAIN_HAND, anvil.NbtTag.Compound { compound: move item })
-        set_gear_drops(mut tags, MAIN_HAND, 2.0f32)
-        host.preserved_entity_nbt.insert(host.mobs.mobs.view_of().id[mi], anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
-        let _ = try host.drops.items.remove(idx)
-        walk_stop(mut m.walk)
-        g.level = true
-        return
-    }
-    let _ = walk_to(mut host, mut m.walk, mi, [d.x, d.y, d.z], 1.2)
-}
-
 /// @derived net/minecraft/world/entity/ai/goal/RangedCrossbowAttackGoal.tick
 pub fn nz_crossbow_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
     let .Some(at) = sighted_again(slots, host, m.target) else { return }
@@ -642,32 +519,11 @@ pub fn nz_warden_action(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u6
     }
 }
 
-/// @derived net/minecraft/world/entity/ai/goal/RangedBowAttackGoal.tick
-pub fn nz_bow_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
-    let .Some(at) = sighted_again(slots, host, m.target) else { return }
-    let to = [at.x, at.y, at.z]
-    look_at(mut m, at.x, at.y + at.eyes, at.z, 30.0f32, 30.0f32)
-    let sees = aim_sees(host, mi, m.eyes, at)
-    let d2 = far_apart(brain_feet(host, mi), to)
-    if d2 > 225.0 || !sees {
-        let _ = walk_to(mut host, mut m.walk, mi, to, g.reach)
-    } else {
-        walk_stop(mut m.walk)
-    }
-    show_attack(mut host, mi, mut m, true)
-    g.age += 1
-    if g.age >= 20 && sees {
-        g.age = 0
-        m.fire_at = at.id
-        m.fire_power = 1.0f32
-    }
-}
-
 /// @derived net/minecraft/world/entity/animal/PolarBear$PolarBearMeleeAttackGoal.checkAndPerformAttack
 pub fn nz_polar_bear_melee(host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, at: Sighted, sees: bool) -> bool {
     if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) != "polar_bear" { return false }
     if g.cooldown == 0 && sees && reaches_body(host, mi, at) {
-        m.strike = at.id
+        m.temper.deeds.push(.Strikes { whom: at.id, swings: false })
         g.cooldown = 20
         g.chance = 0.0f32
         return true
@@ -734,17 +590,6 @@ pub fn nz_tick_extras(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
             host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
         }
     }
-    if kname == "rabbit" && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid && host.mech.minds[mi].spell_cast == 19u8 {
-        host.mech.minds[mi].spell_cast = 0u8
-        let (silent, rx, ry, rz): (bool, f64, f64, f64) = {
-            let mv = host.mobs.mobs.view_of()
-            (mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8, mv.x[mi], mv.y[mi], mv.z[mi])
-        }
-        if !silent {
-            let (vol, pitch) = mob_pitch(mut host, mi)
-            play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.rabbit.jump", mob_sound_source(kind), rx, ry, rz, vol, pitch * 0.8f32, 0)
-        }
-    }
     if kname == "polar_bear" && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid {
         for gi in 0u64..host.mech.minds[mi].goals.len() {
             if host.mech.minds[mi].goals[gi].sort == MELEE && host.mech.minds[mi].goals[gi].interval_min > 0 {
@@ -778,114 +623,5 @@ pub fn nz_tick_extras(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
             }
         }
     }
-    if kname == "cat" && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid {
-        let lying = host.mech.minds[mi].cat_lying
-        let relax = host.mech.minds[mi].cat_relax
-        if lying != host.mech.minds[mi].cat_lying_sent {
-            host.mech.minds[mi].cat_lying_sent = lying
-            show_animal(mut slots, host, mi, 20u8, 8, if lying { 1u8 } else { 0u8 })
-        }
-        let mv = host.mobs.mobs.view_of()
-        if (lying || relax) && mv.lived[mi] % 5u32 == 0u32 && mv.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
-            let (cx, cy, cz): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
-            let dice = mob_dice(host, mi)
-            let vol: f32 = 0.6f32 + 0.4f32 * (next_float(mut dice) - next_float(mut dice))
-            keep_dice(mut host, mi, dice)
-            play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.cat.purr", mob_sound_source(kind), cx, cy, cz, vol, 1.0f32, 0)
-        }
-    }
 }
 
-/// @derived net/minecraft/world/entity/animal/Cat$CatRelaxOnOwnerGoal.canUse
-pub fn nz_cat_relax_can_use(slots: [SessionSlot], host: WorldHost, mi: u64, mut g: Goal) -> bool {
-    let tags = mob_tags(host, mi)
-    if !tags.contains("Owner") && !tag_is_on(tags, "Tame") { return false }
-    if tag_is_on(tags, "Sitting") { return false }
-    let me = brain_feet(host, mi)
-    for si in 0u64..slots.len() {
-        if !slots[si].conn.sleeping { continue }
-        if !owns(host, mi, slots[si].conn.uuid.view_of()) { continue }
-        if far_apart(me, [slots[si].conn.x, slots[si].conn.y, slots[si].conn.z]) > 100.0 { return false }
-        let bed_pos = slots[si].conn.sleep_pos
-        let state = get_block_or_air(host, bed_pos)
-        if !short_name(state).ends_with("_bed") { return false }
-        let (dx, dz): (i32, i32) = if shape_prop(state, "part") == "head" {
-            match shape_prop(state, "facing") {
-                "north" => (0, 1),
-                "south" => (0, -1),
-                "west" => (1, 0),
-                "east" => (-1, 0),
-                _ => (0, 0),
-            }
-        } else {
-            (0, 0)
-        }
-        g.point = mc_world.BlockPos { x: bed_pos.x + dx, y: bed_pos.y, z: bed_pos.z + dz }
-        g.seen = slots[si].conn.entity_id
-        return true
-    }
-    false
-}
-
-/// @derived net/minecraft/world/entity/animal/Cat$CatRelaxOnOwnerGoal.tick
-pub fn nz_cat_relax_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
-    let found: Option<u64> = for i in 0u64..slots.len() { if slots[i].conn.entity_id == g.seen { break .Some(i) } } else { .None }
-    let .Some(si) = found else { return }
-    let p = g.point
-    if !m.cat_lying {
-        let _ = walk_to(mut host, mut m.walk, mi, [p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5], 1.100000023841858)
-    }
-    let me = brain_feet(host, mi)
-    let owner = [slots[si].conn.x, slots[si].conn.y, slots[si].conn.z]
-    if far_apart(me, owner) < 2.5 {
-        g.left += 1
-        if g.left > 7 {
-            m.cat_lying = true
-            m.cat_relax = false
-            walk_stop(mut m.walk)
-        } else {
-            look_at(mut m, owner[0u64], owner[1u64] + 1.62, owner[2u64], 45.0f32, 45.0f32)
-            m.cat_relax = true
-        }
-    } else {
-        m.cat_lying = false
-    }
-}
-
-/// @derived net/minecraft/world/entity/animal/Rabbit.customServerAiStep
-/// @derived net/minecraft/world/entity/animal/Rabbit.jumpFromGround
-pub fn nz_rabbit_step(mut host: WorldHost, mi: u64, mut m: Mind) {
-    if m.rabbit_jump_delay > 0 { m.rabbit_jump_delay -= 1 }
-    let mv = host.mobs.mobs.view_of()
-    let grounded: bool = mv.on_ground[mi] != 0u8
-    let (x, z, vx, vy, vz): (f64, f64, f64, f64, f64) = (mv.x[mi], mv.z[mi], mv.vx[mi], mv.vy[mi], mv.vz[mi])
-    if grounded {
-        if !m.rabbit_was_grounded {
-            m.rabbit_jump_delay = if m.walk.pace < 2.2 { 10 } else { 1 }
-        }
-        let has_move: bool = !walk_done(m.walk) || m.walk.op == MOVE_TO
-        if has_move && m.rabbit_jump_delay == 0 {
-            let (tx, tz): (f64, f64) = if !walk_done(m.walk) {
-                let p = m.walk.path[m.walk.next]
-                (p.x.to_f64() + 0.5, p.z.to_f64() + 0.5)
-            } else {
-                (m.walk.wanted[0u64], m.walk.wanted[2u64])
-            }
-            let yaw: f32 = (game_atan2(tz - z, tx - x) * 57.2957763671875).to_f32() - 90.0f32
-            let mv_w = host.mobs.mobs.view_of_mut()
-            mv_w.yaw[mi] = yaw
-            m.swim_jump = true
-            m.walk.speed_factor = 1.0
-            if m.walk.pace > 0.0 && vx * vx + vz * vz < 0.01 {
-                let rad: f32 = (yaw.to_f64() * 0.01745329238474369).to_f32()
-                mv_w.vx[mi] += (0.0f32 - game_sin(rad)).to_f64() * 0.1
-                mv_w.vz[mi] += game_cos(rad).to_f64() * 0.1
-            }
-        } else if vy <= 0.0 {
-            m.walk.speed_factor = 0.0
-        }
-    } else {
-        m.walk.speed_factor = 1.0
-    }
-    m.rabbit_was_grounded = grounded
-}

@@ -1,0 +1,374 @@
+/// What a panda does: it sits down to eat, lies on its back, sneezes and rolls over, and keeps still while it is at any of them.
+namespace mc_proto
+
+/// The bits clients are told of a panda.
+///
+/// @derived net/minecraft/world/entity/animal/Panda
+priv const PANDA_SNEEZING: u8 = 2u8
+priv const PANDA_ROLLING: u8 = 4u8
+priv const PANDA_SITTING: u8 = 8u8
+priv const PANDA_ON_BACK: u8 = 16u8
+
+/// @derived net/minecraft/world/entity/animal/Panda.setFlag
+priv fn panda_marks(mut m: Mind, bit: u8, on: bool) { m.temper.marks = if on { m.temper.marks | bit } else { m.temper.marks & ~bit } }
+
+priv fn panda_is(m: Mind, bits: u8) -> bool { m.temper.marks & bits != 0u8 }
+
+/// @derived net/minecraft/world/entity/animal/Panda.isScared
+priv fn panda_scared(host: WorldHost, mi: u64) -> bool { host.thunders() && panda_variant(host, mi) == "worried" }
+
+/// @derived net/minecraft/world/entity/animal/Panda.canPerformAction
+fn panda_is_free(host: WorldHost, mi: u64, m: Mind) -> bool {
+    !panda_is(m, PANDA_ON_BACK | PANDA_ROLLING | PANDA_SITTING) && m.temper.eats <= 0 && !panda_scared(host, mi)
+}
+
+priv fn in_water_now(host: WorldHost, mi: u64) -> bool { host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 }
+
+/// @derived net/minecraft/world/entity/animal/Panda.tryToSit
+priv fn panda_sits_down(host: WorldHost, mi: u64, mut m: Mind) {
+    if in_water_now(host, mi) { return }
+    legs_stop(mut m.walk)
+    walk_stop(mut m.walk)
+    panda_marks(mut m, PANDA_SITTING, true)
+}
+
+priv fn is_pandas(sort: u8) -> bool { sort >= PANDA_SITS && sort <= PANDA_ROLLS }
+
+// ---- its goals ----
+
+/// @derived net/minecraft/world/entity/animal/Panda$PandaSitGoal.canUse
+/// @derived net/minecraft/world/entity/animal/Panda$PandaLieOnBackGoal.canUse
+/// @derived net/minecraft/world/entity/animal/Panda$PandaSneezeGoal.canUse
+/// @derived net/minecraft/world/entity/animal/Panda$PandaRollGoal.canUse
+priv fn panda_begins(mut host: WorldHost, mi: u64, m: Mind, g: Goal, mut dice: JavaRandom) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let lived: i32 = mv.lived[mi].to_i32()
+    let young: bool = mv.age[mi] < 0
+    let gene: str = panda_variant(host, mi)
+    match g.sort {
+        PANDA_SITS => {
+            if g.cooldown > lived || young || in_water_now(host, mi) || !panda_is_free(host, mi, m) || m.temper.unhappy > 0 { return false }
+            first_item_about(host, mi, 6.0, "bamboo cake").is_some() || !in_hand(mut host, mi).is_empty()
+        },
+        PANDA_LIES => g.cooldown < lived && gene == "lazy" && panda_is_free(host, mi, m) && java_next_int(mut dice, 200) == 1,
+        PANDA_SNEEZES => young && panda_is_free(host, mi, m) && (gene == "weak" && java_next_int(mut dice, 250) == 1 || java_next_int(mut dice, 3000) == 1),
+        _ => {
+            let playful: bool = gene == "playful"
+            if !young && !playful || mv.on_ground[mi] == 0u8 || !panda_is_free(host, mi, m) { return false }
+            let yaw: f32 = mv.yaw[mi] * (std.f64.PI.to_f32() / 180.0f32)
+            let (x, z): (f32, f32) = (0.0f32 - game_sin(yaw), game_cos(yaw))
+            let at = feet_of(host, mi)
+            let edge = mc_world.BlockPos { x: at.x + way_sign(x), y: at.y - 1, z: at.z + way_sign(z) }
+            // It rolls down an edge, and now and then just so.
+            if mc_world.is_air_state(get_block_or_air(host, edge)) { return true }
+            playful && java_next_int(mut dice, 30) == 1 || java_next_int(mut dice, 250) == 1
+        },
+    }
+}
+
+priv fn way_sign(part: f32) -> i32 { if std.f32.abs(part).to_f64() > 0.5 { if part > 0.0f32 { 1 } else { -1 } } else { 0 } }
+
+/// @derived net/minecraft/world/entity/animal/Panda$PandaSitGoal.canContinueToUse
+/// @derived net/minecraft/world/entity/animal/Panda$PandaLieOnBackGoal.canContinueToUse
+priv fn panda_goes_on(host: WorldHost, mi: u64, g: Goal, mut dice: JavaRandom) -> bool {
+    if g.sort != PANDA_SITS && g.sort != PANDA_LIES || in_water_now(host, mi) { return false }
+    (panda_variant(host, mi) == "lazy" || java_next_int(mut dice, 300) != 1) && java_next_int(mut dice, 1000) != 1
+}
+
+/// @derived net/minecraft/world/entity/animal/Panda$PandaSitGoal.start
+/// @derived net/minecraft/world/entity/animal/Panda$PandaLieOnBackGoal.start
+/// @derived net/minecraft/world/entity/animal/Panda$PandaSneezeGoal.start
+/// @derived net/minecraft/world/entity/animal/Panda$PandaRollGoal.start
+priv fn panda_starts(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    match g.sort {
+        PANDA_SITS => {
+            if !in_hand(mut host, mi).is_empty() { panda_sits_down(host, mi, mut m) } else if first_item_about(host, mi, 8.0, "bamboo cake") is .Some(i) {
+                let d = host.drops.items[i]
+                let _ = walk_to(mut host, mut m.walk, mi, [d.x, d.y, d.z], 1.2f32.to_f64())
+            }
+            g.cooldown = 0
+        },
+        PANDA_LIES => {
+            panda_marks(mut m, PANDA_ON_BACK, true)
+            g.cooldown = 0
+        },
+        PANDA_SNEEZES => panda_marks(mut m, PANDA_SNEEZING, true),
+        _ => panda_marks(mut m, PANDA_ROLLING, true),
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Panda$PandaSitGoal.tick
+priv fn panda_tick(mut host: WorldHost, mi: u64, mut m: Mind, g: Goal) {
+    if g.sort == PANDA_SITS && !panda_is(m, PANDA_SITTING) && !in_hand(mut host, mi).is_empty() { panda_sits_down(host, mi, mut m) }
+}
+
+/// It gets up, and lets what it had fall.
+///
+/// @derived net/minecraft/world/entity/animal/Panda$PandaSitGoal.stop
+/// @derived net/minecraft/world/entity/animal/Panda$PandaLieOnBackGoal.stop
+priv fn panda_ends(mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) {
+    let lived: i32 = host.mobs.mobs.view_of().lived[mi].to_i32()
+    if g.sort == PANDA_LIES {
+        panda_marks(mut m, PANDA_ON_BACK, false)
+        g.cooldown = lived + 200
+    }
+    if g.sort != PANDA_SITS { return }
+    let held: ItemStack = in_hand(mut host, mi)
+    if !held.is_empty() {
+        let here = brain_feet(host, mi)
+        note_drop(mut host, held, here[0u64], here[1u64], here[2u64])
+        takes_in_hand(mut host, mi, mut m, ItemStack.empty())
+        g.cooldown = lived + (java_next_int(mut dice, if panda_variant(host, mi) == "lazy" { 50 } else { 150 }) + 10) * 20
+    }
+    panda_marks(mut m, PANDA_SITTING, false)
+}
+
+/// Whether a panda that found a mate will have it: with no bamboo about it is unhappy for a while, and looks at whoever is near.
+///
+/// @derived net/minecraft/world/entity/animal/Panda$PandaBreedGoal.canUse
+fn panda_will_breed(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) -> bool {
+    if m.temper.unhappy != 0 { return false }
+    if bamboo_about(host, mi) { return true }
+    let lived: i32 = host.mobs.mobs.view_of().lived[mi].to_i32()
+    if g.cooldown > lived { return false }
+    g.cooldown = lived + 600
+    m.temper.unhappy = 32
+    let whom: i32 = 0
+    let least: f64 = 64.0
+    let here = brain_feet(host, mi)
+    for si in 0u64..slots.len() {
+        let .Some(s) = sighted_player(slots, si) else { continue }
+        let far: f64 = far_apart(here, [s.x, s.y, s.z])
+        if far > least || !aim_reaches(host, mi, m.eyes, s, 8.0, true) { continue }
+        least = far
+        whom = s.id
+    }
+    for at in 0u64..m.goals.len() { if m.goals[at].sort == LOOK_AT { m.goals[at].seen = whom } }
+    false
+}
+
+/// @derived net/minecraft/world/entity/animal/Panda$PandaBreedGoal.canFindBamboo
+priv fn bamboo_about(host: WorldHost, mi: u64) -> bool {
+    let at = feet_of(host, mi)
+    for up in 0i32..3i32 {
+        for dx in -7i32..8i32 { for dz in -7i32..8i32 { if is_block(get_block_or_air(host, mc_world.BlockPos { x: at.x + dx, y: at.y + up, z: at.z + dz }), "bamboo") { return true } } }
+    }
+    false
+}
+
+/// A panda looks at whom it was told to, else at the nearest, if it is free to.
+///
+/// @derived net/minecraft/world/entity/animal/Panda$PandaLookAtPlayerGoal.canUse
+fn panda_glances(slots: [SessionSlot], host: WorldHost, mi: u64, m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    if next_float(mut dice) >= g.chance { return false }
+    if g.seen == 0 { if glance_for(slots, host, g, mi, m.eyes) is .Some(s) { g.seen = s.id } }
+    if g.seen == 0 || !panda_is_free(host, mi, m) { return false }
+    g.left = (40 + java_next_int(mut dice, 40) + 1) / 2
+    true
+}
+
+// ---- what it does by itself ----
+
+/// What a panda does once it has moved.
+///
+/// @derived net/minecraft/world/entity/animal/Panda.tick
+fn panda_after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let id: i32 = host.mobs.mobs.view_of().id[mi]
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != id { return }
+    panda_collects(mut slots, mut host, mi)
+    let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind { id })
+    let (unhappy, sneezed, eats): (i32, i32, i32) = (m.temper.unhappy, m.temper.sneezed, m.temper.eats)
+    if panda_variant(host, mi) == "worried" {
+        if host.thunders() && !in_water_now(host, mi) {
+            panda_marks(mut m, PANDA_SITTING, true)
+            m.temper.eats = 0
+        } else if m.temper.eats <= 0 { panda_marks(mut m, PANDA_SITTING, false) }
+    }
+    let prey = sighted_again(slots.view_of(), host, m.target)
+    if m.target == 0 {
+        m.temper.fed = false
+        m.temper.bit = false
+    }
+    if m.temper.unhappy > 0 {
+        if prey is .Some(at) { faces(mut host, mi, m, at, 90.0f32, 90.0f32) }
+        if m.temper.unhappy == 29 || m.temper.unhappy == 14 { blow_sound(mut slots, host, mi, "entity.panda.cant_breed", 1.0f32, 1.0f32) }
+        m.temper.unhappy -= 1
+    }
+    if panda_is(m, PANDA_SNEEZING) {
+        m.temper.sneezed += 1
+        if m.temper.sneezed > 20 {
+            panda_marks(mut m, PANDA_SNEEZING, false)
+            m.temper.sneezed = 0
+            panda_sneezed(mut slots, mut host, mi)
+        } else if m.temper.sneezed == 1 { blow_sound(mut slots, host, mi, "entity.panda.pre_sneeze", 1.0f32, 1.0f32) }
+    }
+    if panda_is(m, PANDA_ROLLING) { panda_rolls(mut host, mi, mut m) } else { m.temper.rolled = 0 }
+    if panda_is(m, PANDA_SITTING) {
+        let down = host.mobs.mobs.view_of_mut()
+        down.pitch[mi] = 0.0f32
+    }
+    panda_eats(mut slots, mut host, mi, mut m)
+    for (index, was, now) in [(17u8, unhappy, m.temper.unhappy), (18u8, sneezed, m.temper.sneezed), (19u8, eats, m.temper.eats)] { if was != now { shows_number(mut slots, host, mi, index, now) } }
+    if m.temper.marks != m.temper.marks_told {
+        m.temper.marks_told = m.temper.marks
+        show_animal(mut slots, host, mi, 22u8, 0, m.temper.marks)
+    }
+    host.mech.minds[mi] = move m
+}
+
+/// A number of the mob's own clients keep, as it is now.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+priv fn shows_number(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, index: u8, value: i32) {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, host.mobs.mobs.view_of().id[mi])
+    out.push_byte(index)
+    write_varint(mut out, 1)
+    write_varint(mut out, value)
+    out.push_byte(0xffu8)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
+/// Head over heels, with a hop at every turn.
+///
+/// @derived net/minecraft/world/entity/animal/Panda.handleRoll
+priv fn panda_rolls(mut host: WorldHost, mi: u64, mut m: Mind) {
+    m.temper.rolled += 1
+    if m.temper.rolled > 32 {
+        panda_marks(mut m, PANDA_ROLLING, false)
+        return
+    }
+    let mv = host.mobs.mobs.view_of_mut()
+    if m.temper.rolled == 1 {
+        let yaw: f32 = mv.yaw[mi] * (std.f64.PI.to_f32() / 180.0f32)
+        let push: f32 = if mv.age[mi] < 0 { 0.1f32 } else { 0.2f32 }
+        m.temper.roll_way = [mv.vx[mi] + ((0.0f32 - game_sin(yaw)) * push).to_f64(), 0.0, mv.vz[mi] + (game_cos(yaw) * push).to_f64()]
+        mv.vx[mi] = m.temper.roll_way[0u64]
+        mv.vy[mi] = 0.27
+        mv.vz[mi] = m.temper.roll_way[2u64]
+    } else if m.temper.rolled == 7 || m.temper.rolled == 15 || m.temper.rolled == 23 {
+        mv.vx[mi] = 0.0
+        if mv.on_ground[mi] != 0u8 { mv.vy[mi] = 0.27 }
+        mv.vz[mi] = 0.0
+    } else {
+        mv.vx[mi] = m.temper.roll_way[0u64]
+        mv.vz[mi] = m.temper.roll_way[2u64]
+    }
+}
+
+/// Every grown panda about jumps, and now and then something comes out.
+///
+/// @derived net/minecraft/world/entity/animal/Panda.afterSneeze
+priv fn panda_sneezed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    blow_sound(mut slots, host, mi, "entity.panda.sneeze", 1.0f32, 1.0f32)
+    let about: Box = widened(own_box(host, mi), 10.0, 10.0, 10.0)
+    let startled: Vec<u64> = []
+    let mv = host.mobs.mobs.view_of()
+    for other in 0u64..host.mobs.len() {
+        if mv.alive[other] != mc_tick.MOB_LIVING || mv.kind[other] != mv.kind[mi] || mv.age[other] < 0 || mv.on_ground[other] == 0u8 || in_water_now(host, other) || !overlaps(about, own_box(host, other)) { continue }
+        if other < host.mech.minds.len() && panda_is_free(host, other, host.mech.minds[other]) { startled.push(other) }
+    }
+    for other in startled.view_of() {
+        let up = host.mobs.mobs.view_of_mut()
+        up.vy[other] = std.num.max(MOB_LEAP, up.vy[other])
+    }
+    if !host.rules.is_on("doMobLoot") { return }
+    let ctx = LootContext { rng: host.dice }
+    let here = brain_feet(host, mi)
+    for item in host.loot.roll_with(mut host.books.extras, "minecraft:gameplay/panda_sneeze", 0i64, mut ctx).view_of() { note_drop(mut host, item, here[0u64], here[1u64], here[2u64]) }
+}
+
+/// A sitting one starts on what it holds, chews, and in time has eaten it.
+///
+/// @derived net/minecraft/world/entity/animal/Panda.handleEating
+/// @derived net/minecraft/world/entity/animal/Panda.addEatingParticles
+priv fn panda_eats(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
+    let held: ItemStack = in_hand(mut host, mi)
+    let sits: bool = panda_is(m, PANDA_SITTING)
+    let dice = mob_dice(host, mi)
+    if m.temper.eats <= 0 && sits && !panda_scared(host, mi) && !held.is_empty() && java_next_int(mut dice, 80) == 1 { m.temper.eats = 1 } else if held.is_empty() || !sits { m.temper.eats = 0 }
+    if m.temper.eats > 0 {
+        if m.temper.eats % 5 == 0 {
+            let loud: f32 = 0.5f32 + 0.5f32 * java_next_int(mut dice, 2).to_f32()
+            let pitch: f32 = (next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32
+            blow_sound(mut slots, host, mi, "entity.panda.eat", loud, pitch)
+            // Where the crumbs fly is drawn too, though only clients see them.
+            for _ in 0i32..30i32 { let _ = next_float(mut dice) }
+        }
+        if m.temper.eats > 80 && java_next_int(mut dice, 20) == 1 {
+            let name: str = item_name_1211(held.item_id)
+            if m.temper.eats > 100 && (name == "bamboo" || name == "cake") {
+                keep_dice(mut host, mi, dice)
+                holds_from_now(mut slots, mut host, mi, ItemStack.empty(), false)
+                dice = mob_dice(host, mi)
+                panda_marks(mut m, PANDA_SITTING, false)
+            }
+            m.temper.eats = 0
+        } else { m.temper.eats += 1 }
+    }
+    keep_dice(mut host, mi, dice)
+}
+
+/// A panda with nothing in its hand takes the whole of any bamboo or cake at its feet.
+///
+/// @derived net/minecraft/world/entity/animal/Panda.pickUpItem
+priv fn panda_collects(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if host.drops.items.is_empty() || !host.rules.is_on("mobGriefing") || !in_hand(mut host, mi).is_empty() { return }
+    let about: Box = widened(own_box(host, mi), 1.0, 0.0, 1.0)
+    for i in 0u64..host.drops.items.len() {
+        let d = host.drops.items[i]
+        if d.dimension != DIM_OVERWORLD || d.pickup_delay != 0u16 || d.count <= 0 || !overlaps(about, drop_box(d)) { continue }
+        let name: str = item_name_1211(d.item_id)
+        if name != "bamboo" && name != "cake" { continue }
+        let stack: ItemStack = dropped_stack(d)
+        if player_with_uuid(slots, d.thrower) is .Some(si) { did(mut slots[si].conn, Feat { trigger: "thrown_item_picked_up_by_entity", item: held_item(stack, host.books), who: [("entity", [see_mob(mut host, mi)])] }) }
+        holds_from_now(mut slots, mut host, mi, stack, true)
+        shows_taken(mut slots, d, host.mobs.mobs.view_of().id[mi], d.count)
+        remove_drop_at(mut slots, mut host, i)
+        return
+    }
+}
+
+/// A blow makes it get up.
+///
+/// @derived net/minecraft/world/entity/animal/Panda.hurt
+fn panda_gets_up(mut host: WorldHost, mi: u64) {
+    if mi < host.mech.minds.len() && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] { host.mech.minds[mi].temper.marks &= ~PANDA_SITTING }
+}
+
+/// Bamboo from a player: a young one grows, a grown one falls in love, or sits down to eat it.
+///
+/// @derived net/minecraft/world/entity/animal/Panda.mobInteract
+fn click_panda(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) -> str {
+    if panda_scared(host, c.mi) { return CLICK_PASS }
+    while host.mech.minds.len() <= c.mi { host.mech.minds.push(Mind {}) }
+    if host.mech.minds[c.mi].id != c.eid {
+        let born: Mind = fresh_mind(host, c.mi)
+        host.mech.minds[c.mi] = move born
+    }
+    if host.mech.minds[c.mi].temper.marks & PANDA_ON_BACK != 0u8 {
+        host.mech.minds[c.mi].temper.marks &= ~PANDA_ON_BACK
+        return CLICK_CONSUME
+    }
+    if !eats_it(c) { return CLICK_PASS }
+    if host.mech.minds[c.mi].target != 0 { host.mech.minds[c.mi].temper.fed = true }
+    if c.age < 0 {
+        grow(mut slots, c, mut host)
+        return CLICK_SUCCESS
+    }
+    if loves(mut slots, c, mut host) { return CLICK_SUCCESS }
+    if host.mech.minds[c.mi].temper.marks & PANDA_SITTING != 0u8 || in_water_now(host, c.mi) { return CLICK_PASS }
+    let m: Mind = std.mem.replace(mut host.mech.minds[c.mi], Mind { id: c.eid })
+    panda_sits_down(host, c.mi, mut m)
+    m.temper.eats = 1
+    shows_number(mut slots, host, c.mi, 19u8, 1)
+    host.mech.minds[c.mi] = move m
+    let held: ItemStack = in_hand(mut host, c.mi)
+    if !held.is_empty() && slots[c.si].conn.game_mode != 1 {
+        let here = brain_feet(host, c.mi)
+        note_drop(mut host, held, here[0u64], here[1u64], here[2u64])
+    }
+    holds_from_now(mut slots, mut host, c.mi, stack_named(c.item, 1), false)
+    take_one(mut slots, c, host)
+    CLICK_SUCCESS
+}

@@ -61,6 +61,21 @@ pub fn mob_cry(host: WorldHost, mi: u64, died: bool) -> str {
     }
 }
 
+/// A fox snores, screams in the night when nobody is about, or yaps.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.getAmbientSound
+priv fn fox_voice(mut host: WorldHost, mi: u64) -> str {
+    if mi < host.mech.minds.len() && host.mech.minds[mi].id == host.mobs.mobs.view_of().id[mi] && host.mech.minds[mi].temper.marks & FOX_SLEEPS != 0u8 { return "entity.fox.sleep" }
+    if is_daytime(host) { return "entity.fox.ambient" }
+    let dice = mob_dice(host, mi)
+    let screams: bool = next_float(mut dice) < 0.1f32
+    keep_dice(mut host, mi, dice)
+    if !screams { return "entity.fox.ambient" }
+    let about: Box = widened(own_box(host, mi), 16.0, 16.0, 16.0)
+    for b in host.mech.people.view_of() { if b.dim == DIM_OVERWORLD && b.player.is_some() && overlaps(about, box_at(b.x, b.y, b.z, 0.3, 1.8)) { return "entity.fox.ambient" } }
+    "entity.fox.screech"
+}
+
 /// What the mob in slot `mi` is heard to say when nothing happens to it; empty when it holds its tongue. Some roll for it.
 ///
 /// @derived net/minecraft/world/entity/Mob.getAmbientSound
@@ -91,6 +106,7 @@ pub fn mob_idle_voice(mut host: WorldHost, mi: u64) -> str {
             keep_dice(mut host, mi, dice)
             if still { "" } else { plain }
         },
+        "fox" => fox_voice(mut host, mi),
         "enderman" => if mob_target(host, mi) != 0 { "entity.enderman.scream" } else { plain },
         "wolf" => {
             let tags = mob_tags(host, mi)
@@ -193,6 +209,16 @@ priv fn idle_voices(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
             let kind = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
             if kind != "breeze" && (kind != "shulker" || has_tag(host, mi, "Peek")) {
                 let name: str = mob_idle_voice(mut host, mi)
+                if kind == "fox" {
+                    // A scream is twice as loud; for anything else it thinks again what to say.
+                    // @derived net/minecraft/world/entity/animal/Fox.playAmbientSound
+                    if name == "entity.fox.screech" {
+                        let (_, pitch): (f32, f32) = mob_pitch(mut host, mi)
+                        blow_sound(mut slots, host, mi, name, 2.0f32, pitch)
+                        continue
+                    }
+                    name = mob_idle_voice(mut host, mi)
+                }
                 mob_says(mut slots, mut host, mi, name)
             }
         }

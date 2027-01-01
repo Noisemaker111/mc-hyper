@@ -183,45 +183,100 @@ priv fn stable_ground(state: u32) -> bool {
         && !name.ends_with("glass") && !name.ends_with("_leaves") && !name.ends_with("ice")
 }
 
-priv fn local_sky_light(host: WorldHost, x: i32, y: i32, z: i32) -> i32 {
-    if y >= host.surface_y_at(x, z) { return 15 }
-    if host.lit.get_view((DIM_OVERWORLD, mc_world.BlockPos { x, y, z }.chunk_pos())) is .Some(light) {
-        return light.at(x, y, z, true)
-    }
-    if walk_block(host, x, y, z) != mc_world.AIR_STATE { return 0 }
-    let best: i32 = 15
-    for dx in -6i32..=6i32 {
-        let ax: i32 = if dx < 0 { -dx } else { dx }
-        if ax >= best { continue }
-        for dz in -6i32..=6i32 {
-            let az: i32 = if dz < 0 { -dz } else { dz }
-            let d: i32 = ax + az
-            if d >= best { continue }
-            if y >= host.surface_y_at(x + dx, z + dz) { best = d }
-        }
-    }
-    std.num.max(0, 15 - best)
+priv fn local_sky_light(host: WorldHost, x: i32, y: i32, z: i32) -> i32 { light_reaching(host, mc_world.BlockPos { x, y, z }, 0, false) }
+
+/// How light it is there to a mob, from none to one.
+///
+/// @derived net/minecraft/world/level/LevelReader.getLightLevelDependentMagicValue
+fn lightness(host: WorldHost, x: i32, y: i32, z: i32) -> f32 {
+    let part: f32 = light_reaching(host, mc_world.BlockPos { x, y, z }, overworld_dimmed(host), true).to_f32() / 15.0f32
+    part / (4.0f32 - 3.0f32 * part)
 }
 
-/// How much a mob likes a place: an animal grass, then light; a monster the dark.
+/// The light at a place: the sky's, less what dims it, or with `lamps` that of the brightest block if it is more. Where the chunk's
+/// light is not worked out it is followed back from the place, a step at a time, to where it comes from.
+///
+/// @derived net/minecraft/world/level/LevelReader.getMaxLocalRawBrightness
+/// @derived net/minecraft/world/level/lighting/LightEngine.propagateIncrease
+priv fn light_reaching(host: WorldHost, at: mc_world.BlockPos, dimmed: i32, lamps: bool) -> i32 {
+    if host.lit.get_view((DIM_OVERWORLD, at.chunk_pos())) is .Some(light) {
+        let sky: i32 = std.num.max(0i32, light.at(at.x, at.y, at.z, true) - dimmed)
+        return if lamps { std.num.max(sky, light.at(at.x, at.y, at.z, false)) } else { sky }
+    }
+    if under_sky(host, at) { return std.num.max(15 - dimmed, 0i32) }
+    let best: i32 = 0
+    // The places reached with so much of the light lost, and which have been.
+    let waves: Vec<Vec<mc_world.BlockPos>> = [[at]]
+    while waves.len() < 16u64 { waves.push([]) }
+    let seen: Vec<bool> = Vec.filled<bool>(29791u64, false)
+    for lost in 0i32..15i32 {
+        if best >= 15 - lost { break }
+        let here = std.mem.replace(mut waves[lost.to_u64()], [])
+        for p in here.view_of() {
+            let spot: u64 = ((p.x - at.x + 15) * 961 + (p.y - at.y + 15) * 31 + p.z - at.z + 15).to_u64()
+            if seen[spot] { continue }
+            seen[spot] = true
+            let state: u32 = get_block_or_air(host, p)
+            if lamps { best = std.num.max(best, host.light_props.shines(state) - lost) }
+            if 15 - lost - dimmed > best && under_sky(host, p) { best = 15 - lost - dimmed }
+            for side in 0u64..6u64 {
+                let from = step(p, side)
+                let .Some(taken) = host.light_props.lost(get_block_or_air(host, from), state, (side ^ 1u64).to_u32()) else { continue }
+                let after: i32 = lost + std.num.max(1i32, taken)
+                if after < 15 { waves[after.to_u64()].push(from) }
+            }
+        }
+    }
+    best
+}
+
+/// Whether the sky lights this place fully: nothing over it takes any light.
+///
+/// @derived net/minecraft/world/level/lighting/SkyLightEngine
+priv fn under_sky(host: WorldHost, at: mc_world.BlockPos) -> bool {
+    let top: i32 = host.surface_y_at(at.x, at.z)
+    let p = at
+    let below: u32 = if at.y <= top { get_block_or_air(host, at) } else { return true }
+    while host.light_props.dims(below) == 0 {
+        if p.y == top { return true }
+        p = step(p, UP)
+        let above: u32 = get_block_or_air(host, p)
+        if !host.light_props.gets_down(above, below) { return false }
+        below = above
+    }
+    false
+}
+
+/// How much a mob likes a place: an animal grass, then light; a monster the dark; and some kinds their own ground.
 ///
 /// @derived net/minecraft/world/entity/animal/Animal.getWalkTargetValue
 /// @derived net/minecraft/world/entity/monster/Monster.getWalkTargetValue
-priv fn liked(mut host: WorldHost, kind: u8, x: i32, y: i32, z: i32) -> f32 {
+/// @derived net/minecraft/world/entity/monster/Strider.getWalkTargetValue
+/// @derived net/minecraft/world/entity/monster/Silverfish.getWalkTargetValue
+priv fn liked(host: WorldHost, mi: u64, x: i32, y: i32, z: i32) -> f32 {
+    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
     let id: i32 = mc_tick.mob_kind_entity_type(kind)
     let monster: bool = mc_world.entity_is(id, "h")
     let animal: bool = !monster && mc_world.entity_is(id, "a")
-    if !monster && !animal { return 0.0f32 }
     let under: u32 = walk_block(host, x, y - 1, z)
-    if animal && (under == mc_world.GRASS_BLOCK_STATE || under + 1u32 == mc_world.GRASS_BLOCK_STATE) { return 10.0f32 }
-    let sky_l: i32 = local_sky_light(host, x, y, z)
-    let sky_now: i32 = std.num.max(0, sky_l - 15 + overworld_sky_light_for_time(host.day_time).to_i32())
-    let block_l: i32 = compute_block_light_at(host, mc_world.BlockPos { x, y, z }).to_i32()
-    let level: i32 = std.num.max(sky_now, block_l)
-    let part: f32 = level.to_f32() / 15.0f32
-    let cost: f32 = part / (4.0f32 - 3.0f32 * part) - 0.5f32
+    match mc_tick.mob_kind_name(kind) {
+        "pillager" | "warden" | "axolotl" => return 0.0f32,
+        "bee" => return if mc_world.is_air_state(walk_block(host, x, y, z)) { 10.0f32 } else { 0.0f32 },
+        "strider" => return if fluid_of(walk_block(host, x, y, z)).kind == FLUID_LAVA { 10.0f32 } else if in_lava(host, mi) { NEVER } else { 0.0f32 },
+        "hoglin" => return if is_block(under, "crimson_nylium") { 10.0f32 } else { 0.0f32 },
+        "silverfish" => if nz_infested_host_replacement(short_name(under)) is .Some(_) { return 10.0f32 },
+        "guardian" | "elder_guardian" => if fluid_of(walk_block(host, x, y, z)).kind == FLUID_WATER { return 9.5f32 + lightness(host, x, y, z) },
+        "turtle" => if fluid_of(walk_block(host, x, y, z)).kind == FLUID_WATER || eggs_on_sand(host, mc_world.BlockPos { x, y, z }) { return 10.0f32 },
+        "mooshroom" => if is_block(under, "mycelium") { return 10.0f32 },
+        _ => if animal && is_block(under, "grass_block") { return 10.0f32 },
+    }
+    if !monster && !animal { return 0.0f32 }
+    let cost: f32 = lightness(host, x, y, z) - 0.5f32
     if monster { 0.0f32 - cost } else { cost }
 }
+
+/// What a place is worth that is never picked.
+priv const NEVER: f32 = -1.0e30f32
 
 /// The best liked of ten places picked at random within `reach` to the side and `climb` up or down. On `land` a place inside
 /// a block is lifted out of it.
@@ -235,68 +290,75 @@ pub fn random_place(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_
 /// As `random_place`, keeping to the half that lies along `heading` when there is one.
 ///
 /// @derived net/minecraft/world/entity/ai/util/DefaultRandomPos.getPosAway
-/// @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomDirectionWithinRadians
+/// @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomPos
 pub fn place_towards(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker, reach: i32, climb: i32, land: bool, heading: Option<(f64, f64)>) -> Option<[f64; 3]> {
+    let best: f32 = NEVER
+    let found: Option<[f64; 3]> = .None
+    for _ in 0i32..10i32 {
+        let .Some(p) = draws_place(host, mut dice, mi, who, reach, climb, land, heading) else { continue }
+        let worth: f32 = liked(host, mi, p.x, p.y, p.z)
+        if worth > best {
+            best = worth
+            found = .Some([p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5])
+        }
+    }
+    found
+}
+
+/// One place drawn about a mob, if that is one it may go to: near enough to its home, on good ground and harmless.
+///
+/// @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomDirectionWithinRadians
+/// @derived net/minecraft/world/entity/ai/util/DefaultRandomPos.generateRandomPosTowardDirection
+/// @derived net/minecraft/world/entity/ai/util/LandRandomPos.generateRandomPosTowardDirection
+priv fn draws_place(host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker, reach: i32, climb: i32, land: bool, heading: Option<(f64, f64)>) -> Option<mc_world.BlockPos> {
     let mv = host.mobs.mobs.view_of()
-    let kind: u8 = mv.kind[mi]
     // @derived net/minecraft/world/entity/Mob.restrictTo
     let strays: i32 = mv.home_reach[mi]
     let (hx, hy, hz): (i32, i32, i32) = (mv.home_x[mi], mv.home_y[mi], mv.home_z[mi])
     let near: f64 = (strays + reach + 1).to_f64()
     // @derived net/minecraft/world/entity/ai/util/GoalUtils.mobRestricted
     let held: bool = strays >= 0 && far_apart([hx.to_f64() + 0.5, hy.to_f64() + 0.5, hz.to_f64() + 0.5], [who.x, who.y, who.z]) < near * near
-    let best: f32 = 0.0f32
-    let found: Option<[f64; 3]> = .None
-    for _ in 0i32..10i32 {
-        let dx: i32 = 0
-        let dy: i32 = 0
-        let dz: i32 = 0
-        if heading is .Some((ax, az)) {
-            let half: f32 = std.f64.PI.to_f32() / 2.0f32
-            let middle: f64 = game_atan2(az, ax) - std.f32.to_f64(half)
-            let angle: f64 = middle + std.f32.to_f64(2.0f32 * next_float(mut dice) - 1.0f32) * std.f32.to_f64(half)
-            let out: f64 = std.f64.sqrt(next_double(mut dice)) * std.f32.to_f64(std.f64.sqrt(2.0).to_f32()) * reach.to_f64()
-            let east: f64 = 0.0 - out * std.f64.sin(angle)
-            let south: f64 = out * std.f64.cos(angle)
-            if std.f64.abs(east) > reach.to_f64() || std.f64.abs(south) > reach.to_f64() { continue }
-            dy = java_next_int(mut dice, 2 * climb + 1) - climb
-            dx = floor_f64_i32(east)
-            dz = floor_f64_i32(south)
-        } else {
-            dx = java_next_int(mut dice, 2 * reach + 1) - reach
-            dy = java_next_int(mut dice, 2 * climb + 1) - climb
-            dz = java_next_int(mut dice, 2 * reach + 1) - reach
-        }
-        // One with a home leans towards it.
-        // @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomPosTowardDirection
-        if strays >= 0 && reach > 1 {
-            let ox: i32 = java_next_int(mut dice, reach / 2)
-            dx += if who.x > hx.to_f64() { 0 - ox } else { ox }
-            let oz: i32 = java_next_int(mut dice, reach / 2)
-            dz += if who.z > hz.to_f64() { 0 - oz } else { oz }
-        }
-        let x: i32 = floor_f64_i32(dx.to_f64() + who.x)
-        let y: i32 = floor_f64_i32(dy.to_f64() + who.y)
-        let z: i32 = floor_f64_i32(dz.to_f64() + who.z)
-        if y < who.lowest || y > 320 || host.chunk_index.lookup(mc_world.BlockPos { x, y, z }.chunk_pos()).is_none() { continue }
-        if held && (x - hx) * (x - hx) + (y - hy) * (y - hy) + (z - hz) * (z - hz) >= strays * strays { continue }
-        if who.swims {
-            if fact(host, walk_block(host, x, y, z), FACT_FULL) { continue }
-        } else if !stable_ground(walk_block(host, x, y - 1, z)) { continue }
-        if land {
-            while y < 320 && walk_solid(walk_block(host, x, y, z)) { y += 1 }
-            let state: u32 = walk_block(host, x, y, z)
-            if mc_world.is_water_state(state) { continue }
-        }
-        let under_cost: u8 = mc_rules.path_kind_at(host, DIM_OVERWORLD, x, y, z, who.lowest)
-        if who.costs[under_cost.to_u64()] != 0.0f32 { continue }
-        let worth: f32 = liked(mut host, kind, x, y, z)
-        if found.is_none() || worth > best {
-            best = worth
-            found = .Some([x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5])
-        }
+    let dx: i32 = 0
+    let dy: i32 = 0
+    let dz: i32 = 0
+    if heading is .Some((ax, az)) {
+        let half: f32 = std.f64.PI.to_f32() / 2.0f32
+        let middle: f64 = game_atan2(az, ax) - std.f32.to_f64(half)
+        let angle: f64 = middle + std.f32.to_f64(2.0f32 * next_float(mut dice) - 1.0f32) * std.f32.to_f64(half)
+        let out: f64 = std.f64.sqrt(next_double(mut dice)) * std.f32.to_f64(std.f64.sqrt(2.0).to_f32()) * reach.to_f64()
+        let east: f64 = 0.0 - out * std.f64.sin(angle)
+        let south: f64 = out * std.f64.cos(angle)
+        if std.f64.abs(east) > reach.to_f64() || std.f64.abs(south) > reach.to_f64() { return .None }
+        dy = java_next_int(mut dice, 2 * climb + 1) - climb
+        dx = floor_f64_i32(east)
+        dz = floor_f64_i32(south)
+    } else {
+        dx = java_next_int(mut dice, 2 * reach + 1) - reach
+        dy = java_next_int(mut dice, 2 * climb + 1) - climb
+        dz = java_next_int(mut dice, 2 * reach + 1) - reach
     }
-    found
+    // One with a home leans towards it.
+    // @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomPosTowardDirection
+    if strays >= 0 && reach > 1 {
+        let ox: i32 = java_next_int(mut dice, reach / 2)
+        dx += if who.x > hx.to_f64() { 0 - ox } else { ox }
+        let oz: i32 = java_next_int(mut dice, reach / 2)
+        dz += if who.z > hz.to_f64() { 0 - oz } else { oz }
+    }
+    let x: i32 = floor_f64_i32(dx.to_f64() + who.x)
+    let y: i32 = floor_f64_i32(dy.to_f64() + who.y)
+    let z: i32 = floor_f64_i32(dz.to_f64() + who.z)
+    if y < who.lowest || y > 320 || host.chunk_index.lookup(mc_world.BlockPos { x, y, z }.chunk_pos()).is_none() { return .None }
+    if held && (x - hx) * (x - hx) + (y - hy) * (y - hy) + (z - hz) * (z - hz) >= strays * strays { return .None }
+    if who.swims {
+        if fact(host, walk_block(host, x, y, z), FACT_FULL) { return .None }
+    } else if !stable_ground(walk_block(host, x, y - 1, z)) { return .None }
+    if land {
+        while y < 320 && walk_solid(walk_block(host, x, y, z)) { y += 1 }
+        if mc_world.is_water_state(walk_block(host, x, y, z)) { return .None }
+    }
+    if who.costs[mc_rules.path_kind_at(host, DIM_OVERWORLD, x, y, z, who.lowest).to_u64()] != 0.0f32 { return .None }
+    .Some(mc_world.BlockPos { x, y, z })
 }
 
 /// @derived net/minecraft/world/entity/ai/util/HoverRandomPos.getPos
@@ -309,9 +371,8 @@ pub fn hover_place(mut host: WorldHost, mut dice: JavaRandom, mi: u64, reach: i3
     let az: f64 = game_cos(rad).to_f64()
     let half: f32 = std.f64.PI.to_f32() / 2.0f32
     let middle: f64 = game_atan2(az, ax) - std.f32.to_f64(half)
-    let best: f32 = -99999.0f32
+    let best: f32 = NEVER
     let found: Option<[f64; 3]> = .None
-    let kind: u8 = mv.kind[mi]
     for _ in 0i32..10i32 {
         let angle: f64 = middle + std.f32.to_f64(2.0f32 * next_float(mut dice) - 1.0f32) * std.f32.to_f64(half)
         let out: f64 = std.f64.sqrt(next_double(mut dice)) * std.f32.to_f64(std.f64.sqrt(2.0).to_f32()) * reach.to_f64()
@@ -332,8 +393,8 @@ pub fn hover_place(mut host: WorldHost, mut dice: JavaRandom, mi: u64, reach: i3
             }
         }
         if walk_solid(walk_block(host, x, y, z)) || mc_world.is_fluid_state(walk_block(host, x, y, z)) { continue }
-        let worth: f32 = liked(mut host, kind, x, y, z)
-        if found.is_none() || worth > best {
+        let worth: f32 = liked(host, mi, x, y, z)
+        if worth > best {
             best = worth
             found = .Some([x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5])
         }
@@ -346,6 +407,17 @@ pub fn hover_place(mut host: WorldHost, mut dice: JavaRandom, mi: u64, reach: i3
 /// @derived net/minecraft/world/entity/ai/navigation/GroundPathNavigation.createPath
 /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.moveTo
 pub fn walk_to(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace: f64) -> bool { walk_within(mut host, mut w, mi, to, pace, 1) }
+
+/// As `walk_to`, to somebody: what climbs goes all the way, and where there is no way straight for them.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.moveTo
+/// @derived net/minecraft/world/entity/ai/navigation/WallClimberNavigation.moveTo
+pub fn walk_up_to(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace: f64) -> bool {
+    let climbs: bool = climbs_walls(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]))
+    if walk_within(mut host, mut w, mi, to, pace, if climbs { 0 } else { 1 }) { return true }
+    if climbs { w.pace = pace }
+    climbs
+}
 
 /// As `walk_to`, ending within `short` blocks of the place.
 ///
@@ -755,7 +827,7 @@ pub fn walk_push(host: WorldHost, mi: u64) -> Option<([f64; 3], f32)> {
     let forward: f32 = host.mech.minds[mi].walk.forward
     let up: f32 = host.mech.minds[mi].walk.up
     let side: f32 = host.mech.minds[mi].walk.sideways
-    if side != 0.0f32 {
+    if side != 0.0f32 || host.mech.minds[mi].walk.strafes {
         // Sideways as well as forward, at the speed it was last given.
         let w = host.mech.minds[mi].walk
         let yaw: f32 = host.mobs.mobs.view_of().yaw[mi] * (std.f64.PI.to_f32() / 180.0f32)

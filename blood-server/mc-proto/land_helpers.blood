@@ -1,0 +1,157 @@
+/// What the goals of the land mobs share: what a mob holds and eats, what lies about it, how big it is, and how its deeds are told.
+namespace mc_proto
+
+/// Whether it has an owner.
+///
+/// @derived net/minecraft/world/entity/TamableAnimal.isTame
+fn is_tame(host: WorldHost, mi: u64) -> bool {
+    let tags = mob_tags(host, mi)
+    tags.contains("Owner") || tag_is_on(tags, "Tame")
+}
+
+/// @derived net/minecraft/world/entity/Entity.isInLava
+fn in_lava(host: WorldHost, mi: u64) -> bool {
+    mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == host.mobs.mobs.view_of().id[mi] && host.mech.mob_exposure[mi].lava_depth > 0.0
+}
+
+/// @derived net/minecraft/world/entity/Entity.getBoundingBox
+fn own_box(host: WorldHost, mi: u64) -> Box {
+    let mv = host.mobs.mobs.view_of()
+    let grown: f64 = age_scale(host, mi)
+    box_at(mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]) * grown / 2.0, mob_height(mv.kind[mi]) * grown)
+}
+
+/// @derived net/minecraft/world/phys/AABB.inflate
+fn widened(b: Box, x: f64, y: f64, z: f64) -> Box { Box { lo: [b.lo[0u64] - x, b.lo[1u64] - y, b.lo[2u64] - z], hi: [b.hi[0u64] + x, b.hi[1u64] + y, b.hi[2u64] + z] } }
+
+/// @derived net/minecraft/world/entity/EntityType.ITEM
+fn drop_box(d: DroppedItem) -> Box { box_at(d.x, d.y, d.z, 0.125, 0.25) }
+
+/// @derived net/minecraft/world/entity/Mob.getMainHandItem
+fn in_hand(mut host: WorldHost, mi: u64) -> ItemStack { read_slot(mob_gear_in(mob_tags(host, mi), MAIN_HAND), mut host.books) }
+
+/// Puts a stack in the mob's hand. What it picked up itself it drops for certain when it dies, and it stays.
+///
+/// @derived net/minecraft/world/entity/Mob.setItemSlot
+/// @derived net/minecraft/world/entity/Mob.setItemSlotAndDropWhenKilled
+priv fn puts_in_hand(mut host: WorldHost, mi: u64, stack: ItemStack, guaranteed: bool) {
+    let tags = mob_tags(host, mi)
+    set_gear(mut tags, MAIN_HAND, if stack.is_empty() { anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() } } else { stack_tag(stack, host.books) })
+    if guaranteed {
+        set_gear_drops(mut tags, MAIN_HAND, 2.0f32)
+        tags.set("PersistenceRequired", nbt_flag(true))
+    }
+    let (id, kind): (i32, u8) = (host.mobs.mobs.view_of().id[mi], host.mobs.mobs.view_of().kind[mi])
+    let marks: u8 = if mi < host.mech.minds.len() && host.mech.minds[mi].id == id { host.mech.minds[mi].temper.marks_told } else { 0u8 }
+    host.mech.looks.insert(id, look_from_tags(kind, tags, mut host.books, marks))
+    host.preserved_entity_nbt.insert(id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+}
+
+/// @derived net/minecraft/world/entity/Mob.setItemSlot
+fn holds_from_now(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, stack: ItemStack, guaranteed: bool) {
+    puts_in_hand(mut host, mi, stack, guaranteed)
+    shows_hand(mut slots, mut host, mi)
+}
+
+/// @derived net/minecraft/world/entity/Mob.setItemSlot
+fn takes_in_hand(mut host: WorldHost, mi: u64, mut m: Mind, stack: ItemStack) {
+    puts_in_hand(mut host, mi, stack, false)
+    m.temper.deeds.push(.Holds)
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.handleEquipmentChanges
+priv fn shows_hand(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let held: ItemStack = in_hand(mut host, mi)
+    let told = encode_equipment_pairs(host.mobs.mobs.view_of().id[mi], [0u8], [held], host.books)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_EQUIPMENT, told.view_of())
+}
+
+/// So many of what lies there fly to the mob that took them.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.take
+fn shows_taken(mut slots: Vec<SessionSlot>, d: DroppedItem, eid: i32, count: i32) {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, d.entity_id)
+    write_varint(mut out, eid)
+    write_varint(mut out, count)
+    send_near(mut slots, DIM_OVERWORLD, d.x, d.z, 64.0, S2C_TAKE_ITEM_ENTITY, out.view_of())
+}
+
+/// The mob eats one of what it holds, and has what that does to it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.eat
+fn mob_eats(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, stack: ItemStack, sound: str) {
+    let here = brain_feet(host, mi)
+    let pitch: f32 = 1.0f32 + (next_float(mut host.dice) - next_float(mut host.dice)) * 0.4f32
+    play_named(mut slots, DIM_OVERWORLD, sound, SOURCE_NEUTRAL, here[0u64], here[1u64], here[2u64], 1.0f32, pitch, 0)
+    for e in eat_effects(stack.item_id, mut host.dice).view_of() { add_mob_effect(mut slots, mut host, mi, e) }
+    let rest: ItemStack = stack
+    rest.count = stack.count - 1
+    holds_from_now(mut slots, mut host, mi, if rest.count > 0 { rest } else { ItemStack.empty() }, false)
+}
+
+/// The first thing lying within `reach` of the mob that can be taken up, of these names (any for none).
+///
+/// @derived net/minecraft/world/level/EntityGetter.getEntitiesOfClass
+fn first_item_about(host: WorldHost, mi: u64, reach: f64, names: str) -> Option<u64> {
+    let about: Box = widened(own_box(host, mi), reach, reach, reach)
+    for i in 0u64..host.drops.items.len() {
+        let d = host.drops.items[i]
+        if d.dimension != DIM_OVERWORLD || d.pickup_delay != 0u16 || d.count <= 0 || !overlaps(about, drop_box(d)) { continue }
+        if names.is_empty() || names.split(" ").contains(item_name_1211(d.item_id)) { return .Some(i) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/monster/Monster
+fn is_monster(kind: u8) -> bool { mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "h") }
+
+/// How a panda is, by its two genes: brown and weak only show when both are.
+///
+/// @derived net/minecraft/world/entity/animal/Panda$Gene.getVariantFromGenes
+fn panda_variant(host: WorldHost, mi: u64) -> str {
+    let tags = mob_tags(host, mi)
+    let main: str = pd_str(tags, "MainGene")
+    if main == "brown" || main == "weak" { return if main == pd_str(tags, "HiddenGene") { main } else { "normal" } }
+    if main.is_empty() { "normal" } else { main }
+}
+
+/// Cracks or none shown on a block, by the mob that breaks it, to who is near.
+///
+/// @derived net/minecraft/server/level/ServerLevel.destroyBlockProgress
+priv fn mob_cracks(mut slots: Vec<SessionSlot>, eid: i32, pos: mc_world.BlockPos, stage: i32) {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_varint(mut out, eid)
+    out.push_u64_be(pack_block_pos_1211(pos.x, pos.y, pos.z))
+    out.push_byte((stage & 255).to_u8())
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != DIM_OVERWORLD { continue }
+        if far_apart([pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64()], [slots[i].conn.x, slots[i].conn.y, slots[i].conn.z]) < 1024.0 { send_packet(mut slots[i].conn, S2C_BLOCK_DESTRUCTION, out.view_of()) }
+    }
+}
+
+/// Three crumbs of egg fly.
+///
+/// @derived net/minecraft/world/entity/ai/goal/RemoveBlockGoal.tick
+priv fn egg_crumbs(mut slots: Vec<SessionSlot>, books: BookStore, at: [f64; 3], way: [f32; 3]) {
+    let data = std.bytes.Bytes.with_capacity(16u64)
+    write_varint(mut data, place_of(PARTICLES_1211, "item"))
+    write_wire_slot(mut data, stack_named("egg", 1), books)
+    let viewers = players_in_play(slots)
+    let _ = show_particles(mut slots, viewers.view_of(), DIM_OVERWORLD, false, (at[0u64], at[1u64], at[2u64]), (way[0u64], way[1u64], way[2u64]), 0.15f32, 3, data.view_of())
+}
+
+/// What is seen and heard of an enderman that has gone elsewhere.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.teleport
+/// @derived net/minecraft/world/entity/LivingEntity.randomTeleport
+priv fn tells_it_went(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, from: [f64; 3]) {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, kind, x, y, z): (i32, u8, f64, f64, f64) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, encode_entity_event(eid, EVENT_TELEPORTS).view_of())
+    broadcast_to_all_play(mut slots, S2C_TELEPORT_ENTITY, encode_teleport_entity(eid, x, y, z, mv.yaw[mi], mv.pitch[mi], true).view_of())
+    if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    // The place it last was in is this one already, so both are heard here.
+    // @derived net/minecraft/world/entity/Entity.moveTo
+    for _ in 0i32..2i32 { play_named(mut slots, DIM_OVERWORLD, "entity.enderman.teleport", mob_sound_source(kind), x, y, z, 1.0f32, 1.0f32, 0) }
+}
