@@ -1,0 +1,287 @@
+namespace voxel_client
+
+priv fn said_word(mut q: Question) -> str {
+    let bytes: Vec<u8> = []
+    for _ in 0u32..q.short() { bytes.push(q.byte()) }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn said_number(words: [str], at: u64) -> i32 {
+    try { std.num.parse_i64(words[at])?.to_i32() } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+priv fn said_i64(words: [str], at: u64) -> i64 {
+    try { std.num.parse_i64(words[at])? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { b - 48u8 }
+    else if b >= 97u8 && b <= 102u8 { b - 87u8 }
+    else if b >= 65u8 && b <= 70u8 { b - 55u8 }
+    else { 0u8 }
+}
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 2u64)
+    let i = 0u64
+    while i + 1u64 < raw.len() {
+        out.push(hex_val(raw[i]) * 16u8 + hex_val(raw[i + 1u64]))
+        i += 2u64
+    }
+    out
+}
+
+priv fn resource_pack_push_body(hi: i64, lo: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    mc_write_i64_be(mut b, hi)
+    mc_write_i64_be(mut b, lo)
+    mc_write_string(mut b, "https://example.invalid/pack.zip")
+    mc_write_string(mut b, "0123456789abcdef")
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// A look or a place on a face, sent along in hundredths.
+priv fn said_part(words: [str], at: u64) -> f32 { said_number(words, at).to_f32() / 100.0f32 }
+
+priv fn say_one(mut conn: McClientConn, name: str, words: [str]) needs { std.sys.Net } {
+    // What vanilla's game mode was asked to do, said with what the client's clicks and keys call.
+    if name == "mode/handleInventoryButtonClick" { let _ = conn.send_container_button_click(said_number(words, 0u64).to_u8(), said_number(words, 1u64).to_u8()) }
+    else if name == "mode/handlePickItem" { let _ = conn.send_pick_item(said_number(words, 0u64)) }
+    else if name == "mode/handlePlaceRecipe" { let _ = conn.send_place_recipe(said_number(words, 0u64).to_u8(), words[1u64].clone(), said_number(words, 2u64) != 0) }
+    else if name == "mode/releaseUsingItem" { let _ = conn.send_release_use_item() }
+    else if name == "mode/ensureHasSentCarriedItem" { let _ = conn.send_set_held_item(said_number(words, 0u64).to_u32()) }
+    else if name == "mode/attack" { let _ = conn.send_attack_entity(said_number(words, 0u64), said_number(words, 1u64) != 0) }
+    else if name == "mode/interact" { let _ = conn.send_interact_entity(said_number(words, 0u64), said_number(words, 1u64) != 0) }
+    else if name == "mode/interactAt" { let _ = conn.send_interact_at(said_number(words, 0u64), [said_part(words, 1u64), said_part(words, 2u64), said_part(words, 3u64)], said_number(words, 4u64) != 0) }
+    else if name == "mode/handleCreativeModeItemAdd" { let _ = conn.send_set_creative_slot(said_number(words, 0u64).to_i16(), said_number(words, 1u64), said_number(words, 2u64)) }
+    else if name == "mode/handleCreativeModeItemDrop" { let _ = conn.send_set_creative_slot(-1i16, said_number(words, 0u64), said_number(words, 1u64)) }
+    else if name == "play/configuration_acknowledged" {
+        // Said of its own accord, on being told to leave the world.
+        let world = VoxelWorld.new()
+        let none: [u8] = []
+        conn.apply_play_packet(mut world, S2C_START_CONFIGURATION, none)
+        let _ = conn.flush()
+    }
+    else if name == "play/client_information" {
+        let _ = conn.send_client_information(ClientSettings { language: words[0u64].clone(), view_distance: said_number(words, 1u64).to_u8(), chat_visibility: said_number(words, 2u64),
+            chat_colors: said_number(words, 3u64) != 0, skin_parts: said_number(words, 4u64).to_u8(), right_handed: said_number(words, 5u64) != 0, listed: said_number(words, 6u64) != 0 })
+    }
+    else if name == "mode/handleSlotStateChanged" || name == "play/container_slot_state_changed" { let _ = conn.send_slot_state(said_number(words, 0u64), said_number(words, 1u64), said_number(words, 2u64) != 0) }
+    else if name == "status/status_request" { conn.send_status_request(); let _ = conn.flush() }
+    else if name == "status/ping_request" { conn.send_status_ping(try { std.num.parse_i64(words[0u64])? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }); let _ = conn.flush() }
+    else if name == "mode/stopDestroyBlock" || name == "mode/startDestroyBlock" { let _ = conn.send_abort_dig(said_number(words, 0u64), said_number(words, 1u64), said_number(words, 2u64), said_number(words, 3u64)) }
+    else if name == "mode/continueDestroyBlock" {
+        let creative = said_number(words, 0u64) != 0
+        let state = said_number(words, 1u64).to_u16()
+        let ticks = said_number(words, 5u64)
+        conn.action_sequence = said_number(words, 6u64)
+        let mining = MiningState.new()
+        let hit = RaycastHit { bx: 8, by: 65, bz: 8, nx: 0, ny: 1, nz: 0, face_id: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, dist: 2.0f32, state_id: state }
+        let none: [f64; 32] = [std.f64.NAN; 32]
+        mining.pressed = true
+        for t in 0..ticks {
+            let item = said_number(words, if t < said_number(words, 4u64) { 2u64 } else { 3u64 })
+            let in_hand = if item == 0 { ContainerSlotItem.empty() } else { ContainerSlotItem { item_id: item, count: 1 } }
+            let acts: Vec<MiningAction> = []
+            mining.step_dig(true, .Some(hit), dig_per_tick(state, item, none, 1.0f32, false, true), creative, in_hand, mut acts)
+            for i in 0u64..acts.len() { let _ = say_dig(mut conn, acts[i]) }
+        }
+    }
+    else if name == "play/set_command_block" {
+        let flags = said_number(words, 5u64)
+        let _ = conn.send_command_edit(CommandEdit { open: true, x: said_number(words, 0u64), y: said_number(words, 1u64), z: said_number(words, 2u64), command: words[3u64].clone(),
+            mode: said_number(words, 4u64), track: flags % 2 == 1, conditional: flags / 2 % 2 == 1, auto: flags / 4 % 2 == 1 })
+    }
+    else if name == "play/set_command_minecart" {
+        let _ = conn.send_command_edit(CommandEdit { open: true, cart: true, entity: said_number(words, 0u64), track: said_number(words, 1u64) != 0, command: words[2u64].clone() })
+    }
+    else if name == "play/set_structure_block" {
+        let flags = said_number(words, 17u64)
+        let edit = AreaEdit.new(false, said_number(words, 0u64), said_number(words, 1u64), said_number(words, 2u64))
+        edit.mode = said_number(words, 4u64)
+        edit.mirror = said_number(words, 12u64)
+        edit.rotation = said_number(words, 13u64)
+        edit.ignore_entities = flags % 2 == 1
+        edit.air = flags / 2 % 2 == 1
+        edit.bounds = flags / 4 % 2 == 1
+        // The text fields, in `values`' order: name, position, size, integrity, seed and data.
+        for (at, word) in [(0u64, 5u64), (1u64, 6u64), (2u64, 7u64), (3u64, 8u64), (4u64, 9u64), (5u64, 10u64), (6u64, 11u64), (7u64, 15u64), (8u64, 16u64), (9u64, 14u64)] { edit.values[at] = words[word].clone() }
+        let _ = conn.send_area_edit(edit, said_number(words, 3u64))
+    }
+    else if name == "play/set_jigsaw_block" {
+        let edit = AreaEdit.new(true, said_number(words, 0u64), said_number(words, 1u64), said_number(words, 2u64))
+        for (at, word) in [(11u64, 3u64), (12u64, 4u64), (10u64, 5u64), (13u64, 6u64), (14u64, 8u64), (15u64, 9u64)] { edit.values[at] = words[word].clone() }
+        // `JointType` is declared rollable first.
+        edit.aligned = said_number(words, 7u64) != 0
+        let _ = conn.send_area_edit(edit, 0)
+    }
+    else if name == "play/jigsaw_generate" {
+        let edit = AreaEdit.new(true, said_number(words, 0u64), said_number(words, 1u64), said_number(words, 2u64))
+        edit.levels = said_number(words, 3u64)
+        edit.keep = said_number(words, 4u64) != 0
+        let _ = conn.send_area_edit(edit, 4)
+    }
+    else if name == "play/chat_command" { let _ = conn.send_chat_command(words[0u64].clone()) }
+    else if name == "play/client_command" {
+        if words[0u64] == "respawn" { let _ = conn.send_respawn_request() } else { let _ = conn.send_stats_request() }
+    }
+    else if name == "play/command_suggestion" { let _ = conn.send_command_suggestion(said_number(words, 0u64), words[1u64].clone()) }
+    else if name == "play/container_button_click" { let _ = conn.send_container_button_click(said_number(words, 0u64).to_u8(), said_number(words, 1u64).to_u8()) }
+    else if name == "play/container_close" { let _ = conn.send_container_close(said_number(words, 0u64).to_u8()) }
+    else if name == "play/edit_book" {
+        let pages: Vec<str> = []
+        for i in 3u64..words.len() { pages.push(words[i].clone()) }
+        let _ = conn.send_edit_book(BookDraft { open: true, slot: said_number(words, 0u64), pages, page: 0u64, signing: said_number(words, 1u64) != 0, title: words[2u64].clone() })
+    }
+    else if name == "play/paddle_boat" { let _ = conn.send_paddle_boat(said_number(words, 0u64) != 0, said_number(words, 1u64) != 0) }
+    else if name == "play/pick_item" { let _ = conn.send_pick_item(said_number(words, 0u64)) }
+    else if name == "play/recipe_book_change_settings" { let _ = conn.send_recipe_book_settings(said_number(words, 0u64).to_u8(), said_number(words, 1u64) != 0, said_number(words, 2u64) != 0) }
+    else if name == "play/place_recipe" { let _ = conn.send_place_recipe(said_number(words, 0u64).to_u8(), words[1u64].clone(), said_number(words, 2u64) != 0) }
+    else if name == "play/rename_item" { let _ = conn.send_rename_item(words[0u64].clone()) }
+    else if name == "play/select_trade" { let _ = conn.send_select_trade(said_number(words, 0u64)) }
+    else if name == "play/set_beacon" { let _ = conn.send_set_beacon(said_number(words, 0u64), said_number(words, 1u64)) }
+    else if name == "play/move_player_pos" || name == "play/move_player_rot" || name == "play/move_player_status_only" {
+        // A mover that was last told what it now is, but for what this packet says.
+        let m = Mover.new([0.0; 3])
+        for a in 0u64..3u64 { m.at[a] = said_number(words, a).to_f64() / 100.0f64 }
+        m.yaw = said_part(words, 3u64)
+        m.pitch = said_part(words, 4u64)
+        m.on_ground = said_number(words, 5u64) != 0
+        if name == "play/move_player_pos" { m.sent.yaw = m.yaw; m.sent.pitch = m.pitch; m.sent.quiet = 20 }
+        if name == "play/move_player_rot" { m.sent.at = m.at; m.sent.yaw = m.yaw + 1.0f32 }
+        if name == "play/move_player_status_only" { m.sent.at = m.at; m.sent.yaw = m.yaw; m.sent.pitch = m.pitch; m.sent.on_ground = !m.on_ground }
+        if name != "play/move_player_status_only" { m.sent.on_ground = m.on_ground }
+        tell_server(mut m)
+        say_all(mut conn, mut m)
+    }
+    else if name == "play/move_vehicle" {
+        let at: [f64; 3] = [said_number(words, 0u64).to_f64() / 100.0f64, said_number(words, 1u64).to_f64() / 100.0f64, said_number(words, 2u64).to_f64() / 100.0f64]
+        let there = vehicle_packet(at, said_part(words, 3u64), said_part(words, 4u64))
+        let _ = conn.send_own(there.view_of())
+    }
+    else if name == "play/player_abilities" {
+        let m = Mover.new([0.0; 3])
+        m.flying = said_number(words, 0u64) != 0
+        m.tell_flying()
+        say_all(mut conn, mut m)
+    }
+    else if name == "play/player_input" {
+        let m = Mover.new([0.0; 3])
+        m.sideways = said_part(words, 0u64)
+        m.ahead = said_part(words, 1u64)
+        m.keys.jump = said_number(words, 2u64) != 0
+        m.keys.sneak = said_number(words, 3u64) != 0
+        tell_of_mount(mut m, Mounted {})
+        say_all(mut conn, mut m)
+    }
+    else if name == "play/set_carried_item" { let _ = conn.send_set_held_item(said_number(words, 0u64).to_u32()) }
+    else if name == "play/set_creative_mode_slot" { let _ = conn.send_set_creative_slot(said_number(words, 0u64).to_i16(), said_number(words, 1u64), said_number(words, 2u64)) }
+    else if name == "play/sign_update" {
+        let _ = conn.send_sign_update(said_number(words, 0u64), said_number(words, 1u64), said_number(words, 2u64), said_number(words, 3u64) != 0, words[4u64].clone(), words[5u64].clone(), words[6u64].clone(), words[7u64].clone())
+    }
+    else if name == "play/use_item" {
+        conn.action_sequence = said_number(words, 1u64)
+        let _ = conn.send_use_item(said_number(words, 0u64), said_part(words, 2u64), said_part(words, 3u64))
+    }
+    else if name == "play/use_item_on" {
+        conn.action_sequence = said_number(words, 8u64)
+        let hit = RaycastHit { bx: said_number(words, 1u64), by: said_number(words, 2u64), bz: said_number(words, 3u64), nx: 0, ny: 1, nz: 0, face_id: said_number(words, 4u64),
+            cursor_x: said_part(words, 5u64), cursor_y: said_part(words, 6u64), cursor_z: said_part(words, 7u64), dist: 2.0f32, state_id: STATE_STONE }
+        let _ = conn.send_use_on(said_number(words, 0u64).to_u8(), hit)
+    }
+    else if name == "play/swing" {
+        let hit = RaycastHit { bx: 0, by: 0, bz: 0, nx: 0, ny: 1, nz: 0, face_id: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, dist: 2.0f32, state_id: STATE_STONE }
+        let _ = conn.send_use_on(said_number(words, 0u64).to_u8(), hit)
+    }
+    else if name == "play/player_action" {
+        let action = said_number(words, 0u64)
+        conn.action_sequence = said_number(words, 5u64)
+        if action == 0 { let _ = conn.send_start_dig(said_number(words, 1u64), said_number(words, 2u64), said_number(words, 3u64), said_number(words, 4u64)) }
+        else if action == 1 { let _ = conn.send_abort_dig(said_number(words, 1u64), said_number(words, 2u64), said_number(words, 3u64), said_number(words, 4u64)) }
+        else if action == 2 { let _ = conn.send_finish_dig(said_number(words, 1u64), said_number(words, 2u64), said_number(words, 3u64), said_number(words, 4u64)) }
+        else if action == 5 { let _ = conn.send_release_use_item() }
+        else { let _ = conn.send_inventory_action(action) }
+    }
+    else if name == "play/player_command" {
+        conn.entity_id = said_number(words, 0u64)
+        let _ = conn.send_player_command(said_number(words, 1u64))
+    }
+    else if name == "play/interact" {
+        if words[1u64] == "attack" { let _ = conn.send_attack_entity(said_number(words, 0u64), said_number(words, 2u64) != 0) }
+        else { let _ = conn.send_interact_entity(said_number(words, 0u64), said_number(words, 2u64) != 0) }
+    }
+    else if name == "configuration/finish_configuration" {
+        conn.phase = ClientPhase.Config
+        let world = VoxelWorld.new()
+        let none: [u8] = []
+        conn.apply_config_packet(mut world, S2C_CONFIG_FINISH_CONFIGURATION, none)
+        let _ = conn.flush()
+    }
+    else if name == "configuration/resource_pack" {
+        conn.phase = ClientPhase.Config
+        let world = VoxelWorld.new()
+        let body = resource_pack_push_body(said_i64(words, 0u64), said_i64(words, 1u64))
+        conn.apply_config_packet(mut world, S2C_CONFIG_RESOURCE_PACK_PUSH, body.view_of())
+        let _ = conn.flush()
+    }
+    else if name == "play/resource_pack" {
+        let world = VoxelWorld.new()
+        let body = resource_pack_push_body(said_i64(words, 0u64), said_i64(words, 1u64))
+        conn.apply_play_packet(mut world, S2C_RESOURCE_PACK_PUSH, body.view_of())
+        let _ = conn.flush()
+    }
+    else if name == "play/change_difficulty" { let _ = conn.send_change_difficulty(said_number(words, 0u64).to_u8()) }
+    else if name == "play/chat_ack" { let _ = conn.send_chat_ack(said_number(words, 0u64)) }
+    else if name == "play/chat_command_signed" { let _ = conn.send_chat_command_signed(words[0u64].clone(), said_i64(words, 1u64), said_i64(words, 2u64)) }
+    else if name == "play/chat_session_update" {
+        let key_bytes = hex_bytes(words[3u64].clone())
+        let sig_bytes = hex_bytes(words[4u64].clone())
+        let _ = conn.send_chat_session_update(said_i64(words, 0u64).to_u64(), said_i64(words, 1u64).to_u64(), said_i64(words, 2u64), key_bytes.view_of(), sig_bytes.view_of())
+    }
+    else if name == "play/custom_payload" {
+        let b = std.bytes.Bytes.with_capacity(words[0u64].len() + 5u64)
+        mc_write_string(mut b, words[0u64].clone())
+        let _ = conn.send_custom_payload("minecraft:brand", b.view_of())
+    }
+    else if name == "play/debug_sample_subscription" { let _ = conn.send_debug_sample_subscription(said_number(words, 0u64)) }
+    else if name == "play/block_entity_tag_query" { let _ = conn.send_block_entity_tag_query(said_number(words, 0u64), said_number(words, 1u64), said_number(words, 2u64), said_number(words, 3u64)) }
+    else if name == "play/entity_tag_query" { let _ = conn.send_entity_tag_query(said_number(words, 0u64), said_number(words, 1u64)) }
+    else if name == "play/lock_difficulty" { let _ = conn.send_lock_difficulty(said_number(words, 0u64) != 0) }
+    else if name == "play/ping_request" { let _ = conn.send_play_ping_request(said_i64(words, 0u64)) }
+    else if name == "play/recipe_book_seen_recipe" { let _ = conn.send_recipe_book_seen_recipe(words[0u64].clone()) }
+    else if name == "play/seen_advancements" { let _ = conn.send_seen_advancements(said_number(words, 0u64), words[1u64].clone()) }
+    else if name == "play/teleport_to_entity" { let _ = conn.send_teleport_to_entity(said_i64(words, 0u64).to_u64(), said_i64(words, 1u64).to_u64()) }
+}
+
+/// Everything a mover gave to be sent, sent.
+priv fn say_all(mut conn: McClientConn, mut m: Mover) needs { std.sys.Net } {
+    for i in 0u64..m.gave.len() {
+        if m.gave[i] is .Packet { bytes } { let _ = conn.send_own(bytes.view_of()) }
+    }
+}
+
+/// Each asked thing said with the client's own sender: every byte it then has for the server.
+priv fn answer_sends(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+    let conn = McClientConn.offline()
+    for _ in 0..q.int() {
+        let name = said_word(mut q)
+        let words: Vec<str> = []
+        for _ in 0u8..q.byte() { words.push(said_word(mut q)) }
+        conn.tx.clear()
+        conn.wire.clear()
+        conn.phase = ClientPhase.Play
+        say_one(mut conn, name.clone(), words.view_of())
+        out.push_u32_le(conn.wire.len().to_u32())
+        let view = conn.wire.view_of()
+        for i in 0u64..view.len() { out.push_byte(view[i]) }
+    }
+    conn.close()
+}
+
+fn route_sends(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    answer_sends(mut q, mut out)
+    0u8
+}

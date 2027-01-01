@@ -63,3 +63,57 @@ jobs:
           git fetch -q origin server-list && parent=$(git rev-parse FETCH_HEAD) || parent=
           new=$(git -c user.name=server-list -c user.email=server-list@users.noreply.github.com commit-tree "$tree" ${parent:+-p "$parent"} -m "Server, whole list: $said at ${commit:0:9}")
           git push -q origin "$new:refs/heads/server-list"
+  # The client's: everything Mojang's own client does, and for each thing whether ours is proven to do it (truth-pack/client-numbers).
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: hyper-v1
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - id: made
+        # The server's list starts this far more often than the client changes.
+        run: |
+          now=$(git rev-parse HEAD:blood-client HEAD:truth-pack/client-numbers | paste -sd-)
+          echo "now=$now" >> "$GITHUB_OUTPUT"
+          git fetch -q origin client-list && [ "$(git show FETCH_HEAD:score.json | jq -r .made_from)" = "$now" ] || echo yes=1 >> "$GITHUB_OUTPUT"
+      - if: steps.made.outputs.yes
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: client-list-${{ hashFiles('blood-client/**') }}
+          restore-keys: client-list-
+      - if: steps.made.outputs.yes
+        name: Blood
+        run: |
+          command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+            sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - if: steps.made.outputs.yes
+        run: |
+          set -o pipefail
+          bun truth-pack/client-numbers/score.ts --out "$RUNNER_TEMP/list" | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: steps.made.outputs.yes
+        name: Publish
+        env:
+          MADE_FROM: ${{ steps.made.outputs.now }}
+        run: |
+          cd "$RUNNER_TEMP/list"
+          commit=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          said=$(jq -r '"\(.matched) of \(.total) proven"' score.json)
+          jq --arg commit "$commit" --arg at "$(date -u +%FT%TZ)" --arg made "$MADE_FROM" '. + {commit: $commit, at: $at, made_from: $made}' score.json > dated && mv dated score.json
+          export GIT_DIR="$GITHUB_WORKSPACE/.git"
+          tree=$(for f in checks.txt.gz marks.tsv score.json; do printf '100644 blob %s\t%s\n' "$(git hash-object -w "$f")" "$f"; done | git mktree)
+          git fetch -q origin client-list && parent=$(git rev-parse FETCH_HEAD) || parent=
+          new=$(git -c user.name=client-list -c user.email=client-list@users.noreply.github.com commit-tree "$tree" ${parent:+-p "$parent"} -m "Client, whole list: $said at ${commit:0:9}")
+          git push -q origin "$new:refs/heads/client-list"
