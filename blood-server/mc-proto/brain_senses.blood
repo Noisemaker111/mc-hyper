@@ -75,7 +75,7 @@ priv fn use_senses(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             },
             "babies" => {
                 m.brain.babies = all_seen(slots, host, mi, mut m, .Young { kind: "villager" })
-                keep_in_mind(mut m.brain, "visible_villager_babies", Recollection {})
+                keeps_those(mut m.brain, "visible_villager_babies", m.brain.babies.is_empty())
             },
             "golem" => if m.brain.known.contains("mobs") && has_golem(host, m.brain.near) { keep_in_mind(mut m.brain, "golem_detected_recently", Recollection { value: 1i64 }, 599i64) },
             "posts" => sense_posts(host, mi, mut m.brain),
@@ -312,7 +312,7 @@ priv fn sense_living(slots: [SessionSlot], host: WorldHost, mi: u64, mut b: MobB
     }
     b.near = near
     b.sees = Map.new()
-    keep_in_mind(mut b, "mobs", Recollection {})
+    keeps_those(mut b, "mobs", b.near.is_empty())
     keep_in_mind(mut b, "visible_mobs", Recollection {})
 }
 
@@ -339,7 +339,7 @@ priv fn sense_players(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Min
         if seen == 0 { seen = id }
         if foe == 0 && can_target(slots, host, mi, m.brain, id, true, true) { foe = id }
     }
-    keep_in_mind(mut m.brain, "nearest_players", Recollection {})
+    keeps_those(mut m.brain, "nearest_players", m.brain.players.is_empty())
     sensed(mut m.brain, "nearest_visible_player", seen)
     sensed(mut m.brain, "nearest_visible_targetable_player", foe)
 }
@@ -512,11 +512,19 @@ priv fn sense_as_piglin(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: M
     sensed(mut m.brain, "nearest_visible_zombified", rotten)
     sensed(mut m.brain, "nearest_targetable_player_not_wearing_gold", bare)
     sensed(mut m.brain, "nearest_player_holding_wanted_item", rich)
-    keep_in_mind(mut m.brain, "nearby_adult_piglins", Recollection {})
-    keep_in_mind(mut m.brain, "nearest_visible_adult_piglins", Recollection {})
+    keeps_those(mut m.brain, "nearby_adult_piglins", m.brain.kin_near.is_empty())
+    keeps_those(mut m.brain, "nearest_visible_adult_piglins", seen.is_empty())
     keep_in_mind(mut m.brain, "visible_adult_piglin_count", Recollection { value: seen.len().to_i64() })
     keep_in_mind(mut m.brain, "visible_adult_hoglin_count", Recollection { value: hoglins.to_i64() })
     m.brain.kin_seen = seen
+}
+
+/// Some of them, or the lack of any: to have nobody in mind is to have nothing in mind.
+///
+/// @derived net/minecraft/world/entity/ai/Brain.setMemoryInternal
+/// @derived net/minecraft/world/entity/ai/Brain.isEmptyCollection
+priv fn keeps_those(mut b: MobBrain, key: str, none: bool) {
+    if none { forgets(mut b, key) } else { keep_in_mind(mut b, key, Recollection {}) }
 }
 
 priv fn grown_piglins(host: WorldHost, near: [i32]) -> Vec<i32> {
@@ -544,7 +552,7 @@ priv fn sense_as_brute(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mi
     let nemesis: i32 = nearest_seen(slots, host, mi, mut m, .Nemesis, -1.0)
     sensed(mut m.brain, "nearest_visible_nemesis", nemesis)
     m.brain.kin_near = grown_piglins(host, m.brain.near)
-    keep_in_mind(mut m.brain, "nearby_adult_piglins", Recollection {})
+    keeps_those(mut m.brain, "nearby_adult_piglins", m.brain.kin_near.is_empty())
 }
 
 /// @derived net/minecraft/world/entity/ai/sensing/HoglinSpecificSensor.doTick
@@ -553,7 +561,7 @@ priv fn sense_as_hoglin(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: M
     let piglins: Vec<i32> = all_seen(slots, host, mi, mut m, .Grown { kind: "piglin" })
     m.brain.kin_seen = all_seen(slots, host, mi, mut m, .Grown { kind: "hoglin" })
     sensed(mut m.brain, "nearest_visible_adult_piglin", if piglins.is_empty() { 0 } else { piglins[0u64] })
-    keep_in_mind(mut m.brain, "nearest_visible_adult_hoglins", Recollection {})
+    keeps_those(mut m.brain, "nearest_visible_adult_hoglins", m.brain.kin_seen.is_empty())
     keep_in_mind(mut m.brain, "visible_adult_piglin_count", Recollection { value: piglins.len().to_i64() })
     keep_in_mind(mut m.brain, "visible_adult_hoglin_count", Recollection { value: m.brain.kin_seen.len().to_i64() })
 }
@@ -582,7 +590,7 @@ priv fn sense_posts(host: WorldHost, mi: u64, mut b: MobBrain) {
             }
         }
     }
-    if b.posts.is_empty() { forgets(mut b, "secondary_job_site") } else { keep_in_mind(mut b, "secondary_job_site", Recollection {}) }
+    keeps_those(mut b, "secondary_job_site", b.posts.is_empty())
 }
 
 /// A young villager finds a bed it can get to, trying a few at a time and not the same ones again for a while.

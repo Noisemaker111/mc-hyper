@@ -174,7 +174,7 @@ pub fn wake_mind(mut host: WorldHost, mi: u64) {
 priv fn wakes_up(mut host: WorldHost, mi: u64, mut m: Mind) {
     let mv = host.mobs.mobs.view_of()
     let kind = mc_tick.mob_kind_name(mv.kind[mi])
-    if m.id != mv.id[mi] { m = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi]) }
+    if m.id != mv.id[mi] { m = fresh_mind(host, mi) }
     if !m.brain.kind.is_empty() || one_behavior(m) { return }
     m.brain = brain_of(kind)
     if m.brain.kind.is_empty() { return }
@@ -182,7 +182,10 @@ priv fn wakes_up(mut host: WorldHost, mi: u64, mut m: Mind) {
     install_behaviors(mut host.mech.sense_dice, mut m.brain, "")
     restore_memories(host, mi, mut m.brain)
     // @derived net/minecraft/world/entity/npc/Villager.registerBrainGoals
-    if kind == "villager" { villager_takes_up(mut host, mi, mut m.brain) }
+    if kind == "villager" {
+        retakes_sites(mut host, mi, m.brain)
+        villager_takes_up(mut host, mi, mut m.brain)
+    }
 }
 
 /// Whether one behaviour of its brain is all it does (`keep_one_behavior`).
@@ -192,7 +195,7 @@ priv fn one_behavior(m: Mind) -> bool { !m.brain.apart.is_empty() }
 pub fn keep_one_behavior(mut host: WorldHost, mi: u64, priority: i32, activity: str, description: str) -> bool {
     if mi >= host.mobs.len() { return false }
     let mv = host.mobs.mobs.view_of()
-    let m = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
+    let m = fresh_mind(host, mi)
     m.brain = brain_of(mc_tick.mob_kind_name(mv.kind[mi]))
     give_senses(mut host.mech.sense_dice, mut m.brain)
     install_behaviors(mut host.mech.sense_dice, mut m.brain, "${priority}|${activity}|${description}|")

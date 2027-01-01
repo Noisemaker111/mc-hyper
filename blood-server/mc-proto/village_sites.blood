@@ -1,5 +1,5 @@
-/// Jobs, beds and bells come from loaded chunk palettes. Each living villager's
-/// memories hold its claims, including the walk to an unconfirmed workstation.
+/// Jobs, beds and bells come from loaded chunk palettes. Who holds one is kept with the place and not with the villager:
+/// one that goes without giving its bed up leaves it taken.
 namespace mc_proto
 
 priv fn is_site(state: u32, key: str, job: i32) -> bool {
@@ -62,17 +62,70 @@ priv fn site_claim(host: WorldHost, mi: u64, key: str) -> Option<mc_world.BlockP
     .None
 }
 
-priv fn site_has_space(host: WorldHost, mi: u64, key: str, pos: mc_world.BlockPos) -> bool {
-    let left: i32 = if key == "meeting_point" { 32 } else { 1 }
-    let mv = host.mobs.mobs.view_of()
-    for other in 0u64..host.mobs.len() {
-        if other == mi || mv.kind[other] != mc_tick.MOB_KIND_VILLAGER || mv.alive[other] != mc_tick.MOB_LIVING { continue }
-        if site_claim(host, other, key) == .Some(pos) || key == "job_site" && site_claim(host, other, "potential_job_site") == .Some(pos) {
-            left -= 1
-            if left == 0 { return false }
-        }
+/// Whether the place will have one more: a bell has room for thirty-two, a bed and a place of work for one.
+///
+/// @derived net/minecraft/world/entity/ai/village/poi/PoiRecord.hasSpace
+/// @derived net/minecraft/world/entity/ai/village/poi/PoiTypes.bootstrap
+priv fn site_has_space(host: WorldHost, key: str, pos: mc_world.BlockPos) -> bool {
+    let .Some(held) = host.mech.sites_taken.get_view(pos) else { return true }
+    held.len() < (if key == "meeting_point" { 32u64 } else { 1u64 })
+}
+
+/// The mob with this number holds the place from now on.
+///
+/// @derived net/minecraft/world/entity/ai/village/poi/PoiManager.take
+pub fn takes_site(mut host: WorldHost, eid: i32, pos: mc_world.BlockPos) {
+    let held: Vec<i32> = host.mech.sites_taken.remove(pos) ?? []
+    if !held.contains(eid) { held.push(eid) }
+    host.mech.sites_taken.insert(pos, move held)
+}
+
+/// One hold on the place less, whoever's it was.
+///
+/// @derived net/minecraft/world/entity/ai/village/poi/PoiManager.release
+priv fn frees_site(mut host: WorldHost, eid: i32, pos: mc_world.BlockPos) {
+    let .Some(held) = host.mech.sites_taken.remove(pos) else { return }
+    let at: u64 = for i in 0u64..held.len() { if held[i] == eid { break i } } else { 0u64 }
+    if !held.is_empty() { let _ = try held.remove(at) }
+    if !held.is_empty() { host.mech.sites_taken.insert(pos, move held) }
+}
+
+/// Another kind of block there is another place, which nobody has yet.
+///
+/// @derived net/minecraft/server/level/ServerLevel.onBlockStateChange
+fn site_changes(mut host: WorldHost, pos: mc_world.BlockPos, old: u32, new: u32) {
+    if host.mech.sites_taken.is_empty() || !host.mech.sites_taken.contains(pos) { return }
+    for key in ["home", "meeting_point"] { if is_site(old, key, 0) && is_site(new, key, 0) { return } }
+    let work: i32 = job_of_block(mc_world.state_name(old))
+    if work != 0 && work == job_of_block(mc_world.state_name(new)) { return }
+    let _ = host.mech.sites_taken.remove(pos)
+}
+
+/// A villager that dies or turns into something else gives up all it holds.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.releaseAllPois
+fn frees_all_sites(mut host: WorldHost, mi: u64) {
+    for key in ["home", "job_site", "potential_job_site", "meeting_point"] {
+        if site_claim(host, mi, key) is .Some(pos) { frees_own_site(mut host, mi, key, pos) }
     }
-    true
+}
+
+/// As `frees_site`, where the place is still one this villager could hold.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.releasePoi
+/// @derived net/minecraft/world/entity/npc/Villager.POI_MEMORIES
+priv fn frees_own_site(mut host: WorldHost, mi: u64, key: str, pos: mc_world.BlockPos) {
+    let id: i32 = host.mobs.mobs.view_of().id[mi]
+    let job: i32 = if key != "job_site" { 0 } else if host.mech.villagers.get_view(id) is .Some(v) { v.job } else { 0 }
+    if is_site(get_block_or_air(host, pos), if key == "potential_job_site" { "job_site" } else { key }, job) { frees_site(mut host, id, pos) }
+}
+
+/// What a villager come from disk has in mind as its own is held for it there.
+///
+/// @derived net/minecraft/world/entity/ai/village/poi/PoiSection.codec
+priv fn retakes_sites(mut host: WorldHost, mi: u64, b: MobBrain) {
+    let id: i32 = host.mobs.mobs.view_of().id[mi]
+    for key in ["home", "job_site", "potential_job_site", "meeting_point"] { if b.known.contains(key) { takes_site(mut host, id, brain_pos(b, key)) } }
 }
 
 priv fn reaches_site(mut host: WorldHost, mi: u64, pos: mc_world.BlockPos, within: i32) -> bool {
@@ -107,7 +160,7 @@ priv fn acquire_site(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, 
     let from = feet_of(host, mi)
     let tried: Vec<mc_world.BlockPos> = []
     for pos in village_points(host, from, 48, key, job).view_of() {
-        if !site_has_space(host, mi, key, pos) { continue }
+        if !site_has_space(host, key, pos) { continue }
         let was: Option<u64> = for i in 0u64..n.spots.len() { if n.spots[i] == pos { break .Some(i) } } else { .None }
         if was is .Some(i) {
             if b.now < n.picks[i * 3u64 + 1u64].to_i64() { continue }
@@ -120,6 +173,7 @@ priv fn acquire_site(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, 
     for pos in tried.view_of() {
         if !reaches_site(mut host, mi, pos, if key == "meeting_point" { 6 } else { 1 }) { continue }
         keep_in_mind(mut b, if key == "job_site" { "potential_job_site" } else { key.clone() }, place_kept(pos))
+        takes_site(mut host, host.mobs.mobs.view_of().id[mi], pos)
         // Whoever finds a bed or a bell is seen to be glad.
         // @derived net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.getCorePackage
         if key != "job_site" { mob_event(mut slots, host, mi, 14u8) }
@@ -144,7 +198,10 @@ priv fn waits_longer(mut dice: JavaRandom, mut n: Behavior, i: u64, now: i64) {
     n.picks[i * 3u64 + 2u64] = wait
 }
 
-priv fn release_work(mut host: WorldHost, mi: u64, mut b: MobBrain) {
+/// It has no place of work any more; who holds that is another matter.
+///
+/// @derived net/minecraft/world/entity/ai/Brain.eraseMemory
+priv fn forgets_work(mut host: WorldHost, mi: u64, mut b: MobBrain) {
     forgets(mut b, "job_site")
     let id = host.mobs.mobs.view_of().id[mi]
     if host.mech.villagers.remove(id) is .Some(v) {
@@ -187,10 +244,10 @@ priv fn share_work(mut host: WorldHost, mi: u64, mut b: MobBrain, n: Behavior) -
         if site != .Some(pos) { continue }
         let loser = other
         if xp <= v.xp { loser = winner; winner = other; xp = v.xp }
-        if loser == mi { release_work(mut host, mi, mut b) }
+        if loser == mi { forgets_work(mut host, mi, mut b) }
         else {
             let brain = other_brain(mut host, loser)
-            release_work(mut host, loser, mut brain)
+            forgets_work(mut host, loser, mut brain)
             put_brain(mut host, loser, move brain)
         }
     }

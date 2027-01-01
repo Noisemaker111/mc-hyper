@@ -406,16 +406,16 @@ fn ground_takes(host: WorldHost, at: mc_world.BlockPos) -> bool { stands_to_spaw
 /// The places villagers hold as theirs, by what they are to them.
 ///
 /// @derived net/minecraft/world/entity/ai/village/poi/PoiManager.getInRange
+/// @derived net/minecraft/world/entity/ai/village/poi/PoiManager$Occupancy.IS_OCCUPIED
 priv fn claims(host: WorldHost, what: str) -> Vec<mc_world.BlockPos> {
     let out: Vec<mc_world.BlockPos> = []
+    let key: str = match what.replace("minecraft:", "") { "potential_job_site" => "job_site", other => other }
+    for pos in host.mech.sites_taken.keys_view() { if is_site(get_block_or_air(host, pos), key, 0) { out.push(pos) } }
+    // Of those that have only just come nothing has been asked yet.
     let mv = host.mobs.mobs.view_of()
     for mi in 0u64..mv.id.len() {
-        if mv.kind[mi] != mc_tick.MOB_KIND_VILLAGER || mv.alive[mi] == mc_tick.MOB_GONE { continue }
-        if what == "minecraft:job_site" && host.mech.villagers.get_view(mv.id[mi]) is .Some(v) && v.site is .Some(at) {
-            out.push(at)
-            continue
-        }
-        if site_claim(host, mi, what.replace("minecraft:", "")) is .Some(at) { out.push(at) }
+        if mv.kind[mi] != mc_tick.MOB_KIND_VILLAGER || mv.alive[mi] == mc_tick.MOB_GONE || mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && !host.mech.minds[mi].brain.kind.is_empty() { continue }
+        if site_claim(host, mi, key) is .Some(at) { out.push(at) }
     }
     out
 }

@@ -252,7 +252,7 @@ priv fn villager_triggers(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: 
         "GoToClosestVillage" => return .Some(seeks_village(mut host, mi, mut m, behavior_arg(n, 0u64), behavior_arg(n, 1u64).to_i32())),
         "SetClosestHomeAsWalkTarget" => return .Some(seeks_bed(mut host, mi, mut m, mut n)),
         "PlayTagWithOtherKids" => return .Some(plays_tag(slots.view_of(), mut host, mi, mut m)),
-        "TriggerGate" => return .Some(does_one(mut slots, mut host, mi, mut m, mut n)),
+        "TriggerGate" => does_one(mut slots, mut host, mi, mut m, mut n),
         // Of its two conditions on a raid the one is that it was won, the other that it goes on.
         // @derived net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.raidExistsAndNotVictory
         // @derived net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.raidExistsAndActive
@@ -260,7 +260,8 @@ priv fn villager_triggers(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: 
             let .Some(ri) = nearby_raid(host, at, 9216) else { return .Some(false) }
             if n.place == "raid 0" {
                 if host.mech.raids[ri].status != "victory" { return .Some(false) }
-                return .Some(does_one(mut slots, mut host, mi, mut m, mut n))
+                does_one(mut slots, mut host, mi, mut m, mut n)
+                return .Some(true)
             }
             if host.mech.raids[ri].status != "ongoing" || m.brain.known.contains("walk_target") { return .Some(false) }
             locate_shelter(mut host, mi, mut m.brain, behavior_arg(n, 0u64).to_i32(), behavior_arg(n, 1u64).to_i32(), behavior_arg(n, 2u64))
@@ -276,7 +277,7 @@ priv fn villager_triggers(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: 
 /// @derived net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.getMeetPackage
 /// @derived net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.getPreRaidPackage
 /// @derived net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.getRaidPackage
-priv fn does_one(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) -> bool {
+priv fn does_one(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
     if n.picks.is_empty() { n.picks = [0, 1] }
     let weights: Vec<i32> = match n.place { "meet 2" => [2, 2], "pre_raid 0" => [6, 2], _ => [5, 2] }
     shuffle_picks(mut n, weights.view_of())
@@ -294,9 +295,8 @@ priv fn does_one(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut 
                 true
             },
         }
-        if did { return true }
+        if did { return }
     }
-    false
 }
 
 /// At the bell it goes up to another, now and then.
@@ -556,12 +556,22 @@ priv fn minds_place(mut host: WorldHost, mi: u64, mut b: MobBrain, key: str) -> 
         "potential_job_site" => job_of_block(name) != 0 && (villager_job(mut host, mi) == "none" || villager_job_name(job_of_block(name)) == villager_job(mut host, mi)),
         _ => job_of_block(name) != 0 && villager_job_name(job_of_block(name)) == villager_job(mut host, mi),
     }
-    if !there || kind_of(state) == KIND_BED && shape_prop(state, "occupied") == "true" && !villager_sleeps(host, mi) { leaves_place(mut host, mi, mut b, key) }
+    if !there { forgets_place(mut host, mi, mut b, key) }
+    else if kind_of(state) == KIND_BED && shape_prop(state, "occupied") == "true" && !villager_sleeps(host, mi) {
+        forgets_place(mut host, mi, mut b, key)
+        frees_site(mut host, host.mobs.mobs.view_of().id[mi], pos)
+    }
     true
 }
 
+/// @derived net/minecraft/world/entity/ai/Brain.eraseMemory
+priv fn forgets_place(mut host: WorldHost, mi: u64, mut b: MobBrain, key: str) { if key == "job_site" { forgets_work(mut host, mi, mut b) } else { forgets(mut b, key) } }
+
 /// @derived net/minecraft/world/entity/npc/Villager.releasePoi
-priv fn leaves_place(mut host: WorldHost, mi: u64, mut b: MobBrain, key: str) { if key == "job_site" { release_work(mut host, mi, mut b) } else { forgets(mut b, key) } }
+priv fn leaves_place(mut host: WorldHost, mi: u64, mut b: MobBrain, key: str) {
+    frees_own_site(mut host, mi, key, brain_pos(b, key))
+    forgets_place(mut host, mi, mut b, key)
+}
 
 /// On its way to a place of its own; one it cannot get to for too long it gives up.
 ///
@@ -793,7 +803,11 @@ priv fn villager_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64
 /// @derived net/minecraft/world/entity/ai/behavior/Behavior.stop
 priv fn villager_stops(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
     match n.action {
-        "GoToPotentialJobSite" => forgets(mut m.brain, "potential_job_site"),
+        // @derived net/minecraft/world/entity/ai/behavior/GoToPotentialJobSite.stop
+        "GoToPotentialJobSite" => if m.brain.known.contains("potential_job_site") {
+            frees_site(mut host, m.id, brain_pos(m.brain, "potential_job_site"))
+            forgets(mut m.brain, "potential_job_site")
+        },
         "LookAndFollowTradingPlayerSink" => {
             forgets(mut m.brain, "walk_target")
             forgets(mut m.brain, "look_target")
@@ -1224,7 +1238,23 @@ priv fn villager_settles(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u
     let sweats: bool = java_next_int(mut dice, 100) == 0
     keep_dice(mut host, mi, dice)
     if sweats && nearby_raid(host, feet_of(host, mi), 9216) is .Some(ri) && host.mech.raids[ri].status == "ongoing" { mob_event(mut slots, host, mi, 42u8) }
+    // One without a trade trades with nobody.
+    if trade_partner(slots.view_of(), host, mi) != 0 && villager_kept(mut host, mi).job == 0 { ends_trade(mut slots, host, host.mobs.mobs.view_of().id[mi]) }
 }
+
+/// Whoever was trading with it finds the window shut.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.stopTrading
+/// @derived net/minecraft/world/inventory/MerchantMenu.stillValid
+priv fn ends_trade(mut slots: Vec<SessionSlot>, host: WorldHost, eid: i32) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.open_container_kind != CONTAINER_MERCHANT || slots[i].conn.open_merchant_eid != eid { continue }
+        let wid: u8 = slots[i].conn.open_window_id
+        send_packet(mut slots[i].conn, S2C_CONTAINER_CLOSE, [wid])
+        close_window(mut slots[i].conn, wid, host.books)
+    }
+}
+
 /// Takes the trade of the place it has come up to, or gives up one it has nowhere to work at.
 ///
 /// @derived net/minecraft/world/entity/ai/behavior/AssignProfessionFromJobSite.create
@@ -1329,7 +1359,7 @@ priv fn village_sleep(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
 
 priv fn trade_partner(slots: [SessionSlot], host: WorldHost, mi: u64) -> i32 {
     let mv = host.mobs.mobs.view_of()
-    if mv.on_ground[mi] == 0u8 || mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 { return 0 }
+    if mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 { return 0 }
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.open_merchant_eid != mv.id[mi] || slots[si].conn.open_container_kind != CONTAINER_MERCHANT { continue }
         if sighted_player(slots, si) is .Some(s) && far_apart(brain_feet(host, mi), [s.x,s.y,s.z]) <= 16.0 { return s.id }
