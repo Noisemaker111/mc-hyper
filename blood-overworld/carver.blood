@@ -40,6 +40,7 @@ pub fn large_feature_random(seed: i64, cx: i32, cz: i32) -> worldgen.LegacyRando
 /// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeSubstance
 priv fn Ground.substance(mut g: Ground, mut climate: Climate, x: i32, y: i32, z: i32) -> u8 {
     g.running = false
+    if g.old.is_some() { return g.open_id(y) }
     if y < -54 { return 8u8 }
     let base: i32 = ((std.f64.floor((y + 1).to_f64() / 12.0).to_i32() + 6) * 3 + ((z - 5) >> 4) - g.cz + 1) * 3 + ((x - 5) >> 4) - g.cx + 1
     let slot: [i32; 3] = [0, 0, 0]
@@ -167,8 +168,8 @@ priv fn Ground.carve_ellipsoid(mut g: Ground, mut climate: Climate, field: Biome
     if std.f64.abs(x - (x0 + 8).to_f64()) > reach || std.f64.abs(z - (z0 + 8).to_f64()) > reach { return }
     let west: i32 = std.num.max(std.f64.floor(x - wide).to_i32() - x0 - 1, 0)
     let east: i32 = std.num.min(std.f64.floor(x + wide).to_i32() - x0, 15)
-    let low: i32 = std.num.max(std.f64.floor(y - tall).to_i32() - 1, -63)
-    let high: i32 = std.num.min(std.f64.floor(y + tall).to_i32() + 1, 312)
+    let low: i32 = std.num.max(std.f64.floor(y - tall).to_i32() - 1, g.base + 1)
+    let high: i32 = std.num.min(std.f64.floor(y + tall).to_i32() + 1, g.base + g.tall - 8)
     let north: i32 = std.num.max(std.f64.floor(z - wide).to_i32() - z0 - 1, 0)
     let south: i32 = std.num.min(std.f64.floor(z + wide).to_i32() - z0, 15)
     for lx in west..east + 1 {
@@ -183,7 +184,7 @@ priv fn Ground.carve_ellipsoid(mut g: Ground, mut climate: Climate, field: Biome
                 let dy: f64 = (by.to_f64() - 0.5 - y) / tall
                 let skip: bool = match floor {
                     .Some(f) => dy <= f || dx * dx + dy * dy + dz * dz >= 1.0,
-                    .None => (dx * dx + dz * dz) * widths[(by + 63).to_i64().to_u64()].to_f64() + dy * dy / 6.0 >= 1.0,
+                    .None => (dx * dx + dz * dz) * widths[(by - g.base - 1).to_i64().to_u64()].to_f64() + dy * dy / 6.0 >= 1.0,
                 }
                 let place: u64 = block_place(at, by)
                 if !skip && !g.carved[place] {
@@ -205,7 +206,7 @@ priv fn Ground.carve_block(mut g: Ground, mut climate: Climate, field: BiomeFiel
     let state = g.blocks[block_place(at, y)]
     if state == GRASS_BLOCK || state == MYCELIUM { grass = true }
     if !g.carvable[state.to_u64()] { return }
-    let id: u8 = if y <= -56 { 8u8 } else { g.substance(mut climate, x, y, z) }
+    let id: u8 = if y <= g.base + 8 { 8u8 } else { g.substance(mut climate, x, y, z) }
     if id == 1u8 { return }
     let into: u16 = GROUND_STATES[id.to_u64()]
     g.set_block(at, y, into)
@@ -300,7 +301,7 @@ priv fn Ground.carve_caves(mut g: Ground, mut climate: Climate, field: BiomeFiel
     let none: Vec<f32> = []
     for _ in 0i32..count {
         let x: f64 = (cx * 16 + under(mut r, 16)).to_f64()
-        let y: f64 = (under(mut r, highest + 57) - 56).to_f64()
+        let y: f64 = (under(mut r, highest - g.base - 7) + g.base + 8).to_f64()
         let z: f64 = (cz * 16 + under(mut r, 16)).to_f64()
         let wide: f64 = between(mut r, 0.7f32, 1.4f32).to_f64()
         let tall: f64 = between(mut r, 0.8f32, 1.3f32).to_f64()
@@ -345,9 +346,9 @@ priv fn Ground.carve_ravine(mut g: Ground, mut climate: Climate, field: BiomeFie
     let thick: f32 = 0.0f32 + a + r.next_float() * 2.0f32
     let steps: i32 = (112.0f32 * between(mut r, 0.75f32, 1.0f32)).to_i32()
     let own = worldgen.LegacyRandomSource.from_seed(r.next_long())
-    let widths: Vec<f32> = Vec.with_capacity<f32>(384u64)
+    let widths: Vec<f32> = Vec.with_capacity<f32>(g.tall.to_i64().to_u64())
     let width: f32 = 1.0f32
-    for i in 0..384 {
+    for i in 0..g.tall {
         if i == 0 || under(mut own, 3) == 0 {
             let b: f32 = own.next_float()
             width = 1.0f32 + b * own.next_float()

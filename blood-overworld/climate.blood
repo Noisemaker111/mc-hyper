@@ -6,6 +6,8 @@ namespace overworld
 pub struct Climate {
     plan: ClimatePlan
     noises: NoiseTable
+    /// Warmth and wetness of a world seeded the old way, which has no other climate.
+    old: Vec<OldNoise>
     /// The search tree as `dropin.climate_search` reads it.
     bounds: Vec<f64>
     next: Vec<i32>
@@ -32,6 +34,7 @@ priv fn widen(mut bounds: Vec<f64>, over: u64, from: u64) {
 pub fn Climate.new(seed: i64) -> Climate { Climate.of_kind(seed, .Usual) }
 
 /// @derived net/minecraft/world/level/levelgen/RandomState.<init>
+@overflow(wrap)
 pub fn Climate.of_kind(seed: i64, kind: LandKind) -> Climate {
     let plan = climate_plan(kind)
     let nodes: u64 = TREE_NEXT.len()
@@ -63,7 +66,13 @@ pub fn Climate.of_kind(seed: i64, kind: LandKind) -> Climate {
             child = TREE_NEXT[child].to_u64()
         }
     }
+    let old: Vec<OldNoise> = []
+    if kind.is_old() {
+        old.push(OldNoise.climate(seed))
+        old.push(OldNoise.climate(seed + 1i64))
+    }
     Climate {
+        old: move old,
         noises: NoiseTable.new(world_random(seed), plan.noises.view_of()),
         bounds,
         next,
@@ -84,7 +93,8 @@ pub fn quantized(v: f64) -> f64 { (v.to_f32() * 10000.0f32).to_i64().to_f64() }
 /// Depth at a height, before the ground's own offset.
 ///
 /// @derived net/minecraft/world/level/levelgen/DensityFunctions$YClampedGradient.compute
-priv fn depth_at(y: i32) -> f64 {
+fn Climate.depth_at(c: Climate, y: i32) -> f64 {
+    if c.old.len() > 0u64 { return 0.0 }
     let t: f64 = (y.to_f64() - DEPTH_GRADIENT[0]) / (DEPTH_GRADIENT[1] - DEPTH_GRADIENT[0])
     if t < 0.0 { DEPTH_GRADIENT[2] } else if t > 1.0 { DEPTH_GRADIENT[3] } else { DEPTH_GRADIENT[2] + t * (DEPTH_GRADIENT[3] - DEPTH_GRADIENT[2]) }
 }
@@ -93,7 +103,13 @@ priv fn depth_at(y: i32) -> f64 {
 /// offset and weirdness, a column's six together.
 ///
 /// @derived net/minecraft/world/level/biome/Climate$Sampler.sample
+/// @derived net/minecraft/world/level/levelgen/NoiseRouterData.noNewCaves
 pub fn Climate.columns(mut c: Climate, xs: [i32; 16], zs: [i32; 16]) -> [f64; 96] {
+    if c.old.len() > 0u64 {
+        let out: [f64; 96] = [0.0; 96]
+        for i in 0u64..16u64 { for v in 0u64..2u64 { out[i * 6u64 + v] = c.old[v].at(xs[i].to_f64() * 0.25, zs[i].to_f64() * 0.25) } }
+        return out
+    }
     for i in 0u64..16u64 {
         c.m[i] = xs[i].to_f64()
         c.m[16u64 + i] = 0.0
@@ -113,7 +129,7 @@ pub fn Climate.columns(mut c: Climate, xs: [i32; 16], zs: [i32; 16]) -> [f64; 96
 ///
 /// @derived net/minecraft/world/level/biome/Climate$ParameterList.findValueIndex
 pub fn Climate.biome_at(mut c: Climate, climate: [f64], y: i32) -> u8 {
-    c.nearest([climate[0], climate[1], climate[2], climate[3], depth_at(y) + climate[4], climate[5]])
+    c.nearest([climate[0], climate[1], climate[2], climate[3], c.depth_at(y) + climate[4], climate[5]])
 }
 
 /// The biome whose ranges lie nearest to a climate: temperature, humidity, continentalness, erosion, depth and weirdness.
@@ -156,7 +172,7 @@ pub fn Climate.chunk_biomes(mut c: Climate, cx: i32, cz: i32) -> Vec<u8> {
         qcol[i][5] = quantized(climate[o + 5u64])
     }
     let depths: [f64; 96] = [0.0; 96]
-    for up in 0u64..96u64 { depths[up] = depth_at(up.to_i64().to_i32() * 4 - 64) }
+    for up in 0u64..96u64 { depths[up] = c.depth_at(up.to_i64().to_i32() * 4 - 64) }
     // A tie goes to the biome found last; no chunk's answer may hang on which was asked before it.
     c.last = -1i64
     let out: Vec<u8> = Vec.filled<u8>(1536u64, 0u8)

@@ -1,0 +1,168 @@
+/// The ground and climate of the overworlds still seeded the way worlds were before 1.18: one of caves with a roof over it, and one
+/// of floating islands. Their stone is the Nether's or the End's, over other heights; what covers it is the overworld's.
+namespace overworld
+
+/// A random for each name and place, seeded the new way, or the old one where there is an `old`.
+///
+/// @derived net/minecraft/world/level/levelgen/PositionalRandomFactory
+pub struct SpotRandoms {
+    fresh: worldgen.XoroshiroPositionalFactory
+    old: Option<OldRandoms>
+}
+
+/// The random of one place, of which only the one in use moves on.
+///
+/// @derived net/minecraft/util/RandomSource
+pub struct SpotRandom {
+    fresh: worldgen.Xoroshiro128PlusPlus
+    old: worldgen.LegacyRandomSource
+    is_old: bool
+}
+
+/// Those of a world.
+///
+/// @derived net/minecraft/world/level/levelgen/RandomState.<init>
+pub fn SpotRandoms.of_world(seed: i64, old: bool) -> SpotRandoms {
+    let r = worldgen.LegacyRandomSource.from_seed(seed)
+    SpotRandoms { fresh: world_random(seed), old: if old { .Some(OldRandoms.of(mut r)) } else { .None } }
+}
+
+/// @derived net/minecraft/world/level/levelgen/PositionalRandomFactory.at
+@inline(always)
+pub fn SpotRandoms.at(s: SpotRandoms, x: i32, y: i32, z: i32) -> SpotRandom {
+    if s.old is .Some(all) { return SpotRandom { fresh: worldgen.Xoroshiro128PlusPlus.from_pair(1u64, 1u64), old: all.at(x, y, z), is_old: true } }
+    SpotRandom { fresh: s.fresh.at(x, y, z), old: worldgen.LegacyRandomSource.from_seed(0i64), is_old: false }
+}
+
+/// Whether a height is under a border that fades from one height to another.
+///
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$VerticalGradientConditionSource.apply
+@inline(always)
+fn SpotRandoms.fades(s: SpotRandoms, x: i32, y: i32, z: i32, from: i32, to: i32) -> bool {
+    if y <= from { return true }
+    if y >= to { return false }
+    let own = s.at(x, y, z)
+    own.next_float().to_f64() < mapped(y.to_f64(), from.to_f64(), to.to_f64(), 1.0, 0.0)
+}
+
+/// @derived net/minecraft/world/level/levelgen/PositionalRandomFactory.fromHashOf
+pub fn SpotRandoms.named(s: SpotRandoms, name: str) -> SpotRandom {
+    if s.old is .Some(all) { return SpotRandom { fresh: worldgen.Xoroshiro128PlusPlus.from_pair(1u64, 1u64), old: all.named(name), is_old: true } }
+    SpotRandom { fresh: s.fresh.from_hash_of(name), old: worldgen.LegacyRandomSource.from_seed(0i64), is_old: false }
+}
+
+/// @derived net/minecraft/util/RandomSource.forkPositional
+pub fn SpotRandom.spread(mut s: SpotRandom) -> SpotRandoms {
+    if s.is_old { return SpotRandoms { fresh: s.fresh.fork_positional(), old: .Some(OldRandoms.of(mut s.old)) } }
+    SpotRandoms { fresh: s.fresh.fork_positional(), old: .None }
+}
+
+/// @derived net/minecraft/util/RandomSource.nextInt
+@inline(always)
+pub fn SpotRandom.next_int_bound(mut s: SpotRandom, bound: u32) -> u32 requires bound > 0u32 { if s.is_old { s.old.next_int_bound(bound) } else { s.fresh.next_int_bound(bound) } }
+
+/// @derived net/minecraft/util/RandomSource.nextFloat
+@inline(always)
+pub fn SpotRandom.next_float(mut s: SpotRandom) -> f32 { if s.is_old { s.old.next_float() } else { s.fresh.next_float() } }
+
+/// @derived net/minecraft/util/RandomSource.nextDouble
+@inline(always)
+pub fn SpotRandom.next_double(mut s: SpotRandom) -> f64 { if s.is_old { s.old.next_double() } else { s.fresh.next_double() } }
+
+/// @derived net/minecraft/util/RandomSource.nextBoolean
+pub fn SpotRandom.next_bool(mut s: SpotRandom) -> bool { if s.is_old { s.old.next_bits(1u32) != 0u32 } else { s.fresh.next_bool() } }
+
+/// What an old overworld's stone is made by.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseSettings
+struct OldShape {
+    terrain: OldTerrain
+    /// A cell's width and height, and how many there are upwards from the lowest block.
+    wide: i32
+    high: i32
+    layers: i32
+}
+
+/// @derived net/minecraft/world/level/levelgen/NoiseSettings.CAVES_NOISE_SETTINGS
+/// @derived net/minecraft/world/level/levelgen/NoiseSettings.FLOATING_ISLANDS_NOISE_SETTINGS
+/// @derived net/minecraft/world/level/levelgen/NoiseRouterData.bootstrap
+fn OldShape.of(seed: i64, kind: LandKind) -> Option<OldShape> {
+    if kind == .Hollow { return .Some(OldShape { terrain: OldTerrain.new(seed, 0.25, 0.375, 80.0, 60.0, 8.0), wide: 4, high: 8, layers: 24 }) }
+    if kind == .Adrift { return .Some(OldShape { terrain: OldTerrain.new(seed, 0.25, 0.25, 80.0, 160.0, 4.0), wide: 8, high: 4, layers: 64 }) }
+    .None
+}
+
+/// The stone at a corner of a cell, drawn in towards the top and the bottom of the world.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseRouterData.caves
+/// @derived net/minecraft/world/level/levelgen/NoiseRouterData.floatingIslands
+/// @derived net/minecraft/world/level/levelgen/NoiseRouterData.slide
+priv fn old_slide(kind: LandKind, noise: f64, y: i32) -> f64 {
+    if kind == .Hollow {
+        let top: f64 = height_part(y, 104, 128, 1.0, 0.0) * (noise - 0.9375) + 0.9375
+        return height_part(y, -72, -40, 0.0, 1.0) * (top - 2.5) + 2.5
+    }
+    let top: f64 = height_part(y, 184, 440, 1.0, 0.0) * (noise + 23.4375) - 23.4375
+    height_part(y, 4, 32, 0.0, 1.0) * (top + 0.234375) - 0.234375
+}
+
+/// What an open block of an old overworld holds: lava at the very bottom, water up to the sea, no water in the ground.
+///
+/// @derived net/minecraft/world/level/levelgen/Aquifer.createDisabled
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.createFluidPicker
+fn Ground.open_id(g: Ground, y: i32) -> u8 {
+    if y < std.num.min(-54i32, g.sea) { 8u8 } else if y < g.sea { 9u8 } else { 0u8 }
+}
+
+/// Makes a chunk of an old overworld before its surface.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.doFill
+/// @derived net/minecraft/world/level/levelgen/NoiseRouterData.postProcess
+fn Ground.fill_old(mut g: Ground, shape: OldShape, cx: i32, cz: i32) {
+    let across: i32 = 16 / shape.wide
+    let side: u64 = (across + 1).to_i64().to_u64()
+    let levels: u64 = (shape.layers + 1).to_i64().to_u64()
+    let corners: Vec<f64> = Vec.filled<f64>(side * side * levels, 0.0)
+    for i in 0u64..side * side {
+        let bx: i32 = cx * 16 + (i % side).to_i64().to_i32() * shape.wide
+        let bz: i32 = cz * 16 + (i / side).to_i64().to_i32() * shape.wide
+        let from: u64 = 0u64
+        while from < levels {
+            let count: u64 = std.num.min(33u64, levels - from)
+            let noise = shape.terrain.column(bx, bz, g.base + from.to_i64().to_i32() * shape.high, shape.high, count)
+            for k in 0u64..count { corners[(from + k) * side * side + i] = old_slide(g.kind_of, noise[k], g.base + (from + k).to_i64().to_i32() * shape.high) }
+            from += count
+        }
+    }
+    g.unsettled.clear()
+    for i in 0u64..98304u64 { g.blocks[i] = 0u16 }
+    for i in 0u64..256u64 { g.heights[i] = -64 }
+    for level in 0i32..shape.layers {
+        for cell in 0i32..across * across {
+            let c: [f64; 8] = [0.0; 8]
+            for i in 0i32..8 {
+                let at: i32 = ((level + ((i >> 1) & 1)) * (across + 1) + cell / across + (i >> 2)) * (across + 1) + cell % across + (i & 1)
+                c[i.to_i64().to_u64()] = corners[at.to_i64().to_u64()]
+            }
+            for dy in 0i32..shape.high {
+                let y: i32 = g.base + level * shape.high + dy
+                let open: u16 = GROUND_STATES[g.open_id(y).to_u64()]
+                for i in 0i32..shape.wide * shape.wide {
+                    let x: i32 = cell % across * shape.wide + i % shape.wide
+                    let z: i32 = cell / across * shape.wide + i / shape.wide
+                    let v: f64 = inside_cell(c, (i % shape.wide).to_f64() / shape.wide.to_f64(), dy.to_f64() / shape.high.to_f64(), (i / shape.wide).to_f64() / shape.wide.to_f64()) * 0.64
+                    let d: f64 = if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v }
+                    let thick: f64 = d / 2.0 - d * d * d / 24.0
+                    if g.roomy { thick += g.room[room_place(x, y, z)] }
+                    let state: u16 = if thick > 0.0 { GROUND_STATES[1] } else { open }
+                    if state == 0u16 { continue }
+                    let column: u64 = (z * 16 + x).to_i64().to_u64()
+                    g.blocks[block_place(column, y)] = state
+                    g.heights[column] = y + 1
+                }
+            }
+        }
+    }
+    g.bare = !g.roomy
+    g.roomy = false
+}

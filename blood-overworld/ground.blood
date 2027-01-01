@@ -28,14 +28,24 @@ const AROUND: [(i32, i32); 13] = [(0, 0), (-2, -1), (-1, -1), (0, -1), (1, -1), 
 /// One world's ground, and the last chunk made with it.
 pub struct Ground {
     seed: i64
+    kind_of: LandKind
+    /// The stone of one seeded the old way.
+    old: Option<OldShape>
+    /// Whether it has a floor of bedrock, and the random of its roof when it has one.
+    floored: bool
+    roof: Option<SpotRandoms>
+    /// Up to where it is under water, its lowest block and how high it is made.
+    pub sea: i32
+    base: i32
+    tall: i32
     plan: GroundPlan
     noises: NoiseTable
     fluids: NoiseTable
     covers: NoiseTable
-    random: worldgen.XoroshiroPositionalFactory
+    random: SpotRandoms
     aquifer: worldgen.XoroshiroPositionalFactory
     ore: [i64; 2]
-    gradients: Vec<worldgen.XoroshiroPositionalFactory>
+    gradients: Vec<SpotRandoms>
     clay: Vec<u16>
     warmth: Warmth
     sines: Vec<f32>
@@ -89,14 +99,15 @@ pub fn Ground.new(seed: i64) -> Ground { Ground.of_kind(seed, .Usual) }
 /// @derived net/minecraft/world/level/levelgen/RandomState.<init>
 pub fn Ground.of_kind(seed: i64, kind: LandKind) -> Ground {
     let plan = ground_plan(kind)
-    let random = world_random(seed)
-    let water = random.from_hash_of("minecraft:aquifer")
-    let vein = random.from_hash_of("minecraft:ore")
+    let fresh = world_random(seed)
+    let random = SpotRandoms.of_world(seed, kind.is_old())
+    let water = fresh.from_hash_of("minecraft:aquifer")
+    let vein = fresh.from_hash_of("minecraft:ore")
     let ore = vein.fork_positional()
-    let gradients: Vec<worldgen.XoroshiroPositionalFactory> = []
+    let gradients: Vec<SpotRandoms> = []
     for i in 0u64..RULE_RANDOMS.len() {
-        let own = random.from_hash_of(RULE_RANDOMS[i])
-        gradients.push(own.fork_positional())
+        let own = random.named(RULE_RANDOMS[i])
+        gradients.push(own.spread())
     }
     let global: Vec<u8> = Vec.with_capacity<u8>(385u64)
     for y in -65i32..320 { global.push(if y < -54 { 8u8 } else if y < 63 { 9u8 } else { 0u8 }) }
@@ -107,11 +118,23 @@ pub fn Ground.of_kind(seed: i64, kind: LandKind) -> Ground {
     for i in 0u64..CARVABLE.len() / 2u64 {
         for s in CARVABLE[i * 2u64]..CARVABLE[i * 2u64 + 1u64] { carvable[s.to_u64()] = true }
     }
+    let roof: Option<SpotRandoms> = .None
+    if kind == .Hollow {
+        let own = random.named("minecraft:bedrock_roof")
+        roof = .Some(own.spread())
+    }
     Ground {
         seed,
-        noises: NoiseTable.new(random, plan.noises.view_of()),
-        fluids: NoiseTable.new(random, FLUID_NOISES[0..FLUID_NOISES.len()]),
-        covers: NoiseTable.new(random, SURFACE_NOISES[0..SURFACE_NOISES.len()]),
+        kind_of: kind,
+        old: OldShape.of(seed, kind),
+        floored: kind != .Adrift,
+        roof: move roof,
+        sea: kind.sea(),
+        base: kind.lowest(),
+        tall: kind.height(),
+        noises: NoiseTable.new(fresh, plan.noises.view_of()),
+        fluids: NoiseTable.new(fresh, FLUID_NOISES[0..FLUID_NOISES.len()]),
+        covers: NoiseTable.of(random, SURFACE_NOISES[0..SURFACE_NOISES.len()]),
         random,
         aquifer: water.fork_positional(),
         ore: [ore.seed_lo.cast_signed(), ore.seed_hi.cast_signed()],
@@ -185,6 +208,8 @@ priv fn Ground.work_out(mut g: Ground, wanted: [i32]) {
 ///
 /// @derived net/minecraft/world/level/levelgen/NoiseChunk.preliminarySurfaceLevel
 pub fn Ground.rough_level(mut g: Ground, x: i32, z: i32) -> i32 {
+    // The old ones have no rough ground to find.
+    if g.old.is_some() { return std.i32.MAX }
     let ax: i32 = (x >> 2) * 4
     let az: i32 = (z >> 2) * 4
     let key = column_key(ax, az)
@@ -252,7 +277,7 @@ priv fn Ground.deep_dark(g: Ground, mut climate: Climate, x: i32, y: i32, z: i32
     let xs: [i32; 16] = [if cached { (x >> 2) * 4 } else { x }; 16]
     let zs: [i32; 16] = [if cached { (z >> 2) * 4 } else { z }; 16]
     let v = climate.columns(xs, zs)
-    v[3] < (-0.225f32).to_f64() && depth_at(y) + v[4] > 0.9f32.to_f64()
+    v[3] < (-0.225f32).to_f64() && climate.depth_at(y) + v[4] > 0.9f32.to_f64()
 }
 
 /// The fluid of one aquifer: its level and block id.
@@ -348,6 +373,10 @@ priv fn Ground.fill_aquifers(mut g: Ground, mut climate: Climate, q: [i32; 6]) {
 pub fn Ground.fill(mut g: Ground, mut climate: Climate, cx: i32, cz: i32) {
     g.cx = cx
     g.cz = cz
+    if g.old is .Some(shape) {
+        g.fill_old(shape, cx, cz)
+        return
+    }
     let q: [i32; 6] = [cx - 1, -7, cz - 1, 3, 3, -65]
     for i in 0u64..g.have.len() { g.have[i] = 0u8 }
     let form = shape(cx, cz, g.plan.block_coords)
