@@ -148,6 +148,8 @@ final class Watch {
     /** Whether what blocks hold and what ticks are waited for is watched too; and who else is, said as `other.<name>`. */
     static boolean deep;
     static Entity beside;
+    /** Whether it was put down there, in water of the scene, and did not fall. */
+    static boolean low;
     private static Map<String, String> held() {
         var out = new TreeMap<String, String>();
         for (int c = 0; c < 4; c++) for (var b : level.getChunk(c & 1, c >> 1).getBlockEntities().values()) {
@@ -172,7 +174,7 @@ final class Watch {
             for (String k : before.keySet()) if (!now.containsKey(k)) out.put(k, "gone");
         }
         // One that jumped off the scene stands on the flat world far below, where nobody else has a floor.
-        if (of != null && of.getY() - AT.y < -60) for (String k : List.of("x", "y", "z")) out.put(k, "?");
+        if (of != null && !low && of.getY() - AT.y < -60) for (String k : List.of("x", "y", "z")) out.put(k, "?");
         var born = new ArrayList<String>();
         var flung = new ArrayList<String>();
         // How far a shot strays is by its own dice: how it flies is said apart from what came and where.
