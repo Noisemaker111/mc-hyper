@@ -356,6 +356,58 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     }
 }
 
+/// The block that holds the mob in slot `mi` up: of those its feet rest on the one nearest its middle, or, when it has just gone
+/// past the last of them, of those it rested on before.
+///
+/// @derived net/minecraft/world/entity/Entity.checkSupportingBlock
+/// @derived net/minecraft/world/level/CollisionGetter.findSupportingBlock
+priv fn holding_up(host: WorldHost, mi: u64) -> Option<mc_world.BlockPos> {
+    let mv = host.mobs.mobs.view_of()
+    if mv.on_ground[mi] == 0u8 { return .None }
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let half: f64 = mob_width(mv.kind[mi]) * age_scale(host, mi) / 2.0
+    let went: [f64; 2] = if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] { host.mech.mob_exposure[mi].went } else { [0.0; 2] }
+    for back in [[0.0f64, 0.0f64], went] {
+        let under = Box { lo: [x - half - back[0u64], y - 1.0e-6, z - half - back[1u64]], hi: [x + half - back[0u64], y, z + half - back[1u64]] }
+        let best: Option<mc_world.BlockPos> = .None
+        let least: f64 = 0.0
+        // From the last place to the first, so that of two as near the later one stays.
+        for down in 0i32..2i32 {
+            let by: i32 = floor_f64_i32(under.hi[1u64]) - down
+            for bz in floor_f64_i32(under.lo[2u64])..=floor_f64_i32(under.hi[2u64]) {
+                for bx in floor_f64_i32(under.lo[0u64])..=floor_f64_i32(under.hi[0u64]) {
+                    let state: u32 = walk_block(host, bx, by, bz)
+                    if mc_world.is_air_state(state) { continue }
+                    let touches: bool = for b in walk_boxes(state).view_of() {
+                        let part = Box { lo: [bx.to_f64() + b.lo[0u64], by.to_f64() + b.lo[1u64], bz.to_f64() + b.lo[2u64]], hi: [bx.to_f64() + b.hi[0u64], by.to_f64() + b.hi[1u64], bz.to_f64() + b.hi[2u64]] }
+                        if overlaps(under, part) { break true }
+                    } else { false }
+                    if !touches { continue }
+                    let far: f64 = far_apart([bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5], [x, y, z])
+                    if best is .Some(b) && (far > least || far == least && (b.y > by || b.y == by && (b.z > bz || b.z == bz && b.x >= bx))) { continue }
+                    best = .Some(mc_world.BlockPos { x: bx, y: by, z: bz })
+                    least = far
+                }
+            }
+        }
+        if best.is_some() { return best }
+    }
+    .None
+}
+
+/// The block a mob is on, `below` its feet.
+///
+/// @derived net/minecraft/world/entity/Entity.getOnPos
+fn block_stood_on(host: WorldHost, mi: u64, below: f32) -> mc_world.BlockPos {
+    let mv = host.mobs.mobs.view_of()
+    let down: i32 = floor_f64_i32(mv.y[mi] - below.to_f64())
+    let .Some(held) = holding_up(host, mi) else { return mc_world.BlockPos { x: floor_f64_i32(mv.x[mi]), y: down, z: floor_f64_i32(mv.z[mi]) } }
+    if below <= 1.0e-5f32 { return held }
+    let name: str = short_name(get_block_or_air(host, held))
+    if name.ends_with("_fence") || name.ends_with("_wall") || name.ends_with("_fence_gate") { return held }
+    mc_world.BlockPos { x: held.x, y: down, z: held.z }
+}
+
 /// The next step of the mob in slot `mi` is heard once it has gone far enough: also one a blow has
 /// killed, for as long as it is thrown.
 ///
@@ -388,30 +440,7 @@ priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         play_named(mut slots, DIM_OVERWORLD, heard_name, mob_sound_source(kind), x, y, z, loud, 1.0f32, 0)
         return
     }
-    let ground: u32 = mob_block(host, x, y - 0.2, z)
-    if mc_world.is_air_state(ground) {
-        // @derived net/minecraft/world/entity/Entity.getOnPos
-        let half: f64 = mob_width(kind) * age_scale(host, mi) / 2.0
-        let gy: i32 = floor_f64_i32(y - 0.2)
-        let x0: i32 = floor_f64_i32(x - half)
-        let x1: i32 = floor_f64_i32(x + half)
-        let z0: i32 = floor_f64_i32(z - half)
-        let z1: i32 = floor_f64_i32(z + half)
-        let best_d2: f64 = 1.0e9
-        for bx in x0..=x1 {
-            for bz in z0..=z1 {
-                let s: u32 = host.get_block_in_dim(DIM_OVERWORLD, mc_world.BlockPos { x: bx, y: gy, z: bz }) catch { _ => mc_world.AIR_STATE }
-                if mc_world.is_air_state(s) { continue }
-                let dx: f64 = bx.to_f64() + 0.5 - x
-                let dz: f64 = bz.to_f64() + 0.5 - z
-                let d2: f64 = dx * dx + dz * dz
-                if d2 < best_d2 {
-                    best_d2 = d2
-                    ground = s
-                }
-            }
-        }
-    }
+    let ground: u32 = get_block_or_air(host, block_stood_on(host, mi, 0.2f32))
     if mc_world.is_air_state(ground) { return }
     let (name, loud, pitch) = step_sound(ground)
     play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), x, y, z, loud * 0.15f32, pitch, 0)
