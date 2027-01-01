@@ -43,35 +43,44 @@ pub fn item_use_takes(name: str, food: i32, creative: bool, has_arrow: bool, gli
     if anim == USE_EAT {
         return creative || food < 20 || listed(" golden_apple enchanted_golden_apple chorus_fruit suspicious_stew ", name)
     }
-    if name == "bow" { return creative || has_arrow }
+    if name == "bow" || name == "crossbow" { return creative || has_arrow }
     if name == "brush" { return false }
     if anim != USE_NONE { return true }
     if name == "firework_rocket" { return gliding }
-    listed(" snowball egg ender_pearl experience_bottle splash_potion lingering_potion wind_charge ender_eye fishing_rod elytra bucket water_bucket lava_bucket powder_snow_bucket map writable_book written_book lily_pad frogspawn ", name)
+    listed(" snowball egg ender_pearl experience_bottle splash_potion lingering_potion wind_charge ender_eye fishing_rod elytra bucket water_bucket lava_bucket powder_snow_bucket map writable_book written_book knowledge_book glass_bottle lily_pad frogspawn ", name)
         || name.ends_with("_helmet") || name.ends_with("_chestplate") || name.ends_with("_leggings") || name.ends_with("_boots")
-        || name.ends_with("_boat") || name.ends_with("_raft") || name.ends_with("_bucket")
+        || name.ends_with("_boat") || name.ends_with("_raft") || name.ends_with("_bucket") || name.ends_with("_spawn_egg")
 }
 
 /// Whether using the item on a block may do something only the server shows, after which vanilla asks nothing more of
 /// the press. What shows at once is `predict_item_on`'s.
 /// @derived net/minecraft/world/item/Item.useOn
-priv fn acts_on_blocks(name: str, block: u16) -> bool {
+priv fn acts_on_blocks(world: VoxelWorld, name: str, hit: RaycastHit) -> bool {
+    let block = hit.state_id
+    let clear = hit.face_id != 0 && world.get_block(hit.bx, hit.by + 1, hit.bz) == STATE_AIR
     // An end portal frame with no eye in it yet.
     if name == "ender_eye" { return block >= 7411u16 && block <= 7414u16 }
     let on = mc_rules.state_name(block.to_u32())
     // Shears only cut the growing end of a vine or kelp.
     if name == "shears" { return listed(" minecraft:weeping_vines minecraft:twisting_vines minecraft:cave_vines minecraft:kelp ", on) }
-    if name.ends_with("_hoe") || name.ends_with("_shovel") {
-        return listed(" minecraft:grass_block minecraft:dirt minecraft:dirt_path minecraft:coarse_dirt minecraft:rooted_dirt minecraft:podzol minecraft:mycelium ", on)
-            || (name.ends_with("_shovel") && on.ends_with("campfire"))
+    if name.ends_with("_hoe") {
+        return on == "minecraft:rooted_dirt" || (clear && listed(" minecraft:grass_block minecraft:dirt minecraft:dirt_path minecraft:coarse_dirt ", on))
     }
+    if name.ends_with("_shovel") {
+        if on.ends_with("campfire") { return hit.face_id != 0 && mc_rules.state_prop(block.to_u32(), "lit") == .Some("true") }
+        return clear && listed(" minecraft:grass_block minecraft:dirt minecraft:coarse_dirt minecraft:rooted_dirt minecraft:podzol minecraft:mycelium ", on)
+    }
+    if name == "compass" { return on == "minecraft:lodestone" }
+    if name == "filled_map" { return on.ends_with("_banner") }
     if name == "bone_meal" {
+        if on == "minecraft:grass_block" || on == "minecraft:moss_block" { return world.get_block(hit.bx, hit.by + 1, hit.bz) == STATE_AIR }
+        // A plant that is fully grown takes no more.
+        let last = if on == "minecraft:beetroots" || on == "minecraft:sweet_berry_bush" { "3" } else if on == "minecraft:cocoa" { "2" } else if on == "minecraft:pitcher_crop" { "4" } else if listed(" minecraft:wheat minecraft:carrots minecraft:potatoes minecraft:melon_stem minecraft:pumpkin_stem ", on) { "7" } else { "" }
+        if !last.is_empty() && mc_rules.state_prop(block.to_u32(), "age") == .Some(last) { return false }
         let plant = on.ends_with("_sapling") || on.ends_with("_mushroom") || on.ends_with("_fungus") || on.ends_with("_nylium") || on.ends_with("_stem") || on.contains("vines")
         return plant || listed(" minecraft:grass_block minecraft:moss_block minecraft:netherrack minecraft:rooted_dirt minecraft:mangrove_propagule minecraft:mangrove_leaves minecraft:wheat minecraft:carrots minecraft:potatoes minecraft:beetroots minecraft:torchflower_crop minecraft:pitcher_crop minecraft:cocoa minecraft:sweet_berry_bush minecraft:short_grass minecraft:fern minecraft:sunflower minecraft:lilac minecraft:rose_bush minecraft:peony minecraft:kelp minecraft:seagrass minecraft:bamboo minecraft:big_dripleaf minecraft:small_dripleaf minecraft:azalea minecraft:flowering_azalea minecraft:glow_lichen minecraft:pink_petals ", on)
     }
-    if name == "lead" { return on.ends_with("_fence") }
-    listed(" firework_rocket armor_stand item_frame glow_item_frame painting end_crystal minecart ", name)
-        || name.ends_with("_spawn_egg") || name.ends_with("_minecart")
+    name == "firework_rocket" || name.ends_with("_spawn_egg")
 }
 
 /// The inventory menu slot a hand holds: the hotbar's for the main hand, then the off hand's.
@@ -94,142 +103,149 @@ pub fn ContainerScreenState.spend_placed(mut st: ContainerScreenState, hotbar: u
     st.player_slots[at] = if held.count <= 0 { ContainerSlotItem.empty() } else { held }
 }
 
-/// Armor or an elytra used from the hand changes places with what is worn there.
+/// Armor or an elytra used from the hand changes places with what is worn there; the same again does nothing.
 /// @derived net/minecraft/world/item/Equipable.swapWithEquipmentSlot
-pub fn ContainerScreenState.wear_used(mut st: ContainerScreenState, hotbar: u32, hand: u64) {
+pub fn ContainerScreenState.wear_used(mut st: ContainerScreenState, hotbar: u32, hand: u64) -> bool {
     let at = hand_slot(hotbar, hand)
-    if at >= st.player_slots.len() || st.player_slots.len() <= 8u64 { return }
+    if at >= st.player_slots.len() || st.player_slots.len() <= 8u64 { return true }
     let held = st.player_slots[at]
     let name = item_name_of(held)
     let worn_at: u64 = if name.ends_with("_helmet") { 5u64 }
         else if name.ends_with("_chestplate") || name == "elytra" { 6u64 }
         else if name.ends_with("_leggings") { 7u64 }
         else if name.ends_with("_boots") { 8u64 }
-        else { return }
+        else { return true }
     let worn = st.player_slots[worn_at]
-    if worn.item_id == held.item_id && !worn.is_empty() { return }
+    if worn.item_id == held.item_id && !worn.is_empty() { return false }
     st.player_slots[worn_at] = held
     st.player_slots[at] = worn
+    true
 }
 
 /// Whether an item held in use is one you keep the key down for.
 priv fn is_held_use(name: str) -> bool { item_use_of(name).0 != USE_NONE }
 
-/// One press of the use key.
+/// Looked at with a stack that is not for putting down, a block is still used on: what comes of it.
+/// @derived net/minecraft/world/item/ItemStack.useOn
+priv fn McClientConn.item_used_on(mut conn: McClientConn, mut world: VoxelWorld, hotbar: u32, hand: u64, name: str, aim: UseAim, hit: RaycastHit, creative: bool, mut out: UseStarted) -> Took {
+    let item = if hand == 0u64 { conn.container.hotbar_item(hotbar) } else { conn.container.off_hand_item() }
+    let done = predict_item_on(mut world, mut conn.container, hand_slot(hotbar, hand), name, hit, creative, aim.sneaking)
+    if !(done is .Pass) { return done }
+    // A brush at work on a block is held there.
+    if name == "brush" { out.held = hand.to_u8() + 1u8; return .Still }
+    // A bucket pours where its player looks, not where the click landed.
+    if (name.ends_with("bucket") && name != "powder_snow_bucket") || name == "lily_pad" || name == "frogspawn" { return .Pass }
+    if predict_place(mut world, item.item_id, hit, aim.yaw, aim.pitch, aim.sneaking, aim.feet) is .Some(put) {
+        out.placed = .Some(put)
+        if !creative { conn.container.spend_placed(hotbar, hand) }
+        return .Swing
+    }
+    // A block that will not go there ends the press, unless it can be eaten instead.
+    if mc_rules.places_block(item.item_id) {
+        if item_use_of(name).0 != USE_EAT || !item_use_takes(name, conn.food, creative, false, false) { return .Fail }
+        out.held = hand.to_u8() + 1u8
+        return .Still
+    }
+    if acts_on_blocks(world, name, hit) { .Swing } else { .Pass }
+}
+
+/// What the block looked at makes of one hand: the block first, unless a sneaking player holds something, then the item.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.performUseItemOn
+priv fn McClientConn.block_used(mut conn: McClientConn, mut world: VoxelWorld, hotbar: u32, hand: u64, aim: UseAim, hit: RaycastHit, creative: bool, operator: bool, mut out: UseStarted) -> Took {
+    let item = if hand == 0u64 { conn.container.hotbar_item(hotbar) } else { conn.container.off_hand_item() }
+    let name = item_name_of(item)
+    if !(aim.sneaking && (!conn.container.hotbar_item(hotbar).is_empty() || !conn.container.off_hand_item().is_empty())) {
+        if hand == 0u64 && operator && is_command_block(hit.state_id) {
+            out.commands = .Some(CommandEdit { open: true, x: hit.bx, y: hit.by, z: hit.bz })
+            return .Swing
+        }
+        if hand == 0u64 && operator && is_area_block(hit.state_id) {
+            let (kind, _) = vanilla_state_to_name_and_variant(hit.state_id)
+            let opened = AreaEdit.new(kind == "jigsaw", hit.bx, hit.by, hit.bz)
+            opened.open = true
+            out.area = .Some(opened)
+            return .Swing
+        }
+        let hungry = creative || conn.food < 20
+        let took = predict_block_click(mut world, mut conn.container, hand_slot(hotbar, hand), name, hit, hand == 0u64, creative, hungry)
+        if took.takes() { return took }
+        // A bare click can change a block even with an empty hand.
+        if hand == 0u64 && mc_rules.hand_change(hit.state_id.to_u32(), aim.yaw) is .Some(_) {
+            let _ = predict_place(mut world, item.item_id, hit, aim.yaw, aim.pitch, false, aim.feet, true)
+            return .Swing
+        }
+    }
+    if item.is_empty() { .Pass } else { conn.item_used_on(mut world, hotbar, hand, name, aim, hit, creative, mut out) }
+}
+
+/// One press of the use key. Each hand in turn asks what is looked at, then its own item; the first to take the press
+/// ends it, and the arm swings after the packet that was taken.
 /// @derived net/minecraft/client/Minecraft.startUseItem
 pub fn McClientConn.start_use(mut conn: McClientConn, mut world: VoxelWorld, hotbar: u32, aim: UseAim) -> UseStarted needs { std.sys.Net } {
     let out = UseStarted {}
     if conn.phase != ClientPhase.Play { return out }
-    let held: [ContainerSlotItem; 2] = [conn.container.hotbar_item(hotbar), conn.container.off_hand_item()]
     let creative = mode_has_infinite_items(conn.game_mode)
-    let has_arrow = false
-    for i in 0u64..conn.container.player_slots.len() {
+    let has_arrow = item_name_of(conn.container.off_hand_item()) == "firework_rocket" || item_name_of(conn.container.hotbar_item(hotbar)) == "firework_rocket"
+    for i in 9u64..conn.container.player_slots.len() {
         if item_name_of(conn.container.player_slots[i]).ends_with("arrow") { has_arrow = true }
     }
     // `Player.canUseGameMasterBlocks`: such a player's click on a command block or its minecart writes in it.
     let operator = creative && conn.combat.permission >= PERMISSION_GAME_MASTER
-    if aim.entity is .Some((eid, kind)) {
-        if operator && kind == ENTITY_TYPE_COMMAND_BLOCK_MINECART {
-            out.commands = .Some(CommandEdit { open: true, cart: true, entity: eid })
-        }
-        // Where it was hit, then the plain interaction, which an armour stand that is not a marker never gets to
-        // unless a name tag is held.
-        let _ = conn.send_interact_at(eid, aim.entity_at, aim.sneaking)
-        out.swing = true
-        if kind == ENTITY_TYPE_ARMOR_STAND && item_name_of(held[0u64]) != "name_tag" { return out }
-        let _ = conn.send_interact_entity(eid, aim.sneaking)
-        // An animal or a trader may take what is offered; anything else leaves the press to the items.
-        if is_ageable_type(kind) || rocks(kind) {
-            return out
-        }
-    } else if aim.block is .Some(hit) && operator && is_command_block(hit.state_id) && !(aim.sneaking && (!held[0u64].is_empty() || !held[1u64].is_empty())) {
-        let _ = conn.send_use_on(0u8, hit)
-        out.swing = true
-        out.commands = .Some(CommandEdit { open: true, x: hit.bx, y: hit.by, z: hit.bz })
-        return out
-    } else if aim.block is .Some(hit) && operator && is_area_block(hit.state_id) && !(aim.sneaking && (!held[0u64].is_empty() || !held[1u64].is_empty())) {
-        let _ = conn.send_use_on(0u8, hit)
-        out.swing = true
-        let (name, _) = vanilla_state_to_name_and_variant(hit.state_id)
-        let opened = AreaEdit.new(name == "jigsaw", hit.bx, hit.by, hit.bz)
-        opened.open = true
-        out.area = .Some(opened)
-        return out
-    } else if aim.block is .Some(hit) && is_interactive_container_block(hit.state_id) && !(aim.sneaking && (!held[0u64].is_empty() || !held[1u64].is_empty())) {
-        let _ = conn.send_use_on(0u8, hit)
-        out.swing = true
-        return out
-    }
     for h in 0u64..2u64 {
-        let item = held[h]
+        let item = if h == 0u64 { conn.container.hotbar_item(hotbar) } else { conn.container.off_hand_item() }
         let name = item_name_of(item)
-        if aim.entity is .None && aim.block is .Some(hit) {
+        let took = Took.Pass
+        if aim.entity is .Some((eid, kind)) {
+            let .Some(e) = world.entities.lookup(eid) else { return out }
+            let offer = Offer { item, name: name.clone(), slot: hand_slot(hotbar, h), hand: h, sneaking: aim.sneaking, creative, operator, me: conn.entity_id, id_low: conn.player_uuid_lo }
+            let _ = conn.send_interact_at(eid, aim.entity_at, aim.sneaking, h.to_i32())
+            took = entity_used_at(world, e, offer)
+            if !took.takes() {
+                let _ = conn.send_interact_entity(eid, aim.sneaking, h.to_i32())
+                took = conn.entity_used(world, e, offer)
+            }
+            if took.takes() && operator && kind == ENTITY_TYPE_COMMAND_BLOCK_MINECART { out.commands = .Some(CommandEdit { open: true, cart: true, entity: eid }) }
+        } else if aim.block is .Some(hit) {
             let _ = conn.send_use_on(h.to_u8(), hit)
-            out.swing = true
-            // A bare click can change a block even with an empty hand. It takes the press without placing an item.
-            let bypass = aim.sneaking && (!held[0u64].is_empty() || !held[1u64].is_empty())
-            let slot = hand_slot(hotbar, h)
-            if !bypass {
-                if h == 0u64 && mc_rules.hand_change(hit.state_id.to_u32(), aim.yaw) is .Some(_) {
-                    let _ = predict_place(mut world, item.item_id, hit, aim.yaw, aim.pitch, false, aim.feet, true)
-                    return out
-                }
-                if predict_block_click(mut world, mut conn.container, slot, name, hit, h == 0u64, creative) { return out }
-            }
-            if !item.is_empty() && predict_item_on(mut world, mut conn.container, slot, name, hit, creative) { return out }
-            // A bucket pours where its player looks, not where the click landed.
-            if !item.is_empty() && (name == "powder_snow_bucket" || !name.ends_with("bucket")) && name != "lily_pad" && name != "frogspawn" {
-                if predict_place(mut world, item.item_id, hit, aim.yaw, aim.pitch, aim.sneaking, aim.feet) is .Some(put) {
-                    out.placed = .Some(put)
-                    if !creative { conn.container.spend_placed(hotbar, h) }
-                    return out
-                }
-                // A block that will not go there ends the press, unless it can be eaten instead.
-                if mc_rules.places_block(item.item_id) && item_use_of(name).0 != USE_EAT { return out }
-                if acts_on_blocks(name, hit.state_id) { return out }
-            }
+            took = conn.block_used(mut world, hotbar, h, aim, hit, creative, operator, mut out)
+            if took is .Fail { return out }
         }
-        if item.is_empty() { continue }
-        let _ = conn.send_use_item(h.to_i32(), aim.yaw, aim.pitch)
-        // A bucket or bottle that looks at nothing it can use leaves the press to the other hand.
-        if !predict_use(mut world, mut conn.container, hand_slot(hotbar, h), hotbar, h, aim.yaw, aim.pitch, aim.feet, creative) { continue }
-        if item_use_takes(name, conn.food, creative, has_arrow, aim.gliding) {
+        if !took.takes() && !item.is_empty() {
+            let _ = conn.send_use_item(h.to_i32(), aim.yaw, aim.pitch)
             // A loaded crossbow goes off at once.
-            let holds = is_held_use(name) && !(name == "crossbow" && item.charged != 0u8)
-            out.swing = !holds
-            if holds {
-                out.held = h.to_u8() + 1u8
-                conn.using_hand = out.held
-                conn.using_hotbar = hotbar
+            let loaded = name == "crossbow" && item.charged != 0u8
+            if (loaded || item_use_takes(name, conn.food, creative, has_arrow, aim.gliding)) && predict_use(mut world, mut conn.container, hand_slot(hotbar, h), hotbar, h, aim.yaw, aim.pitch, aim.feet, creative) {
+                let holds = is_held_use(name) && !loaded
+                if holds { out.held = h.to_u8() + 1u8 }
+                took = if holds || loaded || name == "ender_eye" { .Still } else { .Swing }
             }
-            return out
         }
+        if !took.takes() { continue }
+        if took.swings() {
+            out.swing = true
+            let _ = conn.send_swing(h.to_i32())
+        }
+        if out.held != 0u8 {
+            conn.using_hand = out.held
+            conn.using_hotbar = hotbar
+        }
+        return out
     }
     out
 }
 
 /// The use key's own clock.
 pub struct UseKey {
-    /// What was taken into use: the hand may hold its leftovers before the use is over.
-    pub taken: str = ""
     /// Ticks until a held key uses again (`rightClickDelay`).
     pub wait: f32 = 0.0f32
-    /// The hand holding something in use: 1 main, 2 off, 0 neither, and for how many ticks.
-    pub held: u8 = 0u8
-    pub ticks: f32 = 0.0f32
 }
 
-/// Whether this frame presses the key: on the click, and every four ticks while it stays down with nothing in use.
+/// Whether this frame presses the key: on the click, and every four ticks while it stays down. Nothing is pressed while
+/// something is `busy` in a hand; food and drink stay so until the server says they are finished.
 /// @derived net/minecraft/client/Minecraft.handleKeybinds
-pub fn UseKey.presses(mut key: UseKey, clicked: bool, down: bool, ticks: f32, item: str) -> bool {
+pub fn UseKey.presses(mut key: UseKey, clicked: bool, down: bool, ticks: f32, busy: bool) -> bool {
     if key.wait > 0.0f32 { key.wait -= ticks }
-    if key.held != 0u8 {
-        key.ticks += ticks
-        // Food and drink finish by themselves; the key still down then starts the next one.
-        let (anim, lasts) = item_use_of(if key.taken.is_empty() { item } else { key.taken.clone() })
-        if (anim == USE_EAT || anim == USE_DRINK) && key.ticks >= lasts.to_f32() { key.held = 0u8 }
-    }
-    let press = clicked || (down && key.wait <= 0.0f32 && key.held == 0u8)
+    let press = !busy && (clicked || (down && key.wait <= 0.0f32))
     if press { key.wait = 4.0f32 }
     press
 }
@@ -244,14 +260,12 @@ test "food is eaten only when hungry, a shield always takes the press and a swor
 
 test "a held use key presses every four ticks, waits out a shield and takes the next bread when one is eaten" {
     let key = UseKey {}
-    assert key.presses(true, true, 1.0f32, "torch")
-    assert !key.presses(false, true, 1.0f32, "torch") && !key.presses(false, true, 2.0f32, "torch")
-    assert key.presses(false, true, 1.0f32, "torch")
-    key.held = 1u8; key.ticks = 0.0f32
-    assert !key.presses(false, true, 30.0f32, "bread")
-    assert key.presses(false, true, 2.0f32, "bread") && key.held == 0u8
-    key.held = 2u8
-    assert !key.presses(false, true, 200.0f32, "shield")
+    assert key.presses(true, true, 1.0f32, false)
+    assert !key.presses(false, true, 1.0f32, false) && !key.presses(false, true, 2.0f32, false)
+    assert key.presses(false, true, 1.0f32, false)
+    assert !key.presses(false, true, 32.0f32, true) && !key.presses(true, true, 1.0f32, true)
+    // The server says the bread is eaten.
+    assert key.presses(false, true, 1.0f32, false)
 }
 
 priv fn pressed_stack(name: str) -> ContainerSlotItem {
@@ -274,13 +288,13 @@ test "bread is eaten while looking at a block, and a shield in the other hand ri
         conn.container.player_slots[36u64] = pressed_stack("bread")
         let before = conn.packets_out
         let used = conn.start_use(mut world, 0u32, aim)
-        // At the block, then the bread itself.
-        assert used.held == 1u8 && used.placed is .None && conn.packets_out - before == 3u64
+        // At the block, then the bread itself, and no swing for either.
+        assert used.held == 1u8 && !used.swing && used.placed is .None && conn.packets_out - before == 2u64
 
         conn.container.player_slots[36u64] = pressed_stack("iron_sword")
         conn.container.player_slots[45u64] = pressed_stack("shield")
         let before = conn.packets_out
-        assert conn.start_use(mut world, 0u32, aim).held == 2u8 && conn.packets_out - before == 6u64
+        assert conn.start_use(mut world, 0u32, aim).held == 2u8 && conn.packets_out - before == 4u64
 
         let loaded = pressed_stack("crossbow")
         loaded.charged = 1u8

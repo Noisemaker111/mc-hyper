@@ -364,6 +364,11 @@ pub struct VoxelWorld {
     pub entity_health: Map<i32, f32>
     pub entity_max_health: Map<i32, f32>
     pub saddled: Set<i32>
+    /// The plain numbers of each entity's data as the server last sent them, by index: whether it took a stack, an
+    /// owner's mark (`owner_mark`) for an owner. And who holds each one's lead, and who stands on something.
+    pub facts: Map<i32, [i64; 24]> = Map.new()
+    pub leashes: Map<i32, i32> = Map.new()
+    pub standing: Set<i32> = Set.new()
     /// What the server last said of each mount's attributes (not a number until it does) and effects.
     pub mount_attributes: Map<i32, [f64; 32]>
     pub mount_effects: Map<i32, MobEffectsState>
@@ -1406,7 +1411,15 @@ pub fn VoxelWorld.set_entity_name(mut world: VoxelWorld, entity_id: i32, name: s
     }
 }
 
+/// One number of an entity's data, 0 until the server says otherwise.
+pub fn VoxelWorld.told(world: VoxelWorld, id: i32, index: u64) -> i64 {
+    match world.facts.lookup(id) { .Some(facts) => facts[index], .None => 0i64 }
+}
+
 pub fn VoxelWorld.remove_entity(mut world: VoxelWorld, entity_id: i32) {
+    let _ = world.facts.remove(entity_id)
+    let _ = world.leashes.remove(entity_id)
+    let _ = world.standing.remove(entity_id)
     let _ = world.entity_names.remove(entity_id)
     let _ = world.entity_ids.remove(entity_id)
     let _ = world.entity_texts.remove(entity_id)

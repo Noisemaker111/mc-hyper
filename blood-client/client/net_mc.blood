@@ -211,6 +211,8 @@ pub linear struct McClientConn {
     pub using_hand: u8 = 0u8
     /// The hotbar slot the main hand was on when it began.
     pub using_hotbar: u32 = 0u32
+    /// The server swung this player's arm since it was last looked at.
+    pub swung: bool = false
     pub food: i32
     pub saturation: f32
     pub armor: i32
@@ -221,7 +223,6 @@ pub linear struct McClientConn {
     pub ticks_frozen: i32
     /// Whether the world joined is a hardcore one.
     pub hardcore: bool
-    pub self_using_item: bool
     /// Which axes the last teleport moved by an amount, keeping the speed along them.
     pub move_kept: u8
     /// This player's shared flags, until the player heeds them, and whether they say it burns.
@@ -1073,13 +1074,13 @@ priv fn skip_entity_metadata_value(payload: [u8], pos: u64, ser: i32) -> Option<
     .None
 }
 
-/// Extracts `LivingEntity.DATA_LIVING_ENTITY_FLAGS` (index `8`, byte serializer `0`, bit `0 = IS_USING_ITEM`)
-/// from Play S2C `SetEntityData` (`0x58`) targeting `self_entity_id`.
+/// This player's `LivingEntity.DATA_LIVING_ENTITY_FLAGS` from an entity data packet, where it has them: 1 something is
+/// in use, 2 it is in the off hand.
 /// @derived net/minecraft/world/entity/LivingEntity.DATA_LIVING_ENTITY_FLAGS
-pub fn extract_self_using_item_1211(payload: [u8], self_entity_id: i32, cur_using: bool) -> bool {
-    let .Ok((eid, cur)) = try mc_read_varint(payload, 0u64) else { return cur_using }
-    if eid != self_entity_id { return cur_using }
-    let out = cur_using
+pub fn extract_self_living_flags(payload: [u8], self_entity_id: i32) -> Option<u8> {
+    let .Ok((eid, cur)) = try mc_read_varint(payload, 0u64) else { return .None }
+    if eid != self_entity_id { return .None }
+    let out: Option<u8> = .None
     while cur < payload.len() {
         let idx = payload[cur]
         cur += 1u64
@@ -1087,7 +1088,7 @@ pub fn extract_self_using_item_1211(payload: [u8], self_entity_id: i32, cur_usin
         let .Ok((ser, p1)) = try mc_read_varint(payload, cur) else { break }
         if idx == 8u8 && ser == 0 {
             if p1 >= payload.len() { break }
-            out = (payload[p1] & 1u8) != 0u8
+            out = .Some(payload[p1])
             cur = p1 + 1u64
             continue
         }
@@ -1188,6 +1189,18 @@ pub fn is_living_type(et: i32) -> bool {
         || et == ENTITY_TYPE_WITHER_SKELETON || et == ENTITY_TYPE_ZOMBIE_VILLAGER
 }
 
+/// Keeps one plain number of an entity's data, for what the client must know of it before it is used (`told`).
+priv fn VoxelWorld.heed_fact(mut world: VoxelWorld, id: i32, index: u8, ser: i32, payload: [u8], at: u64) {
+    if index >= 24u8 || at >= payload.len() { return }
+    let value: i64 = if ser == 0 || ser == 8 { payload[at].to_i64() }
+        else if ser == 1 || ser == 7 || ser == 20 || ser == 21 || ser == 28 { if (try mc_read_varint(payload, at)) is .Ok((v, _)) { v.to_i64() } else { return } }
+        else if ser == 13 { if payload[at] == 0u8 { 0i64 } else if (try mc_read_u64_be(payload, at + 9u64)) is .Ok((low, _)) { owner_mark(low) } else { return } }
+        else { return }
+    let facts = world.facts.lookup(id) ?? [0i64; 24]
+    facts[index.to_u64()] = value
+    world.facts.insert(id, facts)
+}
+
 /// Inspects Play S2C `SetEntityData` (`0x58`) for:
 ///   - `self_entity_id`: metadata index `1` (`INT` serializer `1`) -> live underwater `air_ticks` (`0..300`)
 ///   - `ENTITY_TYPE_ITEM`: metadata index `8` (`Slot` serializer `7`) -> dropped item block state
@@ -1232,6 +1245,7 @@ pub fn apply_set_entity_data_packet(
             applied = true
             continue
         }
+        if !is_self { world.heed_fact(eid, idx, ser, payload, p1) }
         // `Entity.DATA_SILENT`, and `Guardian.DATA_ID_ATTACK_TARGET`: who its beam is on, or nobody (0).
         if idx == 4u8 && ser == 8 && p1 < payload.len() {
             if payload[p1] != 0u8 { world.silent.insert(eid) } else { let _ = world.silent.remove(eid) }
@@ -3637,7 +3651,7 @@ pub fn McClientConn.offline() -> McClientConn {
         saturation: 5.0f32,
         armor: 0,
         air: 300, absorption: 0.0f32, ticks_frozen: 0, hardcore: false,
-        self_using_item: false, move_kept: 0u8, self_flags: .None, self_burns: false, air_told: false,
+        move_kept: 0u8, self_flags: .None, self_burns: false, air_told: false,
         view_distance: 12u8,
         xp_progress: 0.0f32,
         xp_level: 0,
@@ -3855,7 +3869,7 @@ priv fn McClientConn.open(host: str, dial: str, port: u16, username: str, accoun
         saturation: 5.0f32,
         armor: 0,
         air: 300, absorption: 0.0f32, ticks_frozen: 0, hardcore: false,
-        self_using_item: false, move_kept: 0u8, self_flags: .None, self_burns: false, air_told: false,
+        move_kept: 0u8, self_flags: .None, self_burns: false, air_told: false,
         view_distance: 12u8,
         xp_progress: 0.0f32,
         xp_level: 0,
@@ -4215,7 +4229,7 @@ pub fn McClientConn.send_break_block(
     conn.send_start_dig(bx, by, bz, face)
 }
 
-/// `send_place_block` from either hand: 0 main, 1 off.
+/// Uses a hand, 0 main or 1 off, on a block. The swing is the caller's: it comes only when the use was taken.
 pub fn McClientConn.send_use_on(mut conn: McClientConn, hand: u8, hit: RaycastHit) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
     let seq = conn.action_sequence
@@ -4223,9 +4237,6 @@ pub fn McClientConn.send_use_on(mut conn: McClientConn, hand: u8, hit: RaycastHi
     let p = build_use_item_on_payload(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z, seq)
     p[0u64] = hand
     queue_packet(mut conn.tx, C2S_USE_ITEM_ON, p.view_of(), conn.threshold, mut conn.packets_out)
-    let sw = std.bytes.Bytes.with_capacity(1u64)
-    mc_write_varint(mut sw, hand.to_i32())
-    queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
     conn.flush()
 }
 
@@ -4266,6 +4277,17 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     // Who sits on an entity this world does not hold, or looks through its eyes, is nothing to it.
     if (packet_id == S2C_SET_PASSENGERS || packet_id == S2C_SET_CAMERA) && (try mc_read_varint(raw, 0u64)) is .Ok((of, _end)) && of != conn.entity_id && world.entities.lookup(of).is_none() { return }
     conn.scoreboard.apply(packet_id, raw)
+    // Who holds the lead of what: nobody when the holder is 0.
+    if packet_id == S2C_SET_ENTITY_LINK && (try mc_read_i32_be(raw, 0u64)) is .Ok((tied, next)) && (try mc_read_i32_be(raw, next)) is .Ok((holder, _)) {
+        if holder == 0 { let _ = world.leashes.remove(tied) } else { world.leashes.insert(tied, holder) }
+    }
+    // The server swings this player's arm when it took what was offered, and the client says each swing of its own back.
+    // @derived net/minecraft/client/multiplayer/ClientPacketListener.handleAnimate & net/minecraft/client/player/LocalPlayer.swing
+    if packet_id == S2C_ANIMATE && (try mc_read_varint(raw, 0u64)) is .Ok((who, at)) && who == conn.entity_id && at < raw.len() && (raw[at] == 0u8 || raw[at] == 3u8) {
+        let swing: Vec<u8> = [if raw[at] == 0u8 { 0u8 } else { 1u8 }]
+        queue_packet(mut conn.tx, C2S_SWING_ARM, swing.view_of(), conn.threshold, mut conn.packets_out)
+        conn.swung = true
+    }
     if packet_id == S2C_PLAY_LOGIN {
         if raw.len() >= 4u64 {
             let (eid, gm, dim, vd, seed) = parse_play_login_fields(raw)
@@ -4442,7 +4464,10 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         let air_cur = conn.air; let _ = apply_set_entity_data_packet(raw, conn.entity_id, mut air_cur, mut world)
         if air_cur != conn.air { conn.air = air_cur; conn.air_told = true }
         if extract_self_flags(raw, conn.entity_id) is .Some(flags) { conn.self_flags = .Some(flags); conn.self_burns = flags & 1u8 != 0u8 }
-        conn.self_using_item = extract_self_using_item_1211(raw, conn.entity_id, conn.self_using_item)
+        // `LocalPlayer.onSyncedDataUpdated`: what the server says of the hands overrules what this client began.
+        if extract_self_living_flags(raw, conn.entity_id) is .Some(flags) {
+            if flags & 1u8 == 0u8 { conn.using_hand = 0u8 } else if conn.using_hand == 0u8 { conn.using_hand = if flags & 2u8 != 0u8 { 2u8 } else { 1u8 } }
+        }
         conn.absorption = extract_self_absorption_1211(raw, conn.entity_id, conn.absorption)
         conn.ticks_frozen = extract_self_ticks_frozen(raw, conn.entity_id, conn.ticks_frozen)
         let _ = apply_entity_custom_name_metadata(raw, mut world)
@@ -4560,6 +4585,11 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         if (try apply_entity_packet_with_names(packet_id, raw, conn.entity_id, conn.player_names_by_uuid, mut conn.player_entity_by_uuid, mut world)) is .Err(e) {
             conn.last_error = .Some(e)
             return
+        }
+        // Each of the moves ends with whether it left the thing standing on something.
+        if (packet_id == S2C_MOVE_ENTITY_POS || packet_id == S2C_MOVE_ENTITY_POS_ROT || packet_id == S2C_MOVE_ENTITY_ROT || packet_id == S2C_TELEPORT_ENTITY) && raw.len() > 1u64
+            && (try mc_read_varint(raw, 0u64)) is .Ok((moved, _)) {
+            if raw[raw.len() - 1u64] != 0u8 { let _ = world.standing.insert(moved) } else { let _ = world.standing.remove(moved) }
         }
     } else if packet_id == S2C_DISCONNECT_PLAY {
         conn.disconnect_reason = component_said(raw)
