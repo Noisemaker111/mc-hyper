@@ -196,11 +196,25 @@ pub fn mob_target(host: WorldHost, mi: u64) -> i32 {
 /// @derived net/minecraft/world/entity/Mob.setTarget
 pub fn set_mob_target(mut host: WorldHost, mi: u64, eid: i32) {
     if mi >= host.mech.minds.len() { return }
+    if host.mech.minds[mi].target == 0 && eid != 0 {
+        let dice = mob_dice(host, mi)
+        roused(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]), mut host.mech.minds[mi], mut dice)
+        keep_dice(mut host, mi, dice)
+    }
     host.mech.minds[mi].target = eid
     if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "enderman" {
         host.mech.minds[mi].creepy = eid != 0
         host.mech.minds[mi].changed_pose = true
     }
+}
+
+/// A zombified piglin that had nobody to go for draws when it is first heard and when it calls the others.
+///
+/// @derived net/minecraft/world/entity/monster/ZombifiedPiglin.setTarget
+priv fn roused(name: str, mut m: Mind, mut dice: JavaRandom) {
+    if name != "zombified_piglin" { return }
+    m.anger_sound_in = java_next_int(mut dice, 21)
+    m.temper.alert_in = 80 + java_next_int(mut dice, 41)
 }
 
 /// Whether the mob may go for this one at all: a player in creative or out of the game never, anyone at all not on peaceful.
@@ -212,7 +226,9 @@ priv fn may_attack(slots: [SessionSlot], host: WorldHost, eid: i32) -> bool {
         return sighted_player(slots, si) is .Some(_) && slots[si].conn.game_mode != 1 && host.rules.difficulty != DIFFICULTY_PEACEFUL
     }
     let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
-    host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_LIVING
+    // One that plays dead is no one's enemy.
+    // @derived net/minecraft/world/entity/animal/axolotl/Axolotl.canBeSeenAsEnemy
+    host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_LIVING && !plays_dead(host, mi)
 }
 
 /// @derived net/minecraft/world/entity/ai/targeting/TargetingConditions.test
@@ -371,11 +387,13 @@ priv fn aim_begins(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut 
 priv fn alert_others(mut host: WorldHost, mi: u64, on: i32) {
     let reach: f64 = mob_attribute(mut host, mi, ATTR_FOLLOW_RANGE)
     let mv = host.mobs.mobs.view_of()
+    let called: Vec<u64> = []
     for other in 0u64..host.mobs.len() {
         if other == mi || mv.alive[other] != mc_tick.MOB_LIVING || mv.kind[other] != mv.kind[mi] { continue }
         if std.f64.abs(mv.x[other] - mv.x[mi]) > reach + 1.0 || std.f64.abs(mv.z[other] - mv.z[mi]) > reach + 1.0 || std.f64.abs(mv.y[other] - mv.y[mi]) > 11.0 { continue }
-        if mob_target(host, other) == 0 { set_mob_target(mut host, other, on) }
+        if mob_target(host, other) == 0 { called.push(other) }
     }
+    for other in called.view_of() { set_mob_target(mut host, other, on) }
 }
 
 /// @derived net/minecraft/world/entity/ai/goal/target/TargetGoal.canContinueToUse
@@ -435,12 +453,14 @@ pub fn run_aims(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut dice
         aim.running = true
         // @derived net/minecraft/world/entity/ai/goal/target/HurtByTargetGoal.start
         if aim.sort == AIM_HURT_BY && held_against(slots, host, mi) is .Some((by, when)) {
+            if m.target == 0 { roused(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]), mut m, mut dice) }
             m.target = by.id
             aim.found = by.id
             aim.stamp = when
             aim.unseen_memory = 300
             if aim.alerts { alert_others(mut host, mi, by.id) }
         } else if aim.sort == AIM_NEAREST || aim.sort == AIM_OWNER_HURT_BY || aim.sort == AIM_OWNER_HURT {
+            if m.target == 0 { roused(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]), mut m, mut dice) }
             m.target = aim.found
         }
         aim.unseen = 0
@@ -480,11 +500,6 @@ fn update_anger(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64)
             }
         }
         if !player { words = mob_uuid_words(host, m.target) }
-        if zpiglin && !m.had_target {
-            m.had_target = true
-            m.anger_sound_in = mob_roll(mut host, mi, 21)
-            let _ = mob_roll(mut host, mi, 41)
-        }
         let same: bool = if tags.get_view("AngryAt") is .Some(.IntArray { items }) { items.view_of() == words.view_of() } else { false }
         if !same {
             changed = true
@@ -492,13 +507,13 @@ fn update_anger(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64)
             left = 400 + mob_roll(mut host, mi, 381)
         }
     } else if tags.get_view("AngryAt") is .Some(.IntArray { items }) {
-        if zpiglin { m.had_target = false }
         let mv = host.mobs.mobs.view_of()
         for other in 0u64..host.mobs.len() {
             if mv.alive[other] == mc_tick.MOB_LIVING && mob_uuid_words(host, mv.id[other]).view_of() == items.view_of() { left = 0; break }
         }
     }
     if left > 0 && (!player || mc_tick.mob_kind_name(kind) == "bee") { left -= 1 }
+    if zpiglin && m.target != 0 && (left > 0 || left == original && !changed) { calls_kin(slots, mut host, mut m, mi) }
     if left == original && !changed { return }
     if left <= 0 {
         m.target = 0
@@ -509,6 +524,19 @@ fn update_anger(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64)
     host.mech.looks.insert(m.id, look_from_tags(kind, tags, mut host.books))
     host.preserved_entity_nbt.insert(m.id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
     m.relook = true
+}
+
+/// One after somebody calls every other of its kind about that is after nobody, every few seconds while it sees them.
+///
+/// @derived net/minecraft/world/entity/monster/ZombifiedPiglin.maybeAlertOthers
+/// @derived net/minecraft/world/entity/monster/ZombifiedPiglin.alertOthers
+priv fn calls_kin(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64) {
+    if m.temper.alert_in > 0 {
+        m.temper.alert_in -= 1
+        return
+    }
+    if sighted_again(slots, host, m.target) is .Some(at) && aim_sees(host, mi, m.eyes, at) { alert_others(mut host, mi, m.target) }
+    m.temper.alert_in = 80 + mob_roll(mut host, mi, 41)
 }
 
 /// @derived net/minecraft/world/entity/NeutralMob.playerDied

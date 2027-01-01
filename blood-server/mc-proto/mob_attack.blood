@@ -72,9 +72,10 @@ priv fn blow_sound(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, name: 
 /// @derived net/minecraft/world/entity/animal/IronGolem.doHurtTarget
 pub fn mob_winds_up(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
-        "iron_golem" => blow_sound(mut slots, host, mi, "entity.iron_golem.attack", 1.0f32, 1.0f32),
+        "iron_golem" => send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(host.mobs.mobs.view_of().id[mi], 4u8).view_of()),
         "ravager" => {
             set_mob_tag(mut host, mi, "AttackTick", anvil.NbtTag.Int { v: 10 })
+            send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(host.mobs.mobs.view_of().id[mi], 4u8).view_of())
             blow_sound(mut slots, host, mi, "entity.ravager.attack", 1.0f32, 1.0f32)
         },
         "hoglin" => blow_sound(mut slots, host, mi, "entity.hoglin.attack", 1.0f32, blow_pitch(mut host, mi)),
@@ -134,8 +135,14 @@ pub fn mob_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, ti: 
             }
         }
     }
+    if name == "iron_golem" && mob_with_id(host, hit.cause_eid) is .Some(now) { golem_clangs(mut slots, host, now) }
     hurt
 }
+
+/// A golem's blow is heard once it is struck, whether or not it hurt.
+///
+/// @derived net/minecraft/world/entity/animal/IronGolem.doHurtTarget
+fn golem_clangs(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) { blow_sound(mut slots, host, mi, "entity.iron_golem.attack", 1.0f32, 1.0f32) }
 
 /// Records `minecraft:entity_damage` on a warden's vibration listener selector.
 ///
@@ -143,7 +150,7 @@ pub fn mob_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, ti: 
 priv fn warden_hear_damage(mut host: WorldHost, wi: u64, ti: u64) {
     let (alive, wx, wy, wz, tx, ty, tz): (u8, f64, f64, f64, f64, f64, f64) = {
         let mv = host.mobs.mobs.view_of()
-        (mv.alive[ti], mv.x[wi], mv.y[wi] + mc_world.kind_eyes(mc_tick.mob_kind_entity_type(mv.kind[wi])), mv.z[wi], mv.x[ti], mv.y[ti], mv.z[ti])
+        (mv.alive[ti], mv.x[wi], mv.y[wi] + mob_eyes(host, wi), mv.z[wi], mv.x[ti], mv.y[ti], mv.z[ti])
     }
     if alive != mc_tick.MOB_LIVING { return }
     let dx: f64 = tx - wx

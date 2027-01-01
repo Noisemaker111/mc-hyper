@@ -22,6 +22,7 @@ pub struct MobExposure {
     pub doused: bool = false
     /// Movement happens between environment passes. Retain the velocity before drag for its sounds.
     pub water_motion: [f64; 3] = [0.0; 3]
+    pub stroke_motion: [f64; 3] = [0.0; 3]
     /// Zombie.tick reads eye contact before super.tick updates the fluid sample.
     pub eyes_wet: bool = false
     pub fluid_depth: f64 = 0.0
@@ -31,17 +32,28 @@ pub struct MobExposure {
     pub splash_pitch: f32 = 0.0f32
     pub stroke_pitch: f32 = 0.0f32
     pub quench_pitch: f32 = 0.0f32
+    /// It went out in its last move, and hisses once more as its next tick begins.
+    pub hisses: bool = false
     /// How far it has frozen, up to `FROZEN_STIFF`.
     pub frozen: i32 = 0
     pub in_powder_snow: bool = false
     pub was_in_powder_snow: bool = false
-    pub snow_stuck: bool = false
+    /// What is left of its next move to one caught in a web, a bush or loose snow.
+    ///
+    /// @derived net/minecraft/world/entity/Entity.stuckSpeedMultiplier
+    pub caught: Option<[f64; 3]> = .None
     pub climbs_snow: bool = false
     pub spider_climbing: bool = false
     pub spider_climbing_sent: bool = false
     pub no_physics: bool = false
     /// Ticks a bee has spent in water (`Bee.underWaterTicks`); > 20 deals 1 drown damage.
     pub under_water_ticks: i32 = 0
+    /// Whether its last move ran into something at its side.
+    ///
+    /// @derived net/minecraft/world/entity/Entity.horizontalCollision
+    pub bumped: bool = false
+    /// How far it went sideways in its last move.
+    pub went: [f64; 2] = [0.0; 2]
 }
 
 /// Ticks of air a mob has.
@@ -77,11 +89,13 @@ pub fn most_air(kind: u8) -> i32 {
 priv fn mob_breathes(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, eid: i32, kind: u8, mut e: MobExposure, under: bool) -> bool {
     // What lives only in water runs out of air on land instead.
     let gasps: bool = lives_in_water(kind)
-    let short: bool = if gasps { !under } else { under && !breathes_water(kind) && mc_tick.mob_kind_name(kind) != "iron_golem" }
+    // @derived net/minecraft/world/entity/animal/axolotl/Axolotl.handleAirSupply
+    let short: bool = if gasps { e.fluid_depth <= 0.0 && !(mc_tick.mob_kind_name(kind) == "axolotl" && rained_on(host, feet_of(host, mi))) } else { under && !breathes_water(kind) && mc_tick.mob_kind_name(kind) != "iron_golem" }
     let most: i32 = most_air(kind)
     if !gasps && under && !short { return false }
     if !short && e.air >= most { return false }
-    e.air = if short { e.air - 1 } else if gasps { most } else { std.num.min(e.air + 4, most) }
+    // @derived net/minecraft/world/entity/animal/Dolphin.increaseAirSupply
+    e.air = if short { e.air - 1 } else if gasps || mc_tick.mob_kind_name(kind) == "dolphin" { most } else { std.num.min(e.air + 4, most) }
     let drowns: bool = e.air <= -20
     if drowns { e.air = 0 }
     let out = std.bytes.Bytes.with_capacity(12u64)
@@ -148,7 +162,7 @@ pub fn mob_throw(host: WorldHost, mi: u64) -> u64 {
 /// @derived net/minecraft/world/entity/Mob.isSunBurnTick
 priv fn catches_sun(mut host: WorldHost, mi: u64, eid: i32, kind: u8, x: f64, y: f64, z: f64) -> bool {
     if !sun_burns(kind, host.begun_in) || host.rains() { return false }
-    let eyes: f64 = mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)) * age_scale(host, mi)
+    let eyes: f64 = mob_eyes(host, mi)
     let (bx, by, bz): (i32, i32, i32) = (floor_f64_i32(x), floor_f64_i32(y + eyes), floor_f64_i32(z))
     let top: i32 = host.surface_y_at(bx, bz)
     let wet_above: i32 = 0
@@ -235,12 +249,14 @@ pub fn mob_sunburns(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
 /// @derived net/minecraft/world/entity/LivingEntity.baseTick
 pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let stop = host.mobs.len()
+    for mi in 0u64..stop { puffer_breathes(mut slots, mut host, mi) }
     expose_mobs(mut slots, mut host, 0u64, stop, true)
 }
 
 /// @derived net/minecraft/world/entity/LivingEntity.baseTick
 pub fn step_mob_base_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let stop = host.mobs.len()
+    for mi in 0u64..stop { puffer_breathes(mut slots, mut host, mi) }
     expose_mobs(mut slots, mut host, 0u64, stop)
     for mi in 0u64..stop {
         let mv = host.mobs.mobs.view_of()
@@ -276,9 +292,11 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
             continue
         }
 
+        sprint_dust(mut host, mi)
         let feet: u32 = mob_block(host, x, y + 0.001, z)
         e.was_in_powder_snow = e.in_powder_snow
-        e.in_powder_snow = is_block(feet, "powder_snow")
+        // It is in it again once it has moved and still touches it.
+        e.in_powder_snow = false
         let head: u32 = mob_block(host, x, y + 1.5, z)
         let ground: u16 = state_around(host.books.pack.facts, mob_block(host, x, y - 0.2, z))
         let facts: u16 = state_around(host.books.pack.facts, feet) | state_around(host.books.pack.facts, head)
@@ -289,6 +307,11 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         else { contact.wall_flags[mi] &= ~mc_tick.WALL_FLAG_IN_WATER }
         if e.splash_pitch > 0.0f32 || e.stroke_pitch > 0.0f32 {
             water_sounds(mut slots, mut host, mi, mut e)
+        }
+        if e.hisses {
+            e.hisses = false
+            let pitch: f32 = water_pitch(mut host, mi, 1.6f32)
+            fire_hisses(mut slots, mut host, mi, pitch)
         }
         let was_lit: bool = e.flames
 
@@ -313,9 +336,9 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         e.flames = e.fire_ticks > 0
         // LivingEntity clears the counter after Entity has published its fire flag.
         if proof { e.fire_ticks = 0 }
-        e.doused = wet || proof
+        if wet || proof { e.doused = true }
         e.previous_eyes_wet = e.eyes_wet
-        e.eyes_wet = under_water(host, DIM_OVERWORLD, x, y + mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)) * age_scale(host, mi), z)
+        e.eyes_wet = under_water(host, DIM_OVERWORLD, x, y + mob_eyes(host, mi), z)
         let drowning: bool = if !dying {
             if mc_tick.mob_kind_name(kind) == "axolotl" && no_ai & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { false }
             else { mob_breathes(mut slots, mut host, mi, eid, kind, mut e, e.eyes_wet) }
@@ -334,6 +357,7 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         let lit: bool = e.flames
         // Said again on each beat, so a player who just came near sees the flames.
         if lit != was_lit || beat { show_flames(mut slots, eid, lit) }
+        drowned_minds_water(mut slots, mut host, mi)
         if dying {
             if lava { host.mech.mob_exposure[mi].fallen *= 0.5f32 }
             continue
@@ -351,7 +375,9 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         if lava { host.mech.mob_exposure[mi].fallen *= 0.5f32 }
         if lava && !proof {
             scorch(mut slots, mut host, mi, eid, 4.0f32, DAMAGE_TYPE_LAVA)
-            if host.mobs.mobs.view_of().hurt_cooldown[mi] > cooling {
+            // A squid that knows of no one to ink says it was not hurt, and then nothing sizzles.
+            let squid: bool = mc_tick.mob_kind_name(kind) == "squid" || mc_tick.mob_kind_name(kind) == "glow_squid"
+            if host.mobs.mobs.view_of().hurt_cooldown[mi] > cooling && !(squid && host.mobs.mobs.view_of().hurt_by[mi] == 0) {
                 let dice = mob_dice(host, mi)
                 let pitch = 2.0f32 + next_float(mut dice) * 0.4f32
                 keep_dice(mut host, mi, dice)
@@ -364,6 +390,28 @@ priv fn expose_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u64
         let after = host.mobs.mobs.view_of()
         if aged && after.hurt_cooldown[mi] > cooling && after.harm[mi] != DAMAGE_TYPE_IN_WALL { advance_injury(mut host, mi) }
     }
+}
+
+/// The dust one raises that runs, or a golem as it goes: nobody is told of it here, but it is thrown for.
+///
+/// @derived net/minecraft/world/entity/Entity.canSpawnSprintParticle
+/// @derived net/minecraft/world/entity/Entity.spawnSprintParticle
+/// @derived net/minecraft/world/entity/animal/IronGolem.canSpawnSprintParticle
+priv fn sprint_dust(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[mi] != mc_tick.MOB_LIVING { return }
+    let golem: bool = mc_tick.mob_kind_name(mv.kind[mi]) == "iron_golem"
+    if golem {
+        if mv.vx[mi] * mv.vx[mi] + mv.vz[mi] * mv.vz[mi] <= 2.5000003e-7f32.to_f64() || mob_roll(mut host, mi, 5) != 0 { return }
+    } else {
+        if mi >= host.mech.minds.len() || host.mech.minds[mi].id != mv.id[mi] || !host.mech.minds[mi].temper.sprints || host.mech.minds[mi].crouching { return }
+        if mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8 || host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].lava_depth > 0.0 { return }
+    }
+    if mc_world.is_air_state(get_block_or_air(host, block_stood_on(host, mi, 0.2f32))) { return }
+    let dice = mob_dice(host, mi)
+    let _ = next_double(mut dice)
+    let _ = next_double(mut dice)
+    keep_dice(mut host, mi, dice)
 }
 
 /// The mob in slot `mi` went `went` up or down in this tick: what it has fallen adds up until it lands, onto ground as hard as
@@ -399,12 +447,9 @@ pub fn set_mob_alight(mut host: WorldHost, mi: u64, ticks: i32) {
 priv fn mob_in_wall(host: WorldHost, mi: u64) -> bool {
     let mv = host.mobs.mobs.view_of()
     let kind: u8 = mv.kind[mi]
-    let scale: f64 = age_scale(host, mi) * (if mc_tick.mob_kind_name(kind) == "pufferfish" {
-        let ps: i64 = pd_int(mob_tags(host, mi), "PuffState") ?? 0i64
-        if ps == 0i64 { 0.5 } else if ps == 1i64 { 0.7 } else { 1.0 }
-    } else { 1.0 })
+    let scale: f64 = age_scale(host, mi)
     let half: f64 = (mob_width(kind).to_f32() * 0.8f32).to_f64() * scale * 0.5
-    let eye: f64 = mv.y[mi] + mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)) * scale
+    let eye: f64 = mv.y[mi] + mob_eyes(host, mi)
     for x in floor_f64_i32(mv.x[mi] - half)..=floor_f64_i32(mv.x[mi] + half) {
         for z in floor_f64_i32(mv.z[mi] - half)..=floor_f64_i32(mv.z[mi] + half) {
             let state: u32 = walk_block(host, x, floor_f64_i32(eye), z)

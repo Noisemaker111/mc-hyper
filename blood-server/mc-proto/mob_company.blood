@@ -97,6 +97,8 @@ fn seeks_company(slots: [SessionSlot], host: WorldHost, mut m: Mind, mut goal: G
     let mate: bool = goal.sort == BREED
     if mate && mv.in_love[mi] == 0u16 || !mate && mv.age[mi] >= 0 { return false }
     let .Some((i, far)) = kin(host, mi, mate) else { return false }
+    // @derived net/minecraft/world/entity/animal/Turtle$TurtleBreedGoal.canUse
+    if mate && mc_tick.mob_kind_name(mv.kind[mi]) == "turtle" && has_tag(host, mi, "HasEgg") { return false }
     if !mate && far < 9.0 { return false }
     goal.seen = mv.id[i]
     // Counts the ticks of courting, and of waiting to look for the way again.
@@ -155,7 +157,9 @@ fn company_tick(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut goal
         look_at(mut m, at[0u64], at[1u64] + at[3u64], at[2u64], 10.0f32, m.max_pitch)
         let _ = walk_to(mut host, mut m.walk, mi, to, goal.reach)
         goal.left += 1
-        if goal.left >= 30 && far < 9.0 { m.due = goal.seen }
+        if goal.left >= 30 && far < 9.0 {
+            if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "turtle" { m.deeds.push(.Breeds { with: goal.seen }) } else { m.due = goal.seen }
+        }
     } else {
         goal.left -= 1
         if goal.left <= 0 {
@@ -177,14 +181,21 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
     for mi in first..stop {
         let mv = host.mobs.mobs.view_of()
         if host.mech.minds[mi].id != mv.id[mi] { continue }
+        tell_brain(mut slots, mut host, mi)
+        let mv = host.mobs.mobs.view_of()
         let (eid, x, y, z, kind): (i32, f64, f64, f64, u8) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+        if mc_tick.mob_kind_name(kind) == "enderman" { enderman_by_day(mut slots, mut host, mi) }
         if host.mech.minds[mi].slime.sound > 0.0f32 {
             slime_voice(mut slots, host, mi, "jump", host.mech.minds[mi].slime.sound)
             host.mech.minds[mi].slime.sound = 0.0f32
         }
-        if host.mech.minds[mi].rabbit_jump_pitch > 0.0f32 {
-            play_named(mut slots, DIM_OVERWORLD, "entity.rabbit.jump", mob_sound_source(kind), x, y, z, 1.0f32, host.mech.minds[mi].rabbit_jump_pitch, 0)
-            host.mech.minds[mi].rabbit_jump_pitch = 0.0f32
+        if !host.mech.minds[mi].rabbit_cries.is_empty() {
+            for pitch in host.mech.minds[mi].rabbit_cries.clone() { play_named(mut slots, DIM_OVERWORLD, "entity.rabbit.jump", mob_sound_source(kind), x, y, z, 1.0f32, pitch, 0) }
+            host.mech.minds[mi].rabbit_cries.clear()
+        }
+        if host.mech.minds[mi].rabbit_leapt {
+            host.mech.minds[mi].rabbit_leapt = false
+            send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(eid, 1u8).view_of())
         }
         if host.mech.minds[mi].eat_start {
             host.mech.minds[mi].eat_start = false
@@ -198,18 +209,22 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             host.mech.minds[mi].arms_changed = false
             show_aggressive(mut slots, host, mi, eid, host.mobs.mobs.view_of().aggressive[mi] != 0u8)
         }
+        do_sea_deeds(mut slots, mut host, mi)
+        if mi >= host.mobs.len() || host.mobs.mobs.view_of().id[mi] != eid { continue }
         let target = host.mech.minds[mi].fire_at
         if target != 0 {
             let power = host.mech.minds[mi].fire_power
             host.mech.minds[mi].fire_at = 0
             mob_ranged_attack(mut slots, mut host, mi, target, power)
         }
+        if !host.mech.minds[mi].temper.deeds.is_empty() { land_deeds(mut slots, mut host, mi) }
         let victim = host.mech.minds[mi].strike
         if victim != 0 {
             host.mech.minds[mi].strike = 0
             if host.mobs.find_index_by_id(victim) is .Some(ti) {
                 mob_swings(mut slots, mi, eid)
                 let _ = mob_hurts(mut slots, mut host, mi, ti)
+                if host.mobs.find_index_by_id(eid) is .Some(now) { fox_snaps(mut slots, host, now) }
             } else if slot_of(slots, victim) is .Some(si) && kind != mc_tick.MOB_KIND_CREEPER {
                 strike_player_in_reach(mut slots, mut host, mi, si)
             }
@@ -335,21 +350,10 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             let sound: str = mob_idle_voice(mut host, mi)
             mob_says(mut slots, mut host, mi, sound)
         }
-        if host.mech.minds[mi].puff_sound {
-            host.mech.minds[mi].puff_sound = false
-            mob_says(mut slots, mut host, mi, "entity.puffer_fish.blow_up")
-        }
         if host.mech.minds[mi].anger_sound {
             host.mech.minds[mi].anger_sound = false
             let (vol, pitch) = mob_pitch(mut host, mi)
             play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.zombified_piglin.angry", mob_sound_source(kind), x, y, z, vol * 2.0f32, pitch * 1.8f32, 0)
-        }
-        if host.mech.minds[mi].rabbit_jump_sound {
-            host.mech.minds[mi].rabbit_jump_sound = false
-            let dice = mob_dice(host, mi)
-            let pitch: f32 = ((next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32) * 0.8f32
-            keep_dice(mut host, mi, dice)
-            play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.rabbit.jump", mob_sound_source(kind), x, y, z, 1.0f32, pitch, 0)
         }
         if host.mech.minds[mi].swell_dir_changed {
             host.mech.minds[mi].swell_dir_changed = false
