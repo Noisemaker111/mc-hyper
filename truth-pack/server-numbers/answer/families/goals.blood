@@ -57,10 +57,130 @@ fn asked_first(host: WorldHost, slots: Vec<SessionSlot>, words: Vec<str>) -> i32
     1002
 }
 
+/// The id of the nth one the question puts in the scene, whoever it is; 0 when there is none.
+priv fn asked_nth(slots: Vec<SessionSlot>, words: Vec<str>, n: i32) -> i32 {
+    let id: i32 = 1002
+    let at: i32 = 0
+    for one in asked_word(words, "with").split("+") {
+        if one == "" { continue }
+        let player: bool = one.starts_with("player")
+        if at == n { return if player { slots[1].conn.entity_id } else { id } }
+        if !player { id += 1 }
+        at += 1
+    }
+    0
+}
+
+/// Moves everybody in the scene, or the mob alone, `by` blocks up or down into water, where they know that they are in it.
+priv fn asked_sink(mut host: WorldHost, mut slots: Vec<SessionSlot>, mi: u64, by: f64, all: bool) {
+    let mv = host.mobs.mobs.view_of_mut()
+    for i in 0u64..mv.id.len() {
+        if i != mi && !all || mv.alive[i] == mc_tick.MOB_GONE { continue }
+        mv.y[i] += by
+        mv.wall_flags[i] |= mc_tick.WALL_FLAG_IN_WATER
+    }
+    host.mech.mob_exposure[mi].fluid_depth = mob_fluid_height(host, mi, FLUID_WATER_KIND)
+    host.mech.mob_exposure[mi].last_y = host.mobs.mobs.view_of().y[mi]
+    if all {
+        slots[1].conn.y += by
+        for i in 0u64..host.drops.items.len() { host.drops.items[i].y += by }
+    }
+}
+
+/// Every bed, bell and place of work is somebody's: our server keeps a claim in the memory of the villager that holds it. These stand where nothing in
+/// the scene can see them.
+/// @derived net/minecraft/world/entity/ai/village/poi/PoiManager.take
+priv fn asked_village(mut host: WorldHost) -> bool {
+    let middle = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+    for key in ["home", "meeting_point", "job_site"] {
+        for p in village_points(host, middle, 48, key, 0).view_of() {
+            let eid: i32 = asked_helper(mut host, "villager", 400.0, 400.0)
+            let .Some(vi) = host.mobs.find_index_by_id(eid) else { return false }
+            let mv = host.mobs.mobs.view_of_mut()
+            mv.no_ai[vi] |= mc_tick.STILL_SILENT | mc_tick.STILL_TOLD
+            let place = anvil.NbtCompound.new()
+            place.push("dimension", nbt_word("minecraft:overworld"))
+            place.push("pos", anvil.NbtTag.IntArray { items: [p.x, p.y, p.z] })
+            brain_remember(mut host, vi, "minecraft:$key", anvil.NbtTag.Compound { compound: move place }, 0i64)
+        }
+    }
+    true
+}
+
+/// A fish swims after `leader`.
+/// @derived net/minecraft/world/entity/animal/AbstractSchoolingFish.startFollowing
+priv fn asked_follows(mut host: WorldHost, fish: i32, leader: i32) -> bool {
+    let .Some(fi) = host.mobs.find_index_by_id(fish) else { return false }
+    while host.mech.minds.len() < host.mobs.len() { host.mech.minds.push(Mind {}) }
+    let mv = host.mobs.mobs.view_of()
+    if host.mech.minds[fi].id != fish { host.mech.minds[fi] = new_mind(fish, mv.kind[fi], mv.yaw[fi], mv.x[fi], mv.z[fi]) }
+    let done = false
+    for i in 0u64..host.mech.minds[fi].goals.len() {
+        if host.mech.minds[fi].goals[i].sort == FLOCK {
+            host.mech.minds[fi].goals[i].seen = leader
+            done = true
+        }
+    }
+    done
+}
+
+/// What the mob's brain has in mind under each of these names, as `AskGoals.knows` words it.
+priv fn asked_knows(slots: [SessionSlot], host: WorldHost, mi: u64, names: [str]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    if mi >= host.mech.minds.len() { return out }
+    let b = host.mech.minds[mi].brain
+    for name in names {
+        let .Some(r) = b.known.lookup(name) else { continue }
+        let spot: str = if tracked(slots, host, r, false) is .Some(at) { "${floor_f64_i32(at[0u64]) - ASKED_X},${floor_f64_i32(at[1u64]) - ASKED_Y},${floor_f64_i32(at[2u64]) - ASKED_Z}" } else { "nowhere" }
+        let said: str = match name {
+            "walk_target" => "$spot~${asked_number(r.speed.to_f32().to_f64())}~${r.close}",
+            "look_target" | "home" | "job_site" | "potential_job_site" | "meeting_point" | "hiding_place" | "celebrate_location" | "disturbance_location" | "breeze_jump_target" | "sniffer_sniffing_target" | "ram_target" | "liked_noteblock" => spot,
+            "angry_at" | "liked_player" => "somebody",
+            "long_jump_cooling_down" | "time_trying_to_reach_admire_item" => "${r.value}",
+            _ => if name.ends_with("_ticks") { "${r.value}" }
+                else if r.entity != 0 { brain_species(host, r.entity) }
+                else if name.starts_with("is_") && r.value == 0i64 { "no" }
+                else { "yes" },
+        }
+        // Vanilla's brain counts a memory down once more at the end of the very tick in which its asker let the behaviour set it.
+        // @derived net/minecraft/world/entity/ai/Brain.forgetOutdatedMemories
+        let ends: str = if r.until > 0i64 { "~for:${r.until - b.now - 1i64}" } else { "" }
+        out.insert("knows.$name", "$said$ends")
+    }
+    out
+}
+
+/// All that is told of the mob. One that has gone is told as it was when it went, as vanilla's asker reads it; our server does not keep why it went:
+/// one that died lay dying before it was taken away, which is being killed, and one that was there and then was not has been discarded.
+/// @derived net/minecraft/world/entity/LivingEntity.tickDeath
+priv fn asked_lived(mut host: WorldHost, slots: Vec<SessionSlot>, mi: u64, was_dying: bool) -> Map<str, str> {
+    let id: i32 = host.mobs.mobs.view_of().id[mi]
+    let gone: bool = goal_mob_gone(host, mi)
+    if gone {
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.alive[mi] = mc_tick.MOB_LIVING
+    }
+    let out = asked_state(host, mi)
+    if gone {
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.alive[mi] = mc_tick.MOB_GONE
+        out.insert("removed", if was_dying { "killed" } else { "discarded" })
+    }
+    let on: i32 = mob_vehicle(host, id)
+    if on != 0 { out.insert("rides", brain_species(host, on)) }
+    let carried: Vec<str> = []
+    for rider in passengers(slots, host, id).view_of() { carried.push(brain_species(host, rider)) }
+    if !carried.is_empty() { out.insert("carries", std.text.join(carried, ",")) }
+    out
+}
+
 /// Whether the mob has been removed during the tick loop.
 priv fn goal_mob_gone(host: WorldHost, mi: u64) -> bool {
     host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_GONE
 }
+
+/// Where the one of this id is kept, or the mob's own place when there is none.
+priv fn asked_index(host: WorldHost, id: i32, mi: u64) -> u64 { host.mobs.find_index_by_id(id) ?? mi }
 
 /// Highest living entity id currently in the mob table.
 priv fn goal_max_mob_id(host: WorldHost) -> i32 {
@@ -76,12 +196,12 @@ priv fn goal_inc_lived(mut host: WorldHost, mi: u64) {
     mv.lived[mi] += 1u32
 }
 
-/// Marks newly spawned companion mobs as NoAI so only the subject mob ticks (matching AskGoals.java).
+/// Newly spawned mobs neither think nor call, so that only the one asked about lives (matching AskGoals.java).
 priv fn goal_freeze_spawned(mut host: WorldHost, max_id: i32) {
     let mv = host.mobs.mobs.view_of_mut()
     for j in 0u64..mv.id.len() {
         if mv.alive[j] != mc_tick.MOB_GONE && mv.id[j] > max_id {
-            mv.no_ai[j] |= mc_tick.STILL_TOLD
+            mv.no_ai[j] |= mc_tick.STILL_TOLD | mc_tick.STILL_SILENT
         }
     }
 }
@@ -156,8 +276,16 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     keep_dice(mut host, mi, JavaRandom.from_long(seed))
     set_mob_alight(mut host, mi, 0)
     host.rules.difficulty = DIFFICULTY_EASY
+    // One just made has burnt for less than nothing yet.
+    // @derived net/minecraft/world/entity/Entity.remainingFireTicks
+    host.mech.mob_exposure[mi].fire_ticks = -1
     host.weather_rain = false
     host.rain_level = 0.0f32
+    host.weather_thunder = false
+    host.thunder_level = 0.0f32
+    for i in 0u64..host.rules.names.len() { if host.rules.names[i] == "universalAnger" { host.rules.values[i] = "false" } }
+    let told_ticks: str = asked_word(words, "ticks")
+    let ticks: i32 = if told_ticks.is_empty() { 40 } else { (std.num.parse_i64(told_ticks) catch { _ => 40i64 }).to_i32() }
     let flags = asked_word(words, "is").split(",")
     let others_young: bool = flags.contains("others-young")
     let known = true
@@ -465,6 +593,125 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
                 let hunted: Option<u64> = if by == "player_attack" { .Some(1u64) } else { .None }
                 let _ = strike_mob(mut slots, mut host, mi, hit, hunted, true)
             },
+            "universal-anger" => { for i in 0u64..host.rules.names.len() { if host.rules.names[i] == "universalAnger" { host.rules.values[i] = "true" } } },
+            "normal" => { host.rules.difficulty = DIFFICULTY_NORMAL },
+            "hard" => { host.rules.difficulty = DIFFICULTY_HARD },
+            "thunder" => {
+                host.weather_rain = true
+                host.rain_level = 1.0f32
+                host.weather_thunder = true
+                host.thunder_level = 1.0f32
+            },
+            "village" => { if !asked_village(mut host) { known = false } },
+            "by-hive" => {
+                let mv_p = host.mobs.mobs.view_of_mut()
+                mv_p.x[mi] = (ASKED_X - 2).to_f64() + 0.5
+                mv_p.z[mi] = (ASKED_Z + 5).to_f64() + 0.5
+            },
+            "by-roof" => {
+                let mv_p = host.mobs.mobs.view_of_mut()
+                mv_p.x[mi] = (ASKED_X + 9).to_f64() + 0.5
+                mv_p.z[mi] = (ASKED_Z - 3).to_f64() + 0.5
+            },
+            "deep" => { asked_sink(mut host, mut slots, mi, -3.0, true) },
+            "low" => { asked_sink(mut host, mut slots, mi, -142.0, false) },
+            "knows-flower" => {
+                let tags = mob_tags(host, mi)
+                tags.set("flower_pos", anvil.NbtTag.IntArray { items: [ASKED_X + 2, ASKED_Y, ASKED_Z - 3] })
+                tags.set("TicksSincePollination", anvil.NbtTag.Int { v: 2401 })
+                be_as_tagged(mut host, mi, move tags)
+            },
+            "casts" => { set_mob_tag(mut host, mi, "SpellTicks", anvil.NbtTag.Int { v: 60 }) },
+            "blue" => {
+                for n in 0i32..8i32 {
+                    if host.mobs.find_index_by_id(asked_nth(slots, words, n)) is .Some(si) {
+                        let tags = mob_tags(host, si)
+                        tags.set("Color", anvil.NbtTag.Byte { v: 11i8 })
+                        be_as_tagged(mut host, si, move tags)
+                    }
+                }
+            },
+            "crouched" => {
+                set_mob_tag(mut host, mi, "Crouching", nbt_flag(true))
+                host.mech.minds[mi].crouching = true
+            },
+            "follows" => { if !asked_follows(mut host, eid, asked_nth(slots, words, 0)) { known = false } },
+            "leads" => { if !asked_follows(mut host, asked_nth(slots, words, 1), asked_nth(slots, words, 0)) { known = false } },
+            "soon" => { for i in 0u64..host.mech.minds[mi].goals.len() { host.mech.minds[mi].goals[i].cooldown = 10 } },
+            "swims" => { slots[1].conn.sprinting = true },
+            "rows" => {
+                slots[1].conn.seated_on = asked_nth(slots, words, 0)
+                slots[1].conn.riding_input = (0.0f32, 1.0f32, false, false)
+            },
+            "riding" => { host.mech.riders.push((eid, asked_nth(slots, words, 0))) },
+            "likes" => { brain_remember_entity(mut host, mi, "liked_player", asked_nth(slots, words, 0)) },
+            "laden" => {
+                let bread = anvil.NbtCompound.new()
+                bread.push("id", nbt_word("minecraft:bread"))
+                bread.push("count", anvil.NbtTag.Int { v: 3 })
+                set_mob_tag(mut host, mi, "Inventory", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, [anvil.NbtTag.Compound { compound: move bread }]) })
+            },
+            "mates" => { brain_remember_entity(mut host, mi, "breed_target", asked_nth(slots, words, 0)) },
+            "slain" => {
+                if host.mobs.find_index_by_id(asked_nth(slots, words, 0)) is .Some(oi) {
+                    let mv_d = host.mobs.mobs.view_of_mut()
+                    mv_d.health[oi] = 0.0f32
+                    mv_d.alive[oi] = mc_tick.MOB_DYING
+                } else {
+                    slots[1].conn.health = 0.0f32
+                    slots[1].conn.is_dead = true
+                }
+            },
+            "celebrates" => { brain_remember_pos(mut host, mi, "celebrate_location", ASKED_X + 4, ASKED_Y, ASKED_Z + 6) },
+            "dances" => { brain_remember_int(mut host, mi, "dancing", 1i64) },
+            "angry" => {
+                let suspect = anvil.NbtCompound.new()
+                let first_id: i32 = asked_nth(slots, words, 0)
+                suspect.push("uuid", anvil.NbtTag.IntArray { items: if first_id == slots[1].conn.entity_id { uuid_ints(slots[1].conn.uuid.view_of()) } else { mob_uuid_words(host, first_id) } })
+                suspect.push("anger", anvil.NbtTag.Int { v: 100 })
+                let anger = anvil.NbtCompound.new()
+                anger.push("suspects", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, [anvil.NbtTag.Compound { compound: move suspect }]) })
+                set_mob_tag(mut host, mi, "anger", anvil.NbtTag.Compound { compound: move anger })
+            },
+            "walks" => {
+                let way = std.mem.replace(mut host.mech.minds[mi].walk, Walk {})
+                let _ = walk_to(mut host, mut way, mi, [ASKED_X.to_f64() + 0.5, ASKED_Y.to_f64(), ASKED_Z.to_f64() + 5.5], 1.0)
+                host.mech.minds[mi].walk = way
+            },
+            // Every raid our server holds is one of the world's.
+            "raid-here" => {},
+            "teamed" => {
+                let notes: Vec<ScorePacket> = []
+                let team: u64 = host.scores.add_team("ours", mut notes)
+                host.scores.join_team(mob_uuid(host, eid), team, mut notes)
+            },
+            "led" => {
+                set_mob_tag(mut host, asked_index(host, asked_nth(slots, words, 0), mi), "DespawnDelay", anvil.NbtTag.Int { v: 1000 })
+                let tie = anvil.NbtCompound.with_capacity(1u64)
+                tie.push("UUID", anvil.NbtTag.IntArray { items: [0i32, 9, 0, 0] })
+                set_mob_tag(mut host, mi, "leash", anvil.NbtTag.Compound { compound: move tie })
+                let ti: u64 = asked_index(host, asked_nth(slots, words, 0), mi)
+                let mv_t = host.mobs.mobs.view_of_mut()
+                mv_t.lived[ti] = 200u32
+                mv_t.hurt_by[ti] = asked_nth(slots, words, 1)
+                mv_t.hurt_at[ti] = 200u32
+            },
+            "hated" => {
+                let who: i32 = asked_nth(slots, words, 0)
+                let v = host.mech.villagers.remove(who) ?? VillagerTradeState.new()
+                let about = uuid_ints(slots[1].conn.uuid.view_of())
+                add_gossip(mut v.gossips, [about[0], about[1], about[2], about[3]], GOSSIP_MAJOR_NEGATIVE, 100)
+                host.mech.villagers.insert(who, move v)
+            },
+            "lazy" | "worried" | "weak" => {
+                let tags = mob_tags(host, mi)
+                tags.set("MainGene", nbt_word(is))
+                tags.set("HiddenGene", nbt_word(is))
+                be_as_tagged(mut host, mi, move tags)
+            },
+            "charging" => { set_mob_tag(mut host, mi, "Invul", anvil.NbtTag.Int { v: 220 }) },
+            // Of these our server keeps nothing yet, so nothing can be set up: a fox on its face, whom a mob last struck, whose a vex is and which
+            // way a phantom is flying. `faceplanted`, `strikes-owner`, `owned` and `swoops` belong here once it does.
             _ => { known = false },
         }
     }
@@ -511,9 +758,9 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     keep_dice(mut host, mi, JavaRandom.from_long(seed))
     host.dice = JavaRandom.from_long(seed)
     host.chance = JavaRandom.from_long(seed)
-    let before = asked_state(host, mi)
-    // Vanilla shows it alight only once it has ticked.
-    if asked_word(words, "is").split(",").contains("fire") { let _ = before.remove("told.0") }
+    let before = asked_lived(mut host, slots, mi, false)
+    let tells: Vec<str> = asked_word(words, "tell").split(",")
+    for (k, v) in asked_pairs(asked_knows(slots.view_of(), host, mi, tells.view_of())).view_of() { before.insert(k.clone(), v.clone()) }
     let held: str = asked_target(host, slots, mi)
     let drops_before: u64 = host.drops.items.len()
     let orbs_before: u64 = host.mech.orbs.len()
@@ -521,8 +768,10 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     let max_mob_id_before: i32 = goal_max_mob_id(host)
     for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
     let ran: Vec<bool> = []
-    for tick in 1i32..41i32 {
+    let was_dying = false
+    for tick in 1i32..=ticks {
         host.world_age = 240000i64 + tick.to_i64()
+        if host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_DYING { was_dying = true }
         if is_brain { step_brain(mut slots, mut host, mi) }
         goal_inc_lived(mut host, mi)
         step_mob_base_ticks(mut slots, mut host)
@@ -538,17 +787,10 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         if goal_mob_gone(host, mi) { break }
     }
     let seen: Map<str, str> = Map.new<str, str>()
-    let now = asked_state(host, mi)
-    // One that was never alight says nothing of fire.
-    let f_now: str = now.lookup("Fire") ?? ""
-    let f_was: str = before.lookup("Fire") ?? ""
-    if (f_now == "-1" && (f_was == "0" || f_was == "-1")) || (f_now == "0" && f_was == "0") {
-        let _ = now.remove("Fire")
-        let _ = before.remove("Fire")
-    }
+    let now = asked_lived(mut host, slots, mi, was_dying)
+    for (k, v) in asked_pairs(asked_knows(slots.view_of(), host, mi, tells.view_of())).view_of() { now.insert(k.clone(), v.clone()) }
     for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
-    if now.contains("removed") && name == "creeper" { seen.insert("removed", "discarded") }
-    if !now.contains("removed") { for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } } }
+    for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } }
     let spans: Vec<str> = []
     let from: u64 = 0u64
     while from < ran.len() {
@@ -595,6 +837,10 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         seen.insert("blocks", blocks.replace(" ", "+"))
     }
     asked_clear(mut host, mut slots)
+    if host.scores.team_at("ours") is .Some(team) {
+        let notes: Vec<ScorePacket> = []
+        host.scores.remove_team(team, mut notes)
+    }
     host.mech.minds = []
     asked_say(seen, mut out)
     true
