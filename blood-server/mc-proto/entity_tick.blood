@@ -565,11 +565,18 @@ priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
         return
     }
 
+    if cart && run_on_rails(mut slots, mut host, mi, wet) { return }
     let mv2 = host.mobs.mobs.view_of()
     let raw_vy: f64 = mv2.vy[mi] - (if boat { 0.04 } else if wet { 0.005 } else { 0.04 })
-    let vy: f64 = if cart && grounded { raw_vy * 0.5 } else { raw_vy }
+    // Off the rails a cart goes no faster than on them, and half as fast each tick on the ground.
+    // @derived net/minecraft/world/entity/vehicle/AbstractMinecart.comeOffTrack
+    let held_back: f64 = if cart && grounded { 0.5 } else { 1.0 }
+    let most: f64 = if wet { 0.2 } else { 0.4 }
+    let vy: f64 = raw_vy * held_back
+    let vx: f64 = if cart { std.num.clamp(mv2.vx[mi], -most, most) * held_back } else { mv2.vx[mi] }
+    let vz: f64 = if cart { std.num.clamp(mv2.vz[mi], -most, most) * held_back } else { mv2.vz[mi] }
     let body: Box = box_at(x, y, z, mob_width(mkind) / 2.0, mob_height(mkind))
-    let got: [f64; 3] = moved_among(host, DIM_OVERWORLD, body, [mv2.vx[mi], vy, mv2.vz[mi]], grounded)
+    let got: [f64; 3] = moved_among(host, DIM_OVERWORLD, body, [vx, vy, vz], grounded)
     let lands: bool = got[1u64] != vy && vy < 0.0
     let ny: f64 = y + got[1u64]
     let next_vy: f64 = if lands { 0.0 } else if cart { vy * 0.95 } else { vy }
@@ -587,12 +594,20 @@ priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
     let mv_set = host.mobs.mobs.view_of_mut()
     mv_set.y[mi] = ny
     mv_set.vy[mi] = next_vy
+    if cart {
+        let slows: f64 = if lands { 1.0 } else { 0.95 }
+        mv_set.x[mi] = x + got[0u64]
+        mv_set.z[mi] = z + got[2u64]
+        mv_set.vx[mi] = if got[0u64] != vx { 0.0 } else { vx * slows }
+        mv_set.vz[mi] = if got[2u64] != vz { 0.0 } else { vz * slows }
+    }
     mv_set.on_ground[mi] = if lands { 1u8 } else { 0u8 }
     if lands {
         host.mech.mob_exposure[mi].fallen = 0.0f32
     } else if got[1u64] < 0.0 {
         host.mech.mob_exposure[mi].fallen -= got[1u64].to_f32()
     }
+    if cart { face_along(mut host, mi, x, z) }
     if kind == "tnt_minecart" {
         let f: u16 = host.mobs.mobs.view_of().fuse_ticks[mi]
         if f > 1u16 {
