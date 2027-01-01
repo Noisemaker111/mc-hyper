@@ -47,6 +47,58 @@ priv fn shriek(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, pos: m
     note_level_event(mut host, 3007, pos, 0)
 }
 
+/// Complete shriek + 90-tick response (`SculkShriekerBlockEntity.tryShriek` + `tryRespond`).
+///
+/// @derived net/minecraft/world/level/block/entity/SculkShriekerBlockEntity.tryRespond
+/// @derived net/minecraft/util/SpawnUtil.trySpawnMob
+pub fn shrieker_respond(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, pos: mc_world.BlockPos) {
+    let state: u32 = get_block_or_air(host, pos)
+    let respond: bool = is_on(state, "can_summon") && host.rules.difficulty != DIFFICULTY_PEACEFUL && host.rules.is_on("doWardenSpawning")
+    if !respond { return }
+    let level: i32 = warn_nearby(mut slots, host, pos, si)
+    let at: u64 = host.block_entities.ensure_at(pos, .Shrieker)
+    host.block_entities.entries[at].named.set("warning_level", .Int { v: level })
+    host.block_entities.entries[at].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    if level < 4 { return }
+    let sx: f64 = pos.x.to_f64() + 0.5
+    let sy: f64 = pos.y.to_f64() + 0.5
+    let sz: f64 = pos.z.to_f64() + 0.5
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.game_mode == 3 || slots[i].conn.is_dead || slots[i].conn.dimension != host.tick_sched.dim { continue }
+        let dx: f64 = slots[i].conn.x - sx
+        let dy: f64 = slots[i].conn.y - sy
+        let dz: f64 = slots[i].conn.z - sz
+        if dx * dx + dy * dy + dz * dz < 1600.0 {
+            apply_effect(mut slots, i, ActiveEffect { id: 32, amplifier: 0, ticks: 260, ambient: false, visible: false, icon: false })
+        }
+    }
+    let wkind_opt: Option<u8> = for k in 0u8..200u8 { if mc_tick.mob_kind_name(k) == "warden" { break .Some(k) } } else { .None }
+    if wkind_opt is .Some(wkind) {
+        for _ in 0i32..20i32 {
+            let tx: i32 = pos.x + java_next_int(mut host.dice, 11) - 5
+            let tz: i32 = pos.z + java_next_int(mut host.dice, 11) - 5
+            let found_y: Option<i32> = .None
+            let y: i32 = pos.y + 6
+            while y >= pos.y - 6 {
+                let here = get_block_or_air(host, mc_world.BlockPos { x: tx, y, z: tz })
+                let above = get_block_or_air(host, mc_world.BlockPos { x: tx, y: y + 1, z: tz })
+                let below = get_block_or_air(host, mc_world.BlockPos { x: tx, y: y - 1, z: tz })
+                if mc_world.is_air_state(here) && mc_world.is_air_state(above) && mc_world.blocks_motion(below) {
+                    found_y = .Some(y)
+                    break
+                }
+                y -= 1
+            }
+            if found_y is .Some(wy) {
+                let _ = host.spawn_mob(wkind, tx.to_f64() + 0.5, wy.to_f64(), tz.to_f64() + 0.5, 0)
+                play_named(mut slots, host.tick_sched.dim, "entity.warden.agitated", 5, tx.to_f64() + 0.5, wy.to_f64(), tz.to_f64() + 0.5, 5.0f32, 1.0f32, 0)
+                break
+            }
+        }
+    }
+}
+
 /// @derived net/minecraft/world/level/gameevent/vibrations/VibrationSystem$Listener.isOccluded
 priv fn muffled(host: WorldHost, source: [f64; 3], pos: mc_world.BlockPos) -> bool {
     let start = [std.f64.floor(source[0]) + 0.5, std.f64.floor(source[1]) + 0.5, std.f64.floor(source[2]) + 0.5]

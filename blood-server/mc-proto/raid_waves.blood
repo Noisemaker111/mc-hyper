@@ -184,10 +184,11 @@ pub fn raid_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, ri: u64) {
     host.mech.raids[ri].ticks += 1i64
     if host.mech.raids[ri].ticks >= 48000i64 { raid_stop(mut host.mech.raids[ri]); return }
     let empty = host.mech.raids[ri].members.is_empty()
+    let has_more: bool = if host.mech.raids[ri].omen > 1 { host.mech.raids[ri].groups <= host.mech.raids[ri].waves } else { host.mech.raids[ri].groups != host.mech.raids[ri].waves }
     let total = host.mech.raids[ri].waves + (if host.mech.raids[ri].omen > 1 { 1 } else { 0 })
-    if empty && host.mech.raids[ri].groups < total {
+    if empty {
         let left = host.mech.raids[ri].before
-        if left == 0 && host.mech.raids[ri].groups > 0 {
+        if left == 0 && host.mech.raids[ri].groups > 0 && has_more {
             host.mech.raids[ri].before = 300
             host.mech.raids[ri].bar_name = "event.minecraft.raid"
             return
@@ -221,7 +222,7 @@ pub fn raid_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, ri: u64) {
         raid_spawn_group(mut host, ri, pos)
         raid_play_horn(mut slots, mut host, ri, pos)
     }
-    if host.mech.raids[ri].started && empty_now && host.mech.raids[ri].groups >= total {
+    if host.mech.raids[ri].started && empty_now && !has_more && host.mech.raids[ri].before == 0 {
         if host.mech.raids[ri].after < 40 { host.mech.raids[ri].after += 1 }
         else { raid_victory(mut slots, mut host, ri) }
     }

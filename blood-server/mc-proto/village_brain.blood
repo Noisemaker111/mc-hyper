@@ -81,6 +81,7 @@ priv fn village_job(mut host: WorldHost, mi: u64, mut b: MobBrain, action: str) 
         if v.job == 0 || villager_job_name(v.job) == "nitwit" || v.xp != 0 || v.level > 1 || v.site.is_some() { return false }
         v.job = 0
         v.trades.clear()
+        forget_tag(mut host, mi, "Offers")
     } else {
         let pos = brain_pos(b, "potential_job_site")
         if far_apart(brain_feet(host, mi), [pos.x.to_f64()+0.5, pos.y.to_f64()+0.5, pos.z.to_f64()+0.5]) >= 4.0 { return false }
@@ -89,8 +90,23 @@ priv fn village_job(mut host: WorldHost, mi: u64, mut b: MobBrain, action: str) 
         remember_place(mut host, mi, mut b, "job_site", pos.x, pos.y, pos.z)
         v.site = .Some(pos)
         if v.job == 0 && job != 0 { v.job = job; v.trades.clear() }
+        // Villager.setVillagerData -> refreshBrain allows AcquirePoi to claim a nearby meeting bell.
+        if !b.known.contains("meeting_point") {
+            let bells = village_points(host, pos, 48, "meeting_point", 0)
+            if !bells.is_empty() {
+                let best = bells[0u64]
+                let best_d = far_squared(pos, best)
+                for bp in bells.view_of() {
+                    let d = far_squared(pos, bp)
+                    if d < best_d { best = bp; best_d = d }
+                }
+                remember_place(mut host, mi, mut b, "meeting_point", best.x, best.y, best.z)
+            }
+        }
     }
+    let assigned_job: bool = action != "ResetProfession" && v.job != 0
     host.mech.villagers.insert(id, move v)
+    if assigned_job { let _ = ready_offers(mut host, id) }
     host.entities_dirty = true
     true
 }
