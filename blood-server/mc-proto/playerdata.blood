@@ -264,7 +264,15 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
         conn.loaded_slots.push("")
     }
     let .Some(root) = read_player_nbt(playerdata_path(dir, conn.uuid.view_of())) else { return false }
-    let data = root.value
+    read_player_tags(mut conn, root.value, mut books)
+    true
+}
+
+/// Makes `conn` the player that `data` tells of. Its slots must be empty.
+///
+/// @derived net/minecraft/world/entity/player/Player.readAdditionalSaveData
+/// @derived net/minecraft/server/level/ServerPlayer.readAdditionalSaveData
+pub fn read_player_tags(mut conn: ConnState, data: anvil.NbtCompound, mut books: BookStore) {
     if mc_world.compound_int_or(data, "DataVersion", 0) != DROP_IN_DATA_VERSION { books.held_back = "players' things" }
     conn.bukkit_values = bukkit_values_of(data)
     if data.get_view("RootVehicle") is .Some(t) { conn.saved_vehicle = .Some(t.to_owned()) }
@@ -278,7 +286,7 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
             continue
         }
         let state: ItemStack = read_slot(c, mut books)
-        conn.loaded_slots[slot] = slot_print(state)
+        if slot < conn.loaded_slots.len() { conn.loaded_slots[slot] = slot_print(state) }
         conn.hotbar[slot] = state
     }
     for i in 0u64..ARMOR_SLOTS {
@@ -322,7 +330,12 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
     conn.exhaustion = (pd_float(data, "foodExhaustionLevel") ?? 0.0).to_f32()
     conn.food_ticks = (pd_int(data, "foodTickTimer") ?? 0i64).to_u32().to_u16()
     conn.fire_ticks = (pd_int(data, "Fire") ?? (0 - FIRE_IMMUNE_TICKS).to_i64()).to_i32()
+    conn.silent = (pd_int(data, "Silent") ?? 0i64) != 0i64
     conn.frozen = (pd_int(data, "TicksFrozen") ?? 0i64).to_i32()
+    if data.get_view("Motion") is .Some(.List { list }) && list.items.len() == 3u64 {
+        for i in 0u64..3u64 { if list.items[i] is .Double { v } { conn.speed[i] = if std.f64.abs(v) > 10.0 { 0.0 } else { v } } }
+    }
+    conn.hurt_time = std.num.clamp(pd_int(data, "HurtTime") ?? 0i64, 0i64, 255i64).to_u64().to_u8()
     conn.air = (pd_int(data, "Air") ?? MAX_AIR.to_i64()).to_i32()
     // What the file says they may do gives way to their game mode; how fast stays.
     if data.find_index("abilities") is .Some(at) && data.entries[at].tag is .Compound { compound: may } {
@@ -357,7 +370,8 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
     conn.score = (pd_int(data, "Score") ?? 0i64).to_i32()
     conn.xp_progress = (pd_float(data, "XpP") ?? 0.0).to_f32()
     // The enchanting table's offers follow this seed; stock keeps one per player.
-    if pd_int(data, "XpSeed") is .Some(seed) { conn.enchant_seed = seed.to_i32() }
+    conn.enchant_seed = (pd_int(data, "XpSeed") ?? 0i64).to_i32()
+    if conn.enchant_seed == 0 { conn.enchant_seed = any_int(mut conn.personal) }
     let mode: i64 = pd_int(data, "playerGameType") ?? conn.game_mode.to_i64()
     if mode >= 0i64 && mode <= 3i64 {
         conn.game_mode = mode.to_i32()
@@ -378,7 +392,6 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
             conn.pitch = rot[1].to_f32()
         }
     }
-    true
 }
 
 /// @derived net/minecraft/world/entity/Entity.saveWithoutId
@@ -684,9 +697,11 @@ priv fn stamp_stock_tags(mut data: anvil.NbtCompound, conn: ConnState) {
     data.set("AbsorptionAmount", anvil.NbtTag.Float { v: conn.absorption })
     keep_or(mut data, "DataVersion", anvil.NbtTag.Int { v: DROP_IN_DATA_VERSION })
     keep_or(mut data, "DeathTime", anvil.NbtTag.Short { v: 0i16 })
-    keep_or(mut data, "HurtTime", anvil.NbtTag.Short { v: 0i16 })
+    data.set("HurtTime", anvil.NbtTag.Short { v: conn.hurt_time.to_u16().to_i16() })
+    data.set("Motion", double_list([conn.speed[0], conn.speed[1], conn.speed[2]]))
     keep_or(mut data, "HurtByTimestamp", anvil.NbtTag.Int { v: 0 })
     keep_or(mut data, "Invulnerable", anvil.NbtTag.Byte { v: 0i8 })
+    if conn.silent { data.set("Silent", nbt_flag(true)) } else if data.find_index("Silent") is .Some(at) { let _ = try data.entries.remove(at) }
     data.set("PortalCooldown", anvil.NbtTag.Int { v: conn.portal_cooldown_ticks.to_i32() })
     keep_or(mut data, "SleepTimer", anvil.NbtTag.Short { v: 0i16 })
     data.set("current_impulse_context_reset_grace_time", anvil.NbtTag.Int { v: conn.softens_for })

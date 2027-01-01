@@ -109,12 +109,15 @@ pub fn apply_damage_to_player(
         if by != target_idx && slots[target_idx].conn.pvp_off || !may_harm(slots[target_idx].conn, slots[by].conn) { return false }
     }
     // Within ten ticks of a blow only what a harder one adds is taken.
-    let glancing: bool = slots[target_idx].conn.hurt_cooldown > 0u8
+    let glancing: bool = sore(slots[target_idx].conn)
     if glancing && damage <= slots[target_idx].conn.last_hurt { return false }
 
     let amount: f32 = if glancing { damage - slots[target_idx].conn.last_hurt } else { damage }
     slots[target_idx].conn.last_hurt = damage
-    if !glancing { slots[target_idx].conn.hurt_cooldown = 10u8 }
+    if !glancing {
+        slots[target_idx].conn.hurt_cooldown = 20u8
+        slots[target_idx].conn.hurt_time = 10u8
+    }
     if slots[target_idx].conn.damage_heard {
         slots[target_idx].conn.held_damage.push(HeldDamage { amount, glancing, source: source_type_id, attacker: attacker_eid, direct, origin, death_reason: death_reason.clone() })
         return false
@@ -123,16 +126,21 @@ pub fn apply_damage_to_player(
     take_damage(mut slots, target_idx, amount, source_type_id, attacker_eid, death_reason, taken, glancing, direct, origin)
 }
 
+/// Whether a blow came so lately that only a harder one does anything.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+pub fn sore(conn: ConnState) -> bool { conn.hurt_cooldown > 10u8 }
+
 /// The same for a blow that comes from somewhere: `dx`, `dz` point from there to the player, who is
 /// knocked that way when it lands.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.hurt
 pub fn strike_and_shove(mut slots: Vec<SessionSlot>, si: u64, damage: f32, kind: i32, attacker: i32, death: str, dx: f64, dz: f64) {
-    let fresh: bool = slots[si].conn.hurt_cooldown == 0u8
+    let fresh: bool = !sore(slots[si].conn)
     struck_along(mut slots[si].conn, dx, dz)
     let _died: bool = apply_damage_to_player(mut slots, si, damage, kind, attacker, death)
     slots[si].conn.struck_way = 0.0f32
-    if fresh && slots[si].conn.hurt_cooldown > 0u8 { shove(mut slots[si].conn, 0.4000000059604645, dx, dz) }
+    if fresh && sore(slots[si].conn) { shove(mut slots[si].conn, 0.4000000059604645, dx, dz) }
 }
 
 /// What a hit comes to after resistance and armour.
@@ -142,6 +150,28 @@ pub fn damage_taken(conn: ConnState, damage: f32, source_type_id: i32) -> f32 {
     let resisted: i32 = std.num.min(effect_level(conn, EFFECT_RESISTANCE), 5)
     let after: f32 = if source_type_id == DAMAGE_TYPE_GENERIC_KILL || source_type_id == DAMAGE_TYPE_STARVE || source_type_id == DAMAGE_TYPE_OUT_OF_WORLD { damage } else { damage * (1.0f32 - resisted.to_f32() / 5.0f32) }
     armor_absorb(conn, after, source_type_id)
+}
+
+/// What a blow worth `damage` does to the body itself once armour and resistance have left `after_armor` of it: the armour
+/// wears, absorption goes first, then health, and the hurt makes hungry. Says how much health it took.
+///
+/// @derived net/minecraft/world/entity/player/Player.actuallyHurt
+pub fn player_actually_hurt(mut conn: ConnState, damage: f32, source_type_id: i32, after_armor: f32) -> f32 {
+    wear_armor(mut conn, damage, source_type_id)
+    let absorbed = std.num.min(conn.absorption, std.num.max(after_armor, 0.0f32))
+    if absorbed > 0.0f32 {
+        conn.absorption -= absorbed
+        count(mut conn, "damage_absorbed", tenths(absorbed))
+    }
+    let taken = after_armor - absorbed
+    let resisted: i32 = std.num.min(effect_level(conn, EFFECT_RESISTANCE), 5)
+    if resisted > 0 && source_type_id != DAMAGE_TYPE_GENERIC_KILL && source_type_id != DAMAGE_TYPE_STARVE && source_type_id != DAMAGE_TYPE_OUT_OF_WORLD {
+        count(mut conn, "damage_resisted", tenths(armor_absorb(conn, damage, source_type_id) * resisted.to_f32() / 5.0f32))
+    }
+    if taken > 0.0f32 && taken < 3.4028235e37f32 { count(mut conn, "damage_taken", tenths(taken)) }
+    conn.health = std.num.max(conn.health - taken, 0.0f32)
+    if taken > 0.0f32 { add_exhaustion(mut conn, damage_exhaustion(source_type_id)) }
+    taken
 }
 
 /// The damage itself, `taken` being what is left of it: `DamageEventS2C (0x1A)`, `HurtAnimationS2C (0x24)`
@@ -162,33 +192,18 @@ pub fn take_damage(
     origin: Option<(f64, f64, f64)> = .None,
 ) -> bool {
     let target_eid: i32 = slots[target_idx].conn.entity_id
-    wear_armor(mut slots[target_idx].conn, damage, source_type_id)
-    let absorbed = std.num.min(slots[target_idx].conn.absorption, std.num.max(after_armor, 0.0f32))
-    if absorbed > 0.0f32 {
-        slots[target_idx].conn.absorption -= absorbed
-        count(mut slots[target_idx].conn, "damage_absorbed", tenths(absorbed))
-    }
-    let taken = after_armor - absorbed
+    let taken: f32 = player_actually_hurt(mut slots[target_idx].conn, damage, source_type_id, after_armor)
     if effect_level(slots[target_idx].conn, EFFECT_INFESTED) > 0 { slots[target_idx].conn.hurt_infested += 1u32 }
-    let next_hp: f32 = slots[target_idx].conn.health - taken
-    if next_hp < 0.0f32 {
-        next_hp = 0.0f32
-    }
+    let next_hp: f32 = slots[target_idx].conn.health
     let lately: i32 = if slots[target_idx].conn.lived - slots[target_idx].conn.hurt_at <= KILL_CREDIT_TICKS { slots[target_idx].conn.hurt_by } else { 0 }
     if attacker_eid != 0 {
         slots[target_idx].conn.hurt_by = attacker_eid
         slots[target_idx].conn.hurt_at = slots[target_idx].conn.lived
     }
-    let resisted: i32 = std.num.min(effect_level(slots[target_idx].conn, EFFECT_RESISTANCE), 5)
-    if resisted > 0 && source_type_id != DAMAGE_TYPE_GENERIC_KILL && source_type_id != DAMAGE_TYPE_STARVE && source_type_id != DAMAGE_TYPE_OUT_OF_WORLD {
-        count(mut slots[target_idx].conn, "damage_resisted", tenths(armor_absorb(slots[target_idx].conn, damage, source_type_id) * resisted.to_f32() / 5.0f32))
-    }
-    if taken > 0.0f32 && taken < 3.4028235e37f32 { count(mut slots[target_idx].conn, "damage_taken", tenths(taken)) }
     if next_hp <= 0.0f32 && saved_by_totem(mut slots, target_idx, source_type_id) { next_hp = 1.0f32 }
     let killer: i32 = if next_hp > 0.0f32 { 0 } else if attacker_eid != 0 { attacker_eid } else { lately }
     slots[target_idx].conn.suffered.push(Suffered { source: source_type_id, by: attacker_eid, dealt: damage, taken, killer })
     slots[target_idx].conn.health = next_hp
-    if taken > 0.0f32 { add_exhaustion(mut slots[target_idx].conn, damage_exhaustion(source_type_id)) }
 
     let dmg_ev = encode_damage_event(target_eid, source_type_id, attacker_eid, direct ?? attacker_eid, origin)
     if taken > 0.0f32 { record_damage(mut slots[target_idx].conn, attacker_eid != 0) }
@@ -578,6 +593,7 @@ pub fn step_hurt_cooldowns(mut slots: Vec<SessionSlot>) {
         if slots[si].conn.hurt_cooldown > 0u8 {
             slots[si].conn.hurt_cooldown -= 1u8
         }
+        if slots[si].conn.hurt_time > 0u8 { slots[si].conn.hurt_time -= 1u8 }
         step_item_delays(mut slots[si].conn)
     }
 }

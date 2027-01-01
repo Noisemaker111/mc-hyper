@@ -653,14 +653,22 @@ pub fn jostle_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, target_mi: u
     hurt_mob(mut slots, mut host, target_mi, id, 6.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_CRAMMING, 0, 0, .None)
 }
 
+/// A player gives way: so much is added to their speed, and they are told of it.
+///
+/// @derived net/minecraft/world/entity/Entity.push
+pub fn shove_player(mut conn: ConnState, vx: f64, vy: f64, vz: f64) {
+    conn.speed[0u64] += vx
+    conn.speed[1u64] += vy
+    conn.speed[2u64] += vz
+    conn.seen.impulse = true
+}
+
 /// One body gives way.
 ///
 /// @derived net/minecraft/world/entity/Entity.push
 priv fn pushed(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Shoved, vx: f64, vz: f64) {
     if b.player {
-        slots[b.at].conn.speed[0u64] += vx
-        slots[b.at].conn.speed[2u64] += vz
-        slots[b.at].conn.seen.impulse = true
+        shove_player(mut slots[b.at].conn, vx, 0.0, vz)
         return
     }
     push_mob(mut slots, mut host, b.at, vx, 0.0, vz)
@@ -695,8 +703,7 @@ pub fn push_player_by_mob(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost,
     let dx = mv.x[other] - slots[si].conn.x
     let dz = mv.z[other] - slots[si].conn.z
     if shove_apart(dx, dz) is .Some((px, pz)) {
-        slots[si].conn.speed[0u64] -= px
-        slots[si].conn.speed[2u64] -= pz
+        shove_player(mut slots[si].conn, 0.0 - px, 0.0, 0.0 - pz)
     }
 }
 
