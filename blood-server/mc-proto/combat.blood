@@ -356,6 +356,7 @@ pub fn remove_mob_at(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
     host.mech.health_due = move kept_due
     let _ = host.mech.looks.remove(eid)
     let _ = host.mech.turning.remove(eid)
+    let _ = host.mech.unborn.remove(eid)
     let _ = host.preserved_entity_nbt.remove(eid)
     let _ = host.entity_plugin_values.remove(eid)
     host.entities_dirty = true
@@ -485,6 +486,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         host.mech.looks.insert(target_eid, look_from_tags(mob_kind, mob_tags(host, mi), mut host.books))
     }
     horse_startles(mut host, mi)
+    panda_gets_up(mut host, mi)
     if name == "bee" && mi < host.mech.minds.len() && host.mech.minds[mi].id == target_eid { host.mech.minds[mi].wings.bee.pollinating = false }
     // 1.8's enderman jumps away from what no armour stops, nine times in ten, dying or not.
     if host.begun_in < VERSIONED_SINCE && mob_kind == mc_tick.MOB_KIND_ENDERMAN && hit.source == DAMAGE_TYPE_OUT_OF_WORLD && next_float(mut host.dice) < 0.9f32 {
@@ -708,14 +710,6 @@ priv fn strike_player_in_reach(mut slots: Vec<SessionSlot>, mut host: WorldHost,
     let meid = host.mobs.mobs.view_of().id[mi]
     if swings { mob_swings(mut slots, mi, meid) }
     let _ = strike_player(mut slots, mut host, mi, best_si)
-    fox_snaps(mut slots, host, mi)
-}
-
-/// A fox's snap is heard once it has bitten.
-///
-/// @derived net/minecraft/world/entity/animal/Fox$FoxMeleeAttackGoal.checkAndPerformAttack
-fn fox_snaps(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
-    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "fox" { blow_sound(mut slots, host, mi, "entity.fox.bite", 1.0f32, 1.0f32) }
 }
 
 /// The blow itself, whether or not the arm was swung for it; says whether it hurt.
@@ -744,26 +738,20 @@ fn strike_player(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, best
             if harder > 0.0f32 {
                 let yaw: f64 = host.mobs.mobs.view_of().yaw[mi].to_f64() * 0.017453292519943295
                 shove(mut slots[best_si].conn, 0.5 * harder.to_f64(), 0.0 - std.f64.sin(yaw), std.f64.cos(yaw))
+                shove_slows(mut host, mi)
             }
             // @derived net/minecraft/world/entity/animal/IronGolem.doHurtTarget
             if golem { slots[best_si].conn.speed[1u64] += 0.4f32.to_f64() * (1.0 - steadiness(slots[best_si].conn)) }
             blow_follows(mut slots, mut host, b, weapon)
             if stings && sting_poison(host) is .Some(poison) { apply_effect(mut slots, best_si, poison) }
             mob_landed(mut slots, mut host, mi)
+            bare_hand_lands(mut slots, mut host, mi, own)
+            // @derived net/minecraft/world/entity/LivingEntity.setLastHurtMob
+            if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == meid { host.mech.mob_exposure[mi].struck = own }
         }
     }
     if golem { golem_clangs(mut slots, host, mi) }
     hurt
-}
-
-/// The creeper in slot `mi` is gone with its own blast.
-///
-/// @derived net/minecraft/world/entity/monster/Creeper.explodeCreeper
-fn creeper_bursts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
-    let mv = host.mobs.mobs.view_of()
-    let (eid, x, y, z): (i32, f64, f64, f64) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi])
-    host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x, y, z, power: 3.0f32, source: eid })
-    remove_mob(mut slots, mut host, eid)
 }
 
 /// The mob in slot `mi` hits a player, whose shield may stop it.

@@ -1,0 +1,97 @@
+/// What keeps one kind from a goal that the others begin, and what it drops as it sets about one.
+namespace mc_proto
+
+/// Whether the mob may ask itself about this goal at all now: what its kind asks ahead of the goal's own question.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.canUse
+/// @derived net/minecraft/world/entity/animal/Fox$FoxPanicGoal.shouldPanic
+/// @derived net/minecraft/world/entity/animal/Fox$FoxMeleeAttackGoal.canUse
+/// @derived net/minecraft/world/entity/animal/Fox$FoxFollowParentGoal.canUse
+/// @derived net/minecraft/world/entity/animal/Ocelot$OcelotAvoidEntityGoal.canUse
+/// @derived net/minecraft/world/entity/animal/Cat$CatAvoidEntityGoal.canUse
+/// @derived net/minecraft/world/entity/animal/Rabbit$RabbitAvoidEntityGoal.canUse
+/// @derived net/minecraft/world/entity/animal/Panda$PandaAttackGoal.canUse
+/// @derived net/minecraft/world/entity/animal/Panda$PandaAvoidGoal.canUse
+priv fn lets_begin(host: WorldHost, mi: u64, m: Mind, g: Goal) -> bool {
+    match (mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]), g.sort) {
+        ("fox", PANIC) | ("fox", FOLLOW) => !fox_is(m, FOX_DEFENDS),
+        ("fox", MELEE) => !fox_is(m, FOX_SITS | FOX_SLEEPS | FOX_CROUCHES | FOX_STUCK),
+        ("ocelot", AVOID) => !has_tag(host, mi, "Trusting"),
+        ("cat", AVOID) => !is_tame(host, mi),
+        ("rabbit", AVOID) => tag_said(host, mi, "RabbitType") != 99i64,
+        ("panda", MELEE) => panda_is_free(host, mi, m),
+        ("panda", AVOID) => panda_variant(host, mi) == "worried" && panda_is_free(host, mi, m),
+        _ => true,
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/Goal.canContinueToUse
+/// @derived net/minecraft/world/entity/animal/Fox$FoxFollowParentGoal.canContinueToUse
+/// @derived net/minecraft/world/entity/animal/Fox$FoxLookAtPlayerGoal.canContinueToUse
+/// @derived net/minecraft/world/entity/animal/Ocelot$OcelotAvoidEntityGoal.canContinueToUse
+/// @derived net/minecraft/world/entity/animal/Cat$CatAvoidEntityGoal.canContinueToUse
+/// @derived net/minecraft/world/entity/animal/Panda$PandaPanicGoal.canContinueToUse
+priv fn still_may(host: WorldHost, mi: u64, mut m: Mind, g: Goal) -> bool {
+    match (mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]), g.sort) {
+        ("fox", FOLLOW) => !fox_is(m, FOX_DEFENDS),
+        ("fox", LOOK_AT) => !fox_is(m, FOX_STUCK | FOX_CURIOUS),
+        ("ocelot", AVOID) => !has_tag(host, mi, "Trusting"),
+        ("cat", AVOID) => !is_tame(host, mi),
+        ("panda", PANIC) => {
+            if !panda_is(m, PANDA_SITTING) { return true }
+            walk_stop(mut m.walk)
+            false
+        },
+        _ => true,
+    }
+}
+
+/// What a fox stops being as it swims, mates, fights or goes after its parents.
+///
+/// @derived net/minecraft/world/entity/animal/Fox$FoxFloatGoal.start
+/// @derived net/minecraft/world/entity/animal/Fox$FoxFollowParentGoal.start
+/// @derived net/minecraft/world/entity/animal/Fox$FoxMeleeAttackGoal.start
+priv fn sets_about(host: WorldHost, mi: u64, mut m: Mind, g: Goal) {
+    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) != "fox" { return }
+    match g.sort {
+        FLOAT | FOLLOW | BREED => fox_settles(mut m),
+        MELEE => fox_marks(mut m, FOX_CURIOUS, false),
+        _ => {},
+    }
+}
+
+/// Whether this player or mob is one the goal keeps away from, of all of its class.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.registerGoals
+/// @derived net/minecraft/world/entity/monster/Spider.registerGoals
+/// @derived net/minecraft/world/entity/EntitySelector.NO_CREATIVE_OR_SPECTATOR
+priv fn is_shunned(slots: [SessionSlot], host: WorldHost, mi: u64, m: Mind, eid: i32) -> bool {
+    let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    if name == "fox" && fox_is(m, FOX_DEFENDS) { return false }
+    let .Some(oi) = host.mobs.find_index_by_id(eid) else {
+        for s in slots {
+            if s.conn.entity_id != eid { continue }
+            return s.conn.game_mode != 3 && (name == "panda" || s.conn.game_mode != 1) && (name != "fox" || !s.conn.sneaking && !trusts(slots, host, mi, eid))
+        }
+        return false
+    }
+    match (name, mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[oi])) {
+        ("fox", "wolf") => !is_tame(host, oi),
+        ("spider", "armadillo") | ("cave_spider", "armadillo") => {
+            let state: str = pd_str(mob_tags(host, oi), "state")
+            state.is_empty() || state == "idle"
+        },
+        _ => true,
+    }
+}
+
+/// The way thought of becomes the way walked.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.moveTo
+priv fn takes_way(mut m: Mind, pace: f64) {
+    let way: Walk = std.mem.replace(mut m.pending_walk, Walk {})
+    m.walk.climbs = way.climbs
+    m.walk.climb_to = way.climb_to
+    walk_takes(mut m.walk, move way)
+    m.walk.pace = pace
+}

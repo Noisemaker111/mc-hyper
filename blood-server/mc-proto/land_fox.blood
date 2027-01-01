@@ -1,0 +1,512 @@
+/// What a fox does: it sleeps in the shade, perches and looks about, stalks and pounces, and carries what it finds.
+namespace mc_proto
+
+/// The bits clients are told of a fox.
+///
+/// @derived net/minecraft/world/entity/animal/Fox
+priv const FOX_SITS: u8 = 1u8
+priv const FOX_CROUCHES: u8 = 4u8
+priv const FOX_CURIOUS: u8 = 8u8
+priv const FOX_POUNCES: u8 = 16u8
+priv const FOX_SLEEPS: u8 = 32u8
+priv const FOX_STUCK: u8 = 64u8
+priv const FOX_DEFENDS: u8 = 128u8
+
+/// @derived net/minecraft/world/entity/animal/Fox.setFlag
+priv fn fox_marks(mut m: Mind, bit: u8, on: bool) { m.temper.marks = if on { m.temper.marks | bit } else { m.temper.marks & ~bit } }
+
+priv fn fox_is(m: Mind, bits: u8) -> bool { m.temper.marks & bits != 0u8 }
+
+/// @derived net/minecraft/world/entity/animal/Fox.clearStates
+priv fn fox_settles(mut m: Mind) { m.temper.marks &= FOX_POUNCES }
+
+/// @derived net/minecraft/world/entity/animal/Fox.canMove
+priv fn fox_moves(m: Mind) -> bool { !fox_is(m, FOX_SLEEPS | FOX_SITS | FOX_STUCK) }
+
+/// What a fox was saved as is what it holds itself as.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.readAdditionalSaveData
+priv fn fox_wakes_up(host: WorldHost, mi: u64, mut m: Mind) {
+    let tags = mob_tags(host, mi)
+    m.temper.marks = (if tag_is_on(tags, "Sitting") { FOX_SITS } else { 0u8 }) | (if tag_is_on(tags, "Crouching") { FOX_CROUCHES } else { 0u8 }) | (if tag_is_on(tags, "Sleeping") { FOX_SLEEPS } else { 0u8 })
+    m.temper.marks_told = m.temper.marks
+    // How long before it first sleeps is drawn as it is made, by dice not its own yet.
+    // @derived net/minecraft/world/entity/animal/Fox$SleepGoal.countdown
+    let dice = JavaRandom.from_long(mob_dice(host, mi).seed.to_i64() ^ host.mobs.mobs.view_of().id[mi].to_i64())
+    for at in 0u64..m.goals.len() { if m.goals[at].sort == SLEEPS { m.goals[at].cooldown = java_next_int(mut dice, 70) } }
+}
+
+/// By its coat a fox goes for chicken and rabbits ahead of fish, or the other way about.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.setTargetGoals
+priv fn fox_prefers(host: WorldHost, mi: u64, mut m: Mind) {
+    if host.mech.unborn.contains(host.mobs.mobs.view_of().id[mi]) { return }
+    let tags = mob_tags(host, mi)
+    let snowy: bool = pd_str(tags, "Type") == "snow"
+    let (land, sea): (i32, i32) = if snowy { (6, 4) } else { (4, 6) }
+    m.aims.push(Aim { sort: AIM_NEAREST, priority: land, variant: 1u8, whom: WHOM_LAND_PREY, interval: 5 })
+    m.aims.push(Aim { sort: AIM_NEAREST, priority: land, variant: 1u8, whom: WHOM_TURTLE, interval: 5 })
+    m.aims.push(Aim { sort: AIM_NEAREST, priority: sea, variant: 1u8, whom: WHOM_SCHOOLING, interval: 10 })
+}
+
+/// Whom a fox trusts, two at the most.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.getTrustedUUIDs
+priv fn trusted_by(host: WorldHost, mi: u64) -> Vec<Vec<i32>> {
+    let out: Vec<Vec<i32>> = []
+    if mob_tags(host, mi).get_view("Trusted") is .Some(.List { list }) {
+        for one in list.items.view_of() { if one is .IntArray { items } { out.push(items.clone()) } }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/entity/animal/Fox.trusts
+fn trusts(slots: [SessionSlot], host: WorldHost, mi: u64, eid: i32) -> bool {
+    let all = trusted_by(host, mi)
+    if all.is_empty() { return false }
+    let who: Vec<i32> = if host.mobs.find_index_by_id(eid).is_some() { mob_uuid_words(host, eid) } else {
+        let words: Vec<i32> = []
+        for s in slots { if s.conn.entity_id == eid { words = uuid_ints(s.conn.uuid.view_of()) } }
+        words
+    }
+    for one in all.view_of() { if one.view_of() == who.view_of() { return true } }
+    false
+}
+
+/// Whether this one has hurt somebody, which is what makes it fair to defend a friend against it.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.TRUSTED_TARGET_SELECTOR
+priv fn has_struck(slots: [SessionSlot], host: WorldHost, eid: i32) -> bool {
+    if host.mobs.find_index_by_id(eid) is .Some(mi) { return mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid && host.mech.mob_exposure[mi].struck != 0 }
+    for s in slots { if s.conn.entity_id == eid { return s.conn.hurt_mob != 0 } }
+    false
+}
+
+/// Whether nothing stands between a fox and its prey, from the ground up to three blocks.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.isPathClear
+priv fn pounce_is_clear(host: WorldHost, mi: u64, at: Sighted) -> bool {
+    let here = brain_feet(host, mi)
+    let dz: f64 = at.z - here[2u64]
+    let dx: f64 = at.x - here[0u64]
+    let slope: f64 = dz / dx
+    for part in 0i32..6i32 {
+        let along: f64 = (part.to_f32() / 6.0f32).to_f64()
+        let z: f64 = if slope == 0.0 { 0.0 } else { dz * along }
+        let x: f64 = if slope == 0.0 { dx * along } else { z / slope }
+        for up in 1i32..4i32 {
+            if !gives_place(host, get_block_or_air(host, mc_world.BlockPos { x: floor_f64_i32(here[0u64] + x), y: floor_f64_i32(here[1u64] + up.to_f64()), z: floor_f64_i32(here[2u64] + z) })) { return false }
+        }
+    }
+    true
+}
+
+/// Whether anybody near would wake it: hens and rabbits, monsters, those not tamed, and players it does not trust who neither
+/// sneak nor sleep.
+///
+/// @derived net/minecraft/world/entity/animal/Fox$FoxAlertableEntitiesSelector
+/// @derived net/minecraft/world/entity/animal/Fox$FoxBehaviorGoal.alertable
+priv fn fox_is_alert(slots: [SessionSlot], host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let body: Box = own_box(host, mi)
+    let about = Box { lo: [body.lo[0u64] - 12.0, body.lo[1u64] - 6.0, body.lo[2u64] - 12.0], hi: [body.hi[0u64] + 12.0, body.hi[1u64] + 6.0, body.hi[2u64] + 12.0] }
+    let here = brain_feet(host, mi)
+    for si in 0u64..slots.len() {
+        let .Some(s) = sighted_player(slots, si) else { continue }
+        let c = slots[si].conn
+        if c.game_mode == 1 || c.sneaking || c.sleeping || !fair_prey(slots, host, mi, s.id) || trusts(slots, host, mi, s.id) { continue }
+        if overlaps(about, box_at(s.x, s.y, s.z, 0.3, 1.8)) && far_apart(here, [s.x, s.y, s.z]) <= 144.0 * s.plain * s.plain { return true }
+    }
+    for other in 0u64..host.mobs.len() {
+        if other == mi || mv.alive[other] != mc_tick.MOB_LIVING || std.f64.abs(mv.x[other] - here[0u64]) > 16.0 || std.f64.abs(mv.z[other] - here[2u64]) > 16.0 { continue }
+        let name: str = mc_tick.mob_kind_name(mv.kind[other])
+        let wakes: bool = match name {
+            "fox" => false,
+            "chicken" | "rabbit" => true,
+            "cat" | "wolf" | "parrot" => !is_tame(host, other),
+            _ => mc_world.entity_is(mc_tick.mob_kind_entity_type(mv.kind[other]), "l") && (is_monster(mv.kind[other]) || !trusts(slots, host, mi, mv.id[other]) && !mob_tags(host, other).contains("SleepingX")),
+        }
+        if !wakes || !fair_prey(slots, host, mi, mv.id[other]) || !overlaps(about, own_box(host, other)) { continue }
+        if far_apart(here, brain_feet(host, other)) <= 144.0 { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/animal/Fox$FoxBehaviorGoal.hasShelter
+priv fn fox_has_shelter(mut host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let p = mc_world.BlockPos { x: floor_f64_i32(mv.x[mi]), y: floor_f64_i32(mv.y[mi] + mob_height(mv.kind[mi]) * age_scale(host, mi)), z: floor_f64_i32(mv.z[mi]) }
+    !sky_over(host, p) && liked(host, mi, p.x, p.y, p.z) >= 0.0f32
+}
+
+/// @derived net/minecraft/world/entity/animal/Fox$SleepGoal.canSleep
+priv fn fox_may_sleep(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut g: Goal) -> bool {
+    if g.cooldown > 0 {
+        g.cooldown -= 1
+        return false
+    }
+    is_daytime(host) && fox_has_shelter(mut host, mi) && !fox_is_alert(slots, host, mi) && !host.mech.mob_exposure[mi].in_powder_snow
+}
+
+/// Whether one of a fox's own goals begins.
+///
+/// @derived net/minecraft/world/entity/animal/Fox
+priv fn fox_begins(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    match g.sort {
+        // @derived net/minecraft/world/entity/animal/Fox$FaceplantGoal.canUse
+        FACE_DOWN => fox_is(m, FOX_STUCK),
+        // @derived net/minecraft/world/entity/animal/Fox$StalkPreyGoal.canUse
+        STALKS => {
+            if fox_is(m, FOX_SLEEPS) { return false }
+            let .Some(at) = sighted_again(slots, host, m.target) else { return false }
+            let prey: bool = host.mobs.find_index_by_id(m.target) is .Some(ti) && whom_is(WHOM_LAND_PREY, mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[ti]), 0)
+            prey && far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) > 36.0 && !fox_is(m, FOX_CROUCHES | FOX_CURIOUS) && !m.jumps
+        },
+        // @derived net/minecraft/world/entity/animal/Fox$FoxPounceGoal.canUse
+        POUNCES => {
+            if m.temper.crouch != 3.0f32 { return false }
+            let .Some(at) = sighted_again(slots, host, m.target) else { return false }
+            if pounce_is_clear(host, mi, at) { return true }
+            fox_marks(mut m, FOX_CROUCHES | FOX_CURIOUS, false)
+            false
+        },
+        // @derived net/minecraft/world/entity/animal/Fox$SeekShelterGoal.canUse
+        SHELTERS => {
+            if fox_is(m, FOX_SLEEPS) || m.target != 0 { return false }
+            let here = feet_of(host, mi)
+            if host.thunders() && sky_over(host, here) { return finds_shade(host, mi, mut m, mut dice) }
+            if g.cooldown > 0 {
+                g.cooldown -= 1
+                return false
+            }
+            g.cooldown = 100
+            is_daytime(host) && sky_over(host, here) && !near_village(host, here, 1) && finds_shade(host, mi, mut m, mut dice)
+        },
+        // @derived net/minecraft/world/entity/animal/Fox$SleepGoal.canUse
+        SLEEPS => (if m.walk.strafes { m.walk.ahead } else { m.walk.forward }) == 0.0f32 && m.walk.sideways == 0.0f32 && (fox_may_sleep(slots, mut host, mi, mut g) || fox_is(m, FOX_SLEEPS)),
+        // @derived net/minecraft/world/entity/animal/Fox$FoxStrollThroughVillageGoal.canUse
+        FOX_VILLAGE => strolls_in_village(mut host, mi, mut m, mut g, mut dice) && fox_may_stroll(m),
+        // @derived net/minecraft/world/entity/animal/Fox$FoxSearchForItemsGoal.canUse
+        SEEKS_ITEMS => {
+            if !in_hand(mut host, mi).is_empty() || m.target != 0 || held_against(slots, host, mi).is_some() || !fox_moves(m) { return false }
+            java_next_int(mut dice, 5) == 0 && first_item_about(host, mi, 8.0, "").is_some()
+        },
+        // @derived net/minecraft/world/entity/animal/Fox$PerchAndSearchGoal.canUse
+        PERCHES => held_against(slots, host, mi).is_none() && next_float(mut dice) < 0.02f32 && !fox_is(m, FOX_SLEEPS) && m.target == 0 && walk_done(m.walk) && !fox_is_alert(slots, host, mi) && !fox_is(m, FOX_POUNCES | FOX_CROUCHES),
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Fox$FoxStrollThroughVillageGoal.canFoxMove
+priv fn fox_may_stroll(m: Mind) -> bool { !fox_is(m, FOX_SLEEPS | FOX_SITS | FOX_DEFENDS) && m.target == 0 }
+
+/// @derived net/minecraft/world/entity/animal/Fox
+priv fn fox_goes_on(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) -> bool {
+    match g.sort {
+        FACE_DOWN => fox_is(m, FOX_STUCK) && g.left > 0,
+        // @derived net/minecraft/world/entity/ai/goal/Goal.canContinueToUse
+        STALKS | SEEKS_ITEMS => fox_begins(slots, mut host, mi, mut m, mut g, mut dice),
+        // @derived net/minecraft/world/entity/animal/Fox$FoxPounceGoal.canContinueToUse
+        POUNCES => {
+            if sighted_again(slots, host, m.target).is_none() { return false }
+            let mv = host.mobs.mobs.view_of()
+            (!(mv.vy[mi] * mv.vy[mi] < 0.05f32.to_f64()) || !(std.f32.abs(mv.pitch[mi]) < 15.0f32) || mv.on_ground[mi] == 0u8) && !fox_is(m, FOX_STUCK)
+        },
+        SHELTERS => !walk_done(m.walk),
+        SLEEPS => fox_may_sleep(slots, mut host, mi, mut g),
+        FOX_VILLAGE => keeps_strolling(m, g) && fox_may_stroll(m),
+        // @derived net/minecraft/world/entity/animal/Fox$PerchAndSearchGoal.canContinueToUse
+        PERCHES => g.age > 0,
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Fox
+priv fn fox_starts(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) {
+    match g.sort {
+        FACE_DOWN => g.left = 20,
+        STALKS => fox_marks(mut m, FOX_SITS | FOX_STUCK, false),
+        // @derived net/minecraft/world/entity/animal/Fox$FoxPounceGoal.start
+        POUNCES => {
+            fox_marks(mut m, FOX_POUNCES, true)
+            fox_marks(mut m, FOX_CURIOUS, false)
+            if sighted_again(slots, host, m.target) is .Some(at) {
+                look_at(mut m, at.x, at.y + at.eyes, at.z, 60.0f32, 30.0f32)
+                let here = brain_feet(host, mi)
+                let (dx, dy, dz): (f64, f64, f64) = (at.x - here[0u64], at.y - here[1u64], at.z - here[2u64])
+                let long: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                let mv = host.mobs.mobs.view_of_mut()
+                if long >= 1.0e-4 {
+                    mv.vx[mi] += dx / long * 0.8
+                    mv.vz[mi] += dz / long * 0.8
+                }
+                mv.vy[mi] += 0.9
+            }
+            walk_stop(mut m.walk)
+        },
+        SHELTERS => {
+            fox_settles(mut m)
+            let _ = walk_to(mut host, mut m.walk, mi, m.stroll_to, 1.25)
+        },
+        // @derived net/minecraft/world/entity/animal/Fox$SleepGoal.start
+        SLEEPS => {
+            fox_marks(mut m, FOX_SITS | FOX_CROUCHES | FOX_CURIOUS, false)
+            fox_marks(mut m, FOX_SLEEPS, true)
+            walk_stop(mut m.walk)
+            m.walk.wanted = brain_feet(host, mi)
+            m.walk.pace = 0.0
+            if m.walk.op != MOVE_JUMPS { m.walk.op = MOVE_TO }
+        },
+        FOX_VILLAGE => fox_settles(mut m),
+        SEEKS_ITEMS => if first_item_about(host, mi, 8.0, "") is .Some(i) {
+            let d = host.drops.items[i]
+            let _ = walk_to(mut host, mut m.walk, mi, [d.x, d.y, d.z], 1.2f32.to_f64())
+        },
+        // @derived net/minecraft/world/entity/animal/Fox$PerchAndSearchGoal.start
+        PERCHES => {
+            fox_looks_elsewhere(mut g, mut dice)
+            g.age = 2 + java_next_int(mut dice, 3)
+            fox_marks(mut m, FOX_SITS, true)
+            walk_stop(mut m.walk)
+        },
+        _ => {},
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Fox$PerchAndSearchGoal.resetLook
+priv fn fox_looks_elsewhere(mut g: Goal, mut dice: JavaRandom) {
+    g.way = std.f64.PI * 2.0 * next_double(mut dice)
+    g.left = (80 + java_next_int(mut dice, 20) + 1) / 2
+}
+
+/// @derived net/minecraft/world/entity/animal/Fox
+priv fn fox_ends(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, mut dice: JavaRandom) {
+    match g.sort {
+        FACE_DOWN => fox_marks(mut m, FOX_STUCK, false),
+        // @derived net/minecraft/world/entity/animal/Fox$StalkPreyGoal.stop
+        STALKS => {
+            if sighted_again(slots, host, m.target) is .Some(at) && pounce_is_clear(host, mi, at) {
+                fox_marks(mut m, FOX_CURIOUS | FOX_CROUCHES, true)
+                walk_stop(mut m.walk)
+                look_at(mut m, at.x, at.y + at.eyes, at.z, m.max_yaw, m.max_pitch)
+            } else {
+                fox_marks(mut m, FOX_CURIOUS | FOX_CROUCHES, false)
+            }
+        },
+        POUNCES => {
+            fox_marks(mut m, FOX_CROUCHES | FOX_CURIOUS | FOX_POUNCES, false)
+            m.temper.crouch = 0.0f32
+        },
+        SLEEPS => {
+            g.cooldown = java_next_int(mut dice, 70)
+            fox_settles(mut m)
+        },
+        PERCHES => fox_marks(mut m, FOX_SITS, false),
+        _ => {},
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Fox
+priv fn fox_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut g: Goal) {
+    match g.sort {
+        FACE_DOWN => g.left -= 1,
+        // @derived net/minecraft/world/entity/animal/Fox$StalkPreyGoal.tick
+        STALKS => {
+            let .Some(at) = sighted_again(slots, host, m.target) else { return }
+            look_at(mut m, at.x, at.y + at.eyes, at.z, m.max_yaw, m.max_pitch)
+            if far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) <= 36.0 {
+                fox_marks(mut m, FOX_CURIOUS | FOX_CROUCHES, true)
+                walk_stop(mut m.walk)
+            } else {
+                let _ = walk_to(mut host, mut m.walk, mi, [at.x, at.y, at.z], 1.5)
+            }
+        },
+        POUNCES => fox_flies(slots, mut host, mi, mut m),
+        FOX_VILLAGE => village_stroll_tick(mut host, mi, mut m, mut g),
+        // @derived net/minecraft/world/entity/animal/Fox$FoxSearchForItemsGoal.tick
+        SEEKS_ITEMS => if in_hand(mut host, mi).is_empty() && first_item_about(host, mi, 8.0, "") is .Some(i) {
+            let d = host.drops.items[i]
+            let _ = walk_to(mut host, mut m.walk, mi, [d.x, d.y, d.z], 1.2f32.to_f64())
+        },
+        // @derived net/minecraft/world/entity/animal/Fox$PerchAndSearchGoal.tick
+        PERCHES => {
+            g.left -= 1
+            if g.left <= 0 {
+                g.age -= 1
+                let dice = mob_dice(host, mi)
+                fox_looks_elsewhere(mut g, mut dice)
+                keep_dice(mut host, mi, dice)
+            }
+            let here = brain_feet(host, mi)
+            look_at(mut m, here[0u64] + std.f64.cos(g.way), here[1u64] + m.eyes, here[2u64] + std.f64.sin(g.way), m.max_yaw, m.max_pitch)
+        },
+        _ => {},
+    }
+}
+
+/// It tips over as it flies, bites what it comes down on, or ends with its head in the snow.
+///
+/// @derived net/minecraft/world/entity/animal/Fox$FoxPounceGoal.tick
+priv fn fox_flies(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
+    let prey = sighted_again(slots, host, m.target)
+    if prey is .Some(at) { look_at(mut m, at.x, at.y + at.eyes, at.z, 60.0f32, 30.0f32) }
+    if !fox_is(m, FOX_STUCK) {
+        let mv = host.mobs.mobs.view_of_mut()
+        let (vx, vy, vz): (f64, f64, f64) = (mv.vx[mi], mv.vy[mi], mv.vz[mi])
+        if vy * vy < 0.03f32.to_f64() && mv.pitch[mi] != 0.0f32 {
+            // @derived net/minecraft/util/Mth.rotLerp
+            mv.pitch[mi] += 0.2f32 * wrap_degrees(0.0f32 - mv.pitch[mi])
+        } else {
+            let flat: f64 = std.f64.sqrt(vx * vx + vz * vz)
+            let long: f64 = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+            let sign: f64 = if vy < 0.0 { 1.0 } else if vy > 0.0 { -1.0 } else { 0.0 }
+            mv.pitch[mi] = (sign * std.f64.acos(flat / long) * 180.0 / std.f64.PI.to_f32().to_f64()).to_f32()
+        }
+    }
+    let mv = host.mobs.mobs.view_of()
+    let here = brain_feet(host, mi)
+    if prey is .Some(at) && std.f64.sqrt(far_apart(here, [at.x, at.y, at.z])).to_f32() <= 2.0f32 {
+        m.temper.deeds.push(.Strikes { whom: at.id, swings: false })
+    } else if mv.pitch[mi] > 0.0f32 && mv.on_ground[mi] != 0u8 && mv.vy[mi].to_f32() != 0.0f32 && is_block(get_block_or_air(host, feet_of(host, mi)), "snow") {
+        let dice = mob_dice(host, mi)
+        takes_aim(host, mi, mut m, mut dice, 0)
+        keep_dice(mut host, mi, dice)
+        let down = host.mobs.mobs.view_of_mut()
+        down.pitch[mi] = 60.0f32
+        fox_marks(mut m, FOX_STUCK, true)
+    }
+}
+
+/// What a fox does each tick ahead of its goals: it eats what it has carried long enough, and forgets to crouch without prey.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.aiStep
+priv fn fox_before_goals(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let id: i32 = host.mobs.mobs.view_of().id[mi]
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != id { return }
+    host.mech.minds[mi].temper.eaten_for += 1
+    let target: i32 = host.mech.minds[mi].target
+    let held: ItemStack = in_hand(mut host, mi)
+    if !held.is_empty() && food_nutrition(held.item_id).is_some() && target == 0 && host.mobs.mobs.view_of().on_ground[mi] != 0u8 && host.mech.minds[mi].temper.marks & FOX_SLEEPS == 0u8 {
+        let carried: i32 = host.mech.minds[mi].temper.eaten_for
+        if carried > 600 {
+            mob_eats(mut slots, mut host, mi, held, "entity.fox.eat")
+            host.mech.minds[mi].temper.eaten_for = 0
+        } else if carried > 560 {
+            let dice = mob_dice(host, mi)
+            let chews: bool = next_float(mut dice) < 0.1f32
+            keep_dice(mut host, mi, dice)
+            if chews {
+                blow_sound(mut slots, host, mi, "entity.fox.eat", 1.0f32, 1.0f32)
+                send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(id, 45u8).view_of())
+            }
+        }
+    }
+    if target == 0 || sighted_again(slots.view_of(), host, target).is_none() { host.mech.minds[mi].temper.marks &= ~(FOX_CROUCHES | FOX_CURIOUS) }
+    if host.mech.minds[mi].temper.marks & FOX_SLEEPS != 0u8 {
+        legs_stop(mut host.mech.minds[mi].walk)
+        host.mech.minds[mi].jumps = false
+    }
+}
+
+/// What a fox does once it has moved and been pushed about: it takes up what lies there, and growls for whom it defends.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.aiStep
+priv fn fox_after_shoves(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { return }
+    fox_collects(mut slots, mut host, mi)
+    if host.mech.minds[mi].temper.marks & FOX_DEFENDS != 0u8 {
+        let dice = mob_dice(host, mi)
+        let growls: bool = next_float(mut dice) < 0.05f32
+        keep_dice(mut host, mi, dice)
+        if growls { blow_sound(mut slots, host, mi, "entity.fox.aggro", 1.0f32, 1.0f32) }
+    }
+    fox_shows(mut slots, mut host, mi)
+}
+
+/// What wakes a fox and gets it up, and how deep it crouches, at the end of its tick.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.tick
+priv fn fox_after_travel(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { return }
+    let wet: bool = host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
+    if wet || host.mech.minds[mi].target != 0 || host.thunders() { host.mech.minds[mi].temper.marks &= ~FOX_SLEEPS }
+    if wet || host.mech.minds[mi].temper.marks & FOX_SLEEPS != 0u8 { host.mech.minds[mi].temper.marks &= ~FOX_SITS }
+    if host.mech.minds[mi].temper.marks & FOX_STUCK != 0u8 && next_float(mut host.dice) < 0.2f32 {
+        let at = feet_of(host, mi)
+        note_level_event(mut host, 2001, at, host.books.pack.blocks.number_sent(get_block_or_air(host, at)).to_i32())
+    }
+    host.mech.minds[mi].temper.crouch = if host.mech.minds[mi].temper.marks & FOX_CROUCHES != 0u8 { std.f32.min(host.mech.minds[mi].temper.crouch + 0.2f32, 3.0f32) } else { 0.0f32 }
+    fox_shows(mut slots, mut host, mi)
+}
+
+/// Clients are told how a fox holds itself when that has changed, and it is kept so.
+///
+/// @derived net/minecraft/world/entity/animal/Fox.setFlag
+priv fn fox_shows(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let (id, kind): (i32, u8) = (host.mobs.mobs.view_of().id[mi], host.mobs.mobs.view_of().kind[mi])
+    let now: u8 = host.mech.minds[mi].temper.marks
+    let was: u8 = host.mech.minds[mi].temper.marks_told
+    if now == was { return }
+    host.mech.minds[mi].temper.marks_told = now
+    for (bit, key) in [(FOX_SITS, "Sitting"), (FOX_CROUCHES, "Crouching"), (FOX_SLEEPS, "Sleeping")] { if (now ^ was) & bit != 0u8 { flag(mut host, mi, key, now & bit != 0u8) } }
+    host.mech.looks.insert(id, look_from_tags(kind, mob_tags(host, mi), mut host.books, now))
+    show_animal(mut slots, host, mi, 18u8, 0, now)
+}
+
+/// A fox takes up one of whatever lies at its feet, and lets go of what it had for food.
+///
+/// @derived net/minecraft/world/entity/Mob.aiStep
+/// @derived net/minecraft/world/entity/animal/Fox.canHoldItem
+/// @derived net/minecraft/world/entity/animal/Fox.pickUpItem
+priv fn fox_collects(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if host.drops.items.is_empty() || !host.rules.is_on("mobGriefing") { return }
+    let body: Box = own_box(host, mi)
+    let about = Box { lo: [body.lo[0u64] - 1.0, body.lo[1u64], body.lo[2u64] - 1.0], hi: [body.hi[0u64] + 1.0, body.hi[1u64], body.hi[2u64] + 1.0] }
+    let i: u64 = 0u64
+    while i < host.drops.items.len() {
+        let d = host.drops.items[i]
+        if d.dimension != DIM_OVERWORLD || d.pickup_delay != 0u16 || d.count <= 0 || !overlaps(about, drop_box(d)) {
+            i += 1u64
+            continue
+        }
+        let stack: ItemStack = dropped_stack(d)
+        let held: ItemStack = in_hand(mut host, mi)
+        let food: bool = food_nutrition(stack.item_id).is_some()
+        if !(held.is_empty() || host.mech.minds[mi].temper.eaten_for > 0 && food && food_nutrition(held.item_id).is_none()) {
+            i += 1u64
+            continue
+        }
+        let (id, here): (i32, [f64; 3]) = (host.mobs.mobs.view_of().id[mi], brain_feet(host, mi))
+        if stack.count > 1 {
+            let rest: ItemStack = stack
+            rest.count = stack.count - 1
+            note_drop(mut host, rest, here[0u64], here[1u64], here[2u64])
+        }
+        if !held.is_empty() { fox_spits(mut slots, mut host, mi, held) }
+        if player_with_uuid(slots, d.thrower) is .Some(si) {
+            did(mut slots[si].conn, Feat { trigger: "thrown_item_picked_up_by_entity", item: held_item(stack, host.books), who: [("entity", [see_mob(mut host, mi)])] })
+        }
+        let one: ItemStack = stack
+        one.count = 1
+        holds_from_now(mut slots, mut host, mi, one, true)
+        shows_taken(mut slots, d, id, 1)
+        remove_drop_at(mut slots, mut host, i)
+        host.mech.minds[mi].temper.eaten_for = 0
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/Fox.spitOutItem
+priv fn fox_spits(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, held: ItemStack) {
+    let here = brain_feet(host, mi)
+    // @derived net/minecraft/world/entity/Entity.calculateViewVector
+    let mv = host.mobs.mobs.view_of()
+    let pitch: f32 = mv.pitch[mi] * 0.017453292f32
+    let yaw: f32 = (0.0f32 - mv.yaw[mi]) * 0.017453292f32
+    let (x, z): (f64, f64) = (here[0u64] + (game_sin(yaw) * game_cos(pitch)).to_f64(), here[2u64] + (game_cos(yaw) * game_cos(pitch)).to_f64())
+    let thrower = mob_uuid_words(host, mv.id[mi])
+    blow_sound(mut slots, host, mi, "entity.fox.spit", 1.0f32, 1.0f32)
+    note_drop(mut host, held, x, here[1u64] + 1.0, z)
+    let last: u64 = host.drops.items.len() - 1u64
+    host.drops.items[last].pickup_delay = 40u16
+    if thrower.len() == 4u64 { host.drops.items[last].thrower = [thrower[0u64], thrower[1u64], thrower[2u64], thrower[3u64]] }
+}

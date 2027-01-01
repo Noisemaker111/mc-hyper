@@ -58,6 +58,8 @@ pub struct MobBrain {
     /// Set while what its behaviours did this tick is still to be told, and whether it was roused already before them.
     untold: bool = false
     roused: bool = false
+    /// What it was about before them.
+    mood: str = ""
     deliver: bool = false
     pair_event: u8 = 0u8
     bed_change: i32 = 0
@@ -138,7 +140,7 @@ priv fn install_behaviors(mut brain: MobBrain, select: str) {
 pub fn keep_one_behavior(mut host: WorldHost, mi: u64, priority: i32, activity: str, description: str) -> bool {
     if mi >= host.mobs.len() { return false }
     let mv = host.mobs.mobs.view_of()
-    let m = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
+    let m = fresh_mind(host, mi)
     m.brain = brain_of(mc_tick.mob_kind_name(mv.kind[mi]))
     install_behaviors(mut m.brain, "${priority}|${activity}|${description}|")
     if m.brain.roots.is_empty() { return false }
@@ -278,7 +280,7 @@ priv fn nearby(slots: [SessionSlot], host: WorldHost, mi: u64, filter: str, limi
     let mv = host.mobs.mobs.view_of()
     let kind = mc_tick.mob_kind_name(mv.kind[mi])
     let from = brain_feet(host, mi)
-    let eyes = mc_world.kind_eyes(mc_tick.mob_kind_entity_type(mv.kind[mi]))
+    let eyes = mob_eyes(host, mi)
     let best = limit
     let found = 0
     for i in 0u64..(slots.len() + host.mobs.len()) {
@@ -563,7 +565,7 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             let erase = match key {
                 "attack_target" => if kind == "piglin" { nearby(slots, host, mi, "zombified_piglin", 36.0, false) != 0 } else { m.brain.known.contains("breed_target") },
                 "play_dead_ticks" => m.brain.known.contains("breed_target"),
-                "avoid_target" => if kind == "hoglin" { !young && nearby(slots, host, mi, "piglin", 256.0, false) == 0 } else { brain_species(host, recall(m.brain, key).entity) == "hoglin" && !young },
+                "avoid_target" => if kind == "hoglin" { !young && !hoglins_outnumbered(host, mi) } else { brain_species(host, recall(m.brain, key).entity) == "hoglin" && !young },
                 _ => false,
             }
             if !erase { return false }
@@ -642,13 +644,12 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
                 return true
             }
             if kind == "hoglin" && n.activity == "idle" && a0 == "false" {
-                if !m.brain.known.contains("avoid_target") {
-                    let pig = nearby(slots, host, mi, "piglin", 64.0, false)
-                    if pig == 0 { return false }
-                    remember_number(mut host, mi, mut m.brain, "avoid_target", pig.to_i64(), 100i64)
-                    return true
-                }
-                return false
+                // A grown one keeps its distance from the nearest grown piglin.
+                if young { return false }
+                let pigs = grown_in_sight(host, mi, "piglin")
+                if pigs.is_empty() || sighted_again(slots, host, pigs[0u64]) is .None { return false }
+                let .Some(pig) = sighted_again(slots, host, pigs[0u64]) else { return false }
+                return walks_away(mut host, mi, mut m, [pig.x, pig.y, pig.z], false, behavior_arg(n, 1u64), behavior_arg(n, 2u64))
             }
             if kind == "piglin" && n.activity == "ride" {
                 return mob_vehicle(host, m.id) != 0
@@ -784,24 +785,14 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             }
         },
         "SetWalkTargetAwayFrom" | "RandomStroll" => {
-            let away = n.action == "SetWalkTargetAwayFrom"
+            if n.action == "SetWalkTargetAwayFrom" {
+                let .Some(to) = tracked(slots, host, recall(m.brain, required_value(n)), false) else { return false }
+                return walks_away(mut host, mi, mut m, to, n.args[0] != "false", behavior_arg(n, 1u64), behavior_arg(n, 2u64))
+            }
             let .Some(who) = walker_of(mut host, mi) else { return false }
             let dice = mob_dice(host, mi)
             let found: Option<[f64; 3]> = .None
-            if away {
-                let .Some(to) = tracked(slots, host, recall(m.brain, required_value(n)), false) else { return false }
-                let max = behavior_arg(n, 1u64)
-                if far_apart(from, to) >= max * max { return false }
-                if m.brain.known.contains("walk_target") {
-                    if n.args[0] == "false" { return false }
-                    let cur = recall(m.brain, "walk_target").at
-                    if (cur[0] - from[0]) * (to[0] - from[0]) + (cur[2] - from[2]) * (to[2] - from[2]) < 0.0 { return false }
-                }
-                for _ in 0..10 {
-                    found = place_towards(mut host, mut dice, mi, who, 16, 7, true, .Some((from[0] - to[0], from[2] - to[2])))
-                    if found.is_some() { break }
-                }
-            } else if who.flies {
+            if who.flies {
                 // @derived net/minecraft/world/entity/ai/behavior/RandomStroll.getTargetFlyPos
                 let ahead: [f64; 3] = view_way(host, mi, m.head)
                 found = flight_wander(mut host, mut dice, mi, (ahead[0], ahead[2]))
@@ -818,10 +809,31 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
             }
             keep_dice(mut host, mi, dice)
             if found is .Some(to) { remember_walk(mut m.brain, Recollection { at: to }, behavior_arg(n, n.args.len() - 1u64), 0) }
-            else if away { return false }
         },
         _ => return false,
     }
+    true
+}
+
+/// Makes for a place away from `to`, when that is nearer than `most`; one that is going somewhere already goes on, unless this may
+/// send it elsewhere and it is not going away at this speed as it is.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/SetWalkTargetAwayFrom.create
+priv fn walks_away(mut host: WorldHost, mi: u64, mut m: Mind, to: [f64; 3], over: bool, most: f64, speed: f64) -> bool {
+    let from = brain_feet(host, mi)
+    if m.brain.known.contains("walk_target") && !over || far_apart(from, to) >= most * most { return false }
+    let going = recall(m.brain, "walk_target")
+    if m.brain.known.contains("walk_target") && going.speed == speed {
+        let ahead: f64 = (going.at[0] - from[0]) * (to[0] - from[0]) + (going.at[1] - from[1]) * (to[1] - from[1]) + (going.at[2] - from[2]) * (to[2] - from[2])
+        if ahead < 0.0 { return false }
+    }
+    let .Some(who) = walker_of(mut host, mi) else { return true }
+    let dice = mob_dice(host, mi)
+    for _ in 0..10 {
+        let found: Option<[f64; 3]> = place_towards(mut host, mut dice, mi, who, 16, 7, true, .Some((from[0] - to[0], from[2] - to[2])))
+        if found is .Some(at) { remember_walk(mut m.brain, Recollection { at }, speed, 0); break }
+    }
+    keep_dice(mut host, mi, dice)
     true
 }
 
@@ -1389,7 +1401,7 @@ pub fn wake_mind(mut host: WorldHost, mi: u64) {
 priv fn prepare_brain(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind) {
     let mv = host.mobs.mobs.view_of()
     let kind = mc_tick.mob_kind_name(mv.kind[mi])
-    if m.id != mv.id[mi] { m = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi]) }
+    if m.id != mv.id[mi] { m = fresh_mind(host, mi) }
     if m.brain.kind.is_empty() && !one_behavior(m) {
         brain_begins(mut m, kind, mob_dice(host, mi))
     }
@@ -1436,7 +1448,7 @@ priv fn run_brain(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Min
         if m.brain.now % 5i64 == 0i64 { armadillo_danger(slots, mut host, mi, mut m) }
     }
     m.brain.roused = kind == "piglin" && (m.brain.active.contains("avoid") || m.brain.active.contains("admire_item") || m.brain.active.contains("celebrate") || m.brain.active.contains("ride") || m.brain.active.contains("fight"))
-        || kind == "hoglin" && m.brain.active.contains("avoid")
+    m.brain.mood = brain_mood(m.brain)
     let piglin_roll: bool = kind == "piglin" && next_float(mut host.dice).to_f64() < 0.0125
     for i in 0u64..m.brain.roots.len() {
         let at = m.brain.roots[i]
@@ -1594,9 +1606,8 @@ priv fn tell_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
         let now_non_idle: bool = m.brain.active.contains("avoid") || m.brain.active.contains("admire_item") || m.brain.active.contains("celebrate") || m.brain.active.contains("ride")
         if now_non_idle && !m.brain.roused { m.piglin_voice = true }
     }
-    if kind == "hoglin" && !m.brain.roused && m.brain.active.contains("avoid") {
-        m.fight_voice = true
-    }
+    // @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.updateActivity
+    if kind == "hoglin" && brain_mood(m.brain) != m.brain.mood { m.fight_voice = true }
     expire_memories(mut host, mi, mut m.brain)
     if (kind == "hoglin" || kind == "zoglin" || kind == "warden") && m.strike != 0 {
         nz_brain_strike(mut slots, mut host, mi, mut m)

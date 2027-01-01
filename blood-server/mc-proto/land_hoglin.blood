@@ -1,0 +1,152 @@
+/// What hoglins make of each other, of piglins and of whoever hurts them: the ones about join a fight, and piglins that are too many
+/// send them running.
+namespace mc_proto
+
+/// The grown ones of a kind it can see about it, the nearest first.
+///
+/// @derived net/minecraft/world/entity/ai/sensing/HoglinSpecificSensor.doTick
+fn grown_in_sight(host: WorldHost, mi: u64, kind: str) -> Vec<i32> {
+    let mv = host.mobs.mobs.view_of()
+    let from = brain_feet(host, mi)
+    let eyes: f64 = mob_eyes(host, mi)
+    let seen: Vec<(f64, i32)> = []
+    for i in 0u64..host.mobs.len() {
+        if i == mi || mv.age[i] < 0 || mc_tick.mob_kind_name(mv.kind[i]) != kind { continue }
+        let .Some(s) = sighted_mob(host, i) else { continue }
+        let far: f64 = far_apart(from, [s.x, s.y, s.z])
+        if far <= 256.0 && aim_sees(host, mi, eyes, s) { seen.push((far, s.id)) }
+    }
+    seen.sort_by { a, b => if a.0 <= b.0 { .Less } else { .Greater } }
+    let out: Vec<i32> = []
+    for (_, id) in seen.view_of() { out.push(id) }
+    out
+}
+
+/// Whether a grown hoglin sees more piglins than there are of its own, itself among them.
+///
+/// @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.piglinsOutnumberHoglins
+fn hoglins_outnumbered(host: WorldHost, mi: u64) -> bool {
+    host.mobs.mobs.view_of().age[mi] >= 0 && grown_in_sight(host, mi, "piglin").len() > grown_in_sight(host, mi, "hoglin").len() + 1u64
+}
+
+/// The nearer to it of two; the other where one is nobody.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/BehaviorUtils.getNearestTarget
+priv fn nearer_of(slots: [SessionSlot], host: WorldHost, mi: u64, one: i32, other: i32) -> i32 {
+    let .Some(a) = sighted_again(slots, host, one) else { return other }
+    let .Some(b) = sighted_again(slots, host, other) else { return one }
+    let from = brain_feet(host, mi)
+    if far_apart(from, [a.x, a.y, a.z]) > far_apart(from, [b.x, b.y, b.z]) { other } else { one }
+}
+
+/// @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.setAvoidTarget
+priv fn hoglin_shuns(mut host: WorldHost, mi: u64, mut m: Mind, whom: i32) {
+    forget(mut host, mi, mut m.brain, "attack_target")
+    forget(mut host, mi, mut m.brain, "walk_target")
+    m.target = 0
+    let until: i64 = m.brain.now + (100 + java_next_int(mut host.dice, 301)).to_i64()
+    m.brain.known.insert("avoid_target", Recollection { entity: whom, until })
+}
+
+/// @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.setAttackTarget
+priv fn hoglin_goes_for(mut host: WorldHost, mi: u64, mut m: Mind, whom: i32) {
+    forget(mut host, mi, mut m.brain, "cant_reach_walk_target_since")
+    forget(mut host, mi, mut m.brain, "breed_target")
+    m.target = whom
+    let until: i64 = m.brain.now + 200i64
+    m.brain.known.insert("attack_target", Recollection { entity: whom, until })
+}
+
+/// It runs from the nearest of whom it runs from already, whom it fights and this one.
+///
+/// @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.retreatFromNearestTarget
+priv fn hoglin_backs_off(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, whom: i32) {
+    let nearest: i32 = nearer_of(slots, host, mi, recall(m.brain, "avoid_target").entity, whom)
+    nearest = nearer_of(slots, host, mi, recall(m.brain, "attack_target").entity, nearest)
+    hoglin_shuns(mut host, mi, mut m, nearest)
+}
+
+/// The grown hoglins it sees take its side: they run from `whom` too, or go for them where they are nearer than whom they fight.
+///
+/// @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.broadcastRetreat
+/// @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.broadcastAttackTarget
+/// @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.setAttackTargetIfCloserThanCurrent
+priv fn hoglins_join(slots: [SessionSlot], mut host: WorldHost, mi: u64, whom: i32, runs: bool) {
+    for id in grown_in_sight(host, mi, "hoglin").view_of() {
+        let .Some(at) = host.mobs.find_index_by_id(id) else { continue }
+        if at >= host.mech.minds.len() || host.mech.minds[at].id != id { continue }
+        let m: Mind = std.mem.replace(mut host.mech.minds[at], Mind { id })
+        if runs {
+            hoglin_backs_off(slots, mut host, at, mut m, whom)
+        } else if !m.brain.known.contains("pacified") {
+            let nearest: i32 = nearer_of(slots, host, at, recall(m.brain, "attack_target").entity, whom)
+            hoglin_goes_for(mut host, at, mut m, nearest)
+        }
+        host.mech.minds[at] = move m
+    }
+}
+
+/// What a grown hoglin does about whom it has just hit.
+///
+/// @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.onHitTarget
+fn hoglin_has_hit(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, whom: i32) {
+    if host.mobs.mobs.view_of().age[mi] < 0 { return }
+    let runs: bool = brain_species(host, whom) == "piglin" && hoglins_outnumbered(host, mi)
+    if runs { hoglin_shuns(mut host, mi, mut m, whom) }
+    hoglins_join(slots, mut host, mi, whom, runs)
+}
+
+/// What one does about whoever hurt it: a young one runs, a grown one hits back unless it is running from piglins as it is.
+///
+/// @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.wasHurtBy
+/// @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.maybeRetaliate
+fn hoglin_hurt(slots: [SessionSlot], mut host: WorldHost, mi: u64, by: i32) {
+    let id: i32 = host.mobs.mobs.view_of().id[mi]
+    while host.mech.minds.len() <= mi { host.mech.minds.push(Mind {}) }
+    if host.mech.minds[mi].id != id {
+        let made = fresh_mind(host, mi)
+        made.brain = brain_of("hoglin")
+        install_behaviors(mut made.brain, "")
+        host.mech.minds[mi] = move made
+    }
+    let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind { id })
+    forget(mut host, mi, mut m.brain, "pacified")
+    forget(mut host, mi, mut m.brain, "breed_target")
+    let hits: bool = false
+    if host.mobs.mobs.view_of().age[mi] < 0 {
+        hoglin_backs_off(slots, mut host, mi, mut m, by)
+    } else if may_attack(slots, host, by) && sighted_again(slots, host, by) is .Some(s) {
+        let other: str = brain_species(host, by)
+        let from = brain_feet(host, mi)
+        // Whom it fights now must not be nearer by far.
+        // @derived net/minecraft/world/entity/ai/behavior/BehaviorUtils.isOtherTargetMuchFurtherAwayThanCurrentAttackTarget
+        let busy: bool = sighted_again(slots, host, recall(m.brain, "attack_target").entity) is .Some(now)
+            && far_apart(from, [s.x, s.y, s.z]) > far_apart(from, [now.x, now.y, now.z]) + 16.0
+        let runs: bool = m.brain.active.contains("avoid") && other == "piglin"
+        hits = !runs && other != "hoglin" && !busy && aim_reaches(host, mi, mob_eyes(host, mi), s, 16.0, true)
+        if hits { hoglin_goes_for(mut host, mi, mut m, by) }
+    }
+    host.mech.minds[mi] = move m
+    if hits { hoglins_join(slots, mut host, mi, by, false) }
+}
+
+/// What it is at, its standing habits aside.
+///
+/// @derived net/minecraft/world/entity/ai/Brain.getActiveNonCoreActivity
+fn brain_mood(b: MobBrain) -> str {
+    for activity in b.active.view_of() { if activity != "core" { return activity.clone() } }
+    "idle"
+}
+
+/// What a hoglin is heard to say as it turns to what it is at now. One that is turning into a zoglin always cries like one that flees.
+///
+/// @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.getSoundForActivity
+/// @derived net/minecraft/world/entity/monster/hoglin/Hoglin.isConverting
+fn hoglin_says(host: WorldHost, mi: u64) -> str {
+    let b = host.mech.minds[mi].brain
+    let mood: str = brain_mood(b)
+    let turns: bool = host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_TOLD == 0u8 && !tag_is_on(mob_tags(host, mi), "IsImmuneToZombification")
+    if mood == "avoid" || turns { return "entity.hoglin.retreat" }
+    if mood == "fight" { return "entity.hoglin.angry" }
+    if b.known.contains("nearest_repellent") { "entity.hoglin.retreat" } else { "entity.hoglin.ambient" }
+}
