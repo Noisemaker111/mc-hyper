@@ -308,9 +308,6 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             if mc_tick.mob_kind_name(kind) == "ominous_item_spawner" { remove_mob_at(mut slots, mut host, mi) }
             continue
         }
-        // Arms go down as each chase and each blow begins, and up again half a swing later.
-        let hunting: bool = mv.engaged[mi] >= mc_tick.MOB_HUNTING
-        let raised: u16 = if hunting { std.num.min(mv.raised[mi] + 1u16, 1000u16) } else { 0u16 }
         if mv.arrows[mi] > 0u8 {
             mv.arrow_ticks[mi] -= 1u16
             if mv.arrow_ticks[mi] == 0u16 {
@@ -323,13 +320,10 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let shulker_thinks: bool = species == "shulker" && mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) == 0u8
         let brain_fights = mi < host.mech.minds.len() && host.mech.minds[mi].id == eid && host.mech.minds[mi].brain.known.contains("attack_target")
             && (species == "piglin" || species == "piglin_brute" || species == "hoglin" || species == "zoglin")
-        let up: bool = brain_fights || hunting && (kind != mc_tick.MOB_KIND_ZOMBIE || raised >= 5u16 && mv.attack_cooldown[mi] < 10u8)
-        // What no chase of players raised is the goals' to lower.
-        let chased: bool = mv.raised[mi] > 0u16 || raised > 0u16 || brain_fights || species == "piglin" || species == "piglin_brute" || species == "hoglin" || species == "zoglin"
+        // Of those that fight by what they remember the arms go by that; the goals of the others raise and lower theirs.
+        let remembers: bool = species == "piglin" || species == "piglin_brute" || species == "hoglin" || species == "zoglin"
         let shown: bool = mv.aggressive[mi] != 0u8
-        let starts: bool = raised == 1u16
-        mv.raised[mi] = raised
-        if chased { mv.aggressive[mi] = if up { 1u8 } else { 0u8 } }
+        if remembers { mv.aggressive[mi] = if brain_fights { 1u8 } else { 0u8 } }
         let told: bool = mv.lived[mi] == MOB_SPEED_TOLD_AT && host.begun_in >= VERSIONED_SINCE
         if told && kind < mc_tick.MOB_KIND_OTHERS {
             let speed = mob_attributes_packet(host, mi)
@@ -342,7 +336,7 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if species == "piglin_brute" && next_float(mut host.dice).to_f64() < 0.0125 && brain_fights {
             mob_says(mut slots, mut host, mi, "entity.piglin_brute.angry")
         }
-        if chased && up != shown || starts { show_aggressive(mut slots, host, mi, eid, up) }
+        if remembers && brain_fights != shown { show_aggressive(mut slots, host, mi, eid, brain_fights) }
         mob_footfall(mut slots, mut host, mi)
         if shulker_thinks { shulker_attach_check(mut slots, mut host, mi) }
         if !lifeless { before_goals(mut slots, mut host, mi) }

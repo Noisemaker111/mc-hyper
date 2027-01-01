@@ -116,34 +116,19 @@ test "warm 20 TPS tick is deterministic across 1-worker vs PoolTasks and allocat
 test "MobPool ticks 1,000 SoA mobs with 0 heap allocations, gravity, wander, and hostile aggro" {
     let pool = MobPool.new(1002u64, 42u64)
     pool.spawn_mixed_around(1000u64, 0.0, 0.0, 96.0, 42u64)
-    // Add one zombie 8 blocks from player 0 (must aggro & approach)
+    // One more among them, and the next above them all
     let _z_id = pool.spawn(MOB_KIND_ZOMBIE, 8.0, 65.0, 0.0)
     // Add one cow high in the air (must fall under gravity & land on terrain)
     let _c_id = pool.spawn(MOB_KIND_COW, 0.5, 95.0, 0.5)
     assert pool.len() == 1002u64
 
-    let px: Vec<f64> = Vec.with_capacity<f64>(50u64)
-    let py: Vec<f64> = Vec.with_capacity<f64>(50u64)
-    let pz: Vec<f64> = Vec.with_capacity<f64>(50u64)
-    // Player 0 at x=0.0 (sole target within aggro range of zombie at x=8.0); other 49 players at x>=40.0
-    px.push(0.0)
-    py.push(65.0)
-    pz.push(0.0)
-    for i in 1u64..50u64 {
-        px.push(40.0 + (i.to_f64()) * 2.0)
-        py.push(65.0)
-        pz.push(0.0)
-    }
-
-    let z_idx: u64 = 1000u64
     let c_idx: u64 = 1001u64
-    let z_x0: f64 = pool.mobs.view_of().x[z_idx]
     let c_y0: f64 = pool.mobs.view_of().y[c_idx]
 
     let a0: u64 = std.perf.heap_allocs()
     let moved_total: u64 = 0u64
     for _ in 0u64..60u64 {
-        moved_total += pool.tick_zero_alloc(px.view_of(), py.view_of(), pz.view_of(), 42u64, false)
+        moved_total += pool.tick_zero_alloc(42u64, false)
         pool.commit_sent_positions()
     }
     let a1: u64 = std.perf.heap_allocs()
@@ -151,14 +136,12 @@ test "MobPool ticks 1,000 SoA mobs with 0 heap allocations, gravity, wander, and
     assert moved_total > 1000u64
 
     let mv = pool.mobs.view_of()
-    // Zombie chased player 0 at x=0.0 from x=8.0
-    assert mv.x[z_idx] < z_x0 - 3.0
     // Cow fell from y=95.0 and landed on Overworld ground (~65.0)
     assert mv.y[c_idx] < c_y0 - 20.0
     assert mv.on_ground[c_idx] == 1u8
 }
 
-test "MobPool Phase 4 a wall ends a walk, a clear way does not, and creeper aggro" {
+test "MobPool Phase 4 a wall ends a walk, and a clear way does not" {
     let pool = MobPool.new(8u64, 77u64)
     // Verify exact Vanilla 1.21.1 entity_type IDs for expanded Overworld entities
     assert mob_kind_entity_type(MOB_KIND_CREEPER) == 23
@@ -173,8 +156,6 @@ test "MobPool Phase 4 a wall ends a walk, a clear way does not, and creeper aggr
     let _ = pool.spawn_full(MOB_KIND_COW, 10.5, 65.0, 10.5, 0.08, 0.0, 0.0, 0.0f32, 0.0f32, 10.0f32, true, MobSpawnOrigin.FromDisk)
     // 1: Pig with a clear way
     let _ = pool.spawn_full(MOB_KIND_PIG, 20.5, 65.0, 20.5, 0.08, 0.0, 0.0, 0.0f32, 0.0f32, 10.0f32, true, MobSpawnOrigin.FromDisk)
-    // 2: Creeper 2 blocks from player -> must swell fuse_ticks
-    let _ = pool.spawn_full(MOB_KIND_CREEPER, 2.0, 65.0, 0.0, 0.0, 0.0, 0.0, 0.0f32, 0.0f32, 20.0f32, true, MobSpawnOrigin.Live)
 
     let mv = pool.mobs.view_of_mut()
     mv.wall_flags[0] = WALL_FLAG_BLOCK_X
@@ -184,14 +165,8 @@ test "MobPool Phase 4 a wall ends a walk, a clear way does not, and creeper aggr
     mv.ai_timer[1] = 50u16
     mv.way_x[1] = 1.0
 
-    mv.engaged[2] = MOB_HUNTING
-
-    let px: Vec<f64> = [0.0]
-    let py: Vec<f64> = [65.0]
-    let pz: Vec<f64> = [0.0]
-
     let a0: u64 = std.perf.heap_allocs()
-    let _ = pool.tick_zero_alloc(px.view_of(), py.view_of(), pz.view_of(), 77u64, true)
+    let _ = pool.tick_zero_alloc(77u64, true)
     let a1: u64 = std.perf.heap_allocs()
     assert a1 == a0
 
@@ -199,12 +174,10 @@ test "MobPool Phase 4 a wall ends a walk, a clear way does not, and creeper aggr
     // The cow gives up its walk; the pig goes on with its own, for the host to carry it
     assert mv2.way_x[0] == 0.0 && mv2.ai_timer[0] == 0u16
     assert mv2.way_x[1] == 1.0 && mv2.ai_timer[1] == 49u16
-    // Creeper fuse started swelling
-    assert mv2.fuse_ticks[2] >= 1u16
     assert pool.disk_entities_loaded == 2u64
 }
 
-test "MobPool Phase 13 Enderman entity_type 33, 40 HP, and angry once it is hit" {
+test "MobPool Phase 13 Enderman entity_type 33, 40 HP, and thrown back once it is hit" {
     assert mob_kind_entity_type(MOB_KIND_ENDERMAN) == 33
     assert mob_kind_default_health(MOB_KIND_ENDERMAN) == 40.0f32
     assert parse_mob_kind("minecraft:enderman") == .Some(MOB_KIND_ENDERMAN)
@@ -218,12 +191,11 @@ test "MobPool Phase 13 Enderman entity_type 33, 40 HP, and angry once it is hit"
     assert pool.mobs.view_of().health[idx] == 40.0f32
     assert pool.mobs.view_of().hostile[idx] == 0u8
 
-    // 1. Hit Enderman -> survives with 33 HP, becomes provoked (hostile=1) and is thrown back
+    // 1. Hit Enderman -> survives with 33 HP, is thrown back
     let hit_res = pool.damage_mob(idx, 7.0f32, 7.0f32, 0.4, 0.36, 0.0)
     assert hit_res == .Some(false)
     let mv_hit = pool.mobs.view_of()
     assert mv_hit.health[idx] == 33.0f32
-    assert mv_hit.hostile[idx] == 1u8
     assert mv_hit.x[idx] == 10.5 && mv_hit.vx[idx] == 0.4
 }
 

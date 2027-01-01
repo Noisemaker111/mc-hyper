@@ -403,14 +403,6 @@ priv fn aims_of(kind: u8) -> Vec<Aim> {
     aims
 }
 
-/// Whether the mob's hunting of players is its target goals' to decide.
-///
-/// @derived net/minecraft/world/entity/Mob.registerGoals
-priv fn hunts_by_goals(m: Mind) -> bool {
-    for aim in m.aims.view_of() { if aim_seeks_players(aim) { return true } }
-    false
-}
-
 /// @derived net/minecraft/world/entity/Mob.registerGoals
 priv fn new_mind(id: i32, kind: u8, yaw: f32, x: f64, z: f64) -> Mind {
     let m = Mind {
@@ -650,7 +642,7 @@ priv fn begins(slots: [SessionSlot], host: WorldHost, mut goal: Goal, mut dice: 
 ///
 /// @derived net/minecraft/world/entity/ai/goal/GoalSelector.tick
 /// @derived net/minecraft/world/entity/ai/goal/GoalSelector.tickRunningGoals
-priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64, walks: bool, hunts: bool) {
+priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64, walks: bool) {
     let mv = host.mobs.mobs.view_of()
     let full: bool = (mv.lived[mi] + mv.id[mi].to_u32()) % 2u32 == 0u32 || mv.lived[mi] <= 1u32
     if full {
@@ -661,7 +653,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         for at in 0u64..m.goals.len() {
             let goal: Goal = m.goals[at]
             if !goal.running { continue }
-            let gives_way: bool = goal.sort != FLOAT && goal.sort != PANIC && goal.sort != AVOID && (hunts || goal.sort == LOOK_AROUND && walks)
+            let gives_way: bool = goal.sort == LOOK_AROUND && walks
             let continues = if goal.sort >= LAND_FIRST && goal.sort <= LAND_LAST {
                 land_goes_on(slots, mut host, mi, mut m, mut goal, mut dice)
             } else if goal.sort >= SLIME_FLOAT && goal.sort <= SLIME_JUMP { slime_ready(slots, host, mi, m, mut goal) } else if goal.sort == EAT_GRASS { goal.left > 0 } else if goal.sort == SILVERFISH_MERGE { !goal.level && !walk_done(m.walk) } else if goal.sort == USE_ITEM { true } else if goal.sort >= MELEE {
@@ -677,7 +669,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         }
         for at in 0u64..m.goals.len() {
             let goal: Goal = m.goals[at]
-            if goal.running || goal.sort == LOOK_AROUND && walks || hunts && goal.sort != FLOAT && goal.sort != PANIC && goal.sort != AVOID { continue }
+            if goal.running || goal.sort == LOOK_AROUND && walks { continue }
             // A goal gives way only to one of a smaller number that holds some of what it holds.
             let held = false
             for other in m.goals.view_of() { if other.running && goal_holds(other.sort) & goal_holds(goal.sort) != 0u8 && (other.priority <= goal.priority || holds_fast(other.sort)) { held = true } }
@@ -1060,21 +1052,6 @@ priv fn turn_head(mut m: Mind, x: f64, y: f64, z: f64, walks: bool, tilted: f32)
     pitch
 }
 
-/// Sets the chase after the player the target goals chose, and calls it off when they chose none.
-///
-/// @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.canUse
-priv fn hunt_as_aimed(slots: [SessionSlot], mut host: WorldHost, m: Mind, mi: u64) {
-    let player = false
-    for si in 0u64..slots.len() { if m.target != 0 && slots[si].conn.entity_id == m.target { player = true } }
-    let mv = host.mobs.mobs.view_of_mut()
-    mv.aimed[mi] = 1u8
-    if !player {
-        mv.engaged[mi] = 0u8
-    } else if mv.engaged[mi] == 0u8 {
-        mv.engaged[mi] = mc_tick.MOB_TARGETING
-    }
-}
-
 /// One tick of every thinking mob's goals and head.
 ///
 /// @derived net/minecraft/world/entity/Mob.serverAiStep
@@ -1092,26 +1069,10 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         let id: i32 = mv.id[mi]
         let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
         let walks: bool = mv.ai_timer[mi] > 0u16
-        let engaged: bool = mv.engaged[mi] >= mc_tick.MOB_HUNTING
         let yaw: f32 = mv.yaw[mi]
         let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
         if m.id != id { m = fresh_mind(host, mi) }
         m.mounted = rider_id(slots, host, id) != 0
-        let fleeing = false
-        for goal in m.goals.view_of() { if goal.sort == PANIC && goal.running { fleeing = true } }
-        let hunts: bool = engaged && !m.alone && !fleeing
-        if hunts {
-            // What hunts looks at whom it hunts, ahead of any glance.
-            // @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.tick
-            let near: f64 = -1.0
-            for si in 0u64..slots.len() {
-                let .Some(s) = sighted_player(slots, si) else { continue }
-                let away: f64 = far_apart([x, y, z], [s.x, s.y, s.z])
-                if away > 1600.0 || near >= 0.0 && away >= near { continue }
-                near = away
-                look_at(mut m, s.x, s.y + s.eyes, s.z, 30.0f32, 30.0f32)
-            }
-        }
         // One grazing does nothing else.
         // @derived net/minecraft/world/entity/animal/horse/AbstractHorse.isImmobile
         let grazes: bool = m.grazing > 0 || m.standing > 0 || ravager_held(host, mi)
@@ -1122,9 +1083,8 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         m.eyes = mob_eyes(host, mi)
         let early_anger: bool = m.neutral && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "enderman"
         if early_anger { update_anger(slots, mut host, mut m, mi) }
-        if !grazes { run_goals(slots, mut host, mut m, mi, walks || !walk_done(m.walk), hunts) }
+        if !grazes { run_goals(slots, mut host, mut m, mi, walks || !walk_done(m.walk)) }
         // @derived net/minecraft/world/entity/Mob.serverAiStep
-        if hunts { walk_stop(mut m.walk) }
         if grazes {
             legs_stop(mut m.walk)
             m.swim_jump = false
@@ -1155,7 +1115,6 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
             let mv_roams = host.mobs.mobs.view_of_mut()
             mv_roams.roams[mi] |= bit
         }
-        if hunts_by_goals(m) { hunt_as_aimed(slots, mut host, m, mi) }
         for goal in m.goals.view_of() {
             if goal.sort != FLOAT { continue }
             let mv_floats = host.mobs.mobs.view_of_mut()
@@ -1171,7 +1130,7 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
         let prev_head: f32 = m.head
         // @derived net/minecraft/world/entity/animal/Fox$FoxLookControl.tick
         let sleeps: bool = mname_h == "fox" && fox_is(m, FOX_SLEEPS)
-        let pitch: f32 = if grazes || is_phantom || sleeps { host.mobs.mobs.view_of().pitch[mi] } else { turn_head(mut m, x, y, z, walks || hunts || !walk_done(m.walk), tilt_kept(host, mi, m)) }
+        let pitch: f32 = if grazes || is_phantom || sleeps { host.mobs.mobs.view_of().pitch[mi] } else { turn_head(mut m, x, y, z, walks || !walk_done(m.walk), tilt_kept(host, mi, m)) }
         if mname_h == "armadillo" && pd_str(mob_tags(host, mi), "state") != "idle" { m.head = prev_head }
         jumps_if_asked(mut host, mut m, mi)
         host.mech.minds[mi] = m
