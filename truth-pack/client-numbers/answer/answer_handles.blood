@@ -281,13 +281,13 @@ priv fn held_offers(conn: McClientConn) -> Vec<str> {
 }
 
 /// What the chat was handed since the packet before.
-priv fn held_talk(conn: McClientConn) -> Vec<str> {
+priv fn held_talk(conn: McClientConn, lang: Map<str, str>) -> Vec<str> {
     let said: Vec<str> = []
-    for i in 0u64..conn.chat_messages.len() { said.push("chat ${conn.chat_messages[i]}") }
+    for i in 0u64..conn.chat_messages.len() { said.push("chat ${in_words(conn.chat_messages[i], lang)}") }
     said
 }
 
-priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes, lang: Map<str, str>) needs { std.sys.Net, std.sys.Poll } {
     let conn = McClientConn.offline()
     let world = VoxelWorld.new()
     while conn.container.player_slots.len() < 46u64 { conn.container.player_slots.push(ContainerSlotItem.empty()) }
@@ -387,7 +387,7 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
                 let pwr = match conn.proto.projectile_powers.lookup(about[0u64]) { .Some(v) => v, .None => 0.0f64 }
                 ["power ${part_of(pwr)}"]
             }
-            else if name == "disguised_chat" || name == "player_chat" || name == "system_chat" { held_talk(conn) }
+            else if name == "disguised_chat" || name == "player_chat" || name == "system_chat" { held_talk(conn, lang) }
             else if name == "chunk_batch_start" { let none: Vec<str> = []; none }
             else if name == "server_data" { ["motd ${conn.proto.server_motd}"] }
             else { held_after(name.clone(), conn, world) }
@@ -406,6 +406,6 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
 }
 
 fn route_handles(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    answer_handles(mut q, mut out)
+    answer_handles(mut q, mut out, reg.lang_en_us)
     0u8
 }

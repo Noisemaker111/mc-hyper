@@ -49,8 +49,22 @@ public class AskHandles {
     static final class Heard extends net.minecraft.client.gui.components.ChatComponent {
         static final List<String> lines = new ArrayList<>();
         Heard() { super(null); }
-        @Override public void addMessage(Component msg) { lines.add(msg.getString()); }
-        @Override public void addMessage(Component msg, net.minecraft.network.chat.MessageSignature sig, net.minecraft.client.GuiMessageTag tag) { lines.add(msg.getString()); }
+        /** The words with each change of colour and slant where it happens, as a sign of § before them. */
+        static String worded(Component msg) {
+            var out = new StringBuilder(); var now = new String[] { "" };
+            msg.visit((style, words) -> {
+                String how = "";
+                if (style.getColor() != null) for (var f : net.minecraft.ChatFormatting.values()) if (f.isColor() && net.minecraft.network.chat.TextColor.fromLegacyFormat(f).equals(style.getColor())) how += f;
+                if (style.isBold()) how += net.minecraft.ChatFormatting.BOLD;
+                if (style.isItalic()) how += net.minecraft.ChatFormatting.ITALIC;
+                if (!words.isEmpty() && !how.equals(now[0])) { if (how.isEmpty()) out.append(net.minecraft.ChatFormatting.RESET); out.append(how); now[0] = how; }
+                out.append(words);
+                return Optional.empty();
+            }, net.minecraft.network.chat.Style.EMPTY);
+            return out.toString();
+        }
+        @Override public void addMessage(Component msg) { lines.add(worded(msg)); }
+        @Override public void addMessage(Component msg, net.minecraft.network.chat.MessageSignature sig, net.minecraft.client.GuiMessageTag tag) { lines.add(worded(msg)); }
     }
     static final ByteArrayOutputStream askedBytes = new ByteArrayOutputStream(), saidBytes = new ByteArrayOutputStream();
     static final DataOutputStream asked = new DataOutputStream(askedBytes), said = new DataOutputStream(saidBytes);
@@ -743,6 +757,7 @@ public class AskHandles {
         say("server_data", new ClientboundServerDataPacket(Component.literal("Hello Hyper"), Optional.empty()), () -> List.of("motd " + srvData.motd.getString()));
         // What is said in the chat, as vanilla's own listener words it for each way of saying it.
         Vanilla.set(gui, Gui.class, "chat", Vanilla.blank(Heard.class));
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "allowsChat", true); // as the launcher leaves it
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "chatListener", new net.minecraft.client.multiplayer.chat.ChatListener(mc));
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "options", new net.minecraft.client.Options(mc, new File("/nonexistent")));
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "reportingContext", net.minecraft.client.multiplayer.chat.report.ReportingContext.create(net.minecraft.client.multiplayer.chat.report.ReportEnvironment.local(), com.mojang.authlib.minecraft.UserApiService.OFFLINE));
@@ -750,12 +765,19 @@ public class AskHandles {
         Vanilla.set(Stage.connection, ClientPacketListener.class, "messageSignatureCache", net.minecraft.network.chat.MessageSignatureCache.createDefault());
         Vanilla.set(Stage.connection, ClientPacketListener.class, "lastSeenMessages", new net.minecraft.network.chat.LastSeenMessagesTracker(20));
         var ways = access.registryOrThrow(net.minecraft.core.registries.Registries.CHAT_TYPE);
+        Vanilla.set(configuration, configuration.getClass(), "registryDataCollector", new net.minecraft.client.multiplayer.RegistryDataCollector());
+        // Which way has which number, as a server says it to a client that has the game's own data, and who is going to speak.
+        configuring("registry_data", new net.minecraft.network.protocol.configuration.ClientboundRegistryDataPacket(net.minecraft.core.registries.Registries.CHAT_TYPE,
+            ways.holders().map(h -> new net.minecraft.core.RegistrySynchronization.PackedRegistryEntry(h.key().location(), Optional.empty())).toList()), p -> p.handle(configuration));
+        var speaker = new UUID(1, 2);
+        say("player_info_update", playerInfo(EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.ADD_PLAYER, ClientboundPlayerInfoUpdatePacket.Action.UPDATE_LISTED),
+            new ClientboundPlayerInfoUpdatePacket.Entry(speaker, new com.mojang.authlib.GameProfile(speaker, "Alex"), true, 0, net.minecraft.world.level.GameType.SURVIVAL, null, null)), listed);
         for (String w : new String[] { "Hello", "日本語 ✓", "two  spaces" }) {
             say("system_chat", new ClientboundSystemChatPacket(Component.literal(w), false), talk);
             for (var kind : List.of(net.minecraft.network.chat.ChatType.CHAT, net.minecraft.network.chat.ChatType.EMOTE_COMMAND, net.minecraft.network.chat.ChatType.SAY_COMMAND, net.minecraft.network.chat.ChatType.MSG_COMMAND_INCOMING, net.minecraft.network.chat.ChatType.MSG_COMMAND_OUTGOING, net.minecraft.network.chat.ChatType.TEAM_MSG_COMMAND_INCOMING)) {
                 var bound = new net.minecraft.network.chat.ChatType.Bound(ways.getHolderOrThrow(kind), Component.literal("Alex"), Optional.of(Component.literal("Team")));
                 say("disguised_chat", new ClientboundDisguisedChatPacket(Component.literal(w), bound), talk);
-                say("player_chat", new ClientboundPlayerChatPacket(new UUID(1, 2), 0, null, new net.minecraft.network.chat.SignedMessageBody.Packed(w, java.time.Instant.EPOCH, 0L, new net.minecraft.network.chat.LastSeenMessages.Packed(List.of())),
+                say("player_chat", new ClientboundPlayerChatPacket(speaker, 0, null, new net.minecraft.network.chat.SignedMessageBody.Packed(w, java.time.Instant.EPOCH, 0L, new net.minecraft.network.chat.LastSeenMessages.Packed(List.of())),
                     Component.literal(w), net.minecraft.network.chat.FilterMask.PASS_THROUGH, bound), talk);
             }
         }

@@ -72,7 +72,7 @@ function build(client: string): string {
     const blood = (...sub: string[]) => spawnSync("blood", sub, { cwd: work, encoding: "utf8", timeout: 900_000, maxBuffer: 1 << 26, windowsHide: true });
     blood("pkg", "fetch");
     const t0 = Date.now(), r = blood("build", "voxel_client.main", "-o", `${exe}.${process.pid}`);
-    if (r.status !== 0) throw new Error(`the client and the answering program do not build (${r.status === null ? "stopped after 15 minutes" : `exit ${r.status}`}). One that says a name is unknown or takes other arguments: truth-pack/client-numbers/answer/ calls it by that name\n${(r.stderr || r.stdout).slice(-3000)}`);
+    if (r.status !== 0) throw new Error(`the client and the answering program do not build (${r.status === null ? "stopped after 15 minutes" : `exit ${r.status}`}). One that says a name is unknown or takes other arguments: truth-pack/client-numbers/answer/ calls it by that name. Keep the name, or give the new argument a default, and the scorer can follow later (README.md, Rules)\n${(r.stderr || r.stdout).slice(-3000)}`);
     fs.renameSync(`${exe}.${process.pid}`, exe);
     console.error(`built in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
     const kept = fs.readdirSync(path.dirname(exe)).map((f) => path.join(path.dirname(exe), f)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);

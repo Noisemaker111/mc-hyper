@@ -31,6 +31,7 @@ Only `proven` counts. `live.ts` finds `unused` from the sources. `list/not-prove
 - An expected answer comes from Mojang's code when it runs, through `ask/`. Never type one in, on either side, and never change a recording to make the client pass.
 - `answer/` hands questions to the client's own functions. What it works out itself proves nothing. The few functions it may call that the running client does not are in `BRIDGES` in `live.ts`, each with its reason.
 - Scorer changes go in a pull request without client code.
+- `answer/` calls the client's functions by name, so a client change that renames one, or gives it another argument, no longer builds here. Give a new argument a default (`hand: i32 = 0`), or keep the old name until the scorer has followed in its own pull request.
 
 ## Asking the real game again
 
