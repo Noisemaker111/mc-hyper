@@ -1,0 +1,242 @@
+//! Words the server names by their key. A component is read where no language is at hand, so a translated part of it
+//! stays in the text as its key and arguments between marks, and becomes words where it is shown.
+namespace voxel_client
+
+priv const SAID_OPEN: u8 = 1u8
+priv const SAID_ARG: u8 = 2u8
+priv const SAID_ELSE: u8 = 3u8
+priv const SAID_CLOSE: u8 = 4u8
+
+/// A translated part as it waits for a language: its key, what goes into its blanks, and what it says where the
+/// language has no such key.
+/// @derived net/minecraft/network/chat/contents/TranslatableContents
+pub fn said_by_key(key: str, args: [str], otherwise: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(SAID_OPEN)
+    out.push_bytes(std.bytes.of_str(key).view_of())
+    for i in 0u64..args.len() {
+        out.push_byte(SAID_ARG)
+        out.push_bytes(std.bytes.of_str(args[i]).view_of())
+    }
+    if otherwise is .Some(words) {
+        out.push_byte(SAID_ELSE)
+        out.push_bytes(std.bytes.of_str(words).view_of())
+    }
+    out.push_byte(SAID_CLOSE)
+    words_from(out.view_of())
+}
+
+priv fn words_from(raw: [u8]) -> str {
+    let said = try std.text.from_utf8_slice(raw)
+    if said is .Ok(s) { s.clone() } else { "" }
+}
+
+/// A line of text with every translated part of it in the words of `lang`.
+pub fn in_words(line: str, lang: Map<str, str>) -> str {
+    let raw: [u8] = line
+    let marked = false
+    for i in 0u64..raw.len() { if raw[i] == SAID_OPEN { marked = true; break } }
+    if !marked { return line.clone() }
+    let out: Vec<u8> = []
+    let at = 0u64
+    while at < raw.len() {
+        if raw[at] == SAID_OPEN { at = part_in_words(raw, at + 1u64, lang, mut out) } else { out.push(raw[at]); at += 1u64 }
+    }
+    words_from(out.view_of())
+}
+
+/// Puts the part that begins at `from`, after its mark, into words; the place after it.
+priv fn part_in_words(raw: [u8], from: u64, lang: Map<str, str>, mut out: Vec<u8>) -> u64 {
+    let fields: Vec<Vec<u8>> = [[]]
+    let otherwise: Option<u64> = .None
+    let at = from
+    while at < raw.len() && raw[at] != SAID_CLOSE {
+        if raw[at] == SAID_ARG { fields.push([]); at += 1u64 }
+        else if raw[at] == SAID_ELSE { fields.push([]); otherwise = .Some(fields.len() - 1u64); at += 1u64 }
+        else {
+            let last = fields.len() - 1u64
+            let field = std.mem.take(mut fields[last])
+            if raw[at] == SAID_OPEN { at = part_in_words(raw, at + 1u64, lang, mut field) } else { field.push(raw[at]); at += 1u64 }
+            fields[last] = move field
+        }
+    }
+    let key = words_from(fields[0u64].view_of())
+    let args = if otherwise is .Some(n) { n - 1u64 } else { fields.len() - 1u64 }
+    let words = if lang.lookup(key) is .Some(found) { found } else if otherwise is .Some(n) { words_from(fields[n].view_of()) } else { key }
+    fill_blanks(words, fields.view_of(), args, mut out)
+    at + 1u64
+}
+
+/// A template with its blanks filled: `%s` in order, `%2$s` by number, `%%` a percent sign. One that asks for what it was
+/// not given stands as it is.
+/// @derived net/minecraft/network/chat/contents/TranslatableContents.decomposeTemplate
+priv fn fill_blanks(words: str, fields: [Vec<u8>], args: u64, mut out: Vec<u8>) {
+    let raw: [u8] = words
+    let whole = out.len()
+    let next = 0u64
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] != 37u8 { out.push(raw[i]); i += 1u64; continue }
+        let j = i + 1u64
+        let number = 0u64
+        while j < raw.len() && raw[j] >= 48u8 && raw[j] <= 57u8 { number = number * 10u64 + (raw[j] - 48u8).to_u64(); j += 1u64 }
+        let numbered = j > i + 1u64 && j < raw.len() && raw[j] == 36u8
+        if numbered { j += 1u64 } else { j = i + 1u64 }
+        if j < raw.len() && raw[j] == 37u8 && !numbered { out.push(37u8); i = j + 1u64; continue }
+        let which = if numbered { number } else { next + 1u64 }
+        if j >= raw.len() || raw[j] != 115u8 || which == 0u64 || which > args {
+            out.truncate(whole)
+            for k in 0u64..raw.len() { out.push(raw[k]) }
+            return
+        }
+        if !numbered { next += 1u64 }
+        for k in 0u64..fields[which].len() { out.push(fields[which][k]) }
+        i = j + 1u64
+    }
+}
+
+/// The ways of saying a message, as the player's own jar has them: what the server names by number when a client already
+/// has the game's own data.
+priv const CHAT_WAYS: [str; 7] = ["chat", "say_command", "msg_command_incoming", "msg_command_outgoing", "team_msg_command_incoming", "team_msg_command_outgoing", "emote_command"]
+
+/// Adds each way of saying a message in the jar to the language, as a template of its sender, target and content.
+/// @derived net/minecraft/network/chat/ChatType & net/minecraft/network/chat/ChatTypeDecoration
+pub fn learn_chat_ways(archive: zip.Archive, opts: zip.Options, mut lang: Map<str, str>) {
+    let scratch = zip.DecodeScratch.new()
+    for name in CHAT_WAYS {
+        let raw: Vec<u8> = []
+        let .Ok(_) = try archive.bytes_into("data/minecraft/chat_type/${name}.json", opts, mut scratch, mut raw) else { continue }
+        if (try read_chat_way(raw.view_of(), lang)) is .Ok(way) { lang.insert("chat_type/minecraft:${name}", way) }
+    }
+}
+
+priv fn read_chat_way(raw: [u8], lang: Map<str, str>) -> str fails { std.json.Bad } {
+    let key = ""
+    let style = ""
+    let order: Vec<str> = []
+    let c = std.json.Cursor.new(raw)
+    while c.next_field()? is .Some(part) {
+        if !part.key_eq("chat") { continue }
+        let way = part.value
+        while way.next_field()? is .Some(f) {
+            if f.key_eq("translation_key") { key = f.value.as_str()? }
+            else if f.key_eq("parameters") {
+                let list = f.value
+                while list.next_elem()? is .Some(one) { order.push(one.as_str()?) }
+            } else if f.key_eq("style") {
+                let set = f.value
+                while set.next_field()? is .Some(how) {
+                    if how.key_eq("color") { style = "${chat_color_name_to_section(how.value.as_str()?)}${style}" }
+                    else if how.key_eq("italic") && how.value.as_bool()? { style = "${style}§o" }
+                    else if how.key_eq("bold") && how.value.as_bool()? { style = "${style}§l" }
+                }
+            }
+        }
+    }
+    // Each blank of the words is filled from the bound message by what the way says it is.
+    let blanks: Vec<Vec<u8>> = [[]]
+    for i in 0u64..order.len() {
+        let which = if order[i] == "sender" { "%1$$s" } else if order[i] == "target" { "%2$$s" } else { "%3$$s" }
+        let bytes: Vec<u8> = []
+        let all = std.bytes.of_str(which)
+        for k in 0u64..all.len() { bytes.push(all[k]) }
+        blanks.push(bytes)
+    }
+    let out: Vec<u8> = []
+    fill_blanks(lang.lookup(key) ?? key, blanks.view_of(), order.len(), mut out)
+    "${style}${words_from(out.view_of())}"
+}
+
+/// A message bound to a way of saying it, as it ends a chat packet: the way's number, who says it and to whom.
+/// @derived net/minecraft/network/chat/ChatType.Bound
+pub fn said_in_its_way(raw: [u8], at: u64, content: str, held: Map<str, Vec<RegistryEntry>>) -> str fails { NetError } {
+    let (number, p1) = mc_read_varint(raw, at)?
+    // A way written out in place carries two decorations nobody sends; what it says still stands.
+    if number <= 0 { return content.clone() }
+    let (sender, p2) = extract_network_nbt_text(raw, p1)?
+    let (has_target, p3) = mc_read_u8(raw, p2)?
+    let target = if has_target != 0u8 { extract_network_nbt_text(raw, p3)?.0 } else { "" }
+    let .Some(ways) = held.get_view("minecraft:chat_type") else { return content.clone() }
+    let which = (number - 1).to_u64()
+    if which >= ways.len() { return content.clone() }
+    if ways[which].data.child("chat") is .Some(way) {
+        let style = ""
+        if way.child("style") is .Some(set) {
+            style = chat_color_name_to_section(set.child_text("color"))
+            if set.child_number("italic", 0.0) != 0.0 { style = "${style}§o" }
+        }
+        let args: Vec<str> = []
+        if way.child("parameters") is .Some(list) {
+            for i in 0u64..list.items.len() { args.push(if list.items[i].text == "sender" { sender.clone() } else if list.items[i].text == "target" { target.clone() } else { content.clone() }) }
+        }
+        return "${style}${said_by_key(way.child_text("translation_key"), args.view_of(), .None)}"
+    }
+    let args: Vec<str> = [sender, target, content.clone()]
+    said_by_key("chat_type/${ways[which].name}", args.view_of(), .Some(content.clone()))
+}
+
+/// What a player said: the words, or what the server put in their place, bound to a way of saying it.
+/// @derived net/minecraft/network/protocol/game/ClientboundPlayerChatPacket
+pub fn read_player_chat(raw: [u8], held: Map<str, Vec<RegistryEntry>>) -> str fails { NetError } {
+    let (_index, p1) = mc_read_varint(raw, 16u64)?
+    let (signed, p2) = mc_read_u8(raw, p1)?
+    let (content, p3) = mc_read_string(raw, if signed != 0u8 { p2 + 256u64 } else { p2 })?
+    // When it was said and its salt, then the messages seen before it, each by number or whole.
+    let (seen, at) = mc_read_varint(raw, p3 + 16u64)?
+    for _ in 0i32..seen {
+        let (known, next) = mc_read_varint(raw, at)?
+        at = if known == 0 { next + 256u64 } else { next }
+    }
+    let (changed, p4) = mc_read_u8(raw, at)?
+    at = p4
+    if changed != 0u8 {
+        let (shown, next) = extract_network_nbt_text(raw, p4)?
+        content = shown
+        at = next
+    }
+    let (filter, p5) = mc_read_varint(raw, at)?
+    at = p5
+    if filter == 2 {
+        let (longs, next) = mc_read_varint(raw, p5)?
+        at = next + longs.to_u64() * 8u64
+    }
+    said_in_its_way(raw, at, content, held)?
+}
+
+test "what the server says by key is put into the language's own words, one part inside another" {
+    let lang: Map<str, str> = Map.new()
+    lang.insert("chat.type.advancement.goal", "%s has reached the goal %s")
+    lang.insert("chat.square_brackets", "[%s]")
+    lang.insert("advancements.adventure.totem_of_undying.title", "Postmortal")
+    lang.insert("sleep.players_sleeping", "%2$$s of %1$$s, 100%%")
+    let title = said_by_key("advancements.adventure.totem_of_undying.title", [], .None)
+    let inner: Vec<str> = [title]
+    let args: Vec<str> = ["Steve", said_by_key("chat.square_brackets", inner.view_of(), .None)]
+    assert in_words("* ${said_by_key("chat.type.advancement.goal", args.view_of(), .None)}!", lang) == "* Steve has reached the goal [Postmortal]!"
+    let counts: Vec<str> = ["3", "1"]
+    assert in_words(said_by_key("sleep.players_sleeping", counts.view_of(), .None), lang) == "1 of 3, 100%"
+    // No such key: its fallback, or else the key itself; and a blank with nothing to fill it leaves the whole as written.
+    assert in_words(said_by_key("no.such", [], .Some("instead")), lang) == "instead" && in_words(said_by_key("no.such", [], .None), lang) == "no.such"
+    assert in_words(said_by_key("chat.type.advancement.goal", inner.view_of(), .None), lang) == "%s has reached the goal %s"
+}
+
+test "a message is said in the way the server numbers, from the jar's ways or the server's own" {
+    let held: Map<str, Vec<RegistryEntry>> = Map.new()
+    let own = NbtTag { names: ["chat"], items: [NbtTag { names: ["translation_key", "parameters"], items: [NbtTag { text: "say.it" }, NbtTag { items: [NbtTag { text: "content" }, NbtTag { text: "sender" }] }] }] }
+    held.insert("minecraft:chat_type", [RegistryEntry { name: "minecraft:say_command", data: NbtTag {} }, RegistryEntry { name: "a_pack:back", data: own }])
+    let lang: Map<str, str> = Map.new()
+    lang.insert("chat.type.announcement", "[%s] %s")
+    lang.insert("say.it", "%s, said %s")
+    let way = try read_chat_way(std.bytes.of_str("{\"chat\": {\"parameters\": [\"sender\", \"content\"], \"translation_key\": \"chat.type.announcement\"}}").view_of(), lang)
+    assert way is .Ok(template) && template == "[%1$$s] %3$$s"
+    if way is .Ok(template) { lang.insert("chat_type/minecraft:say_command", template) }
+    let end = std.bytes.Bytes.new()
+    mc_write_varint(mut end, 1)
+    end.push_byte(8u8); end.push_u16_be(4u16); end.push_bytes(std.bytes.of_str("Rcon").view_of())
+    end.push_byte(0u8)
+    assert (try said_in_its_way(end.view_of(), 0u64, "hello", held)) is .Ok(said) && in_words(said, lang) == "[Rcon] hello"
+    let other: Vec<u8> = []
+    for i in 0u64..end.len() { other.push(end.view_of()[i]) }
+    other[0u64] = 2u8
+    assert (try said_in_its_way(other.view_of(), 0u64, "hello", held)) is .Ok(said) && in_words(said, lang) == "hello, said Rcon"
+}

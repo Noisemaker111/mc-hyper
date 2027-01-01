@@ -456,43 +456,13 @@ pub fn apply_live_overlay_to_hud_state(mut state: HudState, ov: LiveOverlayState
     }
 }
 
-/// Translates Mojang `en_us.json` localization keys (`[advancements.*]`, `[item.*]`, `commands.*`)
-/// inside a live chat line using Mojang's `assets/minecraft/lang/en_us.json` (`Language.getOrDefault`).
+/// A line in the words of Mojang's `en_us.json`: one that is a key itself, or the parts of it that are
+/// (`in_words`).
 /// @derived net/minecraft/locale/Language
 pub fn translate_chat_line(line: str, lang: Map<str, str>) -> str {
     if lang.len() == 0u64 || line.is_empty() { return line.clone() }
     if lang.lookup(line) is .Some(full) { return full }
-    // Handle `key: arg` system command outputs (e.g. `commands.summon.success: Ender Dragon`)
-    let colon_parts = line.split(": ")
-    if colon_parts.len() == 2u64 {
-        if lang.lookup(colon_parts[0u64]) is .Some(tmpl) {
-            let arg = colon_parts[1u64]
-            let sp = tmpl.split("%s")
-            if sp.len() >= 2u64 { return "${sp[0u64]}${arg}${if sp.len() == 2u64 { sp[1u64] } else { "" }}" }
-            let sp1 = tmpl.split("%1$$s")
-            if sp1.len() >= 2u64 { return "${sp1[0u64]}${arg}${if sp1.len() == 2u64 { sp1[1u64] } else { "" }}" }
-            return "${tmpl}: ${arg}"
-        }
-    }
-    // Replace any bracketed `[some.mojang.key]` token with its `en_us.json` string
-    let bytes: [u8] = line
-    let open_pos: i64 = -1i64
-    for i in 0u64..bytes.len() {
-        if bytes[i] == 91u8 { open_pos = i.to_i64() }
-        else if bytes[i] == 93u8 && open_pos >= 0i64 {
-            let k0 = (open_pos + 1i64).to_u64()
-            if i > k0 {
-                let key = line[k0..i].clone()
-                if lang.lookup(key) is .Some(val) {
-                    let pre = line[0u64..k0].clone()
-                    let post = line[i..line.len()].clone()
-                    return "${pre}${val}${post}"
-                }
-            }
-            open_pos = -1i64
-        }
-    }
-    line.clone()
+    in_words(line, lang)
 }
 
 /// Builds Mojang HUD mesh with live scoreboard/tab/title/death/pause overlays and uploads to the GPU.
@@ -572,6 +542,7 @@ pub fn load_remaining_jar_models_and_anims(
     if (try archive.bytes_into("assets/minecraft/lang/en_us.json", opts, mut scratch, mut raw_buf)) is .Ok(_ln) {
         let words = words_of(raw_buf.view_of())
         for i in 0u64..words.len() { reg.lang_en_us.insert(words[i].0.clone(), words[i].1.clone()) }
+        learn_chat_ways(archive, opts, mut reg.lang_en_us)
     }
     if total_block_models > reg.models_parsed { reg.models_parsed = total_block_models }
     bake_item_visuals(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
